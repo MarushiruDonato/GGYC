@@ -1,0 +1,66 @@
+--- a/sys/amfcodec/gstamfencoder.h
++++ b/sys/amfcodec/gstamfencoder.h
+@@ -80,6 +80,7 @@
+   GstVideoEncoder parent;
+ 
+   GstAmfEncoderPrivate *priv;
++  gboolean wait_for_first_output;
+ };
+ 
+ struct _GstAmfEncoderClass
+--- a/sys/amfcodec/gstamfencoder.cpp
++++ b/sys/amfcodec/gstamfencoder.cpp
+@@ -699,7 +699,8 @@
+ }
+ 
+ static GstFlowReturn
+-gst_amf_encoder_try_output (GstAmfEncoder * self, gboolean do_wait)
++gst_amf_encoder_try_output (GstAmfEncoder * self, gboolean do_wait,
++    gint64 first_output_deadline = 0)
+ {
+   GstFlowReturn ret = GST_FLOW_OK;
+ 
+@@ -712,11 +713,18 @@
+       if (ret != GST_FLOW_OK) {
+         GST_INFO_OBJECT (self, "Process output returned %s",
+             gst_flow_get_name (ret));
++      } else if (first_output_deadline) {
++        GstVideoCodecFrame *pending = gst_video_encoder_get_oldest_frame (GST_VIDEO_ENCODER (self));
++        if (!pending)
++          return GST_FLOW_OK;
++        gst_video_codec_frame_unref (pending);
+       }
+     } else if (result == AMF_REPEAT || result == AMF_OK) {
+       GST_TRACE_OBJECT (self, "Output is not ready, do_wait %d", do_wait);
+       if (do_wait) {
+         g_usleep (1000);
++      } else if (first_output_deadline > g_get_monotonic_time ()) {
++        g_usleep (500);
+       } else {
+         ret = GST_AMF_ENCODER_FLOW_TRY_AGAIN;
+       }
+@@ -1287,8 +1295,11 @@
+   gst_video_codec_frame_unref (frame);
+ 
+   ret = gst_amf_encoder_submit_input (self, frame, surface.GetPtr ());
+-  if (ret == GST_FLOW_OK)
+-    ret = gst_amf_encoder_try_output (self, FALSE);
++  if (ret == GST_FLOW_OK) {
++    /* At 60 Hz a single unsuccessful poll can postpone delivery by a whole frame. */
++    gint64 deadline = self->wait_for_first_output ? g_get_monotonic_time () + 7000 : 0;
++    ret = gst_amf_encoder_try_output (self, FALSE, deadline);
++  }
+   if (ret == GST_AMF_ENCODER_FLOW_TRY_AGAIN)
+     ret = GST_FLOW_OK;
+ 
+--- a/sys/amfcodec/gstamfh264enc.cpp
++++ b/sys/amfcodec/gstamfh264enc.cpp
+@@ -1698,6 +1698,8 @@
+     }
+   }
+ 
++  encoder->wait_for_first_output =
++      self->usage == AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY && *num_reorder_frames == 0;
+   self->property_updated = FALSE;
+   g_mutex_unlock (&self->prop_lock);
+ 
