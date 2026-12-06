@@ -121,6 +121,12 @@ pub trait VideoPipelineFactory: Send + Sync {
         None
     }
 
+    /// 开始采集系统声音：编码好的 Opus 帧（48 kHz 立体声，每帧 10 ms）逐个送进 `tx`。
+    /// 丢弃返回值即停止。返回 None 表示这个后端不支持或启动失败（会话照常进行，只是没有声音）。
+    fn start_audio_capture(&self, _tx: mpsc::Sender<Bytes>) -> Option<Box<dyn Send>> {
+        None
+    }
+
     /// 开始监视光标：立刻发送当前形状与显隐，之后只在变化时发送。丢弃返回值即停止。
     /// 返回 None 表示这个后端不支持单独下发光标（控制端只能看画进视频里的光标）。
     fn watch_cursor(&self, _tx: mpsc::UnboundedSender<CursorUpdate>) -> Option<Box<dyn Send>> {
@@ -134,8 +140,6 @@ pub trait ScreenCapture: Send {}
 /// 视频编码抽象（M2/后续扩展细化）。
 pub trait VideoEncoder: Send {}
 
-/// 系统声音采集接口（M2 实现：Windows WASAPI）。
-pub trait AudioCapture: Send {}
 
 /// 键鼠事件要作用到的画面：正在串流的显示器，以及视频帧的尺寸
 /// （显示器比例和视频不一致时画面带黑边，注入端据此换算坐标）。

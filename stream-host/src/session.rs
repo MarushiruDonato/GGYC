@@ -10,7 +10,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use stream_proto::{
-    Capabilities, Codec, ControlMessage, Datagram, FrameSendCache, InputEvent, VideoProfile,
+    AudioPacket, Capabilities, Codec, ControlMessage, Datagram, FrameSendCache, InputEvent,
+    VideoProfile,
     clock::MonotonicClock,
     control::{PROTOCOL_VERSION, read_control, write_control},
     datagram::{ClockPong, VIDEO_HEADER_LEN},
@@ -82,6 +83,8 @@ pub struct HostSessionSummary {
     pub input_events: u64,
     /// 单独下发给控制端的光标形状 / 显隐更新数
     pub cursor_updates_sent: u64,
+    /// 发出的音频帧数（每帧 10 ms）
+    pub audio_packets_sent: u64,
 }
 
 /// 键鼠事件的作用目标打包进一个原子量：输入任务每个事件读一次，会话循环在切屏/切档时更新。
@@ -349,6 +352,11 @@ pub async fn run_host_session(
     let mut cursor_watch: Option<Box<dyn Send>> = None;
     let (cursor_tx, mut cursor_rx) = mpsc::unbounded_channel::<CursorUpdate>();
 
+    // 系统声音：控制端要求后才开始采集
+    let mut audio_capture: Option<Box<dyn Send>> = None;
+    let (audio_tx, mut audio_rx) = mpsc::channel::<bytes::Bytes>(32);
+    let mut audio_seq = 0u32;
+
     let mut summary = HostSessionSummary::default();
     let mut streaming = false;
     // 因心跳超时暂停（而不是控制端主动 StopStream）：心跳恢复后自动重新开流
@@ -506,6 +514,21 @@ pub async fn run_host_session(
                                 slot.stop();
                                 rebuild_at = Some(Instant::now());
                                 summary.rebuild_count += 1;
+                            }
+                        }
+                    }
+                    Some(Ok(ControlMessage::SetAudio { enabled })) => {
+                        if !enabled {
+                            audio_capture = None;
+                        } else if audio_capture.is_none() {
+                            // 打开声卡可能要上百毫秒，放到阻塞线程池里，不卡住会话循环
+                            let (f, tx) = (factory.clone(), audio_tx.clone());
+                            audio_capture = tokio::task::spawn_blocking(move || f.start_audio_capture(tx))
+                                .await
+                                .ok()
+                                .flatten();
+                            if audio_capture.is_none() {
+                                eprintln!("host: 无法采集系统声音，本次会话没有声音");
                             }
                         }
                     }
@@ -694,6 +717,17 @@ pub async fn run_host_session(
                             summary.rebuild_count += 1;
                             rebuild_at = Some(Instant::now() + config.layout_settle_delay);
                         }
+                    }
+                }
+            }
+
+            Some(frame) = audio_rx.recv() => {
+                // 关掉声音后，通道里可能还有残留的帧，丢掉
+                if audio_capture.is_some() {
+                    let pkt = AudioPacket { seq: audio_seq, payload: frame };
+                    audio_seq = audio_seq.wrapping_add(1);
+                    if conn.send_datagram(pkt.encode()).is_ok() {
+                        summary.audio_packets_sent += 1;
                     }
                 }
             }
@@ -887,6 +921,29 @@ mod tests {
 
         fn create_input_injector(&self) -> Option<Box<dyn InputInjector>> {
             Some(Box::new(MockInjector { log: self.injected.clone() }))
+        }
+
+        fn start_audio_capture(&self, tx: mpsc::Sender<Bytes>) -> Option<Box<dyn Send>> {
+            // 每 10 ms 一帧，直到会话把接收端关掉或句柄被丢弃
+            let stop = Arc::new(AtomicBool::new(false));
+            struct Guard(Arc<AtomicBool>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let task_stop = stop.clone();
+            tokio::spawn(async move {
+                let mut i = 0u8;
+                while !task_stop.load(Ordering::Relaxed) {
+                    if tx.send(Bytes::from(vec![i; 120])).await.is_err() {
+                        break;
+                    }
+                    i = i.wrapping_add(1);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            Some(Box::new(Guard(stop)))
         }
 
         fn watch_cursor(&self, tx: mpsc::UnboundedSender<CursorUpdate>) -> Option<Box<dyn Send>> {
@@ -1239,5 +1296,51 @@ mod tests {
         }
         assert_eq!(watchers.load(Ordering::Relaxed), 0);
         assert_eq!(calls.lock().unwrap().last(), Some(&true));
+    }
+
+    #[tokio::test]
+    async fn audio_starts_on_request_and_stops_when_disabled() {
+        async fn audio_seqs(conn: &quinn::Connection, within: Duration) -> Vec<u32> {
+            let mut seqs = Vec::new();
+            let deadline = Instant::now() + within;
+            while Instant::now() < deadline {
+                if let Ok(Ok(dg)) =
+                    tokio::time::timeout(Duration::from_millis(50), conn.read_datagram()).await
+                    && let Ok(Datagram::Audio(pkt)) = Datagram::decode(&dg)
+                {
+                    assert_eq!(pkt.payload.len(), 120);
+                    seqs.push(pkt.seq);
+                }
+            }
+            seqs
+        }
+
+        let factory = Arc::new(MockFactory::default());
+        let (mut c, host) = start(factory, HostSessionConfig::default()).await;
+        write_control(
+            &mut c.tx,
+            &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 },
+        )
+        .await
+        .unwrap();
+
+        // 没要求之前不发声音
+        assert!(audio_seqs(&c.conn, Duration::from_millis(200)).await.is_empty());
+
+        write_control(&mut c.tx, &ControlMessage::SetAudio { enabled: true }).await.unwrap();
+        let seqs = audio_seqs(&c.conn, Duration::from_millis(400)).await;
+        assert!(seqs.len() >= 10, "只收到 {} 个音频包", seqs.len());
+        assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "序号应连续递增: {seqs:?}");
+        assert_eq!(seqs[0], 0);
+
+        write_control(&mut c.tx, &ControlMessage::SetAudio { enabled: false }).await.unwrap();
+        write_control(&mut c.tx, &ControlMessage::Heartbeat { seq: 1 }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        drain_datagrams(&c.conn).await;
+        assert!(audio_seqs(&c.conn, Duration::from_millis(200)).await.is_empty());
+
+        c.conn.close(0u32.into(), b"bye");
+        let summary = host.await.unwrap();
+        assert!(summary.audio_packets_sent >= seqs.len() as u64);
     }
 }
