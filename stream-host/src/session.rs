@@ -1,0 +1,908 @@
+//! 主机端 QUIC 会话状态机：握手、启停流、动态切档/切屏、自恢复、统计与 NACK 重传。
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use stream_proto::{
+    Capabilities, Codec, ControlMessage, Datagram, FrameSendCache, VideoProfile,
+    clock::MonotonicClock,
+    control::{PROTOCOL_VERSION, read_control, write_control},
+    datagram::{ClockPong, VIDEO_HEADER_LEN},
+    fec::packetize_frame,
+};
+use tokio::{sync::mpsc, task::JoinHandle};
+
+use crate::{
+    CaptureApi, CaptureConfig, CaptureMode, CaptureSource, PipelineEvent, VideoPipeline,
+    VideoPipelineFactory,
+};
+
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
+const LAYOUT_CHECK_INTERVAL: Duration = Duration::from_millis(300);
+const LAYOUT_SETTLE_DELAY: Duration = Duration::from_secs(1);
+const STALL_TIMEOUT: Duration = Duration::from_secs(3);
+const STATS_INTERVAL: Duration = Duration::from_millis(500);
+const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone)]
+pub struct HostSessionConfig {
+    pub source: CaptureSource,
+    pub capture_api: CaptureApi,
+    pub capture_mode: CaptureMode,
+    pub default_monitor: i32,
+    pub default_profile: VideoProfile,
+    pub bitrate_override_kbps: Option<u32>,
+    pub max_qp_override: Option<i32>,
+    pub keyframe_interval_secs: u32,
+    pub max_frames: Option<u64>,
+    pub heartbeat_timeout: Duration,
+    pub stall_timeout: Duration,
+    pub layout_settle_delay: Duration,
+}
+
+impl Default for HostSessionConfig {
+    fn default() -> Self {
+        Self {
+            source: CaptureSource::Desktop,
+            capture_api: CaptureApi::Auto,
+            capture_mode: CaptureMode::Event,
+            default_monitor: -1,
+            default_profile: VideoProfile::default(),
+            bitrate_override_kbps: None,
+            max_qp_override: None,
+            keyframe_interval_secs: 10,
+            max_frames: None,
+            heartbeat_timeout: HEARTBEAT_TIMEOUT,
+            stall_timeout: STALL_TIMEOUT,
+            layout_settle_delay: LAYOUT_SETTLE_DELAY,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct HostSessionSummary {
+    pub frames_sent: u64,
+    pub rtx_packets_sent: u64,
+    pub rebuild_count: u64,
+    pub fell_back_to_dxgi: bool,
+    pub keyframes_forced: u64,
+    pub heartbeat_pauses: u64,
+}
+
+/// 管线槽位：采集编码管线及其事件接收端。
+///
+/// 拆除顺序很重要：先丢弃接收端，让采集线程阻塞中的发送立刻失败返回；
+/// 再把管线本身（`set_state(Null)` + 线程 join，可能耗时数百毫秒）放到阻塞线程池里析构，
+/// 不占用 tokio 工作线程，也不会和采集线程互相等待。
+struct PipelineSlot {
+    pipeline: Option<Box<dyn VideoPipeline>>,
+    events: Option<mpsc::Receiver<PipelineEvent>>,
+    teardowns: Vec<JoinHandle<()>>,
+}
+
+impl PipelineSlot {
+    fn new() -> Self {
+        Self {
+            pipeline: None,
+            events: None,
+            teardowns: Vec::new(),
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.pipeline.is_some()
+    }
+
+    fn install(&mut self, pipeline: Box<dyn VideoPipeline>, events: mpsc::Receiver<PipelineEvent>) {
+        self.stop();
+        self.pipeline = Some(pipeline);
+        self.events = Some(events);
+    }
+
+    fn stop(&mut self) {
+        self.events = None;
+        if let Some(p) = self.pipeline.take() {
+            self.teardowns.push(tokio::task::spawn_blocking(move || drop(p)));
+        }
+    }
+
+    /// 等待之前的管线全部析构完成（新建管线前调用，避免新旧管线同时占用采集/编码资源）。
+    async fn wait_teardowns(&mut self) {
+        for h in self.teardowns.drain(..) {
+            let _ = h.await;
+        }
+    }
+}
+
+/// 校验控制端请求的显示器序号：不存在时回退到系统主屏（-1）。
+fn resolve_monitor(factory: &dyn VideoPipelineFactory, requested: i32) -> i32 {
+    if requested < 0 {
+        return -1;
+    }
+    let monitors = factory.enumerate_monitors();
+    if monitors.iter().any(|m| m.index as i32 == requested) {
+        requested
+    } else {
+        eprintln!("host: 显示器序号 {requested} 不存在（当前 {} 个），改用主屏", monitors.len());
+        -1
+    }
+}
+
+pub async fn run_host_session(
+    conn: quinn::Connection,
+    factory: Arc<dyn VideoPipelineFactory>,
+    config: HostSessionConfig,
+) -> Result<HostSessionSummary> {
+    let (mut ctrl_tx, mut ctrl_rx) = conn
+        .accept_bi()
+        .await
+        .context("等待控制端打开控制流失败")?;
+
+    let hello = read_control(&mut ctrl_rx).await?;
+    let ControlMessage::Hello {
+        protocol_version,
+        capabilities: _client_caps,
+        ..
+    } = hello
+    else {
+        anyhow::bail!("首条消息不是 Hello: {hello:?}");
+    };
+    if protocol_version != PROTOCOL_VERSION {
+        anyhow::bail!("协议版本不匹配: {protocol_version}");
+    }
+
+    let _host_caps = Capabilities {
+        codecs: vec![Codec::H264],
+        max_height: 2160,
+        max_fps: 90,
+    };
+
+    let mut active_profile = config.default_profile;
+    let mut active_monitor = resolve_monitor(factory.as_ref(), config.default_monitor);
+    write_control(
+        &mut ctrl_tx,
+        &ControlMessage::HostState {
+            monitors: factory.enumerate_monitors(),
+            active_monitor,
+            active_profile,
+        },
+    )
+    .await?;
+
+    // 控制流读取放到独立任务中，避免 select! 取消 read_exact 造成状态破坏。
+    // 心跳到达时刻也在这里记录：会话循环被阻塞时不会把排队中的心跳误判为超时。
+    let hb_base = Instant::now();
+    let last_hb_ms = Arc::new(AtomicU64::new(0));
+    let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Result<ControlMessage>>(64);
+    let reader_hb = last_hb_ms.clone();
+    tokio::spawn(async move {
+        loop {
+            let msg = read_control(&mut ctrl_rx).await;
+            if matches!(msg, Ok(ControlMessage::Heartbeat { .. } | ControlMessage::StartStream { .. })) {
+                reader_hb.store(hb_base.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
+            let is_err = msg.is_err();
+            if ctrl_in_tx.send(msg).await.is_err() || is_err {
+                break;
+            }
+        }
+    });
+    let heartbeat_age =
+        || hb_base.elapsed().saturating_sub(Duration::from_millis(last_hb_ms.load(Ordering::Relaxed)));
+
+    // 数据报接收任务：立即处理 ClockPing（零排队）与 VideoNack（微秒级重传）
+    let clock = MonotonicClock::new();
+    let send_cache = Arc::new(Mutex::new(FrameSendCache::default()));
+    let rtx_count = Arc::new(AtomicU64::new(0));
+    let dgram_conn = conn.clone();
+    let dgram_cache = send_cache.clone();
+    let dgram_clock = clock.clone();
+    let dgram_rtx = rtx_count.clone();
+    let dgram_task = tokio::spawn(async move {
+        while let Ok(bytes) = dgram_conn.read_datagram().await {
+            let Ok(msg) = Datagram::decode(&bytes) else {
+                continue;
+            };
+            match msg {
+                Datagram::ClockPing(ping) => {
+                    let host_rx_us = dgram_clock.now_us();
+                    let pong = ClockPong {
+                        seq: ping.seq,
+                        client_tx_us: ping.client_tx_us,
+                        host_rx_us,
+                        host_tx_us: dgram_clock.now_us(),
+                    };
+                    let _ = dgram_conn.send_datagram(pong.encode());
+                }
+                Datagram::VideoNack(nack) => {
+                    let shards = dgram_cache.lock().unwrap().handle_nack(&nack);
+                    for shard in shards {
+                        if dgram_conn.send_datagram(shard.encode()).is_ok() {
+                            dgram_rtx.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let mut summary = HostSessionSummary::default();
+    let mut streaming = false;
+    // 因心跳超时暂停（而不是控制端主动 StopStream）：心跳恢复后自动重新开流
+    let mut paused_by_timeout = false;
+    let mut active_api = match config.capture_api {
+        CaptureApi::Auto => {
+            if config.source == CaptureSource::Desktop && config.capture_mode == CaptureMode::Event
+            {
+                CaptureApi::Wgc
+            } else {
+                CaptureApi::Dxgi
+            }
+        }
+        other => other,
+    };
+    let mut capture_confirmed = false;
+
+    let mut slot = PipelineSlot::new();
+    let mut rebuild_at: Option<Instant> = None;
+    let mut failures: u32 = 0;
+    let mut last_frame_at = Instant::now();
+    let mut started_at = Instant::now();
+    let mut last_keyframe_at = Instant::now() - KEYFRAME_COOLDOWN;
+    let mut keyframe_pending = false;
+    let mut last_layout = if config.source == CaptureSource::Desktop {
+        Some(factory.display_layout_fingerprint())
+    } else {
+        None
+    };
+
+    let mut frame_id: u32 = 0;
+    let mut seq: u32 = 1;
+    let mut timing_samples: Vec<(u32, u32)> = Vec::new();
+
+    let mut tick_100ms = tokio::time::interval(Duration::from_millis(100));
+    let mut tick_layout = tokio::time::interval(LAYOUT_CHECK_INTERVAL);
+    let mut tick_stats = tokio::time::interval(STATS_INTERVAL);
+
+    loop {
+        // 如需创建/重建采集编码管线（在阻塞线程池里创建，不占用 tokio 工作线程）
+        if streaming && !slot.is_running() && rebuild_at.is_none_or(|t| Instant::now() >= t) {
+            slot.wait_teardowns().await;
+            let cap_cfg = CaptureConfig {
+                source: config.source,
+                capture_api: active_api,
+                capture_mode: config.capture_mode,
+                monitor_index: active_monitor,
+                profile: active_profile,
+                bitrate_override_kbps: config.bitrate_override_kbps,
+                max_qp_override: config.max_qp_override,
+                keyframe_interval_secs: config.keyframe_interval_secs,
+            };
+            let (ev_tx, ev_rx) = mpsc::channel(16);
+            let f = factory.clone();
+            let created = tokio::task::spawn_blocking(move || f.create(&cap_cfg, ev_tx))
+                .await
+                .map_err(|e| anyhow::anyhow!("创建管线的线程异常退出: {e}"))
+                .and_then(|r| r);
+            match created {
+                Ok(p) => {
+                    slot.install(p, ev_rx);
+                    rebuild_at = None;
+                    started_at = Instant::now();
+                    last_frame_at = Instant::now();
+                    // 新管线第一帧就是 IDR
+                    last_keyframe_at = Instant::now();
+                    keyframe_pending = false;
+                    timing_samples.clear();
+                }
+                Err(err) => {
+                    if config.capture_api == CaptureApi::Auto
+                        && config.source == CaptureSource::Desktop
+                        && active_api == CaptureApi::Wgc
+                        && !capture_confirmed
+                    {
+                        eprintln!("host: WGC 启动失败 ({err:#})，改用 DXGI");
+                        active_api = CaptureApi::Dxgi;
+                        summary.fell_back_to_dxgi = true;
+                        rebuild_at = Some(Instant::now());
+                    } else {
+                        failures += 1;
+                        let delay_ms = (500u64 << (failures - 1).min(4)).min(5000);
+                        eprintln!("host: 采集管线启动失败 ({err:#})，{delay_ms} ms 后重试");
+                        rebuild_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+                    }
+                }
+            }
+        }
+
+        tokio::select! {
+            ctrl_msg = ctrl_in_rx.recv() => {
+                match ctrl_msg {
+                    Some(Ok(ControlMessage::StartStream { profile, monitor_index })) => {
+                        if profile.is_valid() {
+                            active_profile = profile;
+                        }
+                        active_monitor = resolve_monitor(factory.as_ref(), monitor_index);
+                        streaming = true;
+                        paused_by_timeout = false;
+                        slot.stop();
+                        rebuild_at = Some(Instant::now());
+                        send_cache.lock().unwrap().clear();
+                    }
+                    Some(Ok(ControlMessage::StopStream)) => {
+                        streaming = false;
+                        paused_by_timeout = false;
+                        slot.stop();
+                        rebuild_at = None;
+                        failures = 0;
+                        send_cache.lock().unwrap().clear();
+                    }
+                    Some(Ok(ControlMessage::SetProfile { profile })) => {
+                        if profile.is_valid() && profile != active_profile {
+                            // 帧率变化需要采集端重新协商，在线改 caps 容易触发 not-negotiated，直接重建
+                            let needs_rebuild = profile.codec != active_profile.codec
+                                || profile.fps != active_profile.fps;
+                            active_profile = profile;
+                            if streaming {
+                                let mut rebuild = needs_rebuild || !slot.is_running();
+                                if !rebuild && let Some(p) = slot.pipeline.as_ref() {
+                                    match p.update_profile(
+                                        profile,
+                                        config.bitrate_override_kbps,
+                                        config.max_qp_override,
+                                        config.keyframe_interval_secs,
+                                    ) {
+                                        // update_profile 内部已强制关键帧
+                                        Ok(()) => {
+                                            last_keyframe_at = Instant::now();
+                                            keyframe_pending = false;
+                                            summary.keyframes_forced += 1;
+                                        }
+                                        Err(err) => {
+                                            eprintln!("host: 动态切换档位失败 ({err:#})，重建管线");
+                                            rebuild = true;
+                                        }
+                                    }
+                                }
+                                if rebuild {
+                                    slot.stop();
+                                    rebuild_at = Some(Instant::now());
+                                    summary.rebuild_count += 1;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(ControlMessage::SetMonitor { monitor_index })) => {
+                        let monitor_index = resolve_monitor(factory.as_ref(), monitor_index);
+                        if monitor_index != active_monitor {
+                            active_monitor = monitor_index;
+                            if streaming {
+                                slot.stop();
+                                rebuild_at = Some(Instant::now());
+                                summary.rebuild_count += 1;
+                            }
+                        }
+                    }
+                    Some(Ok(ControlMessage::RequestKeyframe)) => {
+                        // 冷却期外立即执行；冷却期内的请求合并到冷却结束时
+                        if let Some(p) = slot.pipeline.as_ref()
+                            && last_keyframe_at.elapsed() >= KEYFRAME_COOLDOWN
+                        {
+                            let _ = p.force_keyframe();
+                            last_keyframe_at = Instant::now();
+                            keyframe_pending = false;
+                            summary.keyframes_forced += 1;
+                        } else {
+                            keyframe_pending = true;
+                        }
+                    }
+                    Some(Ok(ControlMessage::Heartbeat { seq: hb_seq })) => {
+                        let _ = write_control(&mut ctrl_tx, &ControlMessage::HeartbeatAck { seq: hb_seq }).await;
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => {
+                        break;
+                    }
+                }
+            }
+
+            ev = async {
+                match slot.events.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match ev {
+                    Some(PipelineEvent::Frame(frame)) => {
+                        capture_confirmed = true;
+                        let now = Instant::now();
+                        last_frame_at = now;
+                        if failures > 0 && now.saturating_duration_since(started_at) >= Duration::from_secs(5) {
+                            failures = 0;
+                        }
+                        frame_id = frame_id.wrapping_add(1).max(1);
+                        timing_samples.push((frame.capture_us, frame.encode_us));
+
+                        let max_dgram = conn.max_datagram_size().unwrap_or(1200);
+                        let max_payload = max_dgram.saturating_sub(VIDEO_HEADER_LEN).clamp(256, 1120);
+                        // 统一按主机当前单调时钟标定采集时间戳，供时钟同步计算单程延迟
+                        let host_capture_ts_us = clock.now_us().saturating_sub(u64::from(frame.capture_us + frame.encode_us));
+                        let (shards, fecs) = packetize_frame(
+                            frame_id,
+                            host_capture_ts_us,
+                            active_profile.codec,
+                            frame.is_keyframe,
+                            &frame.data,
+                            max_payload,
+                            &mut seq,
+                        );
+                        send_cache.lock().unwrap().insert(frame_id, shards.clone(), now);
+                        for shard in shards {
+                            if conn.send_datagram(shard.encode()).is_err() {
+                                break;
+                            }
+                        }
+                        for fec in fecs {
+                            if conn.send_datagram(fec.encode()).is_err() {
+                                break;
+                            }
+                        }
+                        summary.frames_sent += 1;
+                        if let Some(limit) = config.max_frames
+                            && summary.frames_sent >= limit
+                        {
+                            break;
+                        }
+                    }
+                    Some(PipelineEvent::Error { source, message }) => {
+                        eprintln!("host: 管线错误 [{source}]: {message}");
+                        slot.stop();
+                        summary.rebuild_count += 1;
+                        if config.capture_api == CaptureApi::Auto
+                            && config.source == CaptureSource::Desktop
+                            && active_api == CaptureApi::Wgc
+                            && !capture_confirmed
+                            && (source == "capture" || source == "convert")
+                        {
+                            active_api = CaptureApi::Dxgi;
+                            summary.fell_back_to_dxgi = true;
+                            rebuild_at = Some(Instant::now());
+                        } else {
+                            failures += 1;
+                            let delay_ms = (500u64 << (failures - 1).min(4)).min(5000);
+                            rebuild_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+                        }
+                    }
+                    Some(PipelineEvent::Eos) => {
+                        slot.stop();
+                        if config.max_frames.is_some() {
+                            break;
+                        }
+                        rebuild_at = Some(Instant::now() + Duration::from_millis(500));
+                    }
+                    None => {
+                        slot.stop();
+                    }
+                }
+            }
+
+            _ = tick_100ms.tick() => {
+                let hb_age = heartbeat_age();
+                if streaming && hb_age >= config.heartbeat_timeout {
+                    eprintln!("host: {:?} 未收到心跳，暂停推流", hb_age);
+                    streaming = false;
+                    paused_by_timeout = true;
+                    summary.heartbeat_pauses += 1;
+                    slot.stop();
+                    rebuild_at = None;
+                    send_cache.lock().unwrap().clear();
+                    continue;
+                }
+                if !streaming && paused_by_timeout && hb_age < config.heartbeat_timeout {
+                    // 控制端只发一次 StartStream：心跳恢复后主机自己恢复推流，避免永久黑屏
+                    eprintln!("host: 心跳恢复，重新开始推流");
+                    streaming = true;
+                    paused_by_timeout = false;
+                    rebuild_at = Some(Instant::now());
+                    continue;
+                }
+                if streaming && let Some(p) = slot.pipeline.as_ref() {
+                    if config.source == CaptureSource::Desktop && last_frame_at.elapsed() >= config.stall_timeout {
+                        eprintln!("host: 桌面采集超过 {:?} 无输出，重建管线", config.stall_timeout);
+                        slot.stop();
+                        failures += 1;
+                        summary.rebuild_count += 1;
+                        let delay_ms = (500u64 << (failures - 1).min(4)).min(5000);
+                        rebuild_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+                        continue;
+                    }
+                    if keyframe_pending && last_keyframe_at.elapsed() >= KEYFRAME_COOLDOWN {
+                        let _ = p.force_keyframe();
+                        last_keyframe_at = Instant::now();
+                        keyframe_pending = false;
+                        summary.keyframes_forced += 1;
+                    }
+                }
+            }
+
+            _ = tick_layout.tick() => {
+                if config.source == CaptureSource::Desktop {
+                    let cur = factory.display_layout_fingerprint();
+                    let changed = last_layout.as_ref().is_some_and(|prev| *prev != cur);
+                    // 不推流时也更新基线，避免重新开流后误判一次布局变化
+                    last_layout = Some(cur);
+                    if changed {
+                        // 显示器插拔后原序号可能失效；同时把最新列表推给控制端刷新菜单
+                        active_monitor = resolve_monitor(factory.as_ref(), active_monitor);
+                        let _ = write_control(
+                            &mut ctrl_tx,
+                            &ControlMessage::HostState {
+                                monitors: factory.enumerate_monitors(),
+                                active_monitor,
+                                active_profile,
+                            },
+                        )
+                        .await;
+                        if streaming {
+                            slot.stop();
+                            failures = 0;
+                            summary.rebuild_count += 1;
+                            rebuild_at = Some(Instant::now() + config.layout_settle_delay);
+                        }
+                    }
+                }
+            }
+
+            _ = tick_stats.tick() => {
+                if streaming && let Some(p) = slot.pipeline.as_ref() && !timing_samples.is_empty() {
+                    let mut caps: Vec<u32> = timing_samples.iter().map(|s| s.0).collect();
+                    let mut encs: Vec<u32> = timing_samples.iter().map(|s| s.1).collect();
+                    caps.sort_unstable();
+                    encs.sort_unstable();
+                    let capture_us = caps[caps.len() / 2];
+                    let encode_us = encs[encs.len() / 2];
+                    timing_samples.clear();
+                    let msg = ControlMessage::HostStats {
+                        capture_us,
+                        encode_us,
+                        bitrate_kbps: p.current_bitrate_kbps(),
+                        profile: active_profile,
+                    };
+                    if write_control(&mut ctrl_tx, &msg).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    slot.stop();
+    slot.wait_teardowns().await;
+    dgram_task.abort();
+    summary.rtx_packets_sent = rtx_count.load(Ordering::Relaxed);
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    use bytes::Bytes;
+    use crate::EncodedFrame;
+    use stream_proto::{
+        MonitorInfo,
+        control::PROTOCOL_VERSION,
+        datagram::ClockPing,
+        quic::{LanServer, connect_lan},
+    };
+
+    use super::*;
+
+    struct MockPipeline {
+        bitrate: Arc<std::sync::atomic::AtomicU32>,
+        keyframes: Arc<AtomicUsize>,
+    }
+
+    impl VideoPipeline for MockPipeline {
+        fn update_profile(
+            &self,
+            profile: VideoProfile,
+            bitrate_override_kbps: Option<u32>,
+            _max_qp_override: Option<i32>,
+            _keyframe_interval_secs: u32,
+        ) -> Result<()> {
+            self.bitrate
+                .store(profile.target_bitrate_kbps(bitrate_override_kbps), Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn force_keyframe(&self) -> Result<()> {
+            self.keyframes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn current_bitrate_kbps(&self) -> u32 {
+            self.bitrate.load(Ordering::Relaxed)
+        }
+    }
+
+    #[derive(Default)]
+    struct MockFactory {
+        fail_wgc: bool,
+        created: Arc<Mutex<Vec<(CaptureApi, i32, VideoProfile)>>>,
+        layout_version: Arc<AtomicUsize>,
+        emit_frames: Arc<AtomicBool>,
+        keyframes: Arc<AtomicUsize>,
+    }
+
+    impl VideoPipelineFactory for MockFactory {
+        fn enumerate_monitors(&self) -> Vec<MonitorInfo> {
+            vec![
+                MonitorInfo {
+                    index: 0,
+                    name: "Primary".into(),
+                    width: 1920,
+                    height: 1080,
+                    is_primary: true,
+                },
+                MonitorInfo {
+                    index: 1,
+                    name: "Second".into(),
+                    width: 2560,
+                    height: 1440,
+                    is_primary: false,
+                },
+            ]
+        }
+
+        fn display_layout_fingerprint(&self) -> Vec<(isize, i32, i32, i32, i32)> {
+            vec![(self.layout_version.load(Ordering::Relaxed) as isize, 0, 0, 1920, 1080)]
+        }
+
+        fn create(
+            &self,
+            config: &CaptureConfig,
+            tx: mpsc::Sender<PipelineEvent>,
+        ) -> Result<Box<dyn VideoPipeline>> {
+            self.created
+                .lock()
+                .unwrap()
+                .push((config.capture_api, config.monitor_index, config.profile));
+            if self.fail_wgc && config.capture_api == CaptureApi::Wgc {
+                anyhow::bail!("WGC init failed");
+            }
+            let emit = self.emit_frames.clone();
+            tokio::spawn(async move {
+                let mut i = 0u64;
+                while emit.load(Ordering::Relaxed) {
+                    if tx
+                        .send(PipelineEvent::Frame(EncodedFrame {
+                            data: Bytes::from(vec![0xaa; 2000]),
+                            is_keyframe: i % 30 == 0,
+                            capture_ts_us: i * 16_667,
+                            capture_us: 1200,
+                            encode_us: 3200,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    i += 1;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            });
+            Ok(Box::new(MockPipeline {
+                bitrate: Arc::new(std::sync::atomic::AtomicU32::new(
+                    config.profile.target_bitrate_kbps(config.bitrate_override_kbps),
+                )),
+                keyframes: self.keyframes.clone(),
+            }))
+        }
+    }
+
+    struct TestClient {
+        _ep: quinn::Endpoint,
+        conn: quinn::Connection,
+        tx: quinn::SendStream,
+        rx: quinn::RecvStream,
+    }
+
+    async fn start(factory: Arc<MockFactory>, cfg: HostSessionConfig) -> (TestClient, JoinHandle<HostSessionSummary>) {
+        let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr();
+        let host_task = tokio::spawn(async move {
+            let incoming = server.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            run_host_session(conn, factory, cfg).await.unwrap()
+        });
+        let (ep, conn) = connect_lan(addr).await.unwrap();
+        let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+        write_control(
+            &mut tx,
+            &ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                role: "client".into(),
+                capabilities: Capabilities::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let state = read_control(&mut rx).await.unwrap();
+        assert!(matches!(state, ControlMessage::HostState { .. }));
+        (TestClient { _ep: ep, conn, tx, rx }, host_task)
+    }
+
+    /// 在 `within` 内是否收到视频分片
+    async fn sees_video(conn: &quinn::Connection, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if let Ok(Ok(dg)) = tokio::time::timeout(Duration::from_millis(100), conn.read_datagram()).await
+                && matches!(Datagram::decode(&dg), Ok(Datagram::VideoShard(_)))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn drain_datagrams(conn: &quinn::Connection) {
+        while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(50), conn.read_datagram()).await {}
+    }
+
+    #[tokio::test]
+    async fn wgc_fallback_clock_ping_and_heartbeat_pause_resume() {
+        let factory = Arc::new(MockFactory {
+            fail_wgc: true,
+            layout_version: Arc::new(AtomicUsize::new(1)),
+            emit_frames: Arc::new(AtomicBool::new(true)),
+            ..Default::default()
+        });
+        let created = factory.created.clone();
+        let host_cfg = HostSessionConfig {
+            heartbeat_timeout: Duration::from_millis(350),
+            layout_settle_delay: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let (mut c, host_task) = start(factory, host_cfg).await;
+
+        write_control(
+            &mut c.tx,
+            &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 },
+        )
+        .await
+        .unwrap();
+
+        // ClockPing -> ClockPong，同时应收到视频
+        c.conn.send_datagram(ClockPing { seq: 1, client_tx_us: 123 }.encode()).unwrap();
+        let mut got_pong = false;
+        let mut got_video = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && (!got_pong || !got_video) {
+            if let Ok(Ok(dg)) = tokio::time::timeout(Duration::from_millis(200), c.conn.read_datagram()).await {
+                match Datagram::decode(&dg) {
+                    Ok(Datagram::ClockPong(p)) if p.seq == 1 => got_pong = true,
+                    Ok(Datagram::VideoShard(_)) => got_video = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(got_pong);
+        assert!(got_video);
+
+        // 停发心跳：超时后主机暂停推流
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drain_datagrams(&c.conn).await;
+        assert!(!sees_video(&c.conn, Duration::from_millis(300)).await, "host should pause without heartbeats");
+
+        // 心跳恢复：主机自动恢复推流（控制端不需要再发 StartStream）
+        let hb_task = {
+            let mut tx = c.tx;
+            tokio::spawn(async move {
+                for seq in 1..=20u64 {
+                    if write_control(&mut tx, &ControlMessage::Heartbeat { seq }).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                tx
+            })
+        };
+        assert!(sees_video(&c.conn, Duration::from_secs(1)).await, "host should resume after heartbeats return");
+        let _tx = hb_task.await.unwrap();
+
+        c.conn.close(0u32.into(), b"bye");
+        let summary = host_task.await.unwrap();
+        assert!(summary.fell_back_to_dxgi);
+        assert!(summary.frames_sent > 0);
+        assert!(summary.heartbeat_pauses >= 1);
+        let apis: Vec<CaptureApi> = created.lock().unwrap().iter().map(|c| c.0).collect();
+        assert_eq!(apis[0], CaptureApi::Wgc);
+        assert_eq!(apis[1], CaptureApi::Dxgi);
+        drop(c.rx);
+    }
+
+    #[tokio::test]
+    async fn monitor_validation_profile_switch_and_keyframe_requests() {
+        let factory = Arc::new(MockFactory {
+            layout_version: Arc::new(AtomicUsize::new(1)),
+            emit_frames: Arc::new(AtomicBool::new(true)),
+            ..Default::default()
+        });
+        let created = factory.created.clone();
+        let keyframes = factory.keyframes.clone();
+        let layout = factory.layout_version.clone();
+        let (mut c, host_task) = start(factory, HostSessionConfig {
+            capture_api: CaptureApi::Dxgi,
+            layout_settle_delay: Duration::from_millis(50),
+            ..Default::default()
+        })
+        .await;
+
+        // 不存在的显示器序号回退到主屏（-1），不会触发错误的 WGC→DXGI 降级
+        write_control(
+            &mut c.tx,
+            &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: 7 },
+        )
+        .await
+        .unwrap();
+        assert!(sees_video(&c.conn, Duration::from_secs(1)).await);
+        assert_eq!(created.lock().unwrap()[0].1, -1);
+
+        // 关键帧请求：冷却期外立即执行，冷却期内合并
+        let before = keyframes.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        write_control(&mut c.tx, &ControlMessage::RequestKeyframe).await.unwrap();
+        write_control(&mut c.tx, &ControlMessage::RequestKeyframe).await.unwrap();
+        write_control(&mut c.tx, &ControlMessage::Heartbeat { seq: 1 }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(keyframes.load(Ordering::Relaxed), before + 1, "first request is immediate, second coalesced");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(keyframes.load(Ordering::Relaxed), before + 2, "coalesced request runs after cooldown");
+
+        // 只改分辨率：在线切换；改帧率：重建管线
+        let p720 = VideoProfile { height: 720, ..VideoProfile::default() };
+        write_control(&mut c.tx, &ControlMessage::SetProfile { profile: p720 }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(created.lock().unwrap().len(), 1);
+        let p720_30 = VideoProfile { fps: 30, ..p720 };
+        write_control(&mut c.tx, &ControlMessage::SetProfile { profile: p720_30 }).await.unwrap();
+        write_control(&mut c.tx, &ControlMessage::Heartbeat { seq: 2 }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        {
+            let list = created.lock().unwrap();
+            assert_eq!(list.len(), 2);
+            assert_eq!(list[1].2, p720_30);
+        }
+
+        // 切到第二块屏，再模拟显示器布局变化：主机推送新的 HostState 并重建
+        write_control(&mut c.tx, &ControlMessage::SetMonitor { monitor_index: 1 }).await.unwrap();
+        write_control(&mut c.tx, &ControlMessage::Heartbeat { seq: 3 }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(created.lock().unwrap().last().unwrap().1, 1);
+        layout.fetch_add(1, Ordering::Relaxed);
+        let msg = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match read_control(&mut c.rx).await.unwrap() {
+                    ControlMessage::HostState { monitors, .. } => break monitors,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("host should push HostState after layout change");
+        assert_eq!(msg.len(), 2);
+
+        write_control(&mut c.tx, &ControlMessage::StopStream).await.unwrap();
+        c.conn.close(0u32.into(), b"bye");
+        let summary = host_task.await.unwrap();
+        assert!(summary.rebuild_count >= 3);
+    }
+}
