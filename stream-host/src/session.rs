@@ -10,17 +10,18 @@ use std::{
 
 use anyhow::{Context, Result};
 use stream_proto::{
-    Capabilities, Codec, ControlMessage, Datagram, FrameSendCache, VideoProfile,
+    Capabilities, Codec, ControlMessage, Datagram, FrameSendCache, InputEvent, VideoProfile,
     clock::MonotonicClock,
     control::{PROTOCOL_VERSION, read_control, write_control},
     datagram::{ClockPong, VIDEO_HEADER_LEN},
     fec::packetize_frame,
+    input::{INPUT_EVENT_LEN, STREAM_TAG_INPUT},
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::{
-    CaptureApi, CaptureConfig, CaptureMode, CaptureSource, PipelineEvent, VideoPipeline,
-    VideoPipelineFactory,
+    CaptureApi, CaptureConfig, CaptureMode, CaptureSource, InputInjector, InputTarget,
+    PipelineEvent, VideoPipeline, VideoPipelineFactory,
 };
 
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -44,6 +45,9 @@ pub struct HostSessionConfig {
     pub heartbeat_timeout: Duration,
     pub stall_timeout: Duration,
     pub layout_settle_delay: Duration,
+    /// 把收到的键鼠事件（鼠标移动只计数）追加写到这个文件，用于排查按键问题。
+    /// 会记录每一次按键，只在调试时打开。
+    pub input_log: Option<std::path::PathBuf>,
 }
 
 impl Default for HostSessionConfig {
@@ -61,6 +65,7 @@ impl Default for HostSessionConfig {
             heartbeat_timeout: HEARTBEAT_TIMEOUT,
             stall_timeout: STALL_TIMEOUT,
             layout_settle_delay: LAYOUT_SETTLE_DELAY,
+            input_log: None,
         }
     }
 }
@@ -73,6 +78,97 @@ pub struct HostSessionSummary {
     pub fell_back_to_dxgi: bool,
     pub keyframes_forced: u64,
     pub heartbeat_pauses: u64,
+    /// 收到并注入的键鼠事件数
+    pub input_events: u64,
+}
+
+/// 键鼠事件的作用目标打包进一个原子量：输入任务每个事件读一次，会话循环在切屏/切档时更新。
+fn pack_input_target(monitor_index: i32, profile: VideoProfile) -> u64 {
+    (u64::from(monitor_index as u32) << 32)
+        | (u64::from(profile.width().unwrap_or(0)) << 16)
+        | u64::from(profile.height)
+}
+
+fn unpack_input_target(v: u64) -> InputTarget {
+    InputTarget {
+        monitor_index: (v >> 32) as u32 as i32,
+        video_width: (v >> 16) as u16,
+        video_height: v as u16,
+    }
+}
+
+/// 不管输入任务怎么结束（流断开、会话退出时被中止），都保证把按着的键抬起来。
+struct ReleaseOnDrop(Box<dyn InputInjector>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release_all();
+    }
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 接收控制端的键鼠输入流（单向流，首字节为类型标记）并逐个注入。
+async fn run_input_task(
+    conn: quinn::Connection,
+    injector: Box<dyn InputInjector>,
+    target: Arc<AtomicU64>,
+    count: Arc<AtomicU64>,
+    log_path: Option<std::path::PathBuf>,
+) {
+    use std::io::Write;
+
+    let mut injector = ReleaseOnDrop(injector);
+    let mut log = log_path.and_then(|p| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+            .map_err(|err| eprintln!("host: 打不开键鼠日志 {}: {err}", p.display()))
+            .ok()
+    });
+    let log_start = Instant::now();
+    let mut moves_since_log = 0u32;
+    while let Ok(mut rx) = conn.accept_uni().await {
+        let mut tag = [0u8; 1];
+        if rx.read_exact(&mut tag).await.is_err() || tag[0] != STREAM_TAG_INPUT {
+            continue;
+        }
+        let mut buf = [0u8; INPUT_EVENT_LEN];
+        while rx.read_exact(&mut buf).await.is_ok() {
+            if let Some(file) = log.as_mut() {
+                match InputEvent::decode(&buf) {
+                    Ok(InputEvent::MouseMove { .. }) => moves_since_log += 1,
+                    decoded => {
+                        let _ = writeln!(
+                            file,
+                            "{:>9.3}s  (+{moves_since_log} moves)  {decoded:?}",
+                            log_start.elapsed().as_secs_f64()
+                        );
+                        moves_since_log = 0;
+                    }
+                }
+            }
+            match InputEvent::decode(&buf) {
+                Ok(InputEvent::ReleaseAll) => injector.0.release_all(),
+                Ok(ev) => injector
+                    .0
+                    .inject(ev, unpack_input_target(target.load(Ordering::Relaxed))),
+                Err(err) => {
+                    eprintln!("host: 键鼠输入流出错（{err:#}），关闭这条流");
+                    break;
+                }
+            }
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        injector.0.release_all();
+    }
 }
 
 /// 管线槽位：采集编码管线及其事件接收端。
@@ -233,6 +329,19 @@ pub async fn run_host_session(
         }
     });
 
+    // 键鼠输入任务：独立于会话循环，采集管线重建期间也不耽误输入
+    let input_target = Arc::new(AtomicU64::new(pack_input_target(active_monitor, active_profile)));
+    let input_count = Arc::new(AtomicU64::new(0));
+    let _input_task = factory.create_input_injector().map(|injector| {
+        AbortOnDrop(tokio::spawn(run_input_task(
+            conn.clone(),
+            injector,
+            input_target.clone(),
+            input_count.clone(),
+            config.input_log.clone(),
+        )))
+    });
+
     let mut summary = HostSessionSummary::default();
     let mut streaming = false;
     // 因心跳超时暂停（而不是控制端主动 StopStream）：心跳恢复后自动重新开流
@@ -272,6 +381,8 @@ pub async fn run_host_session(
     let mut tick_stats = tokio::time::interval(STATS_INTERVAL);
 
     loop {
+        input_target.store(pack_input_target(active_monitor, active_profile), Ordering::Relaxed);
+
         // 如需创建/重建采集编码管线（在阻塞线程池里创建，不占用 tokio 工作线程）
         if streaming && !slot.is_running() && rebuild_at.is_none_or(|t| Instant::now() >= t) {
             slot.wait_teardowns().await;
@@ -587,6 +698,7 @@ pub async fn run_host_session(
     slot.wait_teardowns().await;
     dgram_task.abort();
     summary.rtx_packets_sent = rtx_count.load(Ordering::Relaxed);
+    summary.input_events = input_count.load(Ordering::Relaxed);
     Ok(summary)
 }
 
@@ -633,8 +745,23 @@ mod tests {
         }
     }
 
+    struct MockInjector {
+        log: Arc<Mutex<Vec<(Option<InputEvent>, Option<InputTarget>)>>>,
+    }
+
+    impl InputInjector for MockInjector {
+        fn inject(&mut self, event: InputEvent, target: InputTarget) {
+            self.log.lock().unwrap().push((Some(event), Some(target)));
+        }
+
+        fn release_all(&mut self) {
+            self.log.lock().unwrap().push((None, None));
+        }
+    }
+
     #[derive(Default)]
     struct MockFactory {
+        injected: Arc<Mutex<Vec<(Option<InputEvent>, Option<InputTarget>)>>>,
         fail_wgc: bool,
         created: Arc<Mutex<Vec<(CaptureApi, i32, VideoProfile)>>>,
         layout_version: Arc<AtomicUsize>,
@@ -705,6 +832,10 @@ mod tests {
                 )),
                 keyframes: self.keyframes.clone(),
             }))
+        }
+
+        fn create_input_injector(&self) -> Option<Box<dyn InputInjector>> {
+            Some(Box::new(MockInjector { log: self.injected.clone() }))
         }
     }
 
@@ -904,5 +1035,64 @@ mod tests {
         c.conn.close(0u32.into(), b"bye");
         let summary = host_task.await.unwrap();
         assert!(summary.rebuild_count >= 3);
+    }
+
+    #[tokio::test]
+    async fn input_stream_is_injected_in_order_and_released_on_exit() {
+        use stream_proto::MouseButton;
+
+        let factory = Arc::new(MockFactory::default());
+        factory.emit_frames.store(true, Ordering::Relaxed);
+        let injected = factory.injected.clone();
+        let (mut c, host) = start(factory, HostSessionConfig::default()).await;
+
+        let p720 = VideoProfile { height: 720, ..VideoProfile::default() };
+        write_control(
+            &mut c.tx,
+            &ControlMessage::StartStream { profile: p720, monitor_index: 1 },
+        )
+        .await
+        .unwrap();
+        assert!(sees_video(&c.conn, Duration::from_secs(3)).await);
+
+        let events = [
+            InputEvent::MouseMove { x: 100, y: 200 },
+            InputEvent::MouseButton { button: MouseButton::Left, down: true },
+            InputEvent::Key { hid: 0xE3, down: true },
+            InputEvent::ReleaseAll,
+            InputEvent::Wheel { dx: 0, dy: -120 },
+        ];
+        let mut input = c.conn.open_uni().await.unwrap();
+        input.write_all(&[STREAM_TAG_INPUT]).await.unwrap();
+        for ev in events {
+            input.write_all(&ev.encode()).await.unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while injected.lock().unwrap().len() < events.len() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let target = InputTarget { monitor_index: 1, video_width: 1280, video_height: 720 };
+        assert_eq!(
+            *injected.lock().unwrap(),
+            vec![
+                (Some(events[0]), Some(target)),
+                (Some(events[1]), Some(target)),
+                (Some(events[2]), Some(target)),
+                (None, None),
+                (Some(events[4]), Some(target)),
+            ]
+        );
+
+        // 会话结束（控制端断开）后必须再抬起一次所有按键
+        c.conn.close(0u32.into(), b"bye");
+        let summary = host.await.unwrap();
+        assert_eq!(summary.input_events, events.len() as u64);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while injected.lock().unwrap().len() <= events.len() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(injected.lock().unwrap().last(), Some(&(None, None)));
+        assert!(injected.lock().unwrap().len() > events.len());
     }
 }

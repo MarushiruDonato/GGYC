@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use bytes::Bytes;
-use stream_proto::{MonitorInfo, VideoProfile};
+use stream_proto::{InputEvent, MonitorInfo, VideoProfile};
 use tokio::sync::mpsc;
 
 pub mod session;
@@ -100,6 +100,11 @@ pub trait VideoPipelineFactory: Send + Sync {
         config: &CaptureConfig,
         tx: mpsc::Sender<PipelineEvent>,
     ) -> Result<Box<dyn VideoPipeline>>;
+
+    /// 键鼠注入器；返回 None 表示这个后端不接受远程键鼠。
+    fn create_input_injector(&self) -> Option<Box<dyn InputInjector>> {
+        None
+    }
 }
 
 /// 屏幕采集抽象（M2/后续扩展细化）。
@@ -111,5 +116,20 @@ pub trait VideoEncoder: Send {}
 /// 系统声音采集接口（M2 实现：Windows WASAPI）。
 pub trait AudioCapture: Send {}
 
-/// 键鼠输入注入接口（M2 实现：Windows SendInput）。
-pub trait InputInjector: Send {}
+/// 键鼠事件要作用到的画面：正在串流的显示器，以及视频帧的尺寸
+/// （显示器比例和视频不一致时画面带黑边，注入端据此换算坐标）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputTarget {
+    /// 显示器序号，-1 表示系统主屏
+    pub monitor_index: i32,
+    pub video_width: u16,
+    pub video_height: u16,
+}
+
+/// 键鼠输入注入接口（Windows 实现：`SendInput`）。
+pub trait InputInjector: Send {
+    fn inject(&mut self, event: InputEvent, target: InputTarget);
+
+    /// 抬起所有仍按着的键和鼠标键。会话结束或输入流断开时一定会被调用。
+    fn release_all(&mut self);
+}
