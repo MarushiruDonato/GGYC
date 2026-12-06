@@ -8,10 +8,12 @@ use std::{
 use anyhow::{Context, Result};
 use serde::Serialize;
 use stream_proto::{
-    Capabilities, ClockSync, ControlMessage, Datagram, FrameReassembler, MonitorInfo, VideoProfile,
+    Capabilities, ClockSync, ControlMessage, Datagram, FrameReassembler, InputEvent, MonitorInfo,
+    VideoProfile,
     clock::MonotonicClock,
     control::{PROTOCOL_VERSION, read_control, write_control},
     datagram::ClockPing,
+    input::{INPUT_EVENT_LEN, STREAM_TAG_INPUT, coalesce_moves},
 };
 use tokio::sync::mpsc;
 
@@ -75,6 +77,16 @@ pub struct ClientSessionSummary {
     pub longest_decoded_gap_ms: f64,
     pub freeze_over_100ms_count: u64,
     pub keyframe_requests_sent: u64,
+    /// 发给主机的键鼠事件数（连续的鼠标移动合并后）
+    pub input_events_sent: u64,
+}
+
+/// 没有键鼠来源时永远挂起，让 select! 的这个分支不触发。
+async fn recv_input(rx: &mut Option<mpsc::UnboundedReceiver<InputEvent>>) -> Option<InputEvent> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 struct SplitMix64(u64);
@@ -135,6 +147,17 @@ pub async fn run_client_session(
         },
     )
     .await?;
+
+    // 键鼠输入：独立的可靠单向流，首字节标明类型
+    let mut input_rx = sink.take_input_events();
+    let mut input_tx = if input_rx.is_some() {
+        let mut tx = conn.open_uni().await.context("打开键鼠输入流失败")?;
+        tx.write_all(&[STREAM_TAG_INPUT]).await.context("写入键鼠输入流失败")?;
+        Some(tx)
+    } else {
+        None
+    };
+    let mut input_events_sent = 0u64;
 
     // 独立控制流读任务
     let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Result<ControlMessage>>(64);
@@ -225,6 +248,34 @@ pub async fn run_client_session(
                     }
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break,
+                }
+            }
+
+            ev = recv_input(&mut input_rx) => {
+                let Some(first) = ev else {
+                    input_rx = None;
+                    continue;
+                };
+                // 一次取完已排队的事件，连续的鼠标移动只发最后一个
+                let mut batch = vec![first];
+                if let Some(rx) = input_rx.as_mut() {
+                    while let Ok(more) = rx.try_recv() {
+                        batch.push(more);
+                    }
+                }
+                coalesce_moves(&mut batch);
+                if let Some(tx) = input_tx.as_mut() {
+                    let mut buf = Vec::with_capacity(batch.len() * INPUT_EVENT_LEN);
+                    for ev in &batch {
+                        buf.extend_from_slice(&ev.encode());
+                    }
+                    if tx.write_all(&buf).await.is_ok() {
+                        input_events_sent += batch.len() as u64;
+                    } else {
+                        eprintln!("client: 键鼠输入流已断开，停止发送键鼠");
+                        input_tx = None;
+                        input_rx = None;
+                    }
                 }
             }
 
@@ -392,6 +443,7 @@ pub async fn run_client_session(
                                 longest_decoded_gap,
                                 freeze_over_100ms,
                                 keyframe_requests_sent,
+                                input_events_sent,
                             ));
                         }
                     }
@@ -497,6 +549,7 @@ pub async fn run_client_session(
         longest_decoded_gap,
         freeze_over_100ms,
         keyframe_requests_sent,
+        input_events_sent,
     ))
 }
 
@@ -516,6 +569,7 @@ fn finalize_summary(
     longest_decoded_gap: Duration,
     freeze_over_100ms_count: u64,
     keyframe_requests_sent: u64,
+    input_events_sent: u64,
 ) -> ClientSessionSummary {
     let loss = reassembler.stats(now);
     let secs = elapsed.as_secs_f64().max(0.001);
@@ -552,6 +606,7 @@ fn finalize_summary(
         longest_decoded_gap_ms: longest_decoded_gap.as_secs_f64() * 1000.0,
         freeze_over_100ms_count,
         keyframe_requests_sent,
+        input_events_sent,
     }
 }
 

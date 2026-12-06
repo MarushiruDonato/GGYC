@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use anyhow::Result;
 use serde::Serialize;
-use stream_proto::{CompletedFrame, MonitorInfo, VideoProfile};
+use stream_proto::{CompletedFrame, InputEvent, MonitorInfo, VideoProfile};
+use tokio::sync::mpsc;
 
 pub mod hud;
 pub mod session;
@@ -74,6 +75,11 @@ pub trait VideoSink: Send {
         None
     }
 
+    /// 键鼠事件来源，会话开始时取一次。返回 None 表示这个后端不采集键鼠（会话就不开输入流）。
+    fn take_input_events(&mut self) -> Option<mpsc::UnboundedReceiver<InputEvent>> {
+        None
+    }
+
     /// 解码端自己丢过帧（例如解码队列积压时丢弃）后返回 true：
     /// 会话据此进入"等关键帧"状态并向主机请求关键帧。
     fn take_keyframe_request(&mut self) -> bool {
@@ -93,6 +99,3 @@ pub trait Presenter: Send {}
 
 /// 音频播放接口（M2 实现：Mac CoreAudio）。
 pub trait AudioPlayer: Send {}
-
-/// 键鼠输入捕获接口（M2 实现）。
-pub trait InputCapture: Send {}
