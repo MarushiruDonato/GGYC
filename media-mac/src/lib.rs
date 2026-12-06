@@ -12,6 +12,63 @@ mod macos_impl {
     const MAX_DECODE_QUEUE: u64 = 30;
     /// 等待解码完成记录的帧数上限
     const MAX_PENDING_PUSH: usize = 240;
+    /// 声音的抖动缓冲：数据包到达时间的抖动在这个范围内不会断音，代价是声音晚这么久
+    const AUDIO_JITTER_MS: u64 = 40;
+
+    /// Opus 解码 + CoreAudio 播放。
+    ///
+    /// 帧按到达时间打时间戳（`do-timestamp`），播放端在"到达时间 + 抖动缓冲"的时刻播放；
+    /// 网络抖动后积压的声音由音频输出自己的漂移校正丢掉，延迟不会越积越大。
+    struct AudioPlayback {
+        pipeline: gst::Pipeline,
+        appsrc: gst_app::AppSrc,
+    }
+
+    impl AudioPlayback {
+        fn new() -> Result<Self> {
+            let desc = format!(
+                "appsrc name=asrc is-live=true do-timestamp=true format=time min-latency={jitter_ns} \
+                 max-buffers=30 leaky-type=downstream \
+                 caps=\"audio/x-opus,channel-mapping-family=(int)0,channels=(int)2,rate=(int)48000\" ! \
+                 opusdec plc=true ! audioconvert ! audioresample ! \
+                 osxaudiosink buffer-time={jitter_us} latency-time=10000",
+                jitter_ns = AUDIO_JITTER_MS * 1_000_000,
+                jitter_us = AUDIO_JITTER_MS * 1_000,
+            );
+            let pipeline = gst::parse::launch(&desc)
+                .with_context(|| format!("创建音频播放管线失败: {desc}"))?
+                .downcast::<gst::Pipeline>()
+                .map_err(|_| anyhow::anyhow!("音频管线不是 GstPipeline"))?;
+            let appsrc = pipeline
+                .by_name("asrc")
+                .context("找不到音频 appsrc")?
+                .downcast::<gst_app::AppSrc>()
+                .map_err(|_| anyhow::anyhow!("asrc 不是 AppSrc"))?;
+            pipeline
+                .set_state(gst::State::Playing)
+                .map_err(|e| anyhow::anyhow!("启动音频播放失败: {e:?}"))?;
+            Ok(Self { pipeline, appsrc })
+        }
+
+        fn push(&self, payload: &[u8]) -> Result<()> {
+            if let Some(bus) = self.pipeline.bus()
+                && let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
+                && let gst::MessageView::Error(e) = msg.view()
+            {
+                bail!("音频播放出错: {}", e.error());
+            }
+            self.appsrc
+                .push_buffer(gst::Buffer::from_slice(payload.to_vec()))
+                .map_err(|e| anyhow::anyhow!("音频 push_buffer 失败: {e:?}"))?;
+            Ok(())
+        }
+    }
+
+    impl Drop for AudioPlayback {
+        fn drop(&mut self) {
+            let _ = self.pipeline.set_state(gst::State::Null);
+        }
+    }
 
     use anyhow::{Context, Result, bail};
     use gstreamer::{self as gst, glib::object::ObjectType, prelude::*};
@@ -189,6 +246,9 @@ mod macos_impl {
         /// 交给展示器回调用的发送端（`Box::into_raw`），Drop 时注销回调后释放
         input_tx: *mut mpsc::UnboundedSender<InputEvent>,
         input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
+        /// 收到第一个音频帧时才创建；创建或播放失败后不再重试（只是没有声音）
+        audio: Option<AudioPlayback>,
+        audio_failed: bool,
     }
 
     // `presenter` 内部方法均为线程安全（通过 mutex/dispatch_async 同步）
@@ -259,6 +319,8 @@ mod macos_impl {
             }
 
             Ok(Self {
+                audio: None,
+                audio_failed: false,
                 input_tx,
                 input_rx: Some(rx),
                 pipeline,
@@ -495,6 +557,29 @@ mod macos_impl {
             self.input_rx.take()
         }
 
+        fn push_audio(&mut self, _seq: u32, payload: &[u8]) {
+            if self.audio_failed || self.finished {
+                return;
+            }
+            if self.audio.is_none() {
+                match AudioPlayback::new() {
+                    Ok(playback) => self.audio = Some(playback),
+                    Err(err) => {
+                        eprintln!("mac: {err:#}，本次会话没有声音");
+                        self.audio_failed = true;
+                        return;
+                    }
+                }
+            }
+            if let Some(playback) = &self.audio
+                && let Err(err) = playback.push(payload)
+            {
+                eprintln!("mac: {err:#}，停止播放声音");
+                self.audio = None;
+                self.audio_failed = true;
+            }
+        }
+
         fn set_remote_cursor(&mut self, shape: &CursorShape, source_width_px: u32) {
             if !shape.is_valid() {
                 return;
@@ -524,6 +609,7 @@ mod macos_impl {
                 return Ok(());
             }
             self.finished = true;
+            self.audio = None;
             let _ = self.appsrc.end_of_stream();
             self.poll_presenter_stats();
             unsafe { pwp_stop_sources(self.presenter) };
