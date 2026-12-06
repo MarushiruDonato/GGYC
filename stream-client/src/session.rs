@@ -1,0 +1,568 @@
+//! 控制端 QUIC 会话：握手、时钟同步、重组/FEC/NACK、解码调度与统计汇总。
+
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use stream_proto::{
+    Capabilities, ClockSync, ControlMessage, Datagram, FrameReassembler, MonitorInfo, VideoProfile,
+    clock::MonotonicClock,
+    control::{PROTOCOL_VERSION, read_control, write_control},
+    datagram::ClockPing,
+};
+use tokio::sync::mpsc;
+
+use crate::{HudSnapshot, UiAction, VideoSink};
+
+/// 心跳与对时探测共用这个节拍（需求：两者都是每 500ms 一次）
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
+const HUD_INTERVAL: Duration = Duration::from_millis(250);
+const KEYFRAME_STALL_THRESHOLD: Duration = Duration::from_millis(150);
+const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone)]
+pub struct ClientOptions {
+    pub desired_profile: VideoProfile,
+    pub desired_monitor: i32,
+    pub jitter_ms: u64,
+    pub simulated_loss: f64,
+    pub max_frames: Option<u64>,
+    pub switch_schedule: Vec<(u64, VideoProfile)>,
+    pub capabilities: Capabilities,
+    pub show_present_row: bool,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            desired_profile: VideoProfile::default(),
+            desired_monitor: -1,
+            jitter_ms: 30,
+            simulated_loss: 0.0,
+            max_frames: None,
+            switch_schedule: Vec::new(),
+            capabilities: Capabilities::default(),
+            show_present_row: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ClientSessionSummary {
+    pub frames_delivered: u64,
+    pub frames_decoded: u64,
+    pub frames_dropped: u64,
+    /// 丢帧后等关键帧期间跳过、未送解码的完整帧
+    pub frames_skipped: u64,
+    pub packets_received: u64,
+    pub packets_lost_raw: u64,
+    pub packets_recovered_fec: u64,
+    pub packets_recovered_rtx: u64,
+    pub net_loss_pct: Option<f64>,
+    pub final_loss_pct: Option<f64>,
+    pub rx_mbps: f64,
+    pub capture_ms_median: Option<f64>,
+    pub encode_ms_median: Option<f64>,
+    pub decode_ms_median: Option<f64>,
+    pub decode_ms_p95: Option<f64>,
+    pub capture_to_decode_ms_median: Option<f64>,
+    pub capture_to_decode_ms_p95: Option<f64>,
+    pub rtt_ms_median: Option<f64>,
+    pub decode_to_present_ms_median: Option<f64>,
+    pub longest_decoded_gap_ms: f64,
+    pub freeze_over_100ms_count: u64,
+    pub keyframe_requests_sent: u64,
+}
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_f64(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        (z >> 11) as f64 / ((1u64 << 53) as f64)
+    }
+
+    fn should_drop(&mut self, loss: f64) -> bool {
+        loss > 0.0 && self.next_f64() < loss
+    }
+}
+
+pub async fn run_client_session(
+    conn: quinn::Connection,
+    mut sink: Box<dyn VideoSink>,
+    opts: ClientOptions,
+) -> Result<ClientSessionSummary> {
+    let (mut ctrl_tx, mut ctrl_rx) = conn.open_bi().await.context("打开控制流失败")?;
+    write_control(
+        &mut ctrl_tx,
+        &ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            role: "client".into(),
+            capabilities: opts.capabilities.clone(),
+        },
+    )
+    .await?;
+
+    let host_state = read_control(&mut ctrl_rx).await?;
+    let (monitors, mut active_monitor, mut active_profile) = match host_state {
+        ControlMessage::HostState {
+            monitors,
+            active_monitor,
+            active_profile,
+        } => (monitors, active_monitor, active_profile),
+        other => anyhow::bail!("主机首条回复不是 HostState: {other:?}"),
+    };
+
+    if opts.desired_profile.is_valid() {
+        active_profile = opts.desired_profile;
+    }
+    if opts.desired_monitor != -1 {
+        active_monitor = opts.desired_monitor;
+    }
+
+    write_control(
+        &mut ctrl_tx,
+        &ControlMessage::StartStream {
+            profile: active_profile,
+            monitor_index: active_monitor,
+        },
+    )
+    .await?;
+
+    // 独立控制流读任务
+    let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Result<ControlMessage>>(64);
+    tokio::spawn(async move {
+        loop {
+            let msg = read_control(&mut ctrl_rx).await;
+            let is_err = msg.is_err();
+            if ctrl_in_tx.send(msg).await.is_err() || is_err {
+                break;
+            }
+        }
+    });
+
+    let clock = MonotonicClock::new();
+    let mut clock_sync = ClockSync::default();
+    let mut ping_seq = 1u64;
+    // 启动时连续发 3 次 ClockPing 加速初始时钟锁定
+    for _ in 0..3 {
+        let ping = ClockPing {
+            seq: ping_seq,
+            client_tx_us: clock.now_us(),
+        };
+        ping_seq += 1;
+        let _ = conn.send_datagram(ping.encode());
+    }
+
+    let initial_jitter = if active_profile.height >= 2160 {
+        opts.jitter_ms.max(45)
+    } else {
+        opts.jitter_ms
+    };
+    let mut reassembler = FrameReassembler::new(Duration::from_millis(initial_jitter));
+    let mut prng = SplitMix64(0x2026_1204_cafe_babe);
+
+    let mut hb_seq = 1u64;
+    let mut tick_10ms = tokio::time::interval(Duration::from_millis(10));
+    let mut tick_500ms = tokio::time::interval(HEARTBEAT_INTERVAL);
+    let mut tick_hud = tokio::time::interval(HUD_INTERVAL);
+
+    let mut capture_samples: Vec<f64> = Vec::new();
+    let mut encode_samples: Vec<f64> = Vec::new();
+    let mut decode_samples: Vec<f64> = Vec::new();
+    let mut cap_to_dec_samples: Vec<f64> = Vec::new();
+    let mut present_samples: Vec<f64> = Vec::new();
+    let mut rtt_samples: Vec<f64> = Vec::new();
+
+    let mut latest_capture_ms: Option<f64> = None;
+    let mut latest_encode_ms: Option<f64> = None;
+    let mut latest_decode_ms: Option<f64> = None;
+    let mut latest_cap_to_dec_ms: Option<f64> = None;
+    let mut latest_present_ms: Option<f64> = None;
+
+    let mut bytes_window: VecDeque<(Instant, usize)> = VecDeque::new();
+    let mut total_rx_bytes = 0u64;
+    let session_start = Instant::now();
+    let mut frames_decoded = 0u64;
+    let mut last_decoded_at: Option<Instant> = None;
+    let mut longest_decoded_gap = Duration::ZERO;
+    let mut freeze_over_100ms = 0u64;
+
+    let mut keyframe_requests_sent = 0u64;
+    let mut last_keyframe_sent_at: Option<Instant> = None;
+    let mut next_switch_idx = 0usize;
+    let mut sorted_switches = opts.switch_schedule.clone();
+    sorted_switches.sort_by_key(|(f, _)| *f);
+
+    let mut monitors_list: Vec<MonitorInfo> = monitors;
+
+    loop {
+        tokio::select! {
+            ctrl_msg = ctrl_in_rx.recv() => {
+                match ctrl_msg {
+                    Some(Ok(ControlMessage::HostStats { capture_us, encode_us, profile, .. })) => {
+                        let cap_ms = f64::from(capture_us) / 1000.0;
+                        let enc_ms = f64::from(encode_us) / 1000.0;
+                        latest_capture_ms = Some(cap_ms);
+                        latest_encode_ms = Some(enc_ms);
+                        capture_samples.push(cap_ms);
+                        encode_samples.push(enc_ms);
+                        active_profile = profile;
+                        let j = if profile.height >= 2160 { opts.jitter_ms.max(45) } else { opts.jitter_ms };
+                        reassembler.set_jitter_timeout(Duration::from_millis(j));
+                    }
+                    // 主机在显示器插拔后推送最新列表，刷新菜单
+                    Some(Ok(ControlMessage::HostState { monitors, active_monitor: am, .. })) => {
+                        monitors_list = monitors;
+                        active_monitor = am;
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => break,
+                }
+            }
+
+            dg = conn.read_datagram() => {
+                let Ok(bytes) = dg else { break };
+                let now = Instant::now();
+                let Ok(msg) = Datagram::decode(&bytes) else { continue };
+                match msg {
+                    Datagram::ClockPong(pong) => {
+                        clock_sync.on_pong(pong, clock.now_us(), now);
+                        if let Some(rtt) = clock_sync.latest_rtt_ms() {
+                            rtt_samples.push(rtt);
+                            reassembler.set_rtt(Duration::from_secs_f64(rtt / 1000.0));
+                        }
+                    }
+                    Datagram::VideoShard(shard) => {
+                        if prng.should_drop(opts.simulated_loss) {
+                            continue;
+                        }
+                        let pkt_len = bytes.len();
+                        total_rx_bytes += pkt_len as u64;
+                        bytes_window.push_back((now, pkt_len));
+                        let (frames, nacks) = reassembler.push_shard(shard, now);
+                        for nack in nacks {
+                            let _ = conn.send_datagram(nack.encode());
+                        }
+                        for f in frames {
+                            sink.push_encoded(&f)?;
+                        }
+                    }
+                    Datagram::VideoFec(fec) => {
+                        if prng.should_drop(opts.simulated_loss) {
+                            continue;
+                        }
+                        let pkt_len = bytes.len();
+                        total_rx_bytes += pkt_len as u64;
+                        bytes_window.push_back((now, pkt_len));
+                        let (frames, nacks) = reassembler.push_fec(fec, now);
+                        for nack in nacks {
+                            let _ = conn.send_datagram(nack.encode());
+                        }
+                        for f in frames {
+                            sink.push_encoded(&f)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            _ = tick_10ms.tick() => {
+                let now = Instant::now();
+                let (frames, nacks) = reassembler.tick(now);
+                for nack in nacks {
+                    let _ = conn.send_datagram(nack.encode());
+                }
+                for f in frames {
+                    sink.push_encoded(&f)?;
+                }
+
+                // 拉取已完成解码的样本
+                let now = Instant::now();
+                let client_now_us = clock.now_us();
+                for ds in sink.drain_decode_samples() {
+                    if let Some(prev) = last_decoded_at {
+                        let gap = ds.decoded_at.saturating_duration_since(prev);
+                        if gap > longest_decoded_gap {
+                            longest_decoded_gap = gap;
+                        }
+                        if gap > Duration::from_millis(100) {
+                            freeze_over_100ms += 1;
+                        }
+                    }
+                    last_decoded_at = Some(ds.decoded_at);
+                    frames_decoded += 1;
+                    latest_decode_ms = Some(ds.decode_ms);
+                    decode_samples.push(ds.decode_ms);
+
+                    let decoded_client_us = client_now_us
+                        .saturating_sub(now.saturating_duration_since(ds.decoded_at).as_micros() as u64);
+                    if let Some(c2d) =
+                        clock_sync.elapsed_since_host_capture_ms(ds.capture_ts_us, decoded_client_us)
+                    {
+                        latest_cap_to_dec_ms = Some(c2d);
+                        cap_to_dec_samples.push(c2d);
+                    }
+                }
+
+                for ps in sink.drain_present_samples() {
+                    if ps.presented_ns >= ps.decode_done_ns {
+                        let ms = (ps.presented_ns - ps.decode_done_ns) as f64 / 1_000_000.0;
+                        latest_present_ms = Some(ms);
+                        present_samples.push(ms);
+                    }
+                }
+
+                if sink.take_keyframe_request() {
+                    reassembler.force_resync(now);
+                }
+                // 丢帧触发关键帧请求；等关键帧（或请求后仍无新解码帧）超过 150ms 则重发。
+                // 冷却只在这里做一次：冷却期内不取标记，标记留到冷却结束再发。
+                if last_keyframe_sent_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= KEYFRAME_COOLDOWN)
+                {
+                    let mut req_kf = reassembler.take_keyframe_request();
+                    if let Some(since) = reassembler.awaiting_keyframe_since() {
+                        let ref_t = last_keyframe_sent_at.map_or(since, |t| t.max(since));
+                        if now.saturating_duration_since(ref_t) >= KEYFRAME_STALL_THRESHOLD {
+                            req_kf = true;
+                        }
+                    }
+                    if let Some(last_kf) = last_keyframe_sent_at
+                        && last_decoded_at.is_none_or(|d| d < last_kf)
+                        && now.saturating_duration_since(last_kf) >= KEYFRAME_STALL_THRESHOLD
+                    {
+                        req_kf = true;
+                    }
+                    if req_kf {
+                        last_keyframe_sent_at = Some(now);
+                        keyframe_requests_sent += 1;
+                        let _ = write_control(&mut ctrl_tx, &ControlMessage::RequestKeyframe).await;
+                    }
+                }
+
+                // 自动化切换档位计划（用于 bench --switch-test）
+                while let Some((trigger_frame, next_prof)) = sorted_switches.get(next_switch_idx).copied() {
+                    if frames_decoded >= trigger_frame {
+                        next_switch_idx += 1;
+                        active_profile = next_prof;
+                        let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile: next_prof }).await;
+                    } else {
+                        break;
+                    }
+                }
+
+                // 轮询控制端界面动作
+                while let Some(action) = sink.poll_ui_action() {
+                    match action {
+                        UiAction::SetProfile(profile) => {
+                            if profile != active_profile && profile.is_valid() {
+                                active_profile = profile;
+                                let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile }).await;
+                            }
+                        }
+                        UiAction::SetMonitor(monitor_index) => {
+                            if monitor_index != active_monitor {
+                                active_monitor = monitor_index;
+                                let _ = write_control(&mut ctrl_tx, &ControlMessage::SetMonitor { monitor_index }).await;
+                            }
+                        }
+                        UiAction::Quit => {
+                            let _ = write_control(&mut ctrl_tx, &ControlMessage::StopStream).await;
+                            sink.finish()?;
+                            return Ok(finalize_summary(
+                                &mut reassembler,
+                                now,
+                                total_rx_bytes,
+                                session_start.elapsed(),
+                                frames_decoded,
+                                &capture_samples,
+                                &encode_samples,
+                                &decode_samples,
+                                &cap_to_dec_samples,
+                                &rtt_samples,
+                                &present_samples,
+                                longest_decoded_gap,
+                                freeze_over_100ms,
+                                keyframe_requests_sent,
+                            ));
+                        }
+                    }
+                }
+
+                if let Some(limit) = opts.max_frames
+                    && frames_decoded >= limit
+                {
+                    break;
+                }
+            }
+
+            _ = tick_500ms.tick() => {
+                let _ = write_control(&mut ctrl_tx, &ControlMessage::Heartbeat { seq: hb_seq }).await;
+                hb_seq += 1;
+                // 对时探测与心跳同一节拍（每 500ms），不再额外判断间隔，避免定时器抖动跳过一次
+                let ping = ClockPing {
+                    seq: ping_seq,
+                    client_tx_us: clock.now_us(),
+                };
+                ping_seq += 1;
+                let _ = conn.send_datagram(ping.encode());
+            }
+
+            _ = tick_hud.tick() => {
+                let now = Instant::now();
+                while let Some(&(t, _)) = bytes_window.front() {
+                    if now.saturating_duration_since(t) > Duration::from_secs(1) {
+                        bytes_window.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                let recent_bytes: usize = bytes_window.iter().map(|(_, b)| *b).sum();
+                let rx_mbps = (recent_bytes as f64 * 8.0) / 1_000_000.0;
+                let loss = reassembler.stats(now);
+                let hud = HudSnapshot {
+                    capture_ms: latest_capture_ms,
+                    encode_ms: latest_encode_ms,
+                    rtt_ms: clock_sync.latest_rtt_ms(),
+                    decode_ms: latest_decode_ms,
+                    capture_to_decode_ms: latest_cap_to_dec_ms,
+                    decode_to_present_ms: latest_present_ms,
+                    show_present_row: opts.show_present_row,
+                    rx_mbps,
+                    net_loss_pct: loss.net_loss_pct,
+                    final_loss_pct: loss.final_loss_pct,
+                    rtt_history: clock_sync.rtt_history(),
+                    profile_label: active_profile.display_label(),
+                    active_profile,
+                    monitors: monitors_list.clone(),
+                    active_monitor,
+                };
+                sink.update_hud(&hud);
+            }
+        }
+    }
+
+    let _ = write_control(&mut ctrl_tx, &ControlMessage::StopStream).await;
+    sink.finish()?;
+
+    let exit_now = Instant::now();
+    let client_now_us = clock.now_us();
+    for ds in sink.drain_decode_samples() {
+        if let Some(prev) = last_decoded_at {
+            let gap = ds.decoded_at.saturating_duration_since(prev);
+            if gap > longest_decoded_gap {
+                longest_decoded_gap = gap;
+            }
+            if gap > Duration::from_millis(100) {
+                freeze_over_100ms += 1;
+            }
+        }
+        last_decoded_at = Some(ds.decoded_at);
+        frames_decoded += 1;
+        decode_samples.push(ds.decode_ms);
+        let decoded_client_us = client_now_us
+            .saturating_sub(exit_now.saturating_duration_since(ds.decoded_at).as_micros() as u64);
+        if let Some(c2d) =
+            clock_sync.elapsed_since_host_capture_ms(ds.capture_ts_us, decoded_client_us)
+        {
+            cap_to_dec_samples.push(c2d);
+        }
+    }
+    for ps in sink.drain_present_samples() {
+        if ps.presented_ns >= ps.decode_done_ns {
+            present_samples.push((ps.presented_ns - ps.decode_done_ns) as f64 / 1_000_000.0);
+        }
+    }
+
+    Ok(finalize_summary(
+        &mut reassembler,
+        Instant::now(),
+        total_rx_bytes,
+        session_start.elapsed(),
+        frames_decoded,
+        &capture_samples,
+        &encode_samples,
+        &decode_samples,
+        &cap_to_dec_samples,
+        &rtt_samples,
+        &present_samples,
+        longest_decoded_gap,
+        freeze_over_100ms,
+        keyframe_requests_sent,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_summary(
+    reassembler: &mut FrameReassembler,
+    now: Instant,
+    total_rx_bytes: u64,
+    elapsed: Duration,
+    frames_decoded: u64,
+    capture_samples: &[f64],
+    encode_samples: &[f64],
+    decode_samples: &[f64],
+    cap_to_dec_samples: &[f64],
+    rtt_samples: &[f64],
+    present_samples: &[f64],
+    longest_decoded_gap: Duration,
+    freeze_over_100ms_count: u64,
+    keyframe_requests_sent: u64,
+) -> ClientSessionSummary {
+    let loss = reassembler.stats(now);
+    let secs = elapsed.as_secs_f64().max(0.001);
+    let rx_mbps = (total_rx_bytes as f64 * 8.0) / (secs * 1_000_000.0);
+    let net_loss_pct = if loss.packets_received + loss.packets_lost_raw > 0 {
+        Some(
+            (loss.packets_lost_raw as f64 / (loss.packets_received + loss.packets_lost_raw) as f64)
+                * 100.0,
+        )
+    } else {
+        None
+    };
+
+    ClientSessionSummary {
+        frames_delivered: loss.frames_delivered,
+        frames_decoded,
+        frames_dropped: loss.frames_dropped,
+        frames_skipped: loss.frames_skipped,
+        packets_received: loss.packets_received,
+        packets_lost_raw: loss.packets_lost_raw,
+        packets_recovered_fec: loss.packets_recovered_fec,
+        packets_recovered_rtx: loss.packets_recovered_rtx,
+        net_loss_pct,
+        final_loss_pct: loss.final_loss_pct,
+        rx_mbps,
+        capture_ms_median: percentile(capture_samples, 0.50),
+        encode_ms_median: percentile(encode_samples, 0.50),
+        decode_ms_median: percentile(decode_samples, 0.50),
+        decode_ms_p95: percentile(decode_samples, 0.95),
+        capture_to_decode_ms_median: percentile(cap_to_dec_samples, 0.50),
+        capture_to_decode_ms_p95: percentile(cap_to_dec_samples, 0.95),
+        rtt_ms_median: percentile(rtt_samples, 0.50),
+        decode_to_present_ms_median: percentile(present_samples, 0.50),
+        longest_decoded_gap_ms: longest_decoded_gap.as_secs_f64() * 1000.0,
+        freeze_over_100ms_count,
+        keyframe_requests_sent,
+    }
+}
+
+fn percentile(values: &[f64], q: f64) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let idx = ((sorted.len() as f64 * q).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    Some(sorted[idx])
+}
