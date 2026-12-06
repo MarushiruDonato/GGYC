@@ -112,6 +112,9 @@ enum Command {
         /// 启动时只观看、不把键鼠发给主机（之后可在窗口里按 Ctrl+Option+Shift+Z 切换）
         #[arg(long)]
         view_only: bool,
+        /// 不传输主机的系统声音
+        #[arg(long)]
+        no_audio: bool,
         #[arg(long)]
         frames: Option<u64>,
         #[arg(long)]
@@ -434,6 +437,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             no_display,
             display_sync: _,
             view_only: _,
+            no_audio: _,
             frames,
             json,
             plugin_dir,
@@ -572,6 +576,7 @@ fn run_macos_command(cmd: Command) -> Result<()> {
             no_display,
             display_sync,
             view_only,
+            no_audio,
             frames,
             json,
             plugin_dir: _,
@@ -589,6 +594,7 @@ fn run_macos_command(cmd: Command) -> Result<()> {
                 max_frames: frames,
                 capabilities: Capabilities::default(),
                 show_present_row: !no_display,
+                audio: !no_display && !no_audio,
                 ..Default::default()
             };
             let summary = media_mac::run_with_appkit(move || {
