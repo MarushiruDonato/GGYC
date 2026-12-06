@@ -1,0 +1,17 @@
+[package]
+name = "media-win"
+version.workspace = true
+edition.workspace = true
+
+# 只在 Windows 上有依赖和代码；其他平台编译成空 crate，`cargo build --workspace` 不受影响。
+[target.'cfg(windows)'.dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+stream-client = { path = "../stream-client" }
+stream-host = { path = "../stream-host" }
+stream-proto = { path = "../stream-proto" }
+tokio.workspace = true
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
