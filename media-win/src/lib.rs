@@ -14,10 +14,12 @@ use gstreamer::prelude::*;
 pub mod capture;
 pub mod decoder;
 pub mod displays;
+pub mod input;
 
 pub use capture::{WinCapturePipeline, WinPipelineFactory};
 pub use decoder::WinH264Decoder;
 pub use displays::{display_layout_fingerprint, enumerate_monitors};
+pub use input::WinInputInjector;
 
 const CUSTOM_PLUGINS: [(&str, &str); 2] = [
     ("lanscreencap", "gstlanscreencap.dll"),

@@ -53,6 +53,10 @@ impl VideoPipelineFactory for WinPipelineFactory {
         enumerate_monitors()
     }
 
+    fn create_input_injector(&self) -> Option<Box<dyn stream_host::InputInjector>> {
+        Some(Box::new(crate::input::WinInputInjector::new()))
+    }
+
     fn display_layout_fingerprint(&self) -> Vec<(isize, i32, i32, i32, i32)> {
         display_layout_fingerprint()
     }
