@@ -82,6 +82,9 @@ enum Command {
         keyframe_interval: u32,
         #[arg(long)]
         plugin_dir: Option<PathBuf>,
+        /// 调试用：把收到的键鼠事件追加写到这个文件（会记录每一次按键，排查完就关掉）
+        #[arg(long)]
+        input_log: Option<PathBuf>,
         /// 以 JSON 行输出事件与会话摘要（stdout 只有 JSON，提示信息改走 stderr）
         #[arg(long)]
         json: bool,
@@ -106,6 +109,9 @@ enum Command {
         no_display: bool,
         #[arg(long)]
         display_sync: bool,
+        /// 启动时只观看、不把键鼠发给主机（之后可在窗口里按 Ctrl+Option+Shift+Z 切换）
+        #[arg(long)]
+        view_only: bool,
         #[arg(long)]
         frames: Option<u64>,
         #[arg(long)]
@@ -290,6 +296,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             max_qp,
             keyframe_interval,
             plugin_dir,
+            input_log,
             json,
         } => {
             // --json 时 stdout 只输出 JSON 行，人类可读的提示改走 stderr
@@ -347,12 +354,19 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                 bitrate_override_kbps: bitrate,
                 max_qp_override: max_qp,
                 keyframe_interval_secs: keyframe_interval,
+                input_log,
                 ..Default::default()
             };
 
             rt.block_on(async move {
                 let server = LanServer::bind(bind_addr)?;
                 info(format!("GGYC 主机已就绪，监听 {}（按 Ctrl+C 停止）", server.local_addr()));
+                if !media_win::input::is_elevated() {
+                    info(
+                        "提示：主机不是以管理员身份运行。远程键鼠对管理员窗口无效，                         以管理员权限运行的软件（如部分输入法的语音热键）也收不到按键；                         需要时请在“以管理员身份运行”的终端里启动主机。"
+                            .to_string(),
+                    );
+                }
                 emit(serde_json::json!({
                     "event": "ready",
                     "listen": server.local_addr().to_string(),
@@ -418,6 +432,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             jitter_ms,
             no_display,
             display_sync: _,
+            view_only: _,
             frames,
             json,
             plugin_dir,
@@ -555,6 +570,7 @@ fn run_macos_command(cmd: Command) -> Result<()> {
             jitter_ms,
             no_display,
             display_sync,
+            view_only,
             frames,
             json,
             plugin_dir: _,
@@ -581,7 +597,7 @@ fn run_macos_command(cmd: Command) -> Result<()> {
                 let sink: Box<dyn VideoSink> = if no_display {
                     Box::new(NullVideoSink::new())
                 } else {
-                    Box::new(media_mac::MacVideoSink::new("GGYC", display_sync)?)
+                    Box::new(media_mac::MacVideoSink::new("GGYC", display_sync, !view_only)?)
                 };
                 rt.block_on(async move {
                     let (ep, conn) = connect_lan(addr).await?;
