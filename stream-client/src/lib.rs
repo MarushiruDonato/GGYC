@@ -77,6 +77,9 @@ pub trait VideoSink: Send {
         None
     }
 
+    /// 收到一个音频帧（Opus，48 kHz 立体声，10 ms）。`seq` 连续递增，跳号说明中间丢了包。
+    fn push_audio(&mut self, _seq: u32, _payload: &[u8]) {}
+
     /// 主机光标的形状变了。`source_width_px` 是被串流的显示器的像素宽度，
     /// 后端据此把光标缩放到和画面一致的大小。
     fn set_remote_cursor(&mut self, _shape: &CursorShape, _source_width_px: u32) {}
@@ -105,6 +108,3 @@ pub trait VideoDecoder: Send {}
 
 /// 视频上屏展示抽象（平台后端细化）。
 pub trait Presenter: Send {}
-
-/// 音频播放接口（M2 实现：Mac CoreAudio）。
-pub trait AudioPlayer: Send {}

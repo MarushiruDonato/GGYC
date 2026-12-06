@@ -35,6 +35,8 @@ pub struct ClientOptions {
     pub switch_schedule: Vec<(u64, VideoProfile)>,
     pub capabilities: Capabilities,
     pub show_present_row: bool,
+    /// 是否让主机传输系统声音（需要后端实现 `push_audio`）
+    pub audio: bool,
 }
 
 impl Default for ClientOptions {
@@ -48,6 +50,7 @@ impl Default for ClientOptions {
             switch_schedule: Vec::new(),
             capabilities: Capabilities::default(),
             show_present_row: false,
+            audio: false,
         }
     }
 }
@@ -79,6 +82,9 @@ pub struct ClientSessionSummary {
     pub keyframe_requests_sent: u64,
     /// 发给主机的键鼠事件数（连续的鼠标移动合并后）
     pub input_events_sent: u64,
+    /// 收到的音频帧数（每帧 10 ms）与按序号算出的丢失帧数
+    pub audio_packets_received: u64,
+    pub audio_packets_lost: u64,
 }
 
 /// 被串流的显示器的像素宽度（序号 -1 表示主屏）；用于把远端光标缩放到和画面一致。
@@ -168,6 +174,12 @@ pub async fn run_client_session(
         None
     };
     let mut input_events_sent = 0u64;
+
+    if opts.audio {
+        write_control(&mut ctrl_tx, &ControlMessage::SetAudio { enabled: true }).await?;
+    }
+    let mut audio_stats = (0u64, 0u64); // (收到, 丢失)
+    let mut audio_next_seq: Option<u32> = None;
 
     // 独立控制流读任务
     let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Result<ControlMessage>>(64);
@@ -348,6 +360,18 @@ pub async fn run_client_session(
                             sink.push_encoded(&f)?;
                         }
                     }
+                    Datagram::Audio(pkt) => {
+                        // 只统计向前的跳号；乱序晚到的包照样交给后端，由它决定播不播
+                        if let Some(expected) = audio_next_seq {
+                            let gap = pkt.seq.wrapping_sub(expected);
+                            if gap < 1000 {
+                                audio_stats.1 += u64::from(gap);
+                            }
+                        }
+                        audio_next_seq = Some(pkt.seq.wrapping_add(1));
+                        audio_stats.0 += 1;
+                        sink.push_audio(pkt.seq, &pkt.payload);
+                    }
                     _ => {}
                 }
             }
@@ -478,6 +502,7 @@ pub async fn run_client_session(
                                 freeze_over_100ms,
                                 keyframe_requests_sent,
                                 input_events_sent,
+                                audio_stats,
                             ));
                         }
                     }
@@ -584,6 +609,7 @@ pub async fn run_client_session(
         freeze_over_100ms,
         keyframe_requests_sent,
         input_events_sent,
+        audio_stats,
     ))
 }
 
@@ -604,6 +630,7 @@ fn finalize_summary(
     freeze_over_100ms_count: u64,
     keyframe_requests_sent: u64,
     input_events_sent: u64,
+    audio_stats: (u64, u64),
 ) -> ClientSessionSummary {
     let loss = reassembler.stats(now);
     let secs = elapsed.as_secs_f64().max(0.001);
@@ -641,6 +668,8 @@ fn finalize_summary(
         freeze_over_100ms_count,
         keyframe_requests_sent,
         input_events_sent,
+        audio_packets_received: audio_stats.0,
+        audio_packets_lost: audio_stats.1,
     }
 }
 
