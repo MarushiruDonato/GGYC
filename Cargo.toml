@@ -17,6 +17,7 @@ edition = "2024"
 
 [workspace.dependencies]
 anyhow = "1.0.104"
+base64 = "0.22"
 bytes = "1.11"
 clap = { version = "4.6.8", features = ["derive"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }

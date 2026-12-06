@@ -7,7 +7,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::profile::{Capabilities, MonitorInfo, VideoProfile};
 
 pub const PROTOCOL_VERSION: u16 = 1;
-const MAX_CONTROL_FRAME: usize = 64 * 1024;
+/// 最大的消息是光标形状：256x256 的 RGBA 经 base64 后约 350 KB
+const MAX_CONTROL_FRAME: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -46,6 +47,29 @@ pub enum ControlMessage {
     HeartbeatAck {
         seq: u64,
     },
+    /// 控制端 → 主机：光标画进视频（true，默认），还是由主机单独下发形状、控制端本地绘制（false）。
+    SetCursorMode {
+        embedded: bool,
+    },
+    /// 主机 → 控制端：光标形状变了（不预乘 RGBA，base64 编码）。只在非内嵌模式下发送。
+    CursorShape {
+        width: u16,
+        height: u16,
+        hot_x: u16,
+        hot_y: u16,
+        /// 主机实际把这张图放大到百分之多少来显示（100 = 原样）
+        #[serde(default = "default_cursor_scale")]
+        scale_percent: u16,
+        rgba_base64: String,
+    },
+    /// 主机 → 控制端：光标被应用隐藏 / 重新显示。
+    CursorVisible {
+        visible: bool,
+    },
+}
+
+fn default_cursor_scale() -> u16 {
+    100
 }
 
 pub async fn write_control<W: AsyncWrite + Unpin>(tx: &mut W, msg: &ControlMessage) -> Result<()> {

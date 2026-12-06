@@ -2,6 +2,7 @@
 
 pub mod clock;
 pub mod control;
+pub mod cursor;
 pub mod datagram;
 pub mod fec;
 pub mod input;
@@ -11,6 +12,7 @@ pub mod rtx;
 
 pub use clock::ClockSync;
 pub use control::{ControlMessage, read_control, write_control};
+pub use cursor::CursorShape;
 pub use datagram::{ClockPing, ClockPong, Datagram, VideoFec, VideoNack, VideoShard};
 pub use fec::{packetize_frame, recover_group_shard};
 pub use input::{InputEvent, MouseButton};

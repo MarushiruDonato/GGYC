@@ -3288,6 +3288,7 @@ name = "stream-proto"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "quinn",
  "rcgen",
