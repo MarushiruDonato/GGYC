@@ -18,7 +18,7 @@ mod macos_impl {
     use gstreamer_app as gst_app;
     use stream_client::{DecodeSample, HudSnapshot, PresentSample, UiAction, VideoSink};
     use stream_proto::{
-        Codec, CompletedFrame, InputEvent, MouseButton, Quality, VideoProfile,
+        Codec, CompletedFrame, CursorShape, InputEvent, MouseButton, Quality, VideoProfile,
         input::mac_keycode_to_hid,
     };
     use tokio::sync::mpsc;
@@ -28,6 +28,7 @@ mod macos_impl {
     const GGYC_ACTION_SET_PROFILE: i32 = 1;
     const GGYC_ACTION_SET_MONITOR: i32 = 2;
     const GGYC_ACTION_QUIT: i32 = 3;
+    const GGYC_ACTION_SET_CONTROL: i32 = 4;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -90,6 +91,16 @@ mod macos_impl {
             ctx: *mut c_void,
         );
         fn pwp_set_control_enabled(handle: *mut c_void, enabled: c_int);
+        fn pwp_set_remote_cursor(
+            handle: *mut c_void,
+            rgba: *const u8,
+            width: c_int,
+            height: c_int,
+            hot_x: c_int,
+            hot_y: c_int,
+            source_width_px: c_int,
+        );
+        fn pwp_set_remote_cursor_visible(handle: *mut c_void, visible: c_int);
         #[allow(clippy::too_many_arguments)]
         fn pwp_draw_hud(
             handle: *mut c_void,
@@ -469,6 +480,7 @@ mod macos_impl {
                     }
                     GGYC_ACTION_SET_MONITOR => return Some(UiAction::SetMonitor(act.arg1)),
                     GGYC_ACTION_QUIT => return Some(UiAction::Quit),
+                    GGYC_ACTION_SET_CONTROL => return Some(UiAction::SetControl(act.arg1 != 0)),
                     _ => {}
                 }
             }
@@ -481,6 +493,30 @@ mod macos_impl {
 
         fn take_input_events(&mut self) -> Option<mpsc::UnboundedReceiver<InputEvent>> {
             self.input_rx.take()
+        }
+
+        fn set_remote_cursor(&mut self, shape: &CursorShape, source_width_px: u32) {
+            if !shape.is_valid() {
+                return;
+            }
+            unsafe {
+                pwp_set_remote_cursor(
+                    self.presenter,
+                    shape.rgba.as_ptr(),
+                    c_int::from(shape.width),
+                    c_int::from(shape.height),
+                    c_int::from(shape.hot_x),
+                    c_int::from(shape.hot_y),
+                    // 展示器按"画面宽度 ÷ 显示器宽度"缩放光标；主机还要再放大 scale_percent，
+                    // 等价于把显示器宽度按同样比例缩小
+                    (u64::from(source_width_px) * 100 / u64::from(shape.scale_percent.max(1)))
+                        .min(i32::MAX as u64) as c_int,
+                );
+            }
+        }
+
+        fn set_remote_cursor_visible(&mut self, visible: bool) {
+            unsafe { pwp_set_remote_cursor_visible(self.presenter, c_int::from(visible)) };
         }
 
         fn finish(&mut self) -> Result<()> {

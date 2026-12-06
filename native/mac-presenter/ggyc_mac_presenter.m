@@ -178,7 +178,8 @@ enum {
     GGYC_ACTION_NONE = 0,
     GGYC_ACTION_SET_PROFILE = 1,
     GGYC_ACTION_SET_MONITOR = 2,
-    GGYC_ACTION_QUIT = 3
+    GGYC_ACTION_QUIT = 3,
+    GGYC_ACTION_SET_CONTROL = 4  // arg1 = 1 开始控制 / 0 仅观看
 };
 
 typedef struct {
@@ -306,6 +307,7 @@ typedef struct {
 
 @interface PwpView : NSView
 @property(weak) PwpPresenter *presenter;
+- (double)videoWidthPoints;
 @end
 
 @interface PwpPend : NSObject {
@@ -381,7 +383,17 @@ typedef struct {
     NSCursor *blankCursor;
     NSString *baseTitle;
     id keyMonitor;
+
+    // 远端光标（主线程）：主机下发的形状，控制时作为本地光标显示
+    NSBitmapImageRep *remoteCursorRep;
+    int remote_hot_x, remote_hot_y;
+    int remote_src_w;        // 被串流的显示器的像素宽度
+    int remote_cursor_hidden; // 主机上的应用把光标隐藏了
+    NSCursor *remoteCursor;   // 按当前窗口大小缩放好的光标
+    double remoteCursorScale; // remoteCursor 对应的缩放比例
 }
+- (NSCursor *)cursorForViewWidth:(double)videoWidthPoints;
+- (void)applyCursorNow;
 - (BOOL)controlling;
 - (void)emitInput:(int)kind a:(int)a b:(int)b;
 - (void)releaseAllInput;
@@ -431,13 +443,30 @@ typedef struct {
     PwpPresenter *p = self.presenter;
     return p && [p controlling];
 }
-// 控制远程电脑时隐藏本地光标（远端光标已经画在视频里）。
+// 视频画面在视图里实际占的宽度（点）。
+- (double)videoWidthPoints
+{
+    PwpPresenter *p = self.presenter;
+    pthread_mutex_lock(&p->lock);
+    int vw = p->c.video_w, vh = p->c.video_h;
+    pthread_mutex_unlock(&p->lock);
+    NSSize b = self.bounds.size;
+    if (vw <= 0 || vh <= 0) {
+        return b.width;
+    }
+    return vw * MIN(b.width / vw, b.height / vh);
+}
+// 控制远程电脑时，本地光标显示成主机光标的形状（主机不再把光标画进视频）。
 - (void)resetCursorRects
 {
     [super resetCursorRects];
     PwpPresenter *p = self.presenter;
-    if (p && p->blankCursor && [p controlling]) {
-        [self addCursorRect:self.bounds cursor:p->blankCursor];
+    if (!p || ![p controlling]) {
+        return;
+    }
+    NSCursor *cursor = [p cursorForViewWidth:[self videoWidthPoints]];
+    if (cursor) {
+        [self addCursorRect:self.bounds cursor:cursor];
     }
 }
 // 把窗口内的鼠标位置换算成视频画面内的归一化坐标并上报。clamp = NO 时，画面之外的位置不上报。
@@ -784,6 +813,47 @@ static void set_qos_interactive(void)
     [self emitInput:GGYC_IN_RELEASE_ALL a:0 b:0];
 }
 
+// 当前应该显示的光标：主机把光标藏起来时用空白光标；还没收到形状时返回 nil（用系统箭头）。
+- (NSCursor *)cursorForViewWidth:(double)videoWidthPoints
+{
+    if (remote_cursor_hidden) {
+        return blankCursor;
+    }
+    if (!remoteCursorRep) {
+        return nil;
+    }
+    // 光标按"画面缩放比例"缩放，和它在视频里看起来一样大
+    double scale = remote_src_w > 0 ? videoWidthPoints / remote_src_w : 0.5;
+    scale = MIN(2.0, MAX(0.15, scale));
+    if (remoteCursor && fabs(scale - remoteCursorScale) < 0.005) {
+        return remoteCursor;
+    }
+    NSSize size = NSMakeSize(MAX(1.0, remoteCursorRep.pixelsWide * scale),
+                             MAX(1.0, remoteCursorRep.pixelsHigh * scale));
+    NSBitmapImageRep *rep = [remoteCursorRep copy];
+    rep.size = size;
+    NSImage *image = [[NSImage alloc] initWithSize:size];
+    [image addRepresentation:rep];
+    remoteCursor = [[NSCursor alloc] initWithImage:image
+                                           hotSpot:NSMakePoint(remote_hot_x * scale, remote_hot_y * scale)];
+    remoteCursorScale = scale;
+    return remoteCursor;
+}
+
+// 形状变了但鼠标没动时，系统不会自己换光标：鼠标在画面里就立刻换上。
+- (void)applyCursorNow
+{
+    [window invalidateCursorRectsForView:view];
+    if (![self controlling]) {
+        return;
+    }
+    NSPoint m = [view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+    if (NSPointInRect(m, view.bounds)) {
+        NSCursor *cursor = [self cursorForViewWidth:[view videoWidthPoints]];
+        [(cursor ?: [NSCursor arrowCursor]) set];
+    }
+}
+
 - (void)refreshControlUI
 {
     BOOL on = atomic_load(&control_enabled) != 0;
@@ -798,6 +868,8 @@ static void set_qos_interactive(void)
     atomic_store(&control_enabled, on ? 1 : 0);
     [self releaseAllInput];
     [self refreshControlUI];
+    // 通知会话：控制时由本地绘制光标，仅观看时让主机把光标画进视频
+    [self pushMenuAction:(GgycMenuAction){GGYC_ACTION_SET_CONTROL, on ? 1 : 0, 0, 0}];
 }
 
 - (void)toggleControlAction:(id)sender
@@ -1949,6 +2021,52 @@ PWP_EXPORT void pwp_set_menu_state(void *handle, int height, int fps, int qualit
         memcpy(p->menu_monitors, monitors, sizeof(GgycMonitorEntry) * n);
     }
     pthread_mutex_unlock(&p->lock);
+}
+
+// 主机光标形状变了。rgba 为自上而下、不预乘的 RGBA（调用返回后即可释放）。可在任意线程调用。
+PWP_EXPORT void pwp_set_remote_cursor(void *handle, const uint8_t *rgba, int width, int height, int hot_x,
+                                      int hot_y, int source_width_px)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p || !rgba || width <= 0 || height <= 0 || width > 256 || height > 256) {
+        return;
+    }
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+                                                                    pixelsWide:width
+                                                                    pixelsHigh:height
+                                                                 bitsPerSample:8
+                                                               samplesPerPixel:4
+                                                                      hasAlpha:YES
+                                                                      isPlanar:NO
+                                                                colorSpaceName:NSDeviceRGBColorSpace
+                                                                  bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
+                                                                   bytesPerRow:width * 4
+                                                                  bitsPerPixel:32];
+    if (!rep) {
+        return;
+    }
+    memcpy(rep.bitmapData, rgba, (size_t)width * (size_t)height * 4);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        p->remoteCursorRep = rep;
+        p->remote_hot_x = hot_x;
+        p->remote_hot_y = hot_y;
+        p->remote_src_w = source_width_px;
+        p->remoteCursor = nil;
+        [p applyCursorNow];
+    });
+}
+
+// 主机上的应用隐藏 / 重新显示了光标。可在任意线程调用。
+PWP_EXPORT void pwp_set_remote_cursor_visible(void *handle, int visible)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        p->remote_cursor_hidden = visible ? 0 : 1;
+        [p applyCursorNow];
+    });
 }
 
 // 注册键鼠事件回调（在主线程、持 action_lock 调用）。传 NULL 注销，返回后不会再有回调。
