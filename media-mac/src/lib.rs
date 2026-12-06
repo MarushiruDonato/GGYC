@@ -1,0 +1,472 @@
+//! Mac 媒体与展示后端：VideoToolbox 硬件解码（vtdec_hw）+ Metal 零拷贝显示与原生中文 HUD。
+
+#[cfg(target_os = "macos")]
+mod macos_impl {
+    use std::{
+        collections::{BTreeMap, VecDeque},
+        ffi::{CStr, CString, c_char, c_double, c_int, c_void},
+        time::{Duration, Instant},
+    };
+
+    /// 解码队列（appsrc）积压超过这么多帧就丢帧并请求关键帧，防止内存无限增长和延迟累积
+    const MAX_DECODE_QUEUE: u64 = 30;
+    /// 等待解码完成记录的帧数上限
+    const MAX_PENDING_PUSH: usize = 240;
+
+    use anyhow::{Context, Result, bail};
+    use gstreamer::{self as gst, glib::object::ObjectType, prelude::*};
+    use gstreamer_app as gst_app;
+    use stream_client::{DecodeSample, HudSnapshot, PresentSample, UiAction, VideoSink};
+    use stream_proto::{Codec, CompletedFrame, Quality, VideoProfile};
+
+    const PWP_CODEC_H264: c_int = 1;
+    const PWP_EVENT_QUIT: c_int = 2;
+    const GGYC_ACTION_SET_PROFILE: i32 = 1;
+    const GGYC_ACTION_SET_MONITOR: i32 = 2;
+    const GGYC_ACTION_QUIT: i32 = 3;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct PwpStat {
+        pts: u64,
+        decode_done_ns: u64,
+        submit_ns: u64,
+        presented_ns: u64,
+        gpu_end_ns: u64,
+        codec: i32,
+        flags: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct GgycMenuAction {
+        kind: i32,
+        arg1: i32,
+        arg2: i32,
+        arg3: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct GgycMonitorEntry {
+        index: i32,
+        width: i32,
+        height: i32,
+        is_primary: i32,
+        name: [u8; 64],
+    }
+
+    unsafe extern "C" {
+        fn pwp_app_init();
+        fn pwp_app_pump(timeout_sec: c_double);
+        fn pwp_last_error() -> *const c_char;
+        fn pwp_create(display_sync: c_int, drawables: c_int, title: *const c_char) -> *mut c_void;
+        fn pwp_attach_sink(handle: *mut c_void, appsink: *mut c_void, codec: c_int) -> c_int;
+        fn pwp_set_active(handle: *mut c_void, codec: c_int);
+        fn pwp_stop_sources(handle: *mut c_void);
+        fn pwp_destroy(handle: *mut c_void);
+        fn pwp_poll_event(handle: *mut c_void) -> c_int;
+        fn pwp_drain_stats(handle: *mut c_void, out: *mut PwpStat, max: c_int) -> c_int;
+        fn pwp_drain_decoded(handle: *mut c_void, pts: *mut u64, done: *mut u64, max: c_int) -> c_int;
+        fn pwp_now() -> u64;
+        fn pwp_stat_size() -> c_int;
+        fn pwp_set_menu_state(
+            handle: *mut c_void,
+            height: c_int,
+            fps: c_int,
+            quality: c_int,
+            active_monitor: c_int,
+            monitors: *const GgycMonitorEntry,
+            monitor_count: c_int,
+        );
+        fn pwp_poll_menu_action(handle: *mut c_void, out: *mut GgycMenuAction) -> c_int;
+        #[allow(clippy::too_many_arguments)]
+        fn pwp_draw_hud(
+            handle: *mut c_void,
+            capture_ms: f64,
+            encode_ms: f64,
+            rtt_ms: f64,
+            decode_ms: f64,
+            cap_to_dec_ms: f64,
+            dec_to_present_ms: f64,
+            show_present_row: c_int,
+            rx_mbps: f64,
+            net_loss_pct: f64,
+            final_loss_pct: f64,
+            rtt_ages_s: *const f32,
+            rtt_vals_ms: *const f32,
+            rtt_len: c_int,
+            profile_label_utf8: *const c_char,
+        );
+    }
+
+    fn last_pwp_error() -> String {
+        unsafe {
+            let ptr = pwp_last_error();
+            if ptr.is_null() {
+                "unknown presenter error".to_string()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        }
+    }
+
+    /// 在 macOS 主线程运行 AppKit RunLoop，并在后台线程执行异步任务（保证 NSWindow 不死锁）。
+    pub fn run_with_appkit<T, F>(worker: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T> + Send + 'static,
+    {
+        unsafe { pwp_app_init() };
+        let handle = std::thread::Builder::new()
+            .name("ggyc-mac-worker".into())
+            .spawn(worker)
+            .context("创建 macOS 工作线程失败")?;
+
+        // 用 is_finished 判断：工作线程 panic 时也能退出循环，不会留下卡死的窗口
+        while !handle.is_finished() {
+            unsafe { pwp_app_pump(0.016) };
+        }
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("macOS 工作线程意外崩溃"))?
+    }
+
+    pub struct MacVideoSink {
+        pipeline: gst::Pipeline,
+        appsrc: gst_app::AppSrc,
+        presenter: *mut c_void,
+        /// pts → (frame_id, capture_ts_us, 推入解码器的时刻 [pwp_now 纳秒])
+        pending_push: BTreeMap<u64, (u32, u64, u64)>,
+        decode_samples: VecDeque<DecodeSample>,
+        present_samples: VecDeque<PresentSample>,
+        /// 解码队列积压丢过帧：在关键帧到来前丢弃后续 P 帧
+        dropping_until_keyframe: bool,
+        keyframe_needed: bool,
+        finished: bool,
+    }
+
+    // `presenter` 内部方法均为线程安全（通过 mutex/dispatch_async 同步）
+    unsafe impl Send for MacVideoSink {}
+
+    impl MacVideoSink {
+        pub fn new(title: &str, display_sync: bool) -> Result<Self> {
+            let native_stat = unsafe { pwp_stat_size() } as usize;
+            if native_stat != std::mem::size_of::<PwpStat>() {
+                bail!(
+                    "Metal 展示器 FFI 结构不匹配: PwpStat C={} Rust={}",
+                    native_stat,
+                    std::mem::size_of::<PwpStat>()
+                );
+            }
+            gst::init().context("GStreamer 初始化失败")?;
+
+            let pipe_str = "appsrc name=src is-live=true format=time \
+                            caps=\"video/x-h264,stream-format=byte-stream,alignment=au\" ! \
+                            h264parse ! vtdec_hw name=decoder ! video/x-raw,format=NV12 ! \
+                            appsink name=h264_sink sync=false async=false max-buffers=1 drop=true emit-signals=false";
+            let element = gst::parse::launch(pipe_str)
+                .with_context(|| format!("创建 Mac VideoToolbox 解码管线失败: {pipe_str}"))?;
+            let pipeline = element
+                .downcast::<gst::Pipeline>()
+                .map_err(|_| anyhow::anyhow!("管线不是 GstPipeline"))?;
+
+            let appsrc = pipeline
+                .by_name("src")
+                .context("找不到 appsrc")?
+                .downcast::<gst_app::AppSrc>()
+                .map_err(|_| anyhow::anyhow!("src 不是 AppSrc"))?;
+            let h264_sink = pipeline
+                .by_name("h264_sink")
+                .context("找不到 h264_sink")?;
+
+            let c_title = CString::new(title).unwrap_or_else(|_| CString::new("GGYC").unwrap());
+            let presenter = unsafe {
+                pwp_create(if display_sync { 1 } else { 0 }, 2, c_title.as_ptr())
+            };
+            if presenter.is_null() {
+                bail!("创建 Metal 渲染窗口失败: {}", last_pwp_error());
+            }
+
+            let rc = unsafe {
+                pwp_attach_sink(presenter, h264_sink.as_ptr() as *mut c_void, PWP_CODEC_H264)
+            };
+            if rc != 0 {
+                unsafe { pwp_destroy(presenter) };
+                bail!("挂载 h264_sink 到 Metal 窗口失败");
+            }
+            unsafe { pwp_set_active(presenter, PWP_CODEC_H264) };
+
+            if let Err(err) = pipeline.set_state(gst::State::Playing) {
+                unsafe {
+                    pwp_stop_sources(presenter);
+                    pwp_destroy(presenter);
+                }
+                bail!("启动 VideoToolbox 解码管线失败: {err:?}");
+            }
+
+            Ok(Self {
+                pipeline,
+                appsrc,
+                presenter,
+                pending_push: BTreeMap::new(),
+                decode_samples: VecDeque::new(),
+                present_samples: VecDeque::new(),
+                dropping_until_keyframe: false,
+                keyframe_needed: false,
+                finished: false,
+            })
+        }
+
+        /// 解码器出错时（例如 VideoToolbox 会话失效）返回错误，而不是静默冻结。
+        fn check_bus(&self) -> Result<()> {
+            let Some(bus) = self.pipeline.bus() else {
+                return Ok(());
+            };
+            while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
+                if let gst::MessageView::Error(e) = msg.view() {
+                    let src = e.src().map(|s| s.name().to_string()).unwrap_or_default();
+                    bail!("Mac 解码管线错误 [{src}]: {} ({:?})", e.error(), e.debug());
+                }
+            }
+            Ok(())
+        }
+
+        /// 解码完成记录来自拉取线程（解码输出时刻），上屏记录只用于"解码 → 上屏"统计。
+        fn poll_presenter_stats(&mut self) {
+            let mut pts = [0u64; 256];
+            let mut done = [0u64; 256];
+            loop {
+                let n = unsafe {
+                    pwp_drain_decoded(self.presenter, pts.as_mut_ptr(), done.as_mut_ptr(), 256)
+                };
+                if n <= 0 {
+                    break;
+                }
+                let now = Instant::now();
+                let now_ns = unsafe { pwp_now() };
+                for i in 0..n as usize {
+                    if let Some((frame_id, capture_ts_us, pushed_ns)) = self.pending_push.remove(&pts[i]) {
+                        let decode_ms = done[i].saturating_sub(pushed_ns) as f64 / 1_000_000.0;
+                        let decoded_at = now
+                            .checked_sub(Duration::from_nanos(now_ns.saturating_sub(done[i])))
+                            .unwrap_or(now);
+                        self.decode_samples.push_back(DecodeSample {
+                            frame_id,
+                            capture_ts_us,
+                            decode_ms,
+                            decoded_at,
+                        });
+                    }
+                }
+                if (n as usize) < 256 {
+                    break;
+                }
+            }
+
+            let mut ring = [PwpStat::default(); 256];
+            loop {
+                let n = unsafe { pwp_drain_stats(self.presenter, ring.as_mut_ptr(), 256) };
+                if n <= 0 {
+                    break;
+                }
+                for st in &ring[..n as usize] {
+                    if st.presented_ns > 0 && st.decode_done_ns > 0 {
+                        self.present_samples.push_back(PresentSample {
+                            decode_done_ns: st.decode_done_ns,
+                            presented_ns: st.presented_ns,
+                        });
+                    }
+                }
+                if (n as usize) < 256 {
+                    break;
+                }
+            }
+        }
+    }
+
+    impl VideoSink for MacVideoSink {
+        fn push_encoded(&mut self, frame: &CompletedFrame) -> Result<()> {
+            self.check_bus()?;
+
+            if self.dropping_until_keyframe {
+                if !frame.is_keyframe {
+                    return Ok(());
+                }
+                self.dropping_until_keyframe = false;
+            }
+            // 解码队列积压：丢掉这一帧，之后的 P 帧也不能再解，等关键帧
+            let queued: u64 = self.appsrc.property("current-level-buffers");
+            if queued > MAX_DECODE_QUEUE && !frame.is_keyframe {
+                eprintln!("mac: 解码队列积压 {queued} 帧，丢帧并请求关键帧");
+                self.dropping_until_keyframe = true;
+                self.keyframe_needed = true;
+                return Ok(());
+            }
+
+            let pts_ns = u64::from(frame.frame_id) * 1_000_000;
+            // 只淘汰最旧的记录（pts 随帧号递增），不整体清空
+            while self.pending_push.len() >= MAX_PENDING_PUSH {
+                self.pending_push.pop_first();
+            }
+            self.pending_push
+                .insert(pts_ns, (frame.frame_id, frame.capture_ts_us, unsafe { pwp_now() }));
+
+            let mut buf = gst::Buffer::from_mut_slice(frame.payload.to_vec());
+            {
+                let buf_ref = buf.get_mut().unwrap();
+                buf_ref.set_pts(gst::ClockTime::from_nseconds(pts_ns));
+                buf_ref.set_flags(gst::BufferFlags::MARKER);
+            }
+            self.appsrc
+                .push_buffer(buf)
+                .map_err(|e| anyhow::anyhow!("appsrc push_buffer 失败: {e:?}"))?;
+            Ok(())
+        }
+
+        fn drain_decode_samples(&mut self) -> Vec<DecodeSample> {
+            self.poll_presenter_stats();
+            self.decode_samples.drain(..).collect()
+        }
+
+        fn drain_present_samples(&mut self) -> Vec<PresentSample> {
+            self.poll_presenter_stats();
+            self.present_samples.drain(..).collect()
+        }
+
+        fn update_hud(&mut self, hud: &HudSnapshot) {
+            let mut entries = Vec::with_capacity(hud.monitors.len().min(16));
+            for m in hud.monitors.iter().take(16) {
+                let mut name_buf = [0u8; 64];
+                let bytes = m.name.as_bytes();
+                let copy_len = bytes.len().min(63);
+                name_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+                entries.push(GgycMonitorEntry {
+                    index: m.index as i32,
+                    width: m.width as i32,
+                    height: m.height as i32,
+                    is_primary: i32::from(m.is_primary),
+                    name: name_buf,
+                });
+            }
+            unsafe {
+                pwp_set_menu_state(
+                    self.presenter,
+                    i32::from(hud.active_profile.height),
+                    i32::from(hud.active_profile.fps),
+                    hud.active_profile.quality as i32,
+                    hud.active_monitor,
+                    if entries.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        entries.as_ptr()
+                    },
+                    entries.len() as c_int,
+                );
+            }
+
+            let ages: Vec<f32> = hud.rtt_history.iter().map(|(a, _)| *a).collect();
+            let vals: Vec<f32> = hud
+                .rtt_history
+                .iter()
+                .map(|(_, v)| v.unwrap_or(-1.0))
+                .collect();
+            let c_label = CString::new(hud.profile_label.as_str()).unwrap_or_default();
+            unsafe {
+                pwp_draw_hud(
+                    self.presenter,
+                    hud.capture_ms.unwrap_or(-1.0),
+                    hud.encode_ms.unwrap_or(-1.0),
+                    hud.rtt_ms.unwrap_or(-1.0),
+                    hud.decode_ms.unwrap_or(-1.0),
+                    hud.capture_to_decode_ms.unwrap_or(-1.0),
+                    hud.decode_to_present_ms.unwrap_or(-1.0),
+                    i32::from(hud.show_present_row),
+                    hud.rx_mbps,
+                    hud.net_loss_pct.unwrap_or(-1.0),
+                    hud.final_loss_pct.unwrap_or(-1.0),
+                    if ages.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        ages.as_ptr()
+                    },
+                    if vals.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        vals.as_ptr()
+                    },
+                    ages.len() as c_int,
+                    c_label.as_ptr(),
+                );
+            }
+        }
+
+        fn poll_ui_action(&mut self) -> Option<UiAction> {
+            loop {
+                let ev = unsafe { pwp_poll_event(self.presenter) };
+                if ev == 0 {
+                    break;
+                }
+                if ev == PWP_EVENT_QUIT {
+                    return Some(UiAction::Quit);
+                }
+            }
+            let mut act = GgycMenuAction::default();
+            if unsafe { pwp_poll_menu_action(self.presenter, &mut act) } != 0 {
+                match act.kind {
+                    GGYC_ACTION_SET_PROFILE => {
+                        let quality = Quality::from_u8(act.arg3 as u8).unwrap_or(Quality::Standard);
+                        return Some(UiAction::SetProfile(VideoProfile {
+                            height: act.arg1 as u16,
+                            fps: act.arg2 as u8,
+                            quality,
+                            codec: Codec::H264,
+                        }));
+                    }
+                    GGYC_ACTION_SET_MONITOR => return Some(UiAction::SetMonitor(act.arg1)),
+                    GGYC_ACTION_QUIT => return Some(UiAction::Quit),
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        fn take_keyframe_request(&mut self) -> bool {
+            std::mem::take(&mut self.keyframe_needed)
+        }
+
+        fn finish(&mut self) -> Result<()> {
+            if self.finished {
+                return Ok(());
+            }
+            self.finished = true;
+            let _ = self.appsrc.end_of_stream();
+            self.poll_presenter_stats();
+            unsafe { pwp_stop_sources(self.presenter) };
+            let _ = self.pipeline.set_state(gst::State::Null);
+            Ok(())
+        }
+    }
+
+    impl Drop for MacVideoSink {
+        fn drop(&mut self) {
+            let _ = self.finish();
+            if !self.presenter.is_null() {
+                unsafe { pwp_destroy(self.presenter) };
+                self.presenter = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos_impl::{MacVideoSink, run_with_appkit};
+
+#[cfg(not(target_os = "macos"))]
+pub fn run_with_appkit<T, F>(worker: F) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+{
+    worker()
+}

@@ -1,0 +1,1745 @@
+// Native Metal presenter for the Mac viewer (replaces glimagesink).
+//
+// One NSWindow + CAMetalLayer. Frames reach it from two producers, both in this process:
+//   * H.264: a native pull thread on an appsink after vtdec_hw. The CVPixelBuffer (IOSurface) behind the
+//     decoded GstBuffer is wrapped with CVMetalTextureCache (zero copy); fallback = upload mapped NV12.
+//   * PyroWave: the native RX engine hands over the decoder's linear R8 plane textures directly
+//     (pwp_submit_pw); fallback = pull I420 samples from an appsink and upload them.
+// A dedicated render thread owns a one-slot mailbox: the newest frame replaces any not-yet-rendered one,
+// is drawn (YCbCr -> RGB + stats overlay) and presented immediately (displaySyncEnabled = NO by default).
+// Per-frame presentation times come from -[MTLDrawable addPresentedHandler:].
+//
+// GStreamer / GLib are NOT linked: every symbol is resolved at runtime (dlsym), like pyrowave_mac_rx.m.
+
+#import <Cocoa/Cocoa.h>
+#import <CoreVideo/CoreVideo.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <pthread.h>
+#include <pthread/qos.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <string.h>
+#include <time.h>
+
+#define PWP_EXPORT __attribute__((visibility("default")))
+
+typedef void *gpointer;
+
+typedef struct {
+    gpointer memory;
+    int flags;
+    uint8_t *data;
+    size_t size;
+    size_t maxsize;
+    gpointer user_data[4];
+    gpointer reserved[4];
+} PwpMapInfo;
+
+typedef struct {
+    size_t type;
+    int refcount;
+    int lockstate;
+    unsigned flags;
+    gpointer copy, dispose, free;
+    unsigned priv_uint;
+    gpointer priv_pointer;
+} PwpMiniObject;
+
+typedef struct {
+    PwpMiniObject mini;
+    gpointer pool;
+    uint64_t pts, dts, duration, offset, offset_end;
+} PwpBuffer;
+
+// GstVideoMeta public layout (gst/video/gstvideometa.h).
+typedef struct {
+    int64_t meta_flags_info[2];
+    gpointer buffer;
+    int flags;
+    int format;
+    unsigned id;
+    unsigned width, height, n_planes;
+    size_t offset[4];
+    int stride[4];
+} PwpVideoMeta;
+
+typedef struct {
+    gpointer (*gst_app_sink_try_pull_sample)(gpointer, uint64_t);
+    gpointer (*gst_sample_get_buffer)(gpointer);
+    gpointer (*gst_sample_get_caps)(gpointer);
+    gpointer (*gst_mini_object_ref)(gpointer);
+    void (*gst_mini_object_unref)(gpointer);
+    gpointer (*gst_object_ref)(gpointer);
+    void (*gst_object_unref)(gpointer);
+    int (*gst_buffer_map)(gpointer, PwpMapInfo *, int);
+    void (*gst_buffer_unmap)(gpointer, PwpMapInfo *);
+    gpointer (*gst_buffer_get_meta)(gpointer, size_t);
+    gpointer (*gst_buffer_get_video_meta)(gpointer);
+    size_t (*g_type_from_name)(const char *);
+    gpointer (*gst_caps_get_structure)(gpointer, unsigned);
+    int (*gst_structure_get_int)(gpointer, const char *, int *);
+    const char *(*gst_structure_get_string)(gpointer, const char *);
+    int ok;
+    char missing[96];
+    size_t core_video_meta_api;
+    gpointer (*gst_buffer_iterate_meta)(gpointer, gpointer *);
+    const char *(*g_type_name)(size_t);
+} PwpGst;
+
+static PwpGst G;
+static pthread_once_t g_resolve_once = PTHREAD_ONCE_INIT;
+static void *g_lib_handles[24];
+static int g_lib_handle_count;
+static _Thread_local char g_error[512];
+
+static void pwp_set_error(const char *msg)
+{
+    snprintf(g_error, sizeof(g_error), "%s", msg);
+}
+
+static uint64_t pwp_now_ns(void)
+{
+    // CLOCK_UPTIME_RAW == mach_absolute_time() in ns: the clock behind Python's time.monotonic_ns().
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static void *pwp_sym(const char *name)
+{
+    void *p = dlsym(RTLD_DEFAULT, name);
+    if (p) {
+        return p;
+    }
+    for (int i = 0; i < g_lib_handle_count; i++) {
+        p = dlsym(g_lib_handles[i], name);
+        if (p) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static void pwp_resolve_once(void)
+{
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count && g_lib_handle_count < 24; i++) {
+        const char *path = _dyld_get_image_name(i);
+        if (!path) {
+            continue;
+        }
+        const char *base = strrchr(path, '/');
+        base = base ? base + 1 : path;
+        if (strncmp(base, "libgst", 6) == 0 || strncmp(base, "libglib", 7) == 0 ||
+            strncmp(base, "libgobject", 10) == 0) {
+            void *h = dlopen(path, RTLD_LAZY | RTLD_NOLOAD);
+            if (h) {
+                g_lib_handles[g_lib_handle_count++] = h;
+            }
+        }
+    }
+#define LOAD(sym)                                                                            \
+    do {                                                                                     \
+        *(void **)&G.sym = pwp_sym(#sym);                                                    \
+        if (!G.sym && !G.missing[0]) {                                                       \
+            snprintf(G.missing, sizeof(G.missing), "%s", #sym);                              \
+        }                                                                                    \
+    } while (0)
+    LOAD(gst_app_sink_try_pull_sample);
+    LOAD(gst_sample_get_buffer);
+    LOAD(gst_sample_get_caps);
+    LOAD(gst_mini_object_ref);
+    LOAD(gst_mini_object_unref);
+    LOAD(gst_object_ref);
+    LOAD(gst_object_unref);
+    LOAD(gst_buffer_map);
+    LOAD(gst_buffer_unmap);
+    LOAD(gst_buffer_get_meta);
+    LOAD(g_type_from_name);
+    LOAD(gst_caps_get_structure);
+    LOAD(gst_structure_get_int);
+    LOAD(gst_structure_get_string);
+#undef LOAD
+    *(void **)&G.gst_buffer_get_video_meta = pwp_sym("gst_buffer_get_video_meta");  // optional
+    *(void **)&G.gst_buffer_iterate_meta = pwp_sym("gst_buffer_iterate_meta");      // debug only
+    *(void **)&G.g_type_name = pwp_sym("g_type_name");
+    G.ok = G.missing[0] == '\0';
+    if (G.ok) {
+        G.core_video_meta_api = G.g_type_from_name("GstCoreVideoMetaAPI");  // 0 if applemedia is absent
+    }
+}
+
+// ---- Public structs (mirrored in media-mac) --------------------------------------------------
+enum { PWP_CODEC_NONE = 0, PWP_CODEC_H264 = 1, PWP_CODEC_PYROWAVE = 2 };
+enum { PWP_EVENT_NONE = 0, PWP_EVENT_SETTINGS = 1, PWP_EVENT_QUIT = 2 };
+enum {
+    GGYC_ACTION_NONE = 0,
+    GGYC_ACTION_SET_PROFILE = 1,
+    GGYC_ACTION_SET_MONITOR = 2,
+    GGYC_ACTION_QUIT = 3
+};
+
+typedef struct {
+    int32_t kind;
+    int32_t arg1; // height or monitor_index
+    int32_t arg2; // fps
+    int32_t arg3; // quality (0=standard, 1=high)
+} GgycMenuAction;
+
+#define GGYC_MAX_MONITORS 16
+typedef struct {
+    int32_t index;
+    int32_t width;
+    int32_t height;
+    int32_t is_primary;
+    char name[64];
+} GgycMonitorEntry;
+
+typedef struct {
+    uint64_t pts;
+    uint64_t decode_done_ns;
+    uint64_t submit_ns;     // command buffer committed
+    uint64_t presented_ns;  // drawable presentedTime; if unavailable, the presented-handler call time (flags & 2)
+    uint64_t gpu_end_ns;    // GPU finished rendering this frame
+    int32_t codec;
+    int32_t flags;          // 1 = uploaded (not zero-copy), 2 = presented_ns is the handler time, not presentedTime
+} PwpStat;
+
+typedef struct {
+    uint64_t submitted, presented, replaced, inactive_dropped, uploaded, zero_copy, errors, no_drawable,
+        no_presented_time, redraws;
+    int32_t video_w, video_h, window_w, window_h;
+    int32_t cv_meta_found;  // H.264: 1 = GstCoreVideoMeta reachable (zero copy), -1 = missing, 0 = unknown
+    int32_t pad;
+} PwpCounters;
+
+#define PWP_STAT_RING 4096
+// 解码完成记录：拉取线程从 appsink 取到解码后样本的时刻。和上屏统计分开，
+// 被单槽邮箱替换掉或因没有 drawable 未上屏的帧也会计入，窗口被遮挡时也不会误判为卡顿。
+#define PWP_DEC_RING 1024
+
+// ---- Metal shaders --------------------------------------------------------------------------------
+static NSString *const kShaderSource = @
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct U { float4 rect; float2 k; float full; float pad; };\n"
+    "struct V { float4 pos [[position]]; float2 uv; };\n"
+    "vertex V vs(uint vid [[vertex_id]], constant U &u [[buffer(0)]]) {\n"
+    "  float2 c = float2(vid & 1, vid >> 1);\n"
+    "  V o; o.pos = float4(mix(u.rect.xy, u.rect.zw, c), 0, 1);\n"
+    "  o.uv = float2(c.x, 1.0 - c.y); return o; }\n"
+    "inline float3 ycc(float y, float cb, float cr, constant U &u) {\n"
+    "  float yy = u.full > 0.5 ? y : (y - 16.0/255.0) * (255.0/219.0);\n"
+    "  float b = u.full > 0.5 ? cb - 0.5 : (cb - 0.5) * (255.0/224.0);\n"
+    "  float r = u.full > 0.5 ? cr - 0.5 : (cr - 0.5) * (255.0/224.0);\n"
+    "  float kr = u.k.x, kb = u.k.y;\n"
+    "  float R = yy + 2.0*(1.0-kr)*r;\n"
+    "  float B = yy + 2.0*(1.0-kb)*b;\n"
+    "  float G = (yy - kr*R - kb*B) / (1.0-kr-kb);\n"
+    "  return saturate(float3(R, G, B)); }\n"
+    "constexpr sampler smp(filter::linear, address::clamp_to_edge);\n"
+    "fragment float4 fs_nv12(V in [[stage_in]], constant U &u [[buffer(0)]],\n"
+    "    texture2d<float> ty [[texture(0)]], texture2d<float> tc [[texture(1)]]) {\n"
+    "  float y = ty.sample(smp, in.uv).r; float2 c = tc.sample(smp, in.uv).rg;\n"
+    "  return float4(ycc(y, c.x, c.y, u), 1); }\n"
+    "fragment float4 fs_i420(V in [[stage_in]], constant U &u [[buffer(0)]],\n"
+    "    texture2d<float> ty [[texture(0)]], texture2d<float> tu [[texture(1)]], texture2d<float> tv [[texture(2)]]) {\n"
+    "  float y = ty.sample(smp, in.uv).r; float cb = tu.sample(smp, in.uv).r; float cr = tv.sample(smp, in.uv).r;\n"
+    "  return float4(ycc(y, cb, cr, u), 1); }\n"
+    "fragment float4 fs_overlay(V in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+    "  return t.sample(smp, in.uv); }\n";
+
+typedef struct {
+    float rect[4];
+    float k[2];
+    float full;
+    float pad;
+} PwpUniforms;
+
+// ---- Frame ----------------------------------------------------------------------------------------
+@interface PwpFrame : NSObject {
+@public
+    int kind;  // 0 = NV12, 1 = I420
+    int width, height;
+    id<MTLTexture> tex[3];
+    CVMetalTextureRef cvtex[2];
+    void *gstobj;  // sample / buffer reference released with the frame
+    float kr, kb;
+    float full;
+    uint64_t pts, decode_done_ns;
+    int codec, uploaded;
+}
+@end
+
+@implementation PwpFrame
+- (void)dealloc
+{
+    for (int i = 0; i < 2; i++) {
+        if (cvtex[i]) {
+            CFRelease(cvtex[i]);
+        }
+    }
+    if (gstobj) {
+        G.gst_mini_object_unref(gstobj);
+    }
+}
+@end
+
+// ---- Presenter ------------------------------------------------------------------------------------
+@class PwpPresenter;
+static PwpPresenter *g_presenter;
+
+typedef struct {
+    gpointer sink;
+    int codec;
+    pthread_t thread;
+    int running;
+    void *owner;
+} PwpSource;
+
+@interface PwpView : NSView
+@property(weak) PwpPresenter *presenter;
+@end
+
+@interface PwpPend : NSObject {
+@public
+    PwpStat st;
+    uint64_t presented_ns;
+    int parts;
+}
+@end
+@implementation PwpPend
+@end
+
+@interface PwpPresenter : NSObject <NSWindowDelegate> {
+@public
+    id<MTLDevice> device;
+    id<MTLCommandQueue> queue;
+    id<MTLRenderPipelineState> psNV12, psI420, psOverlay;
+    CVMetalTextureCacheRef cache;
+    CAMetalLayer *layer;
+    NSWindow *window;
+    PwpView *view;
+
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    PwpFrame *pending;
+    PwpFrame *last;
+    id<MTLTexture> overlay;
+    int overlay_w, overlay_h;
+    int redraw;
+    char *snap_path;
+    int stop;
+    pthread_t render_thread;
+    int render_started;
+
+    _Atomic int active;
+    _Atomic int events[16];
+    _Atomic uint32_t ev_head, ev_tail;
+
+    pthread_mutex_t ring_lock;
+    PwpStat ring[PWP_STAT_RING];
+    uint32_t ring_head, ring_count;
+    uint64_t dec_pts[PWP_DEC_RING], dec_done[PWP_DEC_RING];  // 受 ring_lock 保护
+    uint32_t dec_head, dec_count;
+    uint64_t overlay_seen_presented;  // 上次更新 HUD 时的 c.presented
+
+    PwpCounters c;
+    PwpSource sources[2];
+    int n_sources;
+    int sized_once;
+    _Atomic int src_stop;
+    int fit_w, fit_h;
+    int display_sync;
+    int max_drawables;
+    int force_upload;
+    uint64_t cache_flush_n;
+
+    // GGYC menu state & action queue
+    int menu_height, menu_fps, menu_quality, menu_monitor;
+    GgycMonitorEntry menu_monitors[GGYC_MAX_MONITORS];
+    int menu_monitor_count;
+    pthread_mutex_t action_lock;
+    GgycMenuAction action_ring[32];
+    uint32_t action_head, action_count;
+}
+- (void)finishPend:(PwpPend *)pend;
+- (void)pushEvent:(int)ev;
+- (void)pushMenuAction:(GgycMenuAction)act;
+- (void)showSettingsMenuAt:(NSPoint)loc;
+- (void)requestRedraw;
+- (void)toggleFS;
+@end
+
+@implementation PwpView
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)wantsUpdateLayer { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (CALayer *)makeBackingLayer { return [CAMetalLayer layer]; }
+- (void)syncDrawableSize
+{
+    PwpPresenter *p = self.presenter;
+    if (!p || !p->layer) {
+        return;
+    }
+    CGFloat scale = self.window ? self.window.backingScaleFactor : 2.0;
+    CGSize sz = CGSizeMake(MAX(1, floor(self.bounds.size.width * scale)), MAX(1, floor(self.bounds.size.height * scale)));
+    p->layer.contentsScale = scale;
+    p->layer.drawableSize = sz;
+    pthread_mutex_lock(&p->lock);
+    p->c.window_w = (int)sz.width;
+    p->c.window_h = (int)sz.height;
+    pthread_mutex_unlock(&p->lock);
+    [p requestRedraw];
+}
+- (void)setFrameSize:(NSSize)newSize
+{
+    [super setFrameSize:newSize];
+    [self syncDrawableSize];
+}
+- (void)viewDidChangeBackingProperties
+{
+    [super viewDidChangeBackingProperties];
+    [self syncDrawableSize];
+}
+- (void)keyDown:(NSEvent *)event
+{
+    NSString *chars = event.charactersIgnoringModifiers;
+    if (chars.length == 1 && [chars.lowercaseString isEqualToString:@"s"] &&
+        !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) {
+        [self.presenter pushEvent:PWP_EVENT_SETTINGS];
+        [self.presenter showSettingsMenuAt:NSMakePoint(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5)];
+    } else if (![event isARepeat]) {
+        [super keyDown:event];
+    }
+}
+- (void)rightMouseDown:(NSEvent *)event
+{
+    [self.presenter pushEvent:PWP_EVENT_SETTINGS];
+    NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
+    [self.presenter showSettingsMenuAt:loc];
+}
+- (void)otherMouseDown:(NSEvent *)event
+{
+    [self.presenter pushEvent:PWP_EVENT_SETTINGS];
+    NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
+    [self.presenter showSettingsMenuAt:loc];
+}
+- (void)mouseDown:(NSEvent *)event
+{
+    if (event.clickCount == 2) {
+        [self.presenter toggleFS];
+    }
+}
+@end
+
+static void set_qos_interactive(void)
+{
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+}
+
+@implementation PwpPresenter
+
+- (void)pushEvent:(int)ev
+{
+    uint32_t head = atomic_load(&ev_head);
+    uint32_t tail = atomic_load(&ev_tail);
+    if (head - tail >= 16) {
+        return;
+    }
+    atomic_store(&events[head % 16], ev);
+    atomic_store(&ev_head, head + 1);
+}
+
+- (int)popEvent
+{
+    uint32_t tail = atomic_load(&ev_tail);
+    if (tail == atomic_load(&ev_head)) {
+        return 0;
+    }
+    int ev = atomic_load(&events[tail % 16]);
+    atomic_store(&ev_tail, tail + 1);
+    return ev;
+}
+
+- (void)finishPend:(PwpPend *)pend
+{
+    pthread_mutex_lock(&ring_lock);
+    if (++pend->parts < 2) {
+        pthread_mutex_unlock(&ring_lock);
+        return;
+    }
+    PwpStat st = pend->st;
+    if (pend->presented_ns) {
+        st.presented_ns = pend->presented_ns;
+    } else {
+        st.presented_ns = st.gpu_end_ns;  // no presentedTime (displaySync off): GPU completion is the bound
+        st.flags |= 2;
+    }
+    uint32_t idx = (ring_head + ring_count) % PWP_STAT_RING;
+    ring[idx] = st;
+    if (ring_count < PWP_STAT_RING) {
+        ring_count++;
+    } else {
+        ring_head = (ring_head + 1) % PWP_STAT_RING;
+    }
+    pthread_mutex_unlock(&ring_lock);
+    pthread_mutex_lock(&lock);
+    c.presented++;
+    if (st.flags & 2) {
+        c.no_presented_time++;
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+- (void)requestRedraw
+{
+    pthread_mutex_lock(&lock);
+    redraw = 1;
+    pthread_cond_signal(&cond);
+    pthread_mutex_unlock(&lock);
+}
+
+- (void)toggleFS
+{
+    [window toggleFullScreen:nil];
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender
+{
+    [self pushEvent:PWP_EVENT_QUIT];
+    return YES;
+}
+
+- (void)windowWillClose:(NSNotification *)note
+{
+    [self pushEvent:PWP_EVENT_QUIT];
+}
+
+- (void)pushMenuAction:(GgycMenuAction)act
+{
+    pthread_mutex_lock(&action_lock);
+    uint32_t idx = (action_head + action_count) % 32;
+    action_ring[idx] = act;
+    if (action_count < 32) {
+        action_count++;
+    } else {
+        action_head = (action_head + 1) % 32;
+    }
+    pthread_mutex_unlock(&action_lock);
+}
+
+- (void)onSelectProfileItem:(NSMenuItem *)sender
+{
+    int64_t packed = sender.tag;
+    int32_t h = (int32_t)((packed >> 16) & 0xffff);
+    int32_t fps = (int32_t)((packed >> 8) & 0xff);
+    int32_t q = (int32_t)(packed & 0xff);
+    [self pushMenuAction:(GgycMenuAction){GGYC_ACTION_SET_PROFILE, h, fps, q}];
+}
+
+- (void)onSelectMonitorItem:(NSMenuItem *)sender
+{
+    [self pushMenuAction:(GgycMenuAction){GGYC_ACTION_SET_MONITOR, (int32_t)sender.tag, 0, 0}];
+}
+
+- (void)showSettingsMenuAt:(NSPoint)loc
+{
+    pthread_mutex_lock(&lock);
+    int curH = menu_height > 0 ? menu_height : 1080;
+    int curFps = menu_fps > 0 ? menu_fps : 60;
+    int curQ = menu_quality;
+    int curMon = menu_monitor;
+    int monCount = menu_monitor_count;
+    GgycMonitorEntry mons[GGYC_MAX_MONITORS];
+    if (monCount > 0) {
+        memcpy(mons, menu_monitors, sizeof(GgycMonitorEntry) * monCount);
+    }
+    pthread_mutex_unlock(&lock);
+
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"GGYC 设置"];
+    NSMenuItem *resTitle = [[NSMenuItem alloc] initWithTitle:@"分辨率" action:nil keyEquivalent:@""];
+    resTitle.enabled = NO;
+    [menu addItem:resTitle];
+    const int heights[4] = {720, 1080, 1440, 2160};
+    NSString *hLabels[4] = {@"720p (1280×720)", @"1080p (1920×1080)", @"2K (2560×1440)", @"4K (3840×2160)"};
+    for (int i = 0; i < 4; i++) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:hLabels[i]
+                                                    action:@selector(onSelectProfileItem:)
+                                             keyEquivalent:@""];
+        it.target = self;
+        it.tag = ((int64_t)heights[i] << 16) | ((int64_t)curFps << 8) | (int64_t)curQ;
+        it.state = (curH == heights[i]) ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:it];
+    }
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *fpsTitle = [[NSMenuItem alloc] initWithTitle:@"帧率" action:nil keyEquivalent:@""];
+    fpsTitle.enabled = NO;
+    [menu addItem:fpsTitle];
+    const int fpsList[3] = {30, 60, 90};
+    for (int i = 0; i < 3; i++) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"%d fps", fpsList[i]]
+                                                    action:@selector(onSelectProfileItem:)
+                                             keyEquivalent:@""];
+        it.target = self;
+        it.tag = ((int64_t)curH << 16) | ((int64_t)fpsList[i] << 8) | (int64_t)curQ;
+        it.state = (curFps == fpsList[i]) ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:it];
+    }
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *qTitle = [[NSMenuItem alloc] initWithTitle:@"画质" action:nil keyEquivalent:@""];
+    qTitle.enabled = NO;
+    [menu addItem:qTitle];
+    NSString *qLabels[2] = {@"标准", @"高清 (1.5× 码率)"};
+    for (int q = 0; q < 2; q++) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:qLabels[q]
+                                                    action:@selector(onSelectProfileItem:)
+                                             keyEquivalent:@""];
+        it.target = self;
+        it.tag = ((int64_t)curH << 16) | ((int64_t)curFps << 8) | (int64_t)q;
+        it.state = (curQ == q) ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:it];
+    }
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *monTitle = [[NSMenuItem alloc] initWithTitle:@"主机显示器" action:nil keyEquivalent:@""];
+    monTitle.enabled = NO;
+    [menu addItem:monTitle];
+    NSMenuItem *pri = [[NSMenuItem alloc] initWithTitle:@"跟随主显示器"
+                                                 action:@selector(onSelectMonitorItem:)
+                                          keyEquivalent:@""];
+    pri.target = self;
+    pri.tag = -1;
+    pri.state = (curMon < 0) ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:pri];
+    for (int i = 0; i < monCount; i++) {
+        // %s 按系统 C 字符串编码解释，中文会乱码；用 %@ 传 NSString
+        NSString *lbl = [NSString stringWithFormat:@"显示器 %d (%dx%d)%@",
+                         mons[i].index + 1, mons[i].width, mons[i].height,
+                         mons[i].is_primary ? @" [主]" : @""];
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:lbl
+                                                    action:@selector(onSelectMonitorItem:)
+                                             keyEquivalent:@""];
+        it.target = self;
+        it.tag = mons[i].index;
+        it.state = (curMon == mons[i].index) ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:it];
+    }
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *fs = [[NSMenuItem alloc] initWithTitle:@"切换全屏" action:@selector(toggleFS) keyEquivalent:@""];
+    fs.target = self;
+    [menu addItem:fs];
+    NSMenuItem *qt = [[NSMenuItem alloc] initWithTitle:@"断开连接" action:@selector(quitAction:) keyEquivalent:@""];
+    qt.target = self;
+    [menu addItem:qt];
+
+    [menu popUpMenuPositioningItem:nil atLocation:loc inView:view];
+}
+
+- (void)quitAction:(id)sender
+{
+    [self pushEvent:PWP_EVENT_QUIT];
+    [self pushMenuAction:(GgycMenuAction){GGYC_ACTION_QUIT, 0, 0, 0}];
+}
+
+- (void)settingsAction:(id)sender
+{
+    [self pushEvent:PWP_EVENT_SETTINGS];
+    if (view) {
+        [self showSettingsMenuAt:NSMakePoint(view.bounds.size.width * 0.5, view.bounds.size.height * 0.5)];
+    }
+}
+
+- (BOOL)buildPipelines
+{
+    NSError *err = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:kShaderSource options:nil error:&err];
+    if (!lib) {
+        pwp_set_error([NSString stringWithFormat:@"shader compile failed: %@", err].UTF8String);
+        return NO;
+    }
+    id<MTLFunction> vs = [lib newFunctionWithName:@"vs"];
+    NSString *frags[3] = {@"fs_nv12", @"fs_i420", @"fs_overlay"};
+    id<MTLRenderPipelineState> out[3] = {nil, nil, nil};
+    for (int i = 0; i < 3; i++) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = vs;
+        d.fragmentFunction = [lib newFunctionWithName:frags[i]];
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        if (i == 2) {
+            d.colorAttachments[0].blendingEnabled = YES;
+            d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+            d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+            d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        }
+        out[i] = [device newRenderPipelineStateWithDescriptor:d error:&err];
+        if (!out[i]) {
+            pwp_set_error([NSString stringWithFormat:@"pipeline %@ failed: %@", frags[i], err].UTF8String);
+            return NO;
+        }
+    }
+    psNV12 = out[0];
+    psI420 = out[1];
+    psOverlay = out[2];
+    return YES;
+}
+
+- (void)buildMenu
+{
+    NSMenu *bar = [NSMenu new];
+    NSMenuItem *appItem = [NSMenuItem new];
+    [bar addItem:appItem];
+    NSMenu *appMenu = [NSMenu new];
+    // 不给菜单绑定裸 S 键：菜单快捷键会吞掉所有 s 按键（M2 转发键盘时会冲突）。
+    // 视频窗口里按 S 打开设置由 PwpView keyDown 处理。
+    NSMenuItem *settings = [[NSMenuItem alloc] initWithTitle:@"串流设置" action:@selector(settingsAction:)
+                                               keyEquivalent:@""];
+    settings.target = self;
+    [appMenu addItem:settings];
+    NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"退出 GGYC" action:@selector(quitAction:)
+                                           keyEquivalent:@"q"];
+    quit.target = self;
+    [appMenu addItem:quit];
+    appItem.submenu = appMenu;
+    NSMenuItem *viewItem = [NSMenuItem new];
+    [bar addItem:viewItem];
+    NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
+    NSMenuItem *fs = [[NSMenuItem alloc] initWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:)
+                                         keyEquivalent:@"f"];
+    fs.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
+    [viewMenu addItem:fs];
+    viewItem.submenu = viewMenu;
+    [NSApp setMainMenu:bar];
+}
+
+// Main thread only.
+- (void)createWindow:(const char *)title
+{
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    [self buildMenu];
+    NSRect rect = NSMakeRect(0, 0, 1280, 720);
+    window = [[NSWindow alloc] initWithContentRect:rect
+                                         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                                   NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+                                           backing:NSBackingStoreBuffered
+                                             defer:NO];
+    window.title = [NSString stringWithUTF8String:title ? title : "LAN Stream"];
+    window.delegate = self;
+    window.releasedWhenClosed = NO;
+    window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+    window.minSize = NSMakeSize(320, 180);
+    window.backgroundColor = NSColor.blackColor;
+    view = [[PwpView alloc] initWithFrame:rect];
+    view.presenter = self;
+    view.wantsLayer = YES;
+    layer = (CAMetalLayer *)view.layer;
+    layer.device = device;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.framebufferOnly = YES;
+    layer.opaque = YES;
+    layer.displaySyncEnabled = display_sync ? YES : NO;
+    layer.presentsWithTransaction = NO;
+    layer.maximumDrawableCount = max_drawables;
+    window.contentView = view;
+    [window center];
+    [window makeKeyAndOrderFront:nil];
+    [window makeFirstResponder:view];
+    [NSApp activateIgnoringOtherApps:YES];
+    [view syncDrawableSize];
+    if (getenv("PWP_DEBUG")) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            fprintf(stderr, "pwp: window visible=%d occlusion=%lu key=%d onActiveSpace=%d screen=%s frame=%s\n",
+                    window.isVisible, (unsigned long)window.occlusionState, window.isKeyWindow,
+                    window.onActiveSpace, window.screen.localizedName.UTF8String,
+                    NSStringFromRect(window.frame).UTF8String);
+        });
+    }
+}
+
+- (void)fitWindowToVideo:(int)w height:(int)h
+{
+    // Main thread. First frame: pick a sensible size; every frame size change: update the aspect lock.
+    window.contentAspectRatio = NSMakeSize(w, h);
+    if (sized_once || (window.styleMask & NSWindowStyleMaskFullScreen)) {
+        return;
+    }
+    sized_once = 1;
+    NSRect vis = window.screen.visibleFrame;
+    CGFloat maxw = MIN(1600.0, vis.size.width * 0.85), maxh = MIN(900.0, vis.size.height * 0.85 - 28);
+    CGFloat scale = MIN(1.0, MIN(maxw / w, maxh / h));
+    [window setContentSize:NSMakeSize(round(w * scale), round(h * scale))];
+    [window center];
+}
+
+
+// ---- Rendering (render thread) ----------------------------------------------------------------------
+- (void)encodeFrame:(PwpFrame *)f overlay:(id<MTLTexture>)ov ow:(int)ow oh:(int)oh target:(id<MTLTexture>)target
+                size:(CGSize)ds cb:(id<MTLCommandBuffer>)cb
+{
+    @autoreleasepool {
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+
+        // Aspect-fit rectangle in NDC (half extents).
+        double scale = MIN(ds.width / f->width, ds.height / f->height);
+        float hx = (float)(f->width * scale / ds.width), hy = (float)(f->height * scale / ds.height);
+        PwpUniforms u = {{-hx, -hy, hx, hy}, {f->kr, f->kb}, f->full, 0};
+        [enc setRenderPipelineState:f->kind == 0 ? psNV12 : psI420];
+        [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+        for (int i = 0; i < (f->kind == 0 ? 2 : 3); i++) {
+            [enc setFragmentTexture:f->tex[i] atIndex:i];
+        }
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+
+        if (ov) {
+            double dw = round(ow * (double)f->height / 1080.0), dh = round(oh * (double)f->height / 1080.0);
+            double px = f->width - dw - 18, py = f->height - dh - 18;
+            PwpUniforms uo = {{(float)(-hx + 2 * hx * px / f->width), (float)(hy - 2 * hy * (py + dh) / f->height),
+                               (float)(-hx + 2 * hx * (px + dw) / f->width), (float)(hy - 2 * hy * py / f->height)},
+                              {0, 0}, 0, 0};
+            [enc setRenderPipelineState:psOverlay];
+            [enc setVertexBytes:&uo length:sizeof(uo) atIndex:0];
+            [enc setFragmentTexture:ov atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        }
+        [enc endEncoding];
+    }
+}
+
+- (void)snapshotFrame:(PwpFrame *)f overlay:(id<MTLTexture>)ov ow:(int)ow oh:(int)oh size:(CGSize)ds path:(const char *)path
+{
+    // Test hook: draw the frame once more into an offscreen texture and dump it as a binary PPM.
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                 width:(NSUInteger)ds.width
+                                                                                height:(NSUInteger)ds.height
+                                                                             mipmapped:NO];
+    d.usage = MTLTextureUsageRenderTarget;
+    d.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:d];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    [self encodeFrame:f overlay:ov ow:ow oh:oh target:tex size:ds cb:cb];
+    [cb commit];
+    [cb waitUntilCompleted];
+    size_t w = (size_t)ds.width, h = (size_t)ds.height;
+    uint8_t *px = malloc(w * h * 4);
+    [tex getBytes:px bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+    FILE *fp = fopen(path, "wb");
+    if (fp) {
+        fprintf(fp, "P6\n%zu %zu\n255\n", w, h);
+        for (size_t i = 0; i < w * h; i++) {
+            uint8_t rgb[3] = {px[i * 4 + 2], px[i * 4 + 1], px[i * 4]};
+            fwrite(rgb, 1, 3, fp);
+        }
+        fclose(fp);
+    }
+    free(px);
+}
+
+- (void)render:(PwpFrame *)f
+{
+    @autoreleasepool {
+        CGSize ds = layer.drawableSize;
+        if (ds.width < 1 || ds.height < 1) {
+            return;
+        }
+        id<MTLTexture> ov;
+        int ow, oh;
+        pthread_mutex_lock(&lock);
+        ov = overlay;
+        ow = overlay_w;
+        oh = overlay_h;
+        pthread_mutex_unlock(&lock);
+
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        if (!drawable) {
+            pthread_mutex_lock(&lock);
+            c.no_drawable++;
+            pthread_mutex_unlock(&lock);
+            return;
+        }
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [self encodeFrame:f overlay:ov ow:ow oh:oh target:drawable.texture size:ds cb:cb];
+        char *snap = NULL;
+        pthread_mutex_lock(&lock);
+        snap = snap_path;
+        snap_path = NULL;
+        pthread_mutex_unlock(&lock);
+        if (snap) {
+            [self snapshotFrame:f overlay:ov ow:ow oh:oh size:ds path:snap];
+            free(snap);
+        }
+        static int present_mode = -1; if (present_mode < 0) present_mode = getenv("PWP_PRESENT_MODE") ? atoi(getenv("PWP_PRESENT_MODE")) : 2;  // 0 = presentDrawable (presentedTime stays 0), 1 = scheduled + present, 2 = present after commit
+        if (present_mode == 0) { [cb presentDrawable:drawable]; }
+        uint64_t pts = f->pts, done = f->decode_done_ns;
+        int codec = f->codec, flags = f->uploaded ? 1 : 0;
+        // Two completions feed one record: the drawable presented handler (presentedTime, 0 when
+        // displaySyncEnabled = NO) and the command buffer completion (GPU end). The later one pushes it.
+        PwpPend *pend = [PwpPend new];
+        pend->st = (PwpStat){pts, done, 0, 0, 0, codec, flags};
+        PwpPresenter *me = self;
+        [drawable addPresentedHandler:^(id<MTLDrawable> dr) {
+            double t = dr.presentedTime;
+            pend->presented_ns = t > 0 ? (uint64_t)(t * 1e9) : 0;
+            [me finishPend:pend];
+        }];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+            (void)f;  // keep textures alive until the GPU is done
+            double ge = b.GPUEndTime;
+            pend->st.gpu_end_ns = ge > 0 ? (uint64_t)(ge * 1e9) : pwp_now_ns();
+            [me finishPend:pend];
+        }];
+        pend->st.submit_ns = pwp_now_ns();
+        [cb commit];
+        if (present_mode == 1) { [cb waitUntilScheduled]; [drawable present]; }
+        if (present_mode == 2) { [drawable present]; }
+    }
+}
+
+- (void)renderLoop
+{
+    set_qos_interactive();
+    pthread_setname_np("pwp-render");
+    for (;;) {
+        PwpFrame *f = nil;
+        pthread_mutex_lock(&lock);
+        while (!stop && !pending && !redraw) {
+            pthread_cond_wait(&cond, &lock);
+        }
+        if (stop) {
+            pthread_mutex_unlock(&lock);
+            return;
+        }
+        if (pending) {
+            f = pending;
+            pending = nil;
+            last = f;
+        } else {
+            f = last;
+            c.redraws++;
+        }
+        redraw = 0;
+        int changed = f && (c.video_w != f->width || c.video_h != f->height);
+        if (f) {
+            c.video_w = f->width;
+            c.video_h = f->height;
+        }
+        pthread_mutex_unlock(&lock);
+        if (!f) {
+            continue;
+        }
+        if (changed) {
+            int w = f->width, h = f->height;
+            dispatch_async(dispatch_get_main_queue(), ^{ [self fitWindowToVideo:w height:h]; });
+        }
+        [self render:f];
+    }
+}
+
+- (void)submit:(PwpFrame *)f
+{
+    pthread_mutex_lock(&lock);
+    if (pending) {
+        c.replaced++;
+    }
+    pending = f;
+    c.submitted++;
+    if (f->uploaded) {
+        c.uploaded++;
+    } else {
+        c.zero_copy++;
+    }
+    pthread_cond_signal(&cond);
+    pthread_mutex_unlock(&lock);
+}
+@end
+
+// ---- Frame construction -----------------------------------------------------------------------------
+static void parse_colorimetry(const char *s, float *kr, float *kb, int *full)
+{
+    *kr = 0.2126f;
+    *kb = 0.0722f;
+    if (!s) {
+        return;
+    }
+    if (strstr(s, "bt601") || strstr(s, "smpte170m") || strstr(s, "bt470")) {
+        *kr = 0.299f;
+        *kb = 0.114f;
+    } else if (strstr(s, "bt2020")) {
+        *kr = 0.2627f;
+        *kb = 0.0593f;
+    } else if (strchr(s, ':')) {
+        int range = 0, matrix = 0;
+        if (sscanf(s, "%d:%d", &range, &matrix) == 2) {
+            *full = range == 1;
+            if (matrix == 4) {
+                *kr = 0.299f;
+                *kb = 0.114f;
+            } else if (matrix == 6) {
+                *kr = 0.2627f;
+                *kb = 0.0593f;
+            }
+        }
+    }
+}
+
+static id<MTLTexture> make_tex(id<MTLDevice> dev, MTLPixelFormat fmt, int w, int h)
+{
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModeShared;
+    return [dev newTextureWithDescriptor:d];
+}
+
+// Takes ownership of `sample` on success (stored in the frame); returns nil otherwise (caller unrefs).
+static PwpFrame *frame_from_sample(PwpPresenter *p, void *sample, int codec, uint64_t done_ns)
+{
+    void *buf = G.gst_sample_get_buffer(sample);
+    void *caps = G.gst_sample_get_caps(sample);
+    if (!buf || !caps) {
+        return nil;
+    }
+    void *st = G.gst_caps_get_structure(caps, 0);
+    int w = 0, h = 0;
+    G.gst_structure_get_int(st, "width", &w);
+    G.gst_structure_get_int(st, "height", &h);
+    const char *fmt = G.gst_structure_get_string(st, "format");
+    if (w <= 0 || h <= 0 || !fmt) {
+        return nil;
+    }
+    int kind = !strcmp(fmt, "NV12") ? 0 : (!strcmp(fmt, "I420") ? 1 : -1);
+    if (kind < 0) {
+        pwp_set_error("unsupported pixel format");
+        return nil;
+    }
+    if (getenv("PWP_DEBUG") && G.gst_buffer_iterate_meta && G.g_type_name) {
+        static int once;
+        if (!once++) {
+            gpointer state = NULL, m;
+            while ((m = G.gst_buffer_iterate_meta(buf, &state))) {
+                void *info = *(void **)((char *)m + 8);
+                fprintf(stderr, "pwp: buffer meta api=%s\n", G.g_type_name(*(size_t *)info));
+            }
+            fprintf(stderr, "pwp: caps format=%s %dx%d coreVideoMetaApiType=%zu\n", fmt, w, h, G.core_video_meta_api);
+        }
+    }
+    PwpFrame *f = [PwpFrame new];
+    f->kind = kind;
+    f->width = w;
+    f->height = h;
+    f->codec = codec;
+    f->pts = ((PwpBuffer *)buf)->pts;
+    f->decode_done_ns = done_ns;
+    int full = 0;
+    parse_colorimetry(G.gst_structure_get_string(st, "colorimetry"), &f->kr, &f->kb, &full);
+
+    if (!G.core_video_meta_api) {
+        G.core_video_meta_api = G.g_type_from_name("GstCoreVideoMetaAPI");  // registered on first use
+    }
+    if (kind == 0 && !p->force_upload && G.core_video_meta_api) {
+        char *meta = G.gst_buffer_get_meta(buf, G.core_video_meta_api);
+        CVPixelBufferRef pb = NULL;
+        if (meta) {
+            for (int off = 24; off >= 16 && !pb; off -= 8) {
+                CFTypeRef cand = *(CFTypeRef *)(meta + off);
+                if (cand && CFGetTypeID(cand) == CVPixelBufferGetTypeID()) {
+                    pb = (CVPixelBufferRef)cand;
+                }
+            }
+        }
+        pthread_mutex_lock(&p->lock);
+        p->c.cv_meta_found = pb ? 1 : -1;
+        pthread_mutex_unlock(&p->lock);
+        if (pb && CVPixelBufferGetIOSurface(pb) && CVPixelBufferGetPlaneCount(pb) == 2) {
+            OSType pf = CVPixelBufferGetPixelFormatType(pb);
+            f->full = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? 1 : (float)full;
+            CVMetalTextureRef t0 = NULL, t1 = NULL;
+            CVReturn r0 = CVMetalTextureCacheCreateTextureFromImage(
+                NULL, p->cache, pb, NULL, MTLPixelFormatR8Unorm, CVPixelBufferGetWidthOfPlane(pb, 0),
+                CVPixelBufferGetHeightOfPlane(pb, 0), 0, &t0);
+            CVReturn r1 = CVMetalTextureCacheCreateTextureFromImage(
+                NULL, p->cache, pb, NULL, MTLPixelFormatRG8Unorm, CVPixelBufferGetWidthOfPlane(pb, 1),
+                CVPixelBufferGetHeightOfPlane(pb, 1), 1, &t1);
+            if (r0 == kCVReturnSuccess && r1 == kCVReturnSuccess && t0 && t1) {
+                f->cvtex[0] = t0;
+                f->cvtex[1] = t1;
+                f->tex[0] = CVMetalTextureGetTexture(t0);
+                f->tex[1] = CVMetalTextureGetTexture(t1);
+                f->gstobj = sample;
+                if ((++p->cache_flush_n & 255) == 0) {
+                    CVMetalTextureCacheFlush(p->cache, 0);
+                }
+                return f;
+            }
+            if (t0) CFRelease(t0);
+            if (t1) CFRelease(t1);
+        }
+    }
+
+    // Fallback: upload the mapped planes (one CPU copy into shared Metal textures).
+    PwpMapInfo mi;
+    if (!G.gst_buffer_map(buf, &mi, 1 /*READ*/)) {
+        return nil;
+    }
+    size_t off[3] = {0, 0, 0};
+    int stride[3] = {w, w, w};
+    if (kind == 1) {
+        stride[1] = stride[2] = w / 2;
+        off[1] = (size_t)w * h;
+        off[2] = off[1] + (size_t)(w / 2) * (h / 2);
+    } else {
+        off[1] = (size_t)w * h;
+    }
+    PwpVideoMeta *vm = G.gst_buffer_get_video_meta ? G.gst_buffer_get_video_meta(buf) : NULL;
+    if (vm && vm->n_planes >= (kind == 0 ? 2u : 3u)) {
+        for (int i = 0; i < (kind == 0 ? 2 : 3); i++) {
+            off[i] = vm->offset[i];
+            stride[i] = vm->stride[i];
+        }
+    }
+    f->full = (float)full;
+    f->tex[0] = make_tex(p->device, MTLPixelFormatR8Unorm, w, h);
+    [f->tex[0] replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:mi.data + off[0] bytesPerRow:stride[0]];
+    if (kind == 0) {
+        f->tex[1] = make_tex(p->device, MTLPixelFormatRG8Unorm, w / 2, h / 2);
+        [f->tex[1] replaceRegion:MTLRegionMake2D(0, 0, w / 2, h / 2) mipmapLevel:0 withBytes:mi.data + off[1]
+                     bytesPerRow:stride[1]];
+    } else {
+        for (int i = 1; i < 3; i++) {
+            f->tex[i] = make_tex(p->device, MTLPixelFormatR8Unorm, w / 2, h / 2);
+            [f->tex[i] replaceRegion:MTLRegionMake2D(0, 0, w / 2, h / 2) mipmapLevel:0 withBytes:mi.data + off[i]
+                         bytesPerRow:stride[i]];
+        }
+    }
+    G.gst_buffer_unmap(buf, &mi);
+    f->uploaded = 1;
+    f->gstobj = sample;
+    return f;
+}
+
+static void *pull_thread_main(void *arg)
+{
+    PwpSource *src = arg;
+    PwpPresenter *p = (__bridge PwpPresenter *)src->owner;
+    set_qos_interactive();
+    while (!atomic_load(&p->src_stop)) {
+        @autoreleasepool {
+            void *sample = G.gst_app_sink_try_pull_sample(src->sink, 50ULL * 1000000ULL);
+            if (!sample) {
+                continue;
+            }
+            uint64_t done = pwp_now_ns();
+            if (atomic_load(&p->active) != src->codec) {
+                pthread_mutex_lock(&p->lock);
+                p->c.inactive_dropped++;
+                pthread_mutex_unlock(&p->lock);
+                G.gst_mini_object_unref(sample);
+                continue;
+            }
+            void *dbuf = G.gst_sample_get_buffer(sample);
+            if (dbuf) {
+                pthread_mutex_lock(&p->ring_lock);
+                uint32_t di = (p->dec_head + p->dec_count) % PWP_DEC_RING;
+                p->dec_pts[di] = ((PwpBuffer *)dbuf)->pts;
+                p->dec_done[di] = done;
+                if (p->dec_count < PWP_DEC_RING) {
+                    p->dec_count++;
+                } else {
+                    p->dec_head = (p->dec_head + 1) % PWP_DEC_RING;
+                }
+                pthread_mutex_unlock(&p->ring_lock);
+            }
+            PwpFrame *f = frame_from_sample(p, sample, src->codec, done);
+            if (!f) {
+                pthread_mutex_lock(&p->lock);
+                p->c.errors++;
+                pthread_mutex_unlock(&p->lock);
+                G.gst_mini_object_unref(sample);
+                continue;
+            }
+            [p submit:f];
+        }
+    }
+    return NULL;
+}
+
+// ---- C API ------------------------------------------------------------------------------------------
+PWP_EXPORT const char *pwp_last_error(void)
+{
+    return g_error;
+}
+
+static void *render_thread_main(void *arg)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)arg;
+    @autoreleasepool {
+        [p renderLoop];
+    }
+    return NULL;
+}
+
+PWP_EXPORT void *pwp_create(int display_sync, int drawables, const char *title)
+{
+    pthread_once(&g_resolve_once, pwp_resolve_once);
+    if (!G.ok) {
+        char m[160];
+        snprintf(m, sizeof(m), "GStreamer symbol missing: %s", G.missing);
+        pwp_set_error(m);
+        return NULL;
+    }
+    if (g_presenter) {
+        pwp_set_error("presenter already exists");
+        return NULL;
+    }
+    PwpPresenter *p = [PwpPresenter new];
+    p->device = MTLCreateSystemDefaultDevice();
+    if (!p->device) {
+        pwp_set_error("no Metal device");
+        return NULL;
+    }
+    p->queue = [p->device newCommandQueue];
+    if (!p->queue || ![p buildPipelines]) {
+        return NULL;
+    }
+    if (CVMetalTextureCacheCreate(NULL, NULL, p->device, NULL, &p->cache) != kCVReturnSuccess) {
+        pwp_set_error("CVMetalTextureCacheCreate failed");
+        return NULL;
+    }
+    pthread_mutex_init(&p->lock, NULL);
+    pthread_cond_init(&p->cond, NULL);
+    pthread_mutex_init(&p->ring_lock, NULL);
+    pthread_mutex_init(&p->action_lock, NULL);
+    p->menu_height = 1080;
+    p->menu_fps = 60;
+    p->menu_quality = 0;
+    p->menu_monitor = -1;
+    p->display_sync = display_sync;
+    p->max_drawables = drawables < 2 ? 2 : (drawables > 3 ? 3 : drawables);
+    p->force_upload = getenv("PWP_FORCE_UPLOAD") != NULL;
+    atomic_store(&p->active, PWP_CODEC_H264);
+    NSString *t = title ? [NSString stringWithUTF8String:title] : @"GGYC";
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [p createWindow:t.UTF8String];
+        dispatch_semaphore_signal(sem);
+    });
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0) {
+        pwp_set_error("main thread did not run the window creation (is the NSApplication loop running?)");
+        return NULL;
+    }
+    if (pthread_create(&p->render_thread, NULL, render_thread_main, (__bridge void *)p) != 0) {
+        pwp_set_error("render thread creation failed");
+        NSWindow *w = p->window;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [w close];
+        });
+        return NULL;
+    }
+    p->render_started = 1;
+    g_presenter = p;
+    return (void *)CFBridgingRetain(p);
+}
+
+PWP_EXPORT int pwp_attach_sink(void *handle, void *appsink, int codec)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p || p->n_sources >= 2) {
+        return -1;
+    }
+    PwpSource *s = &p->sources[p->n_sources];
+    s->sink = G.gst_object_ref(appsink);
+    s->codec = codec;
+    s->owner = handle;
+    if (pthread_create(&s->thread, NULL, pull_thread_main, s) != 0) {
+        G.gst_object_unref(s->sink);
+        return -1;
+    }
+    s->running = 1;
+    p->n_sources++;
+    return 0;
+}
+
+PWP_EXPORT void pwp_stop_sources(void *handle)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p) {
+        return;
+    }
+    atomic_store(&p->src_stop, 1);
+    for (int i = 0; i < p->n_sources; i++) {
+        if (p->sources[i].running) {
+            pthread_join(p->sources[i].thread, NULL);
+            p->sources[i].running = 0;
+            G.gst_object_unref(p->sources[i].sink);
+        }
+    }
+    p->n_sources = 0;
+}
+
+PWP_EXPORT void pwp_destroy(void *handle)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p) {
+        return;
+    }
+    pwp_stop_sources(handle);
+    pthread_mutex_lock(&p->lock);
+    p->stop = 1;
+    pthread_cond_signal(&p->cond);
+    pthread_mutex_unlock(&p->lock);
+    if (p->render_started) {
+        pthread_join(p->render_thread, NULL);
+    }
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        p->window.delegate = nil;
+        [p->window orderOut:nil];
+        [p->window close];
+        dispatch_semaphore_signal(sem);
+    });
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+    pthread_mutex_lock(&p->lock);
+    p->pending = nil;
+    p->last = nil;
+    pthread_mutex_unlock(&p->lock);
+    if (g_presenter == p) {
+        g_presenter = nil;
+    }
+    if (p->cache) {
+        CFRelease(p->cache);
+        p->cache = NULL;
+    }
+    CFBridgingRelease(handle);
+}
+
+PWP_EXPORT void pwp_set_active(void *handle, int codec)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (p) {
+        atomic_store(&p->active, codec);
+    }
+}
+
+PWP_EXPORT int pwp_pw_attached(void)
+{
+    PwpPresenter *p = g_presenter;
+    return p != nil && !p->stop;
+}
+
+// PyroWave RX engine hand-off. tex0..2 are the decoder's R8 plane textures (borrowed, retained here);
+// `gstbuf` is the GstBuffer keeping their memory alive (ownership transfers). Always consumes gstbuf.
+PWP_EXPORT void pwp_submit_pw(void *tex0, void *tex1, void *tex2, void *gstbuf, int w, int h, uint64_t pts,
+                              uint64_t decode_done_ns)
+{
+    PwpPresenter *p = g_presenter;
+    if (!p || atomic_load(&p->active) != PWP_CODEC_PYROWAVE) {
+        if (p) {
+            pthread_mutex_lock(&p->lock);
+            p->c.inactive_dropped++;
+            pthread_mutex_unlock(&p->lock);
+        }
+        G.gst_mini_object_unref(gstbuf);
+        return;
+    }
+    PwpFrame *f = [PwpFrame new];
+    f->kind = 1;
+    f->width = w;
+    f->height = h;
+    f->tex[0] = (__bridge id<MTLTexture>)tex0;
+    f->tex[1] = (__bridge id<MTLTexture>)tex1;
+    f->tex[2] = (__bridge id<MTLTexture>)tex2;
+    f->gstobj = gstbuf;
+    f->kr = 0.2126f;
+    f->kb = 0.0722f;
+    f->full = getenv("PWP_PW_FULL_RANGE") ? 1.0f : 0.0f;
+    f->pts = pts;
+    f->decode_done_ns = decode_done_ns;
+    f->codec = PWP_CODEC_PYROWAVE;
+    [p submit:f];
+}
+
+PWP_EXPORT void pwp_set_overlay(void *handle, const void *bgra, int w, int h, int stride)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p || !bgra || w <= 0 || h <= 0) {
+        return;
+    }
+    id<MTLTexture> tex = nil;
+    pthread_mutex_lock(&p->lock);
+    if (p->overlay && p->overlay_w == w && p->overlay_h == h) {
+        tex = p->overlay;
+    }
+    pthread_mutex_unlock(&p->lock);
+    if (!tex) {
+        tex = make_tex(p->device, MTLPixelFormatBGRA8Unorm, w, h);
+    }
+    [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bgra bytesPerRow:stride];
+    pthread_mutex_lock(&p->lock);
+    p->overlay = tex;
+    p->overlay_w = w;
+    p->overlay_h = h;
+    // 自上次 HUD 更新以来没有新帧上屏（画面静止或卡住）时主动重绘，HUD 和 RTT 曲线才会继续刷新
+    int stale = p->c.presented == p->overlay_seen_presented;
+    p->overlay_seen_presented = p->c.presented;
+    pthread_mutex_unlock(&p->lock);
+    if (stale) {
+        [p requestRedraw];
+    }
+}
+
+PWP_EXPORT int pwp_poll_event(void *handle)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    return p ? [p popEvent] : 0;
+}
+
+PWP_EXPORT int pwp_drain_stats(void *handle, void *out, int max)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p) {
+        return 0;
+    }
+    PwpStat *dst = out;
+    pthread_mutex_lock(&p->ring_lock);
+    int n = 0;
+    while (n < max && p->ring_count > 0) {
+        dst[n++] = p->ring[p->ring_head];
+        p->ring_head = (p->ring_head + 1) % PWP_STAT_RING;
+        p->ring_count--;
+    }
+    pthread_mutex_unlock(&p->ring_lock);
+    return n;
+}
+
+// 取出解码完成记录：pts 与完成时刻（pwp_now 时钟，纳秒）
+PWP_EXPORT int pwp_drain_decoded(void *handle, uint64_t *pts_out, uint64_t *done_out, int max)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p || !pts_out || !done_out) {
+        return 0;
+    }
+    pthread_mutex_lock(&p->ring_lock);
+    int n = 0;
+    while (n < max && p->dec_count > 0) {
+        pts_out[n] = p->dec_pts[p->dec_head];
+        done_out[n] = p->dec_done[p->dec_head];
+        n++;
+        p->dec_head = (p->dec_head + 1) % PWP_DEC_RING;
+        p->dec_count--;
+    }
+    pthread_mutex_unlock(&p->ring_lock);
+    return n;
+}
+
+PWP_EXPORT void pwp_get_counters(void *handle, void *out)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p) {
+        return;
+    }
+    pthread_mutex_lock(&p->lock);
+    memcpy(out, &p->c, sizeof(PwpCounters));
+    pthread_mutex_unlock(&p->lock);
+}
+
+PWP_EXPORT int pwp_counters_size(void) { return (int)sizeof(PwpCounters); }
+PWP_EXPORT int pwp_stat_size(void) { return (int)sizeof(PwpStat); }
+PWP_EXPORT uint64_t pwp_now(void) { return pwp_now_ns(); }
+
+// Test hook: synthesize a real NSEvent and route it through the window (1 = key S, 2 = right click,
+// 3 = middle click, 4 = performClose, 5 = toggle full screen).
+PWP_EXPORT void pwp_test_event(void *handle, int kind)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSWindow *w = p->window;
+        NSInteger num = w.windowNumber;
+        NSEvent *ev = nil;
+        if (kind == 1) {
+            ev = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0
+                              windowNumber:num context:nil characters:@"s" charactersIgnoringModifiers:@"s"
+                                 isARepeat:NO keyCode:1];
+        } else if (kind == 2 || kind == 3) {
+            ev = [NSEvent mouseEventWithType:kind == 2 ? NSEventTypeRightMouseDown : NSEventTypeOtherMouseDown
+                                    location:NSMakePoint(50, 50) modifierFlags:0 timestamp:0 windowNumber:num
+                                     context:nil eventNumber:1 clickCount:1 pressure:1];
+        }
+        if (ev) {
+            [w sendEvent:ev];
+        } else if (kind == 4) {
+            [w performClose:nil];
+        } else if (kind == 5) {
+            [p toggleFS];
+        }
+    });
+}
+
+// Test hook: the next rendered frame is also dumped (window-sized, binary PPM) to `path`.
+PWP_EXPORT void pwp_snapshot(void *handle, const char *path)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p || !path) {
+        return;
+    }
+    pthread_mutex_lock(&p->lock);
+    free(p->snap_path);
+    p->snap_path = strdup(path);
+    pthread_mutex_unlock(&p->lock);
+}
+
+// ---- GGYC AppKit RunLoop & Native HUD / Menu Extensions -------------------------------------------
+
+PWP_EXPORT void pwp_app_init(void)
+{
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [NSApp finishLaunching];
+    }
+}
+
+PWP_EXPORT void pwp_app_pump(double timeout_sec)
+{
+    @autoreleasepool {
+        NSDate *until = timeout_sec > 0
+            ? [NSDate dateWithTimeIntervalSinceNow:timeout_sec]
+            : [NSDate distantPast];
+        NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                         untilDate:until
+                                            inMode:NSDefaultRunLoopMode
+                                           dequeue:YES];
+        if (ev) {
+            [NSApp sendEvent:ev];
+        }
+        while ((ev = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                        untilDate:[NSDate distantPast]
+                                           inMode:NSDefaultRunLoopMode
+                                          dequeue:YES]) != nil) {
+            [NSApp sendEvent:ev];
+        }
+        [NSApp updateWindows];
+    }
+}
+
+PWP_EXPORT void pwp_set_menu_state(void *handle, int height, int fps, int quality,
+                                   int active_monitor, const GgycMonitorEntry *monitors,
+                                   int monitor_count)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p) {
+        return;
+    }
+    pthread_mutex_lock(&p->lock);
+    p->menu_height = height;
+    p->menu_fps = fps;
+    p->menu_quality = quality;
+    p->menu_monitor = active_monitor;
+    int n = monitor_count < 0 ? 0 : (monitor_count > GGYC_MAX_MONITORS ? GGYC_MAX_MONITORS : monitor_count);
+    p->menu_monitor_count = n;
+    if (n > 0 && monitors) {
+        memcpy(p->menu_monitors, monitors, sizeof(GgycMonitorEntry) * n);
+    }
+    pthread_mutex_unlock(&p->lock);
+}
+
+PWP_EXPORT int pwp_poll_menu_action(void *handle, GgycMenuAction *out)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p || !out) {
+        return 0;
+    }
+    pthread_mutex_lock(&p->action_lock);
+    int has = 0;
+    if (p->action_count > 0) {
+        *out = p->action_ring[p->action_head];
+        p->action_head = (p->action_head + 1) % 32;
+        p->action_count--;
+        has = 1;
+    }
+    pthread_mutex_unlock(&p->action_lock);
+    return has;
+}
+
+static NSString *fmt_ms(double val)
+{
+    return val >= 0.0 ? [NSString stringWithFormat:@"%.1f ms", val] : @"—";
+}
+
+static NSString *fmt_loss(double val)
+{
+    return val >= 0.0 ? [NSString stringWithFormat:@"%.2f%%", val] : @"—";
+}
+
+PWP_EXPORT void pwp_draw_hud(
+    void *handle,
+    double capture_ms,
+    double encode_ms,
+    double rtt_ms,
+    double decode_ms,
+    double cap_to_dec_ms,
+    double dec_to_present_ms,
+    int show_present_row,
+    double rx_mbps,
+    double net_loss_pct,
+    double final_loss_pct,
+    const float *rtt_ages_s,
+    const float *rtt_vals_ms,
+    int rtt_len,
+    const char *profile_label_utf8)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p) {
+        return;
+    }
+    @autoreleasepool {
+        int width = 276;
+        int shift = show_present_row ? 20 : 0;
+        int height = 272 + shift;
+        size_t stride = (size_t)width * 4;
+        uint8_t *buf = calloc((size_t)height, stride);
+        if (!buf) {
+            return;
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(
+            buf, (size_t)width, (size_t)height, 8, stride, cs,
+            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
+        CGColorSpaceRelease(cs);
+        if (!ctx) {
+            free(buf);
+            return;
+        }
+
+        // CoreGraphics 原点在左下，翻转为左上原点便于逐行绘制
+        CGContextTranslateCTM(ctx, 0, height);
+        CGContextScaleCTM(ctx, 1.0, -1.0);
+
+        // 背景 rgba(0.06, 0.095, 0.125, 0.76)
+        CGContextSetRGBFillColor(ctx, 0.06, 0.095, 0.125, 0.76);
+        CGContextFillRect(ctx, CGRectMake(0, 0, width, height));
+
+        NSGraphicsContext *nsCtx = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext:nsCtx];
+
+        NSFont *font14 = [NSFont fontWithName:@"PingFang SC" size:13.0] ?: [NSFont systemFontOfSize:13.0];
+        NSFont *font11 = [NSFont fontWithName:@"PingFang SC" size:11.0] ?: [NSFont systemFontOfSize:11.0];
+        NSFont *font13 = [NSFont fontWithName:@"PingFang SC" size:12.5] ?: [NSFont systemFontOfSize:12.5];
+        NSColor *colLabel = [NSColor colorWithSRGBRed:0.82 green:0.86 blue:0.89 alpha:1.0];
+        NSColor *colValue = [NSColor colorWithSRGBRed:0.97 green:0.98 blue:1.0 alpha:1.0];
+
+        NSArray<NSArray<NSString *> *> *rows = @[
+            @[@"采集时间", fmt_ms(capture_ms)],
+            @[@"编码输出", fmt_ms(encode_ms)],
+            @[@"网络延迟 RTT", fmt_ms(rtt_ms)],
+            @[@"解码输出", fmt_ms(decode_ms)],
+            @[@"采集 → 解码", fmt_ms(cap_to_dec_ms)],
+        ];
+        NSMutableArray<NSArray<NSString *> *> *allRows = [rows mutableCopy];
+        if (show_present_row) {
+            [allRows addObject:@[@"解码 → 上屏", fmt_ms(dec_to_present_ms)]];
+        }
+        [allRows addObject:@[@"接收带宽", [NSString stringWithFormat:@"%.2f Mbps", rx_mbps]]];
+        [allRows addObject:@[@"网络丢包", fmt_loss(net_loss_pct)]];
+        [allRows addObject:@[@"重传后丢包", fmt_loss(final_loss_pct)]];
+
+        NSDictionary *attrL = @{NSFontAttributeName: font14, NSForegroundColorAttributeName: colLabel};
+        NSDictionary *attrV = @{NSFontAttributeName: font14, NSForegroundColorAttributeName: colValue};
+        for (NSUInteger i = 0; i < allRows.count; i++) {
+            CGFloat y = 6.0 + (CGFloat)i * 20.0;
+            [allRows[i][0] drawAtPoint:NSMakePoint(13, y) withAttributes:attrL];
+            NSString *val = allRows[i][1];
+            NSSize sz = [val sizeWithAttributes:attrV];
+            [val drawAtPoint:NSMakePoint(width - 13 - sz.width, y) withAttributes:attrV];
+        }
+
+        // RTT 折线图峰度计算
+        float peak = 0.0f;
+        for (int i = 0; i < rtt_len; i++) {
+            if (rtt_vals_ms[i] >= 0.0f && rtt_vals_ms[i] > peak) {
+                peak = rtt_vals_ms[i];
+            }
+        }
+        int ceiling = 5;
+        if (peak > 1.0f) {
+            int p2 = (int)pow(2.0, ceil(log2((double)peak)));
+            if (p2 > ceiling) ceiling = p2;
+        }
+
+        NSColor *colMuted = [NSColor colorWithSRGBRed:0.70 green:0.76 blue:0.79 alpha:1.0];
+        NSDictionary *attrM = @{NSFontAttributeName: font11, NSForegroundColorAttributeName: colMuted};
+        [@"RTT · 最近 30 秒" drawAtPoint:NSMakePoint(13, 172 + shift) withAttributes:attrM];
+        NSString *ceilStr = [NSString stringWithFormat:@"0–%d ms", ceiling];
+        NSSize csz = [ceilStr sizeWithAttributes:attrM];
+        [ceilStr drawAtPoint:NSMakePoint(width - 13 - csz.width, 172 + shift) withAttributes:attrM];
+
+        if (profile_label_utf8) {
+            NSString *prof = [NSString stringWithUTF8String:profile_label_utf8];
+            NSDictionary *attrP = @{
+                NSFontAttributeName: font13,
+                NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.94 green:0.96 blue:1.0 alpha:1.0]
+            };
+            [prof drawAtPoint:NSMakePoint(13, 223 + shift) withAttributes:attrP];
+        }
+        NSDictionary *attrHint = @{
+            NSFontAttributeName: font13,
+            NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.56 green:0.88 blue:0.84 alpha:1.0]
+        };
+        [@"串流设置   S / 鼠标右键" drawAtPoint:NSMakePoint(13, 244 + shift) withAttributes:attrHint];
+
+        [NSGraphicsContext restoreGraphicsState];
+
+        // 绘制 RTT 基线与折线（CoreGraphics Y 此时是向下的）
+        CGFloat left = 13.0, right = width - 13.0;
+        CGFloat top = 193.0 + shift, bottom = 217.0 + shift;
+        CGContextSetLineWidth(ctx, 1.0);
+        CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.2);
+        CGContextMoveToPoint(ctx, left, bottom);
+        CGContextAddLineToPoint(ctx, right, bottom);
+        CGContextStrokePath(ctx);
+
+        CGContextSetLineWidth(ctx, 2.0);
+        CGContextSetLineJoin(ctx, kCGLineJoinRound);
+        CGContextSetRGBStrokeColor(ctx, 0.38, 0.88, 0.83, 1.0);
+        int has_prev = 0;
+        float prev_age = 0.0f;
+        for (int i = 0; i < rtt_len; i++) {
+            float val = rtt_vals_ms[i];
+            float age = rtt_ages_s[i];
+            if (val < 0.0f) {
+                has_prev = 0;
+                continue;
+            }
+            CGFloat tnorm = 1.0 - fmin(fmax(age / 30.0, 0.0), 1.0);
+            CGFloat x = left + tnorm * (right - left);
+            CGFloat ynorm = fmin(fmax(val / (float)ceiling, 0.0), 1.0);
+            CGFloat y = bottom - ynorm * (bottom - top);
+            if (!has_prev || fabsf(prev_age - age) > 0.85f) {
+                CGContextMoveToPoint(ctx, x, y);
+            } else {
+                CGContextAddLineToPoint(ctx, x, y);
+            }
+            has_prev = 1;
+            prev_age = age;
+        }
+        CGContextStrokePath(ctx);
+
+        CGContextRelease(ctx);
+        pwp_set_overlay(handle, buf, width, height, (int)stride);
+        free(buf);
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "media-mac"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+stream-client = { path = "../stream-client" }
+stream-proto = { path = "../stream-proto" }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.1"
