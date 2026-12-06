@@ -299,6 +299,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             input_log,
             json,
         } => {
+            media_win::init_dpi_awareness();
             // --json 时 stdout 只输出 JSON 行，人类可读的提示改走 stderr
             let info = |msg: String| {
                 if json {
@@ -363,7 +364,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                 info(format!("GGYC 主机已就绪，监听 {}（按 Ctrl+C 停止）", server.local_addr()));
                 if !media_win::input::is_elevated() {
                     info(
-                        "提示：主机不是以管理员身份运行。远程键鼠对管理员窗口无效，                         以管理员权限运行的软件（如部分输入法的语音热键）也收不到按键；                         需要时请在“以管理员身份运行”的终端里启动主机。"
+                        "提示：主机不是以管理员身份运行。远程键鼠对管理员窗口无效，以管理员权限运行的软件（如部分输入法的语音热键）也收不到按键；需要时请在“以管理员身份运行”的终端里启动主机。"
                             .to_string(),
                     );
                 }
