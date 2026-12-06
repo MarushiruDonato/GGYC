@@ -13,7 +13,9 @@ pub mod rtx;
 pub use clock::ClockSync;
 pub use control::{ControlMessage, read_control, write_control};
 pub use cursor::CursorShape;
-pub use datagram::{ClockPing, ClockPong, Datagram, VideoFec, VideoNack, VideoShard};
+pub use datagram::{
+    AudioPacket, ClockPing, ClockPong, Datagram, VideoFec, VideoNack, VideoShard,
+};
 pub use fec::{packetize_frame, recover_group_shard};
 pub use input::{InputEvent, MouseButton};
 pub use profile::{Capabilities, Codec, MonitorInfo, Quality, VideoProfile, negotiate_codec};

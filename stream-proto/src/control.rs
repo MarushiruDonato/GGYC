@@ -47,6 +47,10 @@ pub enum ControlMessage {
     HeartbeatAck {
         seq: u64,
     },
+    /// 控制端 → 主机：开始 / 停止传输系统声音（默认不传）。声音走数据报里的 `AudioPacket`。
+    SetAudio {
+        enabled: bool,
+    },
     /// 控制端 → 主机：光标画进视频（true，默认），还是由主机单独下发形状、控制端本地绘制（false）。
     SetCursorMode {
         embedded: bool,

@@ -14,6 +14,8 @@ const KIND_VIDEO_FEC: u8 = 0x02;
 const KIND_VIDEO_NACK: u8 = 0x03;
 const KIND_CLOCK_PING: u8 = 0x04;
 const KIND_CLOCK_PONG: u8 = 0x05;
+const KIND_AUDIO: u8 = 0x06;
+const AUDIO_HEADER_LEN: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoShard {
@@ -66,6 +68,14 @@ pub struct ClockPong {
     pub host_tx_us: u64,
 }
 
+/// 一个 Opus 音频帧（48 kHz 立体声，10 ms）。丢了就丢了，不重传：晚到的声音没有意义。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioPacket {
+    /// 连续递增的帧序号，接收端据此发现丢包
+    pub seq: u32,
+    pub payload: Bytes,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Datagram {
     VideoShard(VideoShard),
@@ -73,6 +83,17 @@ pub enum Datagram {
     VideoNack(VideoNack),
     ClockPing(ClockPing),
     ClockPong(ClockPong),
+    Audio(AudioPacket),
+}
+
+impl AudioPacket {
+    pub fn encode(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(AUDIO_HEADER_LEN + self.payload.len());
+        buf.put_u8(KIND_AUDIO);
+        buf.put_u32(self.seq);
+        buf.extend_from_slice(&self.payload);
+        buf.freeze()
+    }
 }
 
 impl VideoShard {
@@ -252,6 +273,15 @@ impl Datagram {
                     host_tx_us: u64::from_be_bytes(data[25..33].try_into().unwrap()),
                 }))
             }
+            KIND_AUDIO => {
+                if data.len() <= AUDIO_HEADER_LEN {
+                    bail!("音频数据报过短: {} 字节", data.len());
+                }
+                Ok(Self::Audio(AudioPacket {
+                    seq: u32::from_be_bytes(data[1..5].try_into().unwrap()),
+                    payload: Bytes::copy_from_slice(&data[AUDIO_HEADER_LEN..]),
+                }))
+            }
             _ => bail!("未知数据报类型: {kind:#x}"),
         }
     }
@@ -327,5 +357,16 @@ mod tests {
             Datagram::decode(&pong.encode()).unwrap(),
             Datagram::ClockPong(pong)
         );
+
+        let audio = AudioPacket {
+            seq: 0xDEAD_BEEF,
+            payload: Bytes::from_static(&[0x7c; 160]),
+        };
+        assert_eq!(
+            Datagram::decode(&audio.encode()).unwrap(),
+            Datagram::Audio(audio)
+        );
+        // 只有头、没有负载的音频包要拒绝
+        assert!(Datagram::decode(&[KIND_AUDIO, 0, 0, 0, 1]).is_err());
     }
 }
