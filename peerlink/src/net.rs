@@ -1,0 +1,96 @@
+//! iroh 端点和带长度前缀的控制消息。
+//!
+//! iroh 在这里只负责信令：按设备 ID 找到对方、互相认证，并传递配对和打洞用的
+//! 几条小消息（可能经过中继）。文件数据走 [`crate::punch`] 建立的直连通道。
+
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use iroh::{Endpoint, SecretKey, endpoint::presets};
+use serde::{Serialize, de::DeserializeOwned};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const ALPN_PAIR: &[u8] = b"ggyc/pair/1";
+pub const ALPN_XFER: &[u8] = b"ggyc/xfer/1";
+
+/// 控制消息的大小上限。
+const MAX_FRAME: usize = 64 * 1024;
+
+/// 创建 iroh 端点。连接由 QUIC + TLS 1.3 端到端加密，双方用设备密钥互相认证。
+pub async fn bind(key: SecretKey, alpns: &[&[u8]]) -> Result<Endpoint> {
+    let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(key)
+        .alpns(alpns.iter().map(|a| a.to_vec()).collect())
+        .bind()
+        .await
+        .context("无法创建网络端点")?;
+    Ok(endpoint)
+}
+
+/// 等待端点上线（地址发布出去后对方才能找到本机）。10 秒内没连上返回 `false`。
+pub async fn wait_online(endpoint: &Endpoint) -> bool {
+    tokio::time::timeout(Duration::from_secs(10), endpoint.online())
+        .await
+        .is_ok()
+}
+
+/// 本机的局域网 IPv4 地址：iroh 端点已经枚举好的网卡地址，加上默认路由所在网卡的地址。
+pub fn lan_ips(endpoint: &Endpoint) -> Vec<Ipv4Addr> {
+    let mut ips: Vec<Ipv4Addr> = endpoint
+        .addr()
+        .ip_addrs()
+        .filter_map(|addr| match addr.ip() {
+            IpAddr::V4(ip) if ip.is_private() => Some(ip),
+            _ => None,
+        })
+        .collect();
+    ips.extend(default_route_ip().filter(Ipv4Addr::is_private));
+    ips.sort();
+    ips.dedup();
+    ips
+}
+
+/// 默认路由所在网卡的 IPv4 地址。
+///
+/// 安卓不允许应用枚举网卡，上面那种办法在手机上拿不到地址，同一个局域网里的两台设备
+/// 就只能绕到公网去打洞。这里让系统为一个发往公网的 UDP 套接字选路，再读它的本地地址；
+/// `connect` 对 UDP 只是记下目的地，不会发出任何数据。
+fn default_route_ip() -> Option<Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(223, 5, 5, 5), 53)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
+}
+
+pub async fn write_frame<W, T>(send: &mut W, msg: &T) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let body = serde_json::to_vec(msg)?;
+    send.write_all(&(body.len() as u32).to_be_bytes()).await?;
+    send.write_all(&body).await?;
+    send.flush().await?;
+    Ok(())
+}
+
+pub async fn read_frame<R, T>(recv: &mut R) -> Result<T>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut len = [0u8; 4];
+    recv.read_exact(&mut len).await?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_FRAME {
+        bail!("对方发来的控制消息过大");
+    }
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body).await?;
+    Ok(serde_json::from_slice(&body)?)
+}
