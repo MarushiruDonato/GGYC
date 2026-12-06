@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use serde::Serialize;
-use stream_proto::{CompletedFrame, InputEvent, MonitorInfo, VideoProfile};
+use stream_proto::{CompletedFrame, CursorShape, InputEvent, MonitorInfo, VideoProfile};
 use tokio::sync::mpsc;
 
 pub mod hud;
@@ -31,6 +31,8 @@ pub struct PresentSample {
 pub enum UiAction {
     SetProfile(VideoProfile),
     SetMonitor(i32),
+    /// 用户打开 / 关闭了"控制远程电脑"。控制时光标由本地绘制，不控制时画进视频。
+    SetControl(bool),
     Quit,
 }
 
@@ -74,6 +76,13 @@ pub trait VideoSink: Send {
     fn poll_ui_action(&mut self) -> Option<UiAction> {
         None
     }
+
+    /// 主机光标的形状变了。`source_width_px` 是被串流的显示器的像素宽度，
+    /// 后端据此把光标缩放到和画面一致的大小。
+    fn set_remote_cursor(&mut self, _shape: &CursorShape, _source_width_px: u32) {}
+
+    /// 主机光标被应用隐藏 / 重新显示。
+    fn set_remote_cursor_visible(&mut self, _visible: bool) {}
 
     /// 键鼠事件来源，会话开始时取一次。返回 None 表示这个后端不采集键鼠（会话就不开输入流）。
     fn take_input_events(&mut self) -> Option<mpsc::UnboundedReceiver<InputEvent>> {

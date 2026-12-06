@@ -8,8 +8,8 @@ use std::{
 use anyhow::{Context, Result};
 use serde::Serialize;
 use stream_proto::{
-    Capabilities, ClockSync, ControlMessage, Datagram, FrameReassembler, InputEvent, MonitorInfo,
-    VideoProfile,
+    Capabilities, ClockSync, ControlMessage, CursorShape, Datagram, FrameReassembler, InputEvent,
+    MonitorInfo, VideoProfile,
     clock::MonotonicClock,
     control::{PROTOCOL_VERSION, read_control, write_control},
     datagram::ClockPing,
@@ -79,6 +79,16 @@ pub struct ClientSessionSummary {
     pub keyframe_requests_sent: u64,
     /// 发给主机的键鼠事件数（连续的鼠标移动合并后）
     pub input_events_sent: u64,
+}
+
+/// 被串流的显示器的像素宽度（序号 -1 表示主屏）；用于把远端光标缩放到和画面一致。
+fn source_width_px(monitors: &[MonitorInfo], active_monitor: i32) -> u32 {
+    monitors
+        .iter()
+        .find(|m| i64::from(m.index) == i64::from(active_monitor))
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first())
+        .map_or(0, |m| m.width)
 }
 
 /// 没有键鼠来源时永远挂起，让 select! 的这个分支不触发。
@@ -225,6 +235,8 @@ pub async fn run_client_session(
     sorted_switches.sort_by_key(|(f, _)| *f);
 
     let mut monitors_list: Vec<MonitorInfo> = monitors;
+    // 最近一次收到的远端光标形状：切屏后要按新显示器的尺寸重新缩放
+    let mut remote_cursor: Option<CursorShape> = None;
 
     loop {
         tokio::select! {
@@ -245,6 +257,21 @@ pub async fn run_client_session(
                     Some(Ok(ControlMessage::HostState { monitors, active_monitor: am, .. })) => {
                         monitors_list = monitors;
                         active_monitor = am;
+                        if let Some(shape) = &remote_cursor {
+                            sink.set_remote_cursor(shape, source_width_px(&monitors_list, active_monitor));
+                        }
+                    }
+                    Some(Ok(ControlMessage::CursorShape { width, height, hot_x, hot_y, scale_percent, rgba_base64 })) => {
+                        match CursorShape::from_message_fields(width, height, hot_x, hot_y, scale_percent, &rgba_base64) {
+                            Ok(shape) => {
+                                sink.set_remote_cursor(&shape, source_width_px(&monitors_list, active_monitor));
+                                remote_cursor = Some(shape);
+                            }
+                            Err(err) => eprintln!("client: 忽略无效的光标形状: {err:#}"),
+                        }
+                    }
+                    Some(Ok(ControlMessage::CursorVisible { visible })) => {
+                        sink.set_remote_cursor_visible(visible);
                     }
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break,
@@ -423,7 +450,14 @@ pub async fn run_client_session(
                             if monitor_index != active_monitor {
                                 active_monitor = monitor_index;
                                 let _ = write_control(&mut ctrl_tx, &ControlMessage::SetMonitor { monitor_index }).await;
+                                if let Some(shape) = &remote_cursor {
+                                    sink.set_remote_cursor(shape, source_width_px(&monitors_list, active_monitor));
+                                }
                             }
+                        }
+                        UiAction::SetControl(on) => {
+                            // 控制时本地绘制光标（没有视频延迟），仅观看时让主机把光标画进视频
+                            let _ = write_control(&mut ctrl_tx, &ControlMessage::SetCursorMode { embedded: !on }).await;
                         }
                         UiAction::Quit => {
                             let _ = write_control(&mut ctrl_tx, &ControlMessage::StopStream).await;
