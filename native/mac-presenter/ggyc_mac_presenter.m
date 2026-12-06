@@ -188,6 +188,11 @@ typedef struct {
     int32_t arg3; // quality (0=standard, 1=high)
 } GgycMenuAction;
 
+// 键鼠事件回调（主线程调用）。kind: 1 = 移动 (x, y 归一化到 0..65535)，2 = 鼠标键 (键号, 按下)，
+// 3 = 滚轮 (dx, dy，单位 1/120 格)，4 = 按键 (macOS 虚拟键码, 按下)，5 = 全部抬起。
+typedef void (*GgycInputCallback)(void *ctx, int32_t kind, int32_t a, int32_t b);
+enum { GGYC_IN_MOVE = 1, GGYC_IN_BUTTON = 2, GGYC_IN_WHEEL = 3, GGYC_IN_KEY = 4, GGYC_IN_RELEASE_ALL = 5 };
+
 #define GGYC_MAX_MONITORS 16
 typedef struct {
     int32_t index;
@@ -364,7 +369,24 @@ typedef struct {
     pthread_mutex_t action_lock;
     GgycMenuAction action_ring[32];
     uint32_t action_head, action_count;
+
+    // GGYC 键鼠控制（除 control_enabled 外只在主线程读写；回调指针受 action_lock 保护）
+    _Atomic int control_enabled;
+    _Atomic int fs_transition;  // 全屏切换动画进行中：渲染线程暂停上屏
+    GgycInputCallback input_cb;
+    void *input_ctx;
+    uint32_t mod_state;  // 已上报为按下的修饰键（设备相关位）
+    double wheel_acc_x, wheel_acc_y;
+    NSMenuItem *controlItem;
+    NSCursor *blankCursor;
+    NSString *baseTitle;
+    id keyMonitor;
 }
+- (BOOL)controlling;
+- (void)emitInput:(int)kind a:(int)a b:(int)b;
+- (void)releaseAllInput;
+- (void)setControl:(BOOL)on;
+- (void)refreshControlUI;
 - (void)finishPend:(PwpPend *)pend;
 - (void)pushEvent:(int)ev;
 - (void)pushMenuAction:(GgycMenuAction)act;
@@ -404,8 +426,115 @@ typedef struct {
     [super viewDidChangeBackingProperties];
     [self syncDrawableSize];
 }
+- (BOOL)ggycControlling
+{
+    PwpPresenter *p = self.presenter;
+    return p && [p controlling];
+}
+// 控制远程电脑时隐藏本地光标（远端光标已经画在视频里）。
+- (void)resetCursorRects
+{
+    [super resetCursorRects];
+    PwpPresenter *p = self.presenter;
+    if (p && p->blankCursor && [p controlling]) {
+        [self addCursorRect:self.bounds cursor:p->blankCursor];
+    }
+}
+// 把窗口内的鼠标位置换算成视频画面内的归一化坐标并上报。clamp = NO 时，画面之外的位置不上报。
+- (void)sendMove:(NSEvent *)event clamp:(BOOL)clamp
+{
+    PwpPresenter *p = self.presenter;
+    pthread_mutex_lock(&p->lock);
+    int vw = p->c.video_w, vh = p->c.video_h;
+    pthread_mutex_unlock(&p->lock);
+    NSSize b = self.bounds.size;
+    if (vw <= 0 || vh <= 0 || b.width < 1 || b.height < 1) {
+        return;
+    }
+    NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
+    double scale = MIN(b.width / vw, b.height / vh);
+    double dw = vw * scale, dh = vh * scale;
+    double x = (loc.x - (b.width - dw) * 0.5) / dw;
+    double y = 1.0 - (loc.y - (b.height - dh) * 0.5) / dh;  // 视图坐标原点在左下角
+    if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) {
+        return;
+    }
+    x = MIN(1.0, MAX(0.0, x));
+    y = MIN(1.0, MAX(0.0, y));
+    [p emitInput:GGYC_IN_MOVE a:(int)lround(x * 65535.0) b:(int)lround(y * 65535.0)];
+}
+- (void)sendButton:(int)button down:(BOOL)down event:(NSEvent *)event
+{
+    [self sendMove:event clamp:YES];
+    [self.presenter emitInput:GGYC_IN_BUTTON a:button b:down ? 1 : 0];
+}
+// 本地快捷键 ⌃⌥⇧ + Z / S / F / Q：切换控制、打开设置、全屏、退出。控制远程时其余按键全部转发。
+- (BOOL)handleLocalChord:(NSEvent *)event
+{
+    NSEventModifierFlags need = NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift;
+    if ((event.modifierFlags & need) != need || (event.modifierFlags & NSEventModifierFlagCommand)) {
+        return NO;
+    }
+    PwpPresenter *p = self.presenter;
+    switch (event.keyCode) {
+    case 0x06:  // Z
+        if (!event.isARepeat) {
+            [p setControl:!atomic_load(&p->control_enabled)];
+        }
+        return YES;
+    case 0x01:  // S
+        if (!event.isARepeat) {
+            [p releaseAllInput];
+            [p pushEvent:PWP_EVENT_SETTINGS];
+            [p showSettingsMenuAt:NSMakePoint(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5)];
+        }
+        return YES;
+    case 0x03:  // F
+        if (!event.isARepeat) {
+            [p releaseAllInput];
+            [p toggleFS];
+        }
+        return YES;
+    case 0x0C:  // Q
+        [p releaseAllInput];
+        [p pushEvent:PWP_EVENT_QUIT];
+        return YES;
+    default:
+        return NO;
+    }
+}
+- (void)forwardKeyDown:(NSEvent *)event
+{
+    PwpPresenter *p = self.presenter;
+    [p emitInput:GGYC_IN_KEY a:event.keyCode b:1];
+    // 按住 Command 时 AppKit 不会把普通键的 keyUp 送到视图，这里立刻补一个抬起，避免主机端卡键。
+    if (event.modifierFlags & NSEventModifierFlagCommand) {
+        [p emitInput:GGYC_IN_KEY a:event.keyCode b:0];
+    }
+}
+- (BOOL)performKeyEquivalent:(NSEvent *)event
+{
+    if (event.type != NSEventTypeKeyDown || self.window.firstResponder != self) {
+        return [super performKeyEquivalent:event];
+    }
+    if ([self handleLocalChord:event]) {
+        return YES;
+    }
+    if ([self ggycControlling]) {
+        [self forwardKeyDown:event];
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
 - (void)keyDown:(NSEvent *)event
 {
+    if ([self handleLocalChord:event]) {
+        return;
+    }
+    if ([self ggycControlling]) {
+        [self forwardKeyDown:event];
+        return;
+    }
     NSString *chars = event.charactersIgnoringModifiers;
     if (chars.length == 1 && [chars.lowercaseString isEqualToString:@"s"] &&
         !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) {
@@ -415,22 +544,147 @@ typedef struct {
         [super keyDown:event];
     }
 }
+// 全屏时系统会把 Esc 当成"取消"用来退出全屏。控制远程电脑时 Esc 已经由按键监听转发给主机，这里什么都不做。
+- (void)cancelOperation:(id)sender
+{
+    PwpPresenter *p = self.presenter;
+    if (![self ggycControlling] && (p->window.styleMask & NSWindowStyleMaskFullScreen)) {
+        [p toggleFS];
+    }
+}
+- (void)keyUp:(NSEvent *)event
+{
+    if ([self ggycControlling]) {
+        [self.presenter emitInput:GGYC_IN_KEY a:event.keyCode b:0];
+    } else {
+        [super keyUp:event];
+    }
+}
+- (void)flagsChanged:(NSEvent *)event
+{
+    PwpPresenter *p = self.presenter;
+    if (![self ggycControlling]) {
+        [super flagsChanged:event];
+        return;
+    }
+    if (event.keyCode == 0x39) {  // Caps Lock：每次切换只有一个事件，当作一次敲击
+        [p emitInput:GGYC_IN_KEY a:0x39 b:1];
+        [p emitInput:GGYC_IN_KEY a:0x39 b:0];
+        return;
+    }
+    // modifierFlags 低 16 位是区分左右的设备相关位（IOLLEvent.h 的 NX_DEVICE*KEYMASK）
+    static const struct {
+        uint32_t mask;
+        int keycode;
+    } mods[] = {{0x0001, 0x3B}, {0x2000, 0x3E}, {0x0002, 0x38}, {0x0004, 0x3C},
+                {0x0020, 0x3A}, {0x0040, 0x3D}, {0x0008, 0x37}, {0x0010, 0x36}};
+    uint32_t now = (uint32_t)event.modifierFlags & 0x207F;
+    for (size_t i = 0; i < sizeof(mods) / sizeof(mods[0]); i++) {
+        if ((now ^ p->mod_state) & mods[i].mask) {
+            [p emitInput:GGYC_IN_KEY a:mods[i].keycode b:(now & mods[i].mask) ? 1 : 0];
+        }
+    }
+    p->mod_state = now;
+}
+- (void)mouseMoved:(NSEvent *)event
+{
+    if ([self ggycControlling]) {
+        [self sendMove:event clamp:NO];
+    }
+}
+- (void)mouseDragged:(NSEvent *)event
+{
+    if ([self ggycControlling]) {
+        [self sendMove:event clamp:YES];
+    }
+}
+- (void)rightMouseDragged:(NSEvent *)event
+{
+    if ([self ggycControlling]) {
+        [self sendMove:event clamp:YES];
+    }
+}
+- (void)otherMouseDragged:(NSEvent *)event
+{
+    if ([self ggycControlling]) {
+        [self sendMove:event clamp:YES];
+    }
+}
+- (void)scrollWheel:(NSEvent *)event
+{
+    PwpPresenter *p = self.presenter;
+    if (![self ggycControlling]) {
+        [super scrollWheel:event];
+        return;
+    }
+    // 触控板给的是像素级增量（约 40 像素折合一格），鼠标滚轮给的是行数（带系统加速，限制到每次最多 3 格）。
+    double fx, fy;
+    if (event.hasPreciseScrollingDeltas) {
+        fx = -event.scrollingDeltaX * 3.0;
+        fy = event.scrollingDeltaY * 3.0;
+    } else {
+        fx = -MIN(3.0, MAX(-3.0, event.scrollingDeltaX)) * 120.0;
+        fy = MIN(3.0, MAX(-3.0, event.scrollingDeltaY)) * 120.0;
+    }
+    p->wheel_acc_x += fx;
+    p->wheel_acc_y += fy;
+    int dx = (int)MIN(32000.0, MAX(-32000.0, trunc(p->wheel_acc_x)));
+    int dy = (int)MIN(32000.0, MAX(-32000.0, trunc(p->wheel_acc_y)));
+    p->wheel_acc_x -= dx;
+    p->wheel_acc_y -= dy;
+    if (dx != 0 || dy != 0) {
+        [p emitInput:GGYC_IN_WHEEL a:dx b:dy];
+    }
+}
 - (void)rightMouseDown:(NSEvent *)event
 {
+    if ([self ggycControlling]) {
+        [self sendButton:1 down:YES event:event];
+        return;
+    }
     [self.presenter pushEvent:PWP_EVENT_SETTINGS];
     NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
     [self.presenter showSettingsMenuAt:loc];
 }
+- (void)rightMouseUp:(NSEvent *)event
+{
+    if ([self ggycControlling]) {
+        [self sendButton:1 down:NO event:event];
+    }
+}
+// 鼠标中键 / 侧键：buttonNumber 2 = 中键，3 = 后退，4 = 前进（与协议里的键号一致）。
 - (void)otherMouseDown:(NSEvent *)event
 {
+    if ([self ggycControlling]) {
+        if (event.buttonNumber >= 2 && event.buttonNumber <= 4) {
+            [self sendButton:(int)event.buttonNumber down:YES event:event];
+        }
+        return;
+    }
     [self.presenter pushEvent:PWP_EVENT_SETTINGS];
     NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
     [self.presenter showSettingsMenuAt:loc];
+}
+- (void)otherMouseUp:(NSEvent *)event
+{
+    if ([self ggycControlling] && event.buttonNumber >= 2 && event.buttonNumber <= 4) {
+        [self sendButton:(int)event.buttonNumber down:NO event:event];
+    }
 }
 - (void)mouseDown:(NSEvent *)event
 {
+    if ([self ggycControlling]) {
+        [self sendButton:0 down:YES event:event];
+        return;
+    }
     if (event.clickCount == 2) {
         [self.presenter toggleFS];
+    }
+}
+- (void)mouseUp:(NSEvent *)event
+{
+    if ([self ggycControlling]) {
+        [self sendButton:0 down:NO event:event];
     }
 }
 @end
@@ -505,6 +759,107 @@ static void set_qos_interactive(void)
 - (void)toggleFS
 {
     [window toggleFullScreen:nil];
+}
+
+// ---- 键鼠控制（主线程） ----
+- (BOOL)controlling
+{
+    return atomic_load(&control_enabled) && window.isKeyWindow;
+}
+
+- (void)emitInput:(int)kind a:(int)a b:(int)b
+{
+    // 持锁调用：pwp_set_input_callback(NULL) 返回后保证不会再有回调在执行
+    pthread_mutex_lock(&action_lock);
+    if (input_cb) {
+        input_cb(input_ctx, kind, a, b);
+    }
+    pthread_mutex_unlock(&action_lock);
+}
+
+- (void)releaseAllInput
+{
+    mod_state = 0;
+    wheel_acc_x = wheel_acc_y = 0;
+    [self emitInput:GGYC_IN_RELEASE_ALL a:0 b:0];
+}
+
+- (void)refreshControlUI
+{
+    BOOL on = atomic_load(&control_enabled) != 0;
+    controlItem.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+    window.title = [NSString stringWithFormat:@"%@ — %@", baseTitle ?: @"GGYC",
+                                              on ? @"控制中（⌃⌥⇧Z 仅观看）" : @"仅观看（⌃⌥⇧Z 开始控制）"];
+    [window invalidateCursorRectsForView:view];
+}
+
+- (void)setControl:(BOOL)on
+{
+    atomic_store(&control_enabled, on ? 1 : 0);
+    [self releaseAllInput];
+    [self refreshControlUI];
+}
+
+- (void)toggleControlAction:(id)sender
+{
+    [self setControl:!atomic_load(&control_enabled)];
+}
+
+// ---- 全屏保护 ----
+// 全屏后不透明的 Metal 图层会被系统直接送显（不再经过合成）。实测进入全屏 8~15 秒后 WindowServer 卡死并被
+// 看门狗杀掉（整个桌面会话被登出），根因见 render: 里 present_mode 的说明。
+// 除了修正上屏顺序，这里再加两层保险：切换动画期间暂停上屏；全屏期间把图层标成不透明度未知，
+// 让系统继续走合成（和窗口模式一样的路径），并跟随垂直同步。退出全屏后恢复原设置。
+- (void)windowWillEnterFullScreen:(NSNotification *)note
+{
+    atomic_store(&fs_transition, 1);
+    layer.opaque = NO;
+    layer.displaySyncEnabled = YES;
+}
+
+- (void)windowDidEnterFullScreen:(NSNotification *)note
+{
+    atomic_store(&fs_transition, 0);
+    [self requestRedraw];
+}
+
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)w
+{
+    atomic_store(&fs_transition, 0);
+    layer.opaque = YES;
+    layer.displaySyncEnabled = display_sync ? YES : NO;
+    [self requestRedraw];
+}
+
+- (void)windowWillExitFullScreen:(NSNotification *)note
+{
+    atomic_store(&fs_transition, 1);
+}
+
+- (void)windowDidExitFullScreen:(NSNotification *)note
+{
+    layer.opaque = YES;
+    layer.displaySyncEnabled = display_sync ? YES : NO;
+    atomic_store(&fs_transition, 0);
+    [self requestRedraw];
+}
+
+- (void)windowDidFailToExitFullScreen:(NSWindow *)w
+{
+    atomic_store(&fs_transition, 0);
+    [self requestRedraw];
+}
+
+- (void)windowDidResignKey:(NSNotification *)note
+{
+    // 窗口失去焦点后收不到按键抬起，先让主机把所有键都抬起来
+    [self releaseAllInput];
+    [window invalidateCursorRectsForView:view];
+}
+
+- (void)windowDidBecomeKey:(NSNotification *)note
+{
+    [window invalidateCursorRectsForView:view];
 }
 
 - (BOOL)windowShouldClose:(NSWindow *)sender
@@ -698,8 +1053,16 @@ static void set_qos_interactive(void)
     NSMenu *appMenu = [NSMenu new];
     // 不给菜单绑定裸 S 键：菜单快捷键会吞掉所有 s 按键（M2 转发键盘时会冲突）。
     // 视频窗口里按 S 打开设置由 PwpView keyDown 处理。
+    // 这里的 ⌃⌥⇧ 快捷键只用于显示：实际由 PwpView 的 handleLocalChord 先处理。
+    NSEventModifierFlags chord = NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift;
+    controlItem = [[NSMenuItem alloc] initWithTitle:@"控制远程电脑" action:@selector(toggleControlAction:)
+                                      keyEquivalent:@"z"];
+    controlItem.keyEquivalentModifierMask = chord;
+    controlItem.target = self;
+    [appMenu addItem:controlItem];
     NSMenuItem *settings = [[NSMenuItem alloc] initWithTitle:@"串流设置" action:@selector(settingsAction:)
-                                               keyEquivalent:@""];
+                                               keyEquivalent:@"s"];
+    settings.keyEquivalentModifierMask = chord;
     settings.target = self;
     [appMenu addItem:settings];
     NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"退出 GGYC" action:@selector(quitAction:)
@@ -712,7 +1075,7 @@ static void set_qos_interactive(void)
     NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
     NSMenuItem *fs = [[NSMenuItem alloc] initWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:)
                                          keyEquivalent:@"f"];
-    fs.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
+    fs.keyEquivalentModifierMask = chord;
     [viewMenu addItem:fs];
     viewItem.submenu = viewMenu;
     [NSApp setMainMenu:bar];
@@ -730,8 +1093,16 @@ static void set_qos_interactive(void)
                                                    NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
                                            backing:NSBackingStoreBuffered
                                              defer:NO];
-    window.title = [NSString stringWithUTF8String:title ? title : "LAN Stream"];
+    baseTitle = [NSString stringWithUTF8String:title ? title : "GGYC"];
+    window.title = baseTitle;
     window.delegate = self;
+    window.acceptsMouseMovedEvents = YES;
+    NSImage *blank = [[NSImage alloc] initWithSize:NSMakeSize(16, 16)];
+    [blank lockFocus];
+    [[NSColor clearColor] set];
+    NSRectFill(NSMakeRect(0, 0, 16, 16));
+    [blank unlockFocus];
+    blankCursor = [[NSCursor alloc] initWithImage:blank hotSpot:NSZeroPoint];
     window.releasedWhenClosed = NO;
     window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
     window.minSize = NSMakeSize(320, 180);
@@ -753,6 +1124,19 @@ static void set_qos_interactive(void)
     [window makeFirstResponder:view];
     [NSApp activateIgnoringOtherApps:YES];
     [view syncDrawableSize];
+    [self refreshControlUI];
+    // Esc 在到达视图之前就会被全屏窗口拿去退出全屏，所以在应用分发事件之前先截下来转发给主机。
+    __weak PwpPresenter *weakSelf = self;
+    keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                       handler:^NSEvent *(NSEvent *event) {
+        PwpPresenter *me = weakSelf;
+        if (me && event.keyCode == 0x35 && event.window == me->window && [me controlling] &&
+            !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) {
+            [me emitInput:GGYC_IN_KEY a:0x35 b:1];
+            return nil;
+        }
+        return event;
+    }];
     if (getenv("PWP_DEBUG")) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             fprintf(stderr, "pwp: window visible=%d occlusion=%lu key=%d onActiveSpace=%d screen=%s frame=%s\n",
@@ -851,7 +1235,7 @@ static void set_qos_interactive(void)
 {
     @autoreleasepool {
         CGSize ds = layer.drawableSize;
-        if (ds.width < 1 || ds.height < 1) {
+        if (ds.width < 1 || ds.height < 1 || atomic_load(&fs_transition)) {
             return;
         }
         id<MTLTexture> ov;
@@ -880,7 +1264,14 @@ static void set_qos_interactive(void)
             [self snapshotFrame:f overlay:ov ow:ow oh:oh size:ds path:snap];
             free(snap);
         }
-        static int present_mode = -1; if (present_mode < 0) present_mode = getenv("PWP_PRESENT_MODE") ? atoi(getenv("PWP_PRESENT_MODE")) : 2;  // 0 = presentDrawable (presentedTime stays 0), 1 = scheduled + present, 2 = present after commit
+        // 0 = presentDrawable (presentedTime stays 0), 1 = scheduled + present, 2 = present right after commit.
+        // 默认用 1：必须等命令缓冲被调度后再 present。模式 2 会在 GPU 还没开始画这张 drawable 时就把它交给显示端；
+        // 窗口模式下由合成器兜底，全屏直接送显时这张表面先被显示管线占住，我们的提交就卡死在内核显卡驱动里，
+        // WindowServer 也跟着卡死（2026-12-06 两次整机登出，堆栈都停在 commit → AGX 内核等待）。
+        static int present_mode = -1;
+        if (present_mode < 0) {
+            present_mode = getenv("PWP_PRESENT_MODE") ? atoi(getenv("PWP_PRESENT_MODE")) : 1;
+        }
         if (present_mode == 0) { [cb presentDrawable:drawable]; }
         uint64_t pts = f->pts, done = f->decode_done_ns;
         int codec = f->codec, flags = f->uploaded ? 1 : 0;
@@ -1303,6 +1694,10 @@ PWP_EXPORT void pwp_destroy(void *handle)
     }
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (p->keyMonitor) {
+            [NSEvent removeMonitor:p->keyMonitor];
+            p->keyMonitor = nil;
+        }
         p->window.delegate = nil;
         [p->window orderOut:nil];
         [p->window close];
@@ -1554,6 +1949,31 @@ PWP_EXPORT void pwp_set_menu_state(void *handle, int height, int fps, int qualit
         memcpy(p->menu_monitors, monitors, sizeof(GgycMonitorEntry) * n);
     }
     pthread_mutex_unlock(&p->lock);
+}
+
+// 注册键鼠事件回调（在主线程、持 action_lock 调用）。传 NULL 注销，返回后不会再有回调。
+PWP_EXPORT void pwp_set_input_callback(void *handle, GgycInputCallback cb, void *ctx)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p) {
+        return;
+    }
+    pthread_mutex_lock(&p->action_lock);
+    p->input_cb = cb;
+    p->input_ctx = ctx;
+    pthread_mutex_unlock(&p->action_lock);
+}
+
+// 打开 / 关闭"控制远程电脑"。可在任意线程调用。
+PWP_EXPORT void pwp_set_control_enabled(void *handle, int enabled)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [p setControl:enabled ? YES : NO];
+    });
 }
 
 PWP_EXPORT int pwp_poll_menu_action(void *handle, GgycMenuAction *out)

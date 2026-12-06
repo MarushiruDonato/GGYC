@@ -17,7 +17,11 @@ mod macos_impl {
     use gstreamer::{self as gst, glib::object::ObjectType, prelude::*};
     use gstreamer_app as gst_app;
     use stream_client::{DecodeSample, HudSnapshot, PresentSample, UiAction, VideoSink};
-    use stream_proto::{Codec, CompletedFrame, Quality, VideoProfile};
+    use stream_proto::{
+        Codec, CompletedFrame, InputEvent, MouseButton, Quality, VideoProfile,
+        input::mac_keycode_to_hid,
+    };
+    use tokio::sync::mpsc;
 
     const PWP_CODEC_H264: c_int = 1;
     const PWP_EVENT_QUIT: c_int = 2;
@@ -80,6 +84,12 @@ mod macos_impl {
             monitor_count: c_int,
         );
         fn pwp_poll_menu_action(handle: *mut c_void, out: *mut GgycMenuAction) -> c_int;
+        fn pwp_set_input_callback(
+            handle: *mut c_void,
+            cb: Option<unsafe extern "C" fn(*mut c_void, i32, i32, i32)>,
+            ctx: *mut c_void,
+        );
+        fn pwp_set_control_enabled(handle: *mut c_void, enabled: c_int);
         #[allow(clippy::too_many_arguments)]
         fn pwp_draw_hud(
             handle: *mut c_void,
@@ -109,6 +119,27 @@ mod macos_impl {
                 CStr::from_ptr(ptr).to_string_lossy().into_owned()
             }
         }
+    }
+
+    /// 展示器在主线程上报键鼠事件（含义见 ggyc_mac_presenter.m 的 GgycInputCallback）。
+    /// `ctx` 是 `MacVideoSink` 持有的发送端，注销回调之后才会释放。
+    unsafe extern "C" fn input_trampoline(ctx: *mut c_void, kind: i32, a: i32, b: i32) {
+        let tx = unsafe { &*(ctx as *const mpsc::UnboundedSender<InputEvent>) };
+        let event = match kind {
+            1 => InputEvent::MouseMove { x: a as u16, y: b as u16 },
+            2 => match MouseButton::from_u8(a as u8) {
+                Some(button) => InputEvent::MouseButton { button, down: b != 0 },
+                None => return,
+            },
+            3 => InputEvent::Wheel { dx: a as i16, dy: b as i16 },
+            4 => match mac_keycode_to_hid(a as u16) {
+                Some(hid) => InputEvent::Key { hid, down: b != 0 },
+                None => return,
+            },
+            5 => InputEvent::ReleaseAll,
+            _ => return,
+        };
+        let _ = tx.send(event);
     }
 
     /// 在 macOS 主线程运行 AppKit RunLoop，并在后台线程执行异步任务（保证 NSWindow 不死锁）。
@@ -144,13 +175,17 @@ mod macos_impl {
         dropping_until_keyframe: bool,
         keyframe_needed: bool,
         finished: bool,
+        /// 交给展示器回调用的发送端（`Box::into_raw`），Drop 时注销回调后释放
+        input_tx: *mut mpsc::UnboundedSender<InputEvent>,
+        input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
     }
 
     // `presenter` 内部方法均为线程安全（通过 mutex/dispatch_async 同步）
     unsafe impl Send for MacVideoSink {}
 
     impl MacVideoSink {
-        pub fn new(title: &str, display_sync: bool) -> Result<Self> {
+        /// `control`：启动后是否立刻把键鼠转发给主机（之后可用 ⌃⌥⇧Z 或菜单切换）。
+        pub fn new(title: &str, display_sync: bool, control: bool) -> Result<Self> {
             let native_stat = unsafe { pwp_stat_size() } as usize;
             if native_stat != std::mem::size_of::<PwpStat>() {
                 bail!(
@@ -205,7 +240,16 @@ mod macos_impl {
                 bail!("启动 VideoToolbox 解码管线失败: {err:?}");
             }
 
+            let (tx, rx) = mpsc::unbounded_channel();
+            let input_tx = Box::into_raw(Box::new(tx));
+            unsafe {
+                pwp_set_input_callback(presenter, Some(input_trampoline), input_tx as *mut c_void);
+                pwp_set_control_enabled(presenter, c_int::from(control));
+            }
+
             Ok(Self {
+                input_tx,
+                input_rx: Some(rx),
                 pipeline,
                 appsrc,
                 presenter,
@@ -435,6 +479,10 @@ mod macos_impl {
             std::mem::take(&mut self.keyframe_needed)
         }
 
+        fn take_input_events(&mut self) -> Option<mpsc::UnboundedReceiver<InputEvent>> {
+            self.input_rx.take()
+        }
+
         fn finish(&mut self) -> Result<()> {
             if self.finished {
                 return Ok(());
@@ -452,8 +500,14 @@ mod macos_impl {
         fn drop(&mut self) {
             let _ = self.finish();
             if !self.presenter.is_null() {
+                // 先注销回调（返回后保证没有回调在执行），再释放发送端
+                unsafe { pwp_set_input_callback(self.presenter, None, std::ptr::null_mut()) };
                 unsafe { pwp_destroy(self.presenter) };
                 self.presenter = std::ptr::null_mut();
+            }
+            if !self.input_tx.is_null() {
+                drop(unsafe { Box::from_raw(self.input_tx) });
+                self.input_tx = std::ptr::null_mut();
             }
         }
     }
