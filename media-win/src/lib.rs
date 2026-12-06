@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use gstreamer::prelude::*;
 
 pub mod capture;
+pub mod cursor;
 pub mod decoder;
 pub mod displays;
 pub mod input;
@@ -30,6 +31,18 @@ const CUSTOM_PLUGINS: [(&str, &str); 2] = [
 ///
 /// GStreamer 官方包自带未打补丁的 `gstamfcodec.dll`；这里会先从注册表移除已有同名插件，
 /// 再显式加载 `plugin_dir` 中的版本，保证 `amfh264enc` 指向自建插件。
+/// 把进程设为"每显示器 DPI 感知"。主机启动时调用一次。
+///
+/// 不设的话系统会按缩放比例给出虚拟化的坐标：显示器尺寸、光标位图大小和采集到的画面对不上，
+/// 远程鼠标定位和本地绘制的光标大小都会有偏差（多显示器缩放比例不同时更明显）。
+pub fn init_dpi_awareness() {
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    // 已经设置过（或由清单指定）时会失败，忽略即可
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
 pub fn init_gstreamer(plugin_dir: &Path) -> Result<()> {
     let plugin_dir = std::fs::canonicalize(plugin_dir)
         .with_context(|| format!("找不到插件目录 {}", plugin_dir.display()))?;

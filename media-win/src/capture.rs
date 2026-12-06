@@ -57,6 +57,13 @@ impl VideoPipelineFactory for WinPipelineFactory {
         Some(Box::new(crate::input::WinInputInjector::new()))
     }
 
+    fn watch_cursor(
+        &self,
+        tx: tokio::sync::mpsc::UnboundedSender<stream_host::CursorUpdate>,
+    ) -> Option<Box<dyn Send>> {
+        Some(Box::new(crate::cursor::watch_cursor(tx)))
+    }
+
     fn display_layout_fingerprint(&self) -> Vec<(isize, i32, i32, i32, i32)> {
         display_layout_fingerprint()
     }
@@ -73,6 +80,8 @@ impl VideoPipelineFactory for WinPipelineFactory {
 
 pub struct WinCapturePipeline {
     pipeline: gst::Pipeline,
+    /// 桌面采集元素（测试源时没有），用于运行中切换是否画光标
+    capture: Option<gst::Element>,
     encoder: gst::Element,
     format_filter: gst::Element,
     current_bitrate_kbps: Arc<AtomicU32>,
@@ -118,7 +127,8 @@ impl WinCapturePipeline {
                 };
                 format!(
                     "lanscreencapsrc name=capture capture-mode={mode} capture-api={api}{border} \
-                     show-cursor=true {target} ! video/x-raw(memory:D3D11Memory)"
+                     show-cursor={show_cursor} {target} ! video/x-raw(memory:D3D11Memory)",
+                    show_cursor = config.cursor_embedded
                 )
             }
             CaptureSource::Test => {
@@ -310,6 +320,7 @@ impl WinCapturePipeline {
             .context("创建采集拉取线程失败")?;
 
         Ok(Self {
+            capture: pipeline.by_name("capture"),
             pipeline,
             encoder,
             format_filter,
@@ -353,6 +364,14 @@ impl VideoPipeline for WinCapturePipeline {
 
     fn force_keyframe(&self) -> Result<()> {
         send_force_keyframe(&self.encoder);
+        Ok(())
+    }
+
+    fn set_cursor_embedded(&self, embedded: bool) -> Result<()> {
+        // 采集插件每帧读取这个属性，运行中修改立即生效
+        if let Some(capture) = &self.capture {
+            capture.set_property("show-cursor", embedded);
+        }
         Ok(())
     }
 
