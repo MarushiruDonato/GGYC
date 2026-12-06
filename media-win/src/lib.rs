@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use gstreamer::prelude::*;
 
+pub mod audio;
 pub mod capture;
 pub mod cursor;
 pub mod decoder;

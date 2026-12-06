@@ -57,6 +57,19 @@ impl VideoPipelineFactory for WinPipelineFactory {
         Some(Box::new(crate::input::WinInputInjector::new()))
     }
 
+    fn start_audio_capture(
+        &self,
+        tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
+    ) -> Option<Box<dyn Send>> {
+        match crate::audio::WinAudioCapture::start(tx) {
+            Ok(capture) => Some(Box::new(capture)),
+            Err(err) => {
+                eprintln!("host: 启动系统声音采集失败: {err:#}");
+                None
+            }
+        }
+    }
+
     fn watch_cursor(
         &self,
         tx: tokio::sync::mpsc::UnboundedSender<stream_host::CursorUpdate>,
