@@ -1,0 +1,7 @@
+/target
+/native/build
+/native/*/build
+*.pdb
+*.exp
+*.ilk
+/dist

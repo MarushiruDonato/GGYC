@@ -1,0 +1,6 @@
+[toolchain]
+# 不写主机三元组，Mac 上才能用本机工具链。
+# Windows 上必须用 MSVC：在仓库目录执行一次
+#   rustup override set stable-x86_64-pc-windows-msvc
+# （目录 override 优先于本文件；media-win 在非 MSVC 工具链下会直接编译报错）
+channel = "stable"
