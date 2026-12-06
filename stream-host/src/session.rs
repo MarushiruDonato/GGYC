@@ -20,8 +20,8 @@ use stream_proto::{
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::{
-    CaptureApi, CaptureConfig, CaptureMode, CaptureSource, InputInjector, InputTarget,
-    PipelineEvent, VideoPipeline, VideoPipelineFactory,
+    CaptureApi, CaptureConfig, CaptureMode, CaptureSource, CursorUpdate, InputInjector,
+    InputTarget, PipelineEvent, VideoPipeline, VideoPipelineFactory,
 };
 
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -80,6 +80,8 @@ pub struct HostSessionSummary {
     pub heartbeat_pauses: u64,
     /// 收到并注入的键鼠事件数
     pub input_events: u64,
+    /// 单独下发给控制端的光标形状 / 显隐更新数
+    pub cursor_updates_sent: u64,
 }
 
 /// 键鼠事件的作用目标打包进一个原子量：输入任务每个事件读一次，会话循环在切屏/切档时更新。
@@ -342,6 +344,11 @@ pub async fn run_host_session(
         )))
     });
 
+    // 光标：默认画进视频；控制端要求本地绘制后，改为监视光标并单独下发形状
+    let mut cursor_embedded = true;
+    let mut cursor_watch: Option<Box<dyn Send>> = None;
+    let (cursor_tx, mut cursor_rx) = mpsc::unbounded_channel::<CursorUpdate>();
+
     let mut summary = HostSessionSummary::default();
     let mut streaming = false;
     // 因心跳超时暂停（而不是控制端主动 StopStream）：心跳恢复后自动重新开流
@@ -395,6 +402,7 @@ pub async fn run_host_session(
                 bitrate_override_kbps: config.bitrate_override_kbps,
                 max_qp_override: config.max_qp_override,
                 keyframe_interval_secs: config.keyframe_interval_secs,
+                cursor_embedded,
             };
             let (ev_tx, ev_rx) = mpsc::channel(16);
             let f = factory.clone();
@@ -498,6 +506,25 @@ pub async fn run_host_session(
                                 slot.stop();
                                 rebuild_at = Some(Instant::now());
                                 summary.rebuild_count += 1;
+                            }
+                        }
+                    }
+                    Some(Ok(ControlMessage::SetCursorMode { embedded })) => {
+                        // 后端不支持单独下发光标时保持内嵌，否则控制端会看不到光标
+                        let mut want_embedded = embedded;
+                        if !want_embedded && cursor_watch.is_none() {
+                            cursor_watch = factory.watch_cursor(cursor_tx.clone());
+                            want_embedded = cursor_watch.is_none();
+                        }
+                        if want_embedded {
+                            cursor_watch = None;
+                        }
+                        if want_embedded != cursor_embedded {
+                            cursor_embedded = want_embedded;
+                            if let Some(p) = slot.pipeline.as_ref()
+                                && let Err(err) = p.set_cursor_embedded(cursor_embedded)
+                            {
+                                eprintln!("host: 切换画面内光标失败: {err:#}");
                             }
                         }
                     }
@@ -671,6 +698,18 @@ pub async fn run_host_session(
                 }
             }
 
+            Some(update) = cursor_rx.recv() => {
+                // 切回内嵌模式后，监视线程可能还有残留的更新，丢掉
+                if !cursor_embedded {
+                    let msg = match update {
+                        CursorUpdate::Shape(shape) => shape.to_message(),
+                        CursorUpdate::Visible(visible) => ControlMessage::CursorVisible { visible },
+                    };
+                    let _ = write_control(&mut ctrl_tx, &msg).await;
+                    summary.cursor_updates_sent += 1;
+                }
+            }
+
             _ = tick_stats.tick() => {
                 if streaming && let Some(p) = slot.pipeline.as_ref() && !timing_samples.is_empty() {
                     let mut caps: Vec<u32> = timing_samples.iter().map(|s| s.0).collect();
@@ -720,6 +759,7 @@ mod tests {
     struct MockPipeline {
         bitrate: Arc<std::sync::atomic::AtomicU32>,
         keyframes: Arc<AtomicUsize>,
+        cursor_embedded: Arc<Mutex<Vec<bool>>>,
     }
 
     impl VideoPipeline for MockPipeline {
@@ -743,6 +783,11 @@ mod tests {
         fn current_bitrate_kbps(&self) -> u32 {
             self.bitrate.load(Ordering::Relaxed)
         }
+
+        fn set_cursor_embedded(&self, embedded: bool) -> Result<()> {
+            self.cursor_embedded.lock().unwrap().push(embedded);
+            Ok(())
+        }
     }
 
     struct MockInjector {
@@ -762,6 +807,10 @@ mod tests {
     #[derive(Default)]
     struct MockFactory {
         injected: Arc<Mutex<Vec<(Option<InputEvent>, Option<InputTarget>)>>>,
+        /// 管线收到的 set_cursor_embedded 调用，以及每次建管线时配置里的 cursor_embedded
+        cursor_embedded: Arc<Mutex<Vec<bool>>>,
+        created_cursor_embedded: Arc<Mutex<Vec<bool>>>,
+        cursor_watchers: Arc<AtomicUsize>,
         fail_wgc: bool,
         created: Arc<Mutex<Vec<(CaptureApi, i32, VideoProfile)>>>,
         layout_version: Arc<AtomicUsize>,
@@ -802,6 +851,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((config.capture_api, config.monitor_index, config.profile));
+            self.created_cursor_embedded.lock().unwrap().push(config.cursor_embedded);
             if self.fail_wgc && config.capture_api == CaptureApi::Wgc {
                 anyhow::bail!("WGC init failed");
             }
@@ -831,11 +881,33 @@ mod tests {
                     config.profile.target_bitrate_kbps(config.bitrate_override_kbps),
                 )),
                 keyframes: self.keyframes.clone(),
+                cursor_embedded: self.cursor_embedded.clone(),
             }))
         }
 
         fn create_input_injector(&self) -> Option<Box<dyn InputInjector>> {
             Some(Box::new(MockInjector { log: self.injected.clone() }))
+        }
+
+        fn watch_cursor(&self, tx: mpsc::UnboundedSender<CursorUpdate>) -> Option<Box<dyn Send>> {
+            struct Guard(Arc<AtomicUsize>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            self.cursor_watchers.fetch_add(1, Ordering::Relaxed);
+            let shape = stream_proto::CursorShape {
+                width: 2,
+                height: 1,
+                hot_x: 1,
+                hot_y: 0,
+                scale_percent: 175,
+                rgba: vec![1, 2, 3, 255, 4, 5, 6, 0],
+            };
+            let _ = tx.send(CursorUpdate::Shape(shape));
+            let _ = tx.send(CursorUpdate::Visible(true));
+            Some(Box::new(Guard(self.cursor_watchers.clone())))
         }
     }
 
@@ -1094,5 +1166,78 @@ mod tests {
         }
         assert_eq!(injected.lock().unwrap().last(), Some(&(None, None)));
         assert!(injected.lock().unwrap().len() > events.len());
+    }
+
+    #[tokio::test]
+    async fn cursor_mode_switches_capture_and_sends_shape() {
+        async fn next_cursor_msgs(rx: &mut quinn::RecvStream, want: usize) -> Vec<ControlMessage> {
+            let mut out = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while out.len() < want && Instant::now() < deadline {
+                if let Ok(Ok(msg)) =
+                    tokio::time::timeout(Duration::from_millis(200), read_control(rx)).await
+                    && matches!(
+                        msg,
+                        ControlMessage::CursorShape { .. } | ControlMessage::CursorVisible { .. }
+                    )
+                {
+                    out.push(msg);
+                }
+            }
+            out
+        }
+
+        let factory = Arc::new(MockFactory::default());
+        factory.emit_frames.store(true, Ordering::Relaxed);
+        let (calls, created, watchers) = (
+            factory.cursor_embedded.clone(),
+            factory.created_cursor_embedded.clone(),
+            factory.cursor_watchers.clone(),
+        );
+        let (mut c, _host) = start(factory, HostSessionConfig::default()).await;
+        write_control(
+            &mut c.tx,
+            &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 },
+        )
+        .await
+        .unwrap();
+        assert!(sees_video(&c.conn, Duration::from_secs(3)).await);
+        assert_eq!(*created.lock().unwrap(), vec![true], "默认把光标画进视频");
+
+        // 控制端改为本地绘制：管线关掉画面内光标，并收到当前形状与显隐
+        write_control(&mut c.tx, &ControlMessage::SetCursorMode { embedded: false }).await.unwrap();
+        let msgs = next_cursor_msgs(&mut c.rx, 2).await;
+        assert_eq!(msgs.len(), 2);
+        let ControlMessage::CursorShape { width, height, hot_x, hot_y, scale_percent, rgba_base64 } =
+            &msgs[0]
+        else {
+            panic!("第一条应是光标形状: {:?}", msgs[0]);
+        };
+        let shape = stream_proto::CursorShape::from_message_fields(
+            *width, *height, *hot_x, *hot_y, *scale_percent, rgba_base64,
+        )
+        .unwrap();
+        assert_eq!((shape.width, shape.height, shape.hot_x, shape.scale_percent), (2, 1, 1, 175));
+        assert_eq!(msgs[1], ControlMessage::CursorVisible { visible: true });
+        assert_eq!(*calls.lock().unwrap(), vec![false]);
+        assert_eq!(watchers.load(Ordering::Relaxed), 1);
+
+        // 切屏重建管线时沿用当前模式
+        write_control(&mut c.tx, &ControlMessage::SetMonitor { monitor_index: 1 }).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while created.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            write_control(&mut c.tx, &ControlMessage::Heartbeat { seq: 9 }).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(*created.lock().unwrap(), vec![true, false]);
+
+        // 切回内嵌：重新把光标画进视频，并停止监视
+        write_control(&mut c.tx, &ControlMessage::SetCursorMode { embedded: true }).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while watchers.load(Ordering::Relaxed) != 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(watchers.load(Ordering::Relaxed), 0);
+        assert_eq!(calls.lock().unwrap().last(), Some(&true));
     }
 }

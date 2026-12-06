@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use bytes::Bytes;
-use stream_proto::{InputEvent, MonitorInfo, VideoProfile};
+use stream_proto::{CursorShape, InputEvent, MonitorInfo, VideoProfile};
 use tokio::sync::mpsc;
 
 pub mod session;
@@ -38,6 +38,8 @@ pub struct CaptureConfig {
     pub bitrate_override_kbps: Option<u32>,
     pub max_qp_override: Option<i32>,
     pub keyframe_interval_secs: u32,
+    /// 是否把光标画进视频。控制端在本地绘制光标时为 false。
+    pub cursor_embedded: bool,
 }
 
 impl Default for CaptureConfig {
@@ -51,8 +53,16 @@ impl Default for CaptureConfig {
             bitrate_override_kbps: None,
             max_qp_override: None,
             keyframe_interval_secs: 10,
+            cursor_embedded: true,
         }
     }
+}
+
+/// 主机光标的变化：形状变了，或被应用隐藏 / 重新显示。
+#[derive(Debug, Clone)]
+pub enum CursorUpdate {
+    Shape(CursorShape),
+    Visible(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +97,11 @@ pub trait VideoPipeline: Send + Sync {
     fn force_keyframe(&self) -> Result<()>;
 
     fn current_bitrate_kbps(&self) -> u32;
+
+    /// 运行中切换是否把光标画进视频。
+    fn set_cursor_embedded(&self, _embedded: bool) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// 平台后端工厂：负责枚举显示器、检测显示布局变化并构建采集编码管线。
@@ -103,6 +118,12 @@ pub trait VideoPipelineFactory: Send + Sync {
 
     /// 键鼠注入器；返回 None 表示这个后端不接受远程键鼠。
     fn create_input_injector(&self) -> Option<Box<dyn InputInjector>> {
+        None
+    }
+
+    /// 开始监视光标：立刻发送当前形状与显隐，之后只在变化时发送。丢弃返回值即停止。
+    /// 返回 None 表示这个后端不支持单独下发光标（控制端只能看画进视频里的光标）。
+    fn watch_cursor(&self, _tx: mpsc::UnboundedSender<CursorUpdate>) -> Option<Box<dyn Send>> {
         None
     }
 }
