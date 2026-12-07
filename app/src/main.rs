@@ -115,7 +115,8 @@ enum Command {
         bitrate: Option<u32>,
         #[arg(long)]
         max_qp: Option<i32>,
-        #[arg(long, default_value_t = 10)]
+        /// 每隔多少秒固定发一个关键帧；0（默认）表示不定时发，只在控制端请求时发
+        #[arg(long, default_value_t = 0)]
         keyframe_interval: u32,
         #[arg(long)]
         plugin_dir: Option<PathBuf>,
@@ -129,7 +130,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// 作为控制端连接主机（Mac 上打开 Metal 零拷贝窗口）。
+    /// 作为控制端连接主机：打开窗口显示画面，转发键鼠，播放主机的声音。
     Connect {
         /// 已配对设备的名字（经打洞直连，局域网和公网都可用），
         /// 或主机的 IP 地址，如 192.168.1.10、192.168.1.10:50680（局域网直连，不校验对方身份）
@@ -153,7 +154,7 @@ enum Command {
         no_display: bool,
         #[arg(long)]
         display_sync: bool,
-        /// 启动时只观看、不把键鼠发给主机（之后可在窗口里按 Ctrl+Option+Shift+Z 切换）
+        /// 启动时只观看、不把键鼠发给主机（之后可在窗口里按 Ctrl+Option+Shift+Z 切换，Windows 上是 Ctrl+Alt+Shift+Z）
         #[arg(long)]
         view_only: bool,
         /// 不传输主机的系统声音
@@ -234,21 +235,22 @@ impl VideoSink for NullVideoSink {
 /// 命令行里把 peerlink 的事件打印到 stderr。
 fn cli_sink() -> Sink {
     Arc::new(|event| match event {
-        Event::SignalingOffline => eprintln!("没连上信令服务器，对方可能找不到本机"),
+        Event::SignalingOffline => diag::warn!("没连上信令服务器，对方可能找不到本机"),
         Event::PairCode { code } => {
-            eprintln!("配对码：{code}");
-            eprintln!("在另一台设备上执行：ggyc pair {code}");
-            eprintln!("等待对方输入配对码……（Ctrl+C 取消）");
+            diag::warn!("配对码：{code}");
+            diag::warn!("在另一台设备上执行：ggyc pair {code}");
+            diag::warn!("等待对方输入配对码……（Ctrl+C 取消）");
         }
         Event::PairRejected { failures, max } => {
-            eprintln!("收到一次口令错误的配对请求（{failures}/{max}）")
+            diag::warn!("收到一次口令错误的配对请求（{failures}/{max}）")
         }
-        Event::PairError { error } => eprintln!("一次配对请求出错：{error}"),
-        Event::Connecting { device } => eprintln!("正在联系 {device}……"),
-        Event::Punching => eprintln!("正在打洞……"),
-        Event::Connected { device, addr } => eprintln!("已和 {device} 建立直连：{addr}"),
-        Event::Unpaired { id } => eprintln!("拒绝了一台未配对的设备：{id}"),
-        Event::TunnelFailed { device, error } => eprintln!("{device} 的连接请求失败：\n{error}"),
+        Event::PairError { error } => diag::warn!("一次配对请求出错：{error}"),
+        Event::Connecting { device } => diag::warn!("正在联系 {device}……"),
+        Event::Punching => diag::warn!("正在打洞……"),
+        Event::Retrying { error } => diag::warn!("{error}"),
+        Event::Connected { device, addr } => diag::warn!("已和 {device} 建立直连：{addr}"),
+        Event::Unpaired { id } => diag::warn!("拒绝了一台未配对的设备：{id}"),
+        Event::TunnelFailed { device, error } => diag::warn!("{device} 的连接请求失败：\n{error}"),
         _ => {}
     })
 }
@@ -335,7 +337,7 @@ impl Link {
                 .await;
                 match connected {
                     Ok((_device, tunnel, report)) => {
-                        eprintln!("{report}");
+                        diag::warn!("{report}");
                         Ok(Self { conn: tunnel.conn.clone(), lan: None, p2p: Some((tunnel, endpoint)) })
                     }
                     Err(err) => {
@@ -410,6 +412,7 @@ fn resolve_plugin_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 fn print_summary(summary: &ClientSessionSummary, json: bool) -> Result<()> {
+    diag::log!("app: 会话摘要 {}", serde_json::to_string(summary).unwrap_or_default());
     if json {
         println!("{}", serde_json::to_string_pretty(summary)?);
         return Ok(());
@@ -486,9 +489,10 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             // --json 时 stdout 只输出 JSON 行，人类可读的提示改走 stderr
             let info = |msg: String| {
                 if json {
-                    eprintln!("{msg}");
+                    diag::warn!("{msg}");
                 } else {
                     println!("{msg}");
+                    diag::log!("{msg}");
                 }
             };
             let emit = |value: serde_json::Value| {
@@ -501,7 +505,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             // init_gstreamer 内部已校验两个元素都来自自建插件，不一致会直接报错
             init_gstreamer(&pdir)?;
             let (sc_path, amf_path) = verify_plugins_loaded()?;
-            info(format!("已加载自建插件:\n  screencap: {}\n  amf: {}", sc_path.display(), amf_path.display()));
+            info(format!("已加载插件:\n  采集: {}\n  编码: {}", sc_path.display(), amf_path.display()));
 
             let profile = build_profile(height, fps, quality)?;
             let bind_addr = parse_target_addr(&bind, 50680)?;
@@ -543,7 +547,22 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             };
 
             rt.block_on(async move {
-                let server = LanServer::bind(bind_addr)?;
+                // 端口被占用或被系统保留（装了 Hyper-V、WSL 的机器常见）时让系统另挑一个，不直接退出：
+                // 已配对设备走公网打洞用不到这个端口，只有局域网按 IP 直连才需要知道它。
+                let server = match LanServer::bind(bind_addr) {
+                    Ok(server) => server,
+                    Err(err) if bind_addr.port() != 0 => {
+                        let fallback = SocketAddr::new(bind_addr.ip(), 0);
+                        let server = LanServer::bind(fallback).with_context(|| format!("{err:#}；换端口也失败"))?;
+                        diag::warn!(
+                            "端口 {} 用不了（{err:#}），改用 {}。局域网按 IP 直连时要写这个新端口。",
+                            bind_addr.port(),
+                            server.local_addr().port()
+                        );
+                        server
+                    }
+                    Err(err) => return Err(err),
+                };
                 info(format!("GGYC 主机已就绪，监听 {}（按 Ctrl+C 停止）", server.local_addr()));
                 if !media_win::input::is_elevated() {
                     info(
@@ -572,7 +591,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                             Some((store, endpoint))
                         }
                         Err(err) => {
-                            eprintln!("无法上线等待已配对设备，只接受局域网 IP 直连：{err:#}");
+                            diag::warn!("无法上线等待已配对设备，只接受局域网 IP 直连：{err:#}");
                             None
                         }
                     }
@@ -595,7 +614,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                                     Some((conn, peer, None))
                                 }
                                 Err(err) => {
-                                    eprintln!("握手失败: {err:#}");
+                                    diag::warn!("握手失败: {err:#}");
                                     continue 'accept;
                                 }
                             }
@@ -614,7 +633,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                                 Some((tunnel.conn.clone(), peer, Some(tunnel)))
                             }
                             Err(err) => {
-                                eprintln!("已停止等待已配对设备：{err:#}");
+                                diag::warn!("已停止等待已配对设备：{err:#}");
                                 None
                             }
                         },
@@ -640,11 +659,11 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                             emit(serde_json::json!({ "event": "session_end", "peer": peer, "ok": true, "summary": summary }));
                         }
                         Ok(Err(err)) => {
-                            eprintln!("会话异常结束: {err:#}");
+                            diag::warn!("会话异常结束: {err:#}");
                             emit(serde_json::json!({ "event": "session_end", "peer": peer, "ok": false, "error": format!("{err:#}") }));
                         }
                         Err(err) => {
-                            eprintln!("会话任务崩溃: {err}");
+                            diag::warn!("会话任务崩溃: {err}");
                             emit(serde_json::json!({ "event": "session_end", "peer": peer, "ok": false, "error": err.to_string() }));
                         }
                     }
@@ -676,25 +695,24 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             jitter_ms,
             no_display,
             display_sync: _,
-            view_only: _,
-            no_audio: _,
+            view_only,
+            no_audio,
             frames,
             json,
-            plugin_dir,
+            plugin_dir: _,
         } => {
             if !(0.0..=0.2).contains(&loss) {
                 bail!("--loss 必须在 0.0..=0.2 之间");
             }
             let target = parse_target(&target);
             let profile = build_profile(height, fps, quality)?;
-            if !no_display {
-                let pdir = resolve_plugin_dir(plugin_dir)?;
-                init_gstreamer(&pdir)?;
-            }
             let sink: Box<dyn VideoSink> = if no_display {
                 Box::new(NullVideoSink::new())
             } else {
-                Box::new(WinVideoDecoder::new()?)
+                // 窗口坐标和光标大小都按物理像素算
+                media_win::init_dpi_awareness();
+                media_win::init_gstreamer_client()?;
+                Box::new(media_win::WinVideoSink::new("GGYC", !view_only)?)
             };
             let opts = ClientOptions {
                 desired_profile: profile,
@@ -702,7 +720,10 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                 jitter_ms,
                 simulated_loss: loss,
                 max_frames: frames,
-                preferred_codec: codec.into(),
+                // Windows 的 D3D11 H.264 解码器会多压一帧才输出（实测解码耗时 16.7 ms，HEVC 是 0.1 ms），
+                // 所以没指定编码时在 Windows 上优先用 HEVC；主机不支持时协商会退回 H.264。
+                preferred_codec: Option::<Codec>::from(codec).or(Some(Codec::Hevc)),
+                audio: !no_display && !no_audio,
                 ..Default::default()
             };
             let summary = rt.block_on(async move {
@@ -885,10 +906,43 @@ fn main() -> Result<()> {
     ) {
         return run_peer_command(cli.cmd);
     }
+    start_log(&cli.cmd);
+    let result = run_platform_command(cli.cmd);
+    match &result {
+        Ok(()) => diag::log!("app: 正常退出"),
+        Err(err) => diag::log!("app: 出错退出：{err:#}"),
+    }
+    result
+}
+
+/// 主机和控制端运行时把诊断日志写到数据目录下的 `logs` 里，并在启动时打印文件位置。
+/// 建不了日志文件不影响运行。
+fn start_log(cmd: &Command) {
+    let role = match cmd {
+        Command::Host { .. } => "host",
+        Command::Connect { .. } => "client",
+        _ => return,
+    };
+    let Ok(store) = Store::open() else { return };
+    match diag::init(&store.dir().join("logs"), role) {
+        Ok(path) => {
+            eprintln!("诊断日志：{}", path.display());
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            diag::log!(
+                "app: GGYC {}，系统 {}，参数 {args:?}",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS
+            );
+        }
+        Err(err) => eprintln!("无法创建诊断日志（{err}），继续运行"),
+    }
+}
+
+fn run_platform_command(cmd: Command) -> Result<()> {
     #[cfg(target_os = "windows")]
-    return run_windows_command(cli.cmd);
+    return run_windows_command(cmd);
     #[cfg(target_os = "macos")]
-    return run_macos_command(cli.cmd);
+    return run_macos_command(cmd);
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    return run_other_command(cli.cmd);
+    return run_other_command(cmd);
 }

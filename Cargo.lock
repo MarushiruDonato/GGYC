@@ -117,6 +117,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "diag",
  "media-mac",
  "media-win",
  "peerlink",
@@ -666,6 +667,10 @@ dependencies = [
  "syn 2.0.119",
  "unicode-xid",
 ]
+
+[[package]]
+name = "diag"
+version = "0.1.0"
 
 [[package]]
 name = "diatomic-waker"
@@ -1957,6 +1962,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "diag",
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",
@@ -2465,6 +2471,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "bytes",
+ "diag",
  "dirs",
  "iroh",
  "quinn",
@@ -3268,6 +3275,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "diag",
  "quinn",
  "serde",
  "stream-proto",
@@ -3280,6 +3288,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "diag",
  "quinn",
  "serde",
  "stream-proto",
