@@ -13,7 +13,7 @@ use std::{
 };
 
 use stream_host::CursorUpdate;
-use stream_proto::CursorShape;
+use stream_proto::{CursorShape, SystemCursor};
 use tokio::sync::mpsc;
 use windows_sys::Win32::{
     Foundation::POINT,
@@ -25,7 +25,7 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::{
-            CURSORINFO, GetCursorInfo, GetIconInfo, GetSystemMetrics, HCURSOR, ICONINFO,
+            CURSORINFO, GetCursorInfo, GetIconInfo, GetSystemMetrics, HCURSOR, ICONINFO, LoadCursorW,
             SM_CXCURSOR,
         },
     },
@@ -73,7 +73,8 @@ fn read_bitmap(hbm: HBITMAP) -> Option<(usize, usize, Vec<u8>)> {
 ///
 /// - 彩色光标自带透明度时直接用；不带透明度时，掩码为白的像素是透明的。
 /// - 单色光标（`color` 为 None）的掩码有两倍高：上半是 AND 掩码，下半是 XOR 掩码。
-///   AND=1 且 XOR=1 表示"反色"（I 形光标就是这样画的），这里画成黑色并在外圈补一圈白边，
+///   AND=1 且 XOR=1 表示"反色"（I 形光标、系统的"反色"指针样式就是这样画的）。控制端画不出反色，
+///   这里画成白色并在外圈补一圈黑边：带黑描边的反色箭头就成了普通的白箭头，
 ///   在深色和浅色背景上都看得见。
 pub fn compose_cursor(color: Option<&[u8]>, mask: &[u8], w: usize, h: usize) -> Vec<u8> {
     let mut out = vec![0u8; w * h * 4];
@@ -103,7 +104,7 @@ pub fn compose_cursor(color: Option<&[u8]>, mask: &[u8], w: usize, h: usize) -> 
                     (true, false) => [0, 0, 0, 0],
                     (true, true) => {
                         inverted[i] = true;
-                        [0, 0, 0, 255]
+                        [255, 255, 255, 255]
                     }
                 };
                 out[i * 4..i * 4 + 4].copy_from_slice(&px);
@@ -119,7 +120,7 @@ pub fn compose_cursor(color: Option<&[u8]>, mask: &[u8], w: usize, h: usize) -> 
                         || (y > 0 && inverted[i - w])
                         || (y + 1 < h && inverted[i + w]);
                     if near {
-                        out[i * 4..i * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
+                        out[i * 4..i * 4 + 4].copy_from_slice(&[0, 0, 0, 255]);
                     }
                 }
             }
@@ -174,8 +175,128 @@ fn cursor_scale_percent(pos: POINT) -> u16 {
     percent.clamp(25, 1600) as u16
 }
 
+/// 单色光标重新描一遍时用的放大倍数：先放大这么多倍，在大图上把轮廓磨圆，再缩到实际显示的大小。
+const REDRAW_UPSCALE: usize = 8;
+
+/// 对一张 0～1 的灰度图做高斯模糊（图外当作 0）。
+fn blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    let radius = (sigma * 3.0).ceil() as isize;
+    let kernel: Vec<f32> = (-radius..=radius).map(|d| (-((d * d) as f32) / (2.0 * sigma * sigma)).exp()).collect();
+    let total: f32 = kernel.iter().sum();
+    let pass = |input: &[f32], horizontal: bool| -> Vec<f32> {
+        let mut out = vec![0f32; w * h];
+        for y in 0..h as isize {
+            for x in 0..w as isize {
+                let mut acc = 0f32;
+                for (k, weight) in kernel.iter().enumerate() {
+                    let d = k as isize - radius;
+                    let (sx, sy) = if horizontal { (x + d, y) } else { (x, y + d) };
+                    if sx >= 0 && sy >= 0 && sx < w as isize && sy < h as isize {
+                        acc += input[sy as usize * w + sx as usize] * weight;
+                    }
+                }
+                out[y as usize * w + x as usize] = acc / total;
+            }
+        }
+        out
+    };
+    pass(&pass(src, true), false)
+}
+
+/// 把图缩放到 `dw` x `dh`：每个目标像素取它盖住的那块区域的平均值（按透明度加权，透明像素的颜色不会渗进边缘）。
+fn resample_area(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    const TAPS: usize = 6;
+    let mut out = vec![0u8; dw * dh * 4];
+    for y in 0..dh {
+        for x in 0..dw {
+            let mut acc = [0f64; 4];
+            for ty in 0..TAPS {
+                for tx in 0..TAPS {
+                    let sx = ((x * TAPS + tx) * sw / (dw * TAPS)).min(sw - 1);
+                    let sy = ((y * TAPS + ty) * sh / (dh * TAPS)).min(sh - 1);
+                    let i = (sy * sw + sx) * 4;
+                    let a = f64::from(src[i + 3]);
+                    acc[0] += f64::from(src[i]) * a;
+                    acc[1] += f64::from(src[i + 1]) * a;
+                    acc[2] += f64::from(src[i + 2]) * a;
+                    acc[3] += a;
+                }
+            }
+            let o = (y * dw + x) * 4;
+            if acc[3] > 0.0 {
+                for c in 0..3 {
+                    out[o + c] = (acc[c] / acc[3]).round() as u8;
+                }
+                out[o + 3] = (acc[3] / (TAPS * TAPS) as f64).round() as u8;
+            }
+        }
+    }
+    out
+}
+
+/// 把单色光标重新描成主机上实际显示的大小：轮廓平滑，黑边变细。
+///
+/// 单色光标只有 32 像素、没有半透明，直接放大的话边缘是一格一格的，1 像素的黑边也跟着放大成粗边
+/// （公网实测：主机用"反色"指针样式时就是这样）。做法：
+/// 1. 放大 8 倍，分成"整个形状"和"白色部分"两张图，各自模糊后再取阈值，一格一格的台阶就被磨成了斜线；
+/// 2. 白色部分的阈值取低一点，让白色往外长半个原始像素，黑边就只剩原来一半粗；
+/// 3. 按面积平均缩到目标大小，边缘得到半透明的过渡。
+/// 结果的缩放比例是 100%，控制端不用再放大。
+pub fn smooth_monochrome(shape: &CursorShape) -> CursorShape {
+    let (w, h) = (usize::from(shape.width), usize::from(shape.height));
+    let scale = f64::from(shape.scale_percent.max(100)) / 100.0;
+    // 协议允许的最大边长
+    let limit = 256usize;
+    let dw = ((w as f64 * scale).round() as usize).clamp(1, limit);
+    let dh = ((h as f64 * scale).round() as usize).clamp(1, limit);
+
+    let up = REDRAW_UPSCALE;
+    let (bw, bh) = (w * up, h * up);
+    let mut solid = vec![0f32; bw * bh];
+    let mut white = vec![0f32; bw * bh];
+    for y in 0..bh {
+        for x in 0..bw {
+            let i = ((y / up) * w + x / up) * 4;
+            if shape.rgba[i + 3] != 0 {
+                solid[y * bw + x] = 1.0;
+                if shape.rgba[i] > 127 {
+                    white[y * bw + x] = 1.0;
+                }
+            }
+        }
+    }
+    // 模糊半径是半个原始像素：刚好磨掉一格的台阶，又不会把尖角磨得太圆
+    let sigma = up as f32 * 0.5;
+    let solid = blur(&solid, bw, bh, sigma);
+    let white = blur(&white, bw, bh, sigma);
+    let mut big = vec![0u8; bw * bh * 4];
+    for i in 0..bw * bh {
+        if solid[i] <= 0.5 {
+            continue;
+        }
+        // 白色往外长半个原始像素，但离形状边缘至少留半个原始像素的黑边
+        let is_white = white[i] > 0.16 && solid[i] > 0.84;
+        let v = if is_white { 255 } else { 0 };
+        big[i * 4..i * 4 + 4].copy_from_slice(&[v, v, v, 255]);
+    }
+    CursorShape {
+        width: dw as u16,
+        height: dh as u16,
+        hot_x: ((f64::from(shape.hot_x) * dw as f64 / w as f64).round() as usize).min(dw - 1) as u16,
+        hot_y: ((f64::from(shape.hot_y) * dh as f64 / h as f64).round() as usize).min(dh - 1) as u16,
+        scale_percent: 100,
+        rgba: resample_area(&big, bw, bh, dw, dh),
+        system: shape.system,
+    }
+}
+
 /// 读取一个光标句柄的形状。过大的光标（超过协议上限）返回 None。
 pub fn read_cursor_shape(hcursor: HCURSOR) -> Option<CursorShape> {
+    read_cursor(hcursor).map(|(shape, _)| shape)
+}
+
+/// 同上，另外返回这是不是单色光标。
+fn read_cursor(hcursor: HCURSOR) -> Option<(CursorShape, bool)> {
     unsafe {
         let mut info: ICONINFO = std::mem::zeroed();
         if GetIconInfo(hcursor, &mut info) == 0 {
@@ -190,13 +311,30 @@ pub fn read_cursor_shape(hcursor: HCURSOR) -> Option<CursorShape> {
             DeleteObject(info.hbmColor);
         }
 
+        let monochrome = color.is_none();
         let (w, h, rgba) = match (color, mask) {
             (Some((w, h, color)), mask) => {
                 let mask_px = mask.map(|m| m.2).unwrap_or_default();
+                let has_alpha = color.chunks_exact(4).any(|p| p[3] != 0);
+                diag::log!("cursor: 彩色光标 {w}x{h}，{}", if has_alpha { "自带透明度" } else { "靠掩码透明" });
                 (w, h, compose_cursor(Some(&color), &mask_px, w, h))
             }
             (None, Some((w, h2, mask))) if h2 % 2 == 0 => {
                 let h = h2 / 2;
+                // 各类像素的个数：排查"光标颜色不对"时用（反色像素在控制端画成白色）
+                let (mut black, mut white, mut inverted) = (0u32, 0u32, 0u32);
+                for i in 0..w * h {
+                    match (mask[i * 4] != 0, mask[(w * h + i) * 4] != 0) {
+                        (false, false) => black += 1,
+                        (false, true) => white += 1,
+                        (true, true) => inverted += 1,
+                        (true, false) => {}
+                    }
+                }
+                diag::log!(
+                    "cursor: 单色光标 {w}x{h}，黑 {black} 白 {white} 反色 {inverted} 个像素，系统标准光标 {:?}",
+                    identify_system_cursor(hcursor)
+                );
                 (w, h, compose_cursor(None, &mask, w, h))
             }
             _ => return None,
@@ -208,9 +346,40 @@ pub fn read_cursor_shape(hcursor: HCURSOR) -> Option<CursorShape> {
             hot_y: (info.yHotspot as usize).min(h.saturating_sub(1)) as u16,
             scale_percent: 100,
             rgba,
+            system: None,
         };
-        shape.is_valid().then_some(shape)
+        shape.is_valid().then_some((shape, monochrome))
     }
+}
+
+/// 系统标准光标和它们在 Windows 里的编号（`IDC_*`）。主机和控制端共用这张表。
+pub const SYSTEM_CURSOR_IDS: [(SystemCursor, u16); 14] = [
+    (SystemCursor::Arrow, 32512),
+    (SystemCursor::IBeam, 32513),
+    (SystemCursor::Wait, 32514),
+    (SystemCursor::Cross, 32515),
+    (SystemCursor::UpArrow, 32516),
+    (SystemCursor::SizeNwse, 32642),
+    (SystemCursor::SizeNesw, 32643),
+    (SystemCursor::SizeWe, 32644),
+    (SystemCursor::SizeNs, 32645),
+    (SystemCursor::SizeAll, 32646),
+    (SystemCursor::No, 32648),
+    (SystemCursor::Hand, 32649),
+    (SystemCursor::AppStarting, 32650),
+    (SystemCursor::Help, 32651),
+];
+
+/// 取一个系统标准光标的句柄（系统共享的，不能销毁）。
+pub fn system_cursor_handle(which: SystemCursor) -> HCURSOR {
+    let id = SYSTEM_CURSOR_IDS.iter().find(|(c, _)| *c == which).map_or(32512, |(_, id)| *id);
+    // 标准光标用"整数资源号"来指定：把编号直接当作指针传进去
+    unsafe { LoadCursorW(std::ptr::null_mut(), id as usize as *const u16) }
+}
+
+/// 一个光标句柄是不是系统标准光标之一。应用用标准光标时拿到的就是系统共享的那个句柄，比较句柄即可。
+pub fn identify_system_cursor(hcursor: HCURSOR) -> Option<SystemCursor> {
+    SYSTEM_CURSOR_IDS.iter().map(|(c, _)| *c).find(|c| system_cursor_handle(*c) == hcursor)
 }
 
 /// 光标监视线程的句柄：丢弃后线程退出。
@@ -246,9 +415,13 @@ pub fn watch_cursor(tx: mpsc::UnboundedSender<CursorUpdate>) -> CursorWatcher {
                     if showing
                         && handle != 0
                         && (handle != last_handle || scale != last_scale)
-                        && let Some(mut shape) = read_cursor_shape(ci.hCursor)
+                        && let Some((mut shape, monochrome)) = read_cursor(ci.hCursor)
                     {
                         shape.scale_percent = scale;
+                        shape.system = identify_system_cursor(ci.hCursor);
+                        if monochrome {
+                            shape = smooth_monochrome(&shape);
+                        }
                         last_handle = handle;
                         last_scale = scale;
                         if tx.send(CursorUpdate::Shape(shape)).is_err() {
@@ -292,9 +465,9 @@ mod tests {
         let out = compose_cursor(None, &mask, w, h);
         assert_eq!(&out[0..4], &[0, 0, 0, 255]); // 黑
         assert_eq!(&out[4..8], &[255, 255, 255, 255]); // 白
-        // 透明像素紧挨着反色像素 → 补成白边
-        assert_eq!(&out[8..12], &[255, 255, 255, 255]);
-        assert_eq!(&out[12..16], &[0, 0, 0, 255]); // 反色画成黑
+        // 透明像素紧挨着反色像素 → 补成黑边
+        assert_eq!(&out[8..12], &[0, 0, 0, 255]);
+        assert_eq!(&out[12..16], &[255, 255, 255, 255]); // 反色画成白
     }
 
     #[test]
@@ -317,6 +490,62 @@ mod tests {
         assert_eq!(displayed_cursor_px(32, 144), 48); // 默认大小，150% 缩放
         assert_eq!(displayed_cursor_px(48, 168), 84); // 第 2 档，175% 缩放
         assert!((16..=512).contains(&cursor_base_size()));
+    }
+
+    /// 单色光标按主机上的显示大小重新生成：尺寸、热点跟着放大，边缘出现半透明的过渡像素。
+    #[test]
+    fn monochrome_cursor_is_resized_with_smooth_edges() {
+        // 16x16，左上到右下一个黑色三角形
+        let (w, h) = (16usize, 16usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..=y {
+                rgba[(y * w + x) * 4 + 3] = 255;
+            }
+        }
+        let shape = CursorShape { width: 16, height: 16, hot_x: 8, hot_y: 4, scale_percent: 150, rgba, system: None };
+        let out = smooth_monochrome(&shape);
+        assert_eq!((out.width, out.height, out.scale_percent), (24, 24, 100));
+        assert_eq!((out.hot_x, out.hot_y), (12, 6));
+        assert!(out.is_valid());
+        let alphas: Vec<u8> = out.rgba.chunks_exact(4).map(|p| p[3]).collect();
+        assert!(alphas.iter().any(|&a| a == 255) && alphas.iter().any(|&a| a == 0));
+        assert!(alphas.iter().any(|&a| a > 0 && a < 255), "斜边应该有半透明的过渡像素");
+    }
+
+    /// 把系统自带的反色箭头按 150% 生成出来存成文件，人工看效果用（文件不存在就跳过）。
+    #[test]
+    fn dumps_inverted_arrow_preview() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IMAGE_CURSOR, LR_LOADFROMFILE, LoadImageW};
+        let path = wide("C:\\Windows\\Cursors\\arrow_i.cur");
+        let handle = unsafe { LoadImageW(std::ptr::null_mut(), path.as_ptr(), IMAGE_CURSOR, 32, 32, LR_LOADFROMFILE) };
+        if handle.is_null() {
+            return;
+        }
+        let (mut shape, monochrome) = read_cursor(handle).expect("读取反色箭头失败");
+        assert!(monochrome);
+        shape.scale_percent = 150;
+        let out = smooth_monochrome(&shape);
+        assert_eq!((out.width, out.height), (48, 48));
+        if let Ok(dir) = std::env::var("GGYC_CURSOR_DUMP") {
+            let mut data = vec![out.width as u8, out.height as u8];
+            data.extend_from_slice(&out.rgba);
+            std::fs::write(std::path::Path::new(&dir).join("cursor-smooth.bin"), data).unwrap();
+            let mut data = vec![shape.width as u8, shape.height as u8];
+            data.extend_from_slice(&shape.rgba);
+            std::fs::write(std::path::Path::new(&dir).join("cursor-raw.bin"), data).unwrap();
+        }
+    }
+
+    /// 标准光标都认得出来，而且各不相同。
+    #[test]
+    fn standard_cursors_are_identified_by_handle() {
+        for (which, _) in SYSTEM_CURSOR_IDS {
+            let handle = system_cursor_handle(which);
+            assert!(!handle.is_null(), "{which:?} 没有加载出来");
+            assert_eq!(identify_system_cursor(handle), Some(which));
+        }
+        assert_eq!(identify_system_cursor(std::ptr::null_mut()), None);
     }
 
     #[test]

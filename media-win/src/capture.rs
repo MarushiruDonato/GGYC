@@ -56,7 +56,11 @@ impl VideoPipelineFactory for WinPipelineFactory {
     fn supported_codecs(&self) -> Vec<Codec> {
         let has = |name: &str| gst::ElementFactory::find(name).is_some();
         let mut codecs = vec![Codec::H264];
-        if has("amfh265enc") && has("h265parse") {
+        let hevc_encoder = match EncoderVendor::detect() {
+            Some(EncoderVendor::Nvidia) => "nvd3d11h265enc",
+            _ => "amfh265enc",
+        };
+        if has(hevc_encoder) && has("h265parse") {
             codecs.push(Codec::Hevc);
         }
         codecs
@@ -100,16 +104,108 @@ impl VideoPipelineFactory for WinPipelineFactory {
     }
 }
 
+/// 用哪家显卡的硬件编码器。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderVendor {
+    /// AMD：自建的、打过补丁的 AMF 插件
+    Amf,
+    /// NVIDIA：GStreamer 官方的 NVENC 插件（直接吃 D3D11 纹理）
+    Nvidia,
+}
+
+impl EncoderVendor {
+    /// 看这台机器上哪个编码器能用。两个插件都只在找到对应显卡时才注册元素，所以看元素在不在就行。
+    pub fn detect() -> Option<Self> {
+        let has = |name: &str| gst::ElementFactory::find(name).is_some();
+        if has("amfh264enc") {
+            Some(Self::Amf)
+        } else if has("nvd3d11h264enc") {
+            Some(Self::Nvidia)
+        } else {
+            None
+        }
+    }
+}
+
+/// 给编码器设一个属性；这个版本的插件没有这个属性或者值不合法时只记日志，不让管线起不来。
+///
+/// NVIDIA 这条路是照着插件里的属性名写的，开发机上没有 N 卡，没法实跑，所以宁可少设一个属性也不能崩。
+fn set_encoder_option(encoder: &gst::Element, name: &str, value: &str) {
+    let Some(pspec) = encoder.find_property(name) else {
+        diag::log!("capture: 编码器没有属性 {name}，跳过");
+        return;
+    };
+    let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match <gst::glib::Value as gst::prelude::GstValueExt>::deserialize(value, pspec.value_type()) {
+            Ok(v) => {
+                encoder.set_property_from_value(name, &v);
+                true
+            }
+            Err(_) => false,
+        }
+    }));
+    if !matches!(applied, Ok(true)) {
+        diag::log!("capture: 编码器属性 {name}={value} 没设上");
+    }
+}
+
+/// NVIDIA 编码器的低延迟设置。
+fn configure_nvidia(encoder: &gst::Element, bitrate_kbps: u32, max_qp: i32, gop_size: i32, fps: u8) {
+    for (name, value) in [
+        // 最快的预设加超低延迟调校：不排队、不回看，每进一帧就出一帧
+        ("preset", "p1"),
+        ("tune", "ultra-low-latency"),
+        ("rc-mode", "cbr"),
+        ("b-frames", "0"),
+        ("rc-lookahead", "0"),
+        ("zerolatency", "true"),
+        ("repeat-sequence-header", "true"),
+    ] {
+        set_encoder_option(encoder, name, value);
+    }
+    configure_nvidia_rate(encoder, bitrate_kbps, max_qp, gop_size, fps);
+}
+
+/// 码率相关的设置，运行中换档位时也会重设。
+fn configure_nvidia_rate(encoder: &gst::Element, bitrate_kbps: u32, max_qp: i32, gop_size: i32, fps: u8) {
+    // 缓冲只留一帧的量：编码器就不会为了画质把某一帧编得特别大（否则画面变化大时超码率，表现为"慢动作"）
+    let vbv_kbits = (bitrate_kbps / u32::from(fps.max(1))).max(1);
+    for (name, value) in [
+        ("bitrate", bitrate_kbps.to_string()),
+        ("max-bitrate", bitrate_kbps.to_string()),
+        ("vbv-buffer-size", vbv_kbits.to_string()),
+        ("gop-size", gop_size.to_string()),
+        ("qp-max-i", max_qp.to_string()),
+        ("qp-max-p", max_qp.to_string()),
+    ] {
+        set_encoder_option(encoder, name, &value);
+    }
+}
+
 pub struct WinCapturePipeline {
     pipeline: gst::Pipeline,
     /// 桌面采集元素（测试源时没有），用于运行中切换是否画光标
     capture: Option<gst::Element>,
     encoder: gst::Element,
+    vendor: EncoderVendor,
     codec: Codec,
     format_filter: gst::Element,
     current_bitrate_kbps: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+}
+
+/// 两个关键帧之间的帧数。`interval_secs` 为 0 表示不定时发关键帧，只在控制端请求时才发。
+///
+/// 关键帧比普通帧大几十倍（4K 约 2 MB），每发一个就是一次流量尖峰。远程桌面不需要随机拖动进度，
+/// 丢包后控制端会主动请求，所以默认不定时发。
+fn gop_size_for(fps: u8, interval_secs: u32) -> i32 {
+    if interval_secs == 0 {
+        // 60 帧/秒下约 4.6 小时
+        1_000_000
+    } else {
+        i32::from(fps) * interval_secs as i32
+    }
 }
 
 impl WinCapturePipeline {
@@ -127,7 +223,7 @@ impl WinCapturePipeline {
             .profile
             .target_bitrate_kbps(config.bitrate_override_kbps);
         let max_qp = config.profile.max_qp(config.max_qp_override);
-        let gop_size = i32::from(fps) * config.keyframe_interval_secs as i32;
+        let gop_size = gop_size_for(fps, config.keyframe_interval_secs);
 
         let source_desc = match config.source {
             CaptureSource::Desktop => {
@@ -161,20 +257,31 @@ impl WinCapturePipeline {
         };
 
         let codec = config.profile.codec;
+        let vendor =
+            EncoderVendor::detect().context("这台机器上没有可用的硬件编码器（需要 AMD 或 NVIDIA 显卡）")?;
         // 两种编码都不用 B 帧（AMF 的 HEVC 编码器本来就没有），保证每进一帧就出一帧
-        let encode_desc = match codec {
-            Codec::H264 => format!(
+        let encode_desc = match (vendor, codec) {
+            // NVIDIA 的属性在管线建好之后逐个设（见 configure_nvidia）
+            (EncoderVendor::Nvidia, Codec::H264) => "nvd3d11h264enc name=encoder ! \
+                 video/x-h264,stream-format=byte-stream,alignment=au ! \
+                 h264parse name=parse config-interval=-1"
+                .to_string(),
+            (EncoderVendor::Nvidia, Codec::Hevc) => "nvd3d11h265enc name=encoder ! \
+                 video/x-h265,profile=main,stream-format=byte-stream,alignment=au ! \
+                 h265parse name=parse config-interval=-1"
+                .to_string(),
+            (EncoderVendor::Amf, Codec::H264) => format!(
                 "amfh264enc name=encoder usage=ultra-low-latency b-frames=0 gop-size={gop_size} bitrate={bitrate_kbps} max-qp={max_qp} ! \
                  video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au ! \
                  h264parse name=parse config-interval=-1"
             ),
             // profile=main 同时把输入限定为 8 位 NV12（编码器也接受 10 位 P010）
-            Codec::Hevc => format!(
+            (EncoderVendor::Amf, Codec::Hevc) => format!(
                 "amfh265enc name=encoder usage=ultra-low-latency gop-size={gop_size} bitrate={bitrate_kbps} max-qp-i={max_qp} max-qp-p={max_qp} ! \
                  video/x-h265,profile=main,stream-format=byte-stream,alignment=au ! \
                  h265parse name=parse config-interval=-1"
             ),
-            other => bail!("Windows 主机不支持 {other} 编码"),
+            (_, other) => bail!("Windows 主机不支持 {other} 编码"),
         };
         let pipeline_str = format!(
             "{source_desc} ! d3d11convert name=convert ! \
@@ -195,6 +302,10 @@ impl WinCapturePipeline {
         let encoder = pipeline
             .by_name("encoder")
             .context("找不到 encoder 元素")?;
+        if vendor == EncoderVendor::Nvidia {
+            configure_nvidia(&encoder, bitrate_kbps, max_qp, gop_size, fps);
+        }
+        diag::log!("capture: 编码器 {vendor:?}，{codec}，{bitrate_kbps} kbps");
         let format_filter = pipeline
             .by_name("format")
             .context("找不到 format capsfilter")?;
@@ -360,6 +471,7 @@ impl WinCapturePipeline {
             capture: pipeline.by_name("capture"),
             pipeline,
             encoder,
+            vendor,
             codec,
             format_filter,
             current_bitrate_kbps: Arc::new(AtomicU32::new(bitrate_kbps)),
@@ -382,20 +494,22 @@ impl VideoPipeline for WinCapturePipeline {
         let fps = profile.fps;
         let bitrate = profile.target_bitrate_kbps(bitrate_override_kbps);
         let max_qp = profile.max_qp(max_qp_override);
-        let gop_size = i32::from(fps) * keyframe_interval_secs as i32;
+        let gop_size = gop_size_for(fps, keyframe_interval_secs);
 
         if profile.codec != self.codec {
             bail!("换编码格式需要重建管线");
         }
-        self.encoder.set_property("bitrate", bitrate);
-        // 两个编码器的属性名和类型不一样
-        match self.codec {
-            Codec::Hevc => {
+        // 各个编码器的属性名和类型都不一样
+        match (self.vendor, self.codec) {
+            (EncoderVendor::Nvidia, _) => configure_nvidia_rate(&self.encoder, bitrate, max_qp, gop_size, fps),
+            (EncoderVendor::Amf, Codec::Hevc) => {
+                self.encoder.set_property("bitrate", bitrate);
                 self.encoder.set_property("max-qp-i", max_qp);
                 self.encoder.set_property("max-qp-p", max_qp);
                 self.encoder.set_property("gop-size", gop_size as u32);
             }
-            _ => {
+            (EncoderVendor::Amf, _) => {
+                self.encoder.set_property("bitrate", bitrate);
                 self.encoder.set_property("max-qp", max_qp);
                 self.encoder.set_property("gop-size", gop_size);
             }
@@ -481,6 +595,20 @@ mod tests {
             .parent()
             .unwrap()
             .join("native/build/plugins")
+    }
+
+    /// 按名字设编码器属性：有的设上，没有的、值不对的跳过，都不能崩。
+    #[test]
+    fn encoder_options_are_set_when_present_and_skipped_otherwise() {
+        init_gstreamer(&plugin_dir()).unwrap();
+        let encoder = gst::ElementFactory::make("amfh265enc").build().unwrap();
+        set_encoder_option(&encoder, "bitrate", "4321");
+        assert_eq!(encoder.property::<u32>("bitrate"), 4321);
+        set_encoder_option(&encoder, "usage", "ultra-low-latency");
+        set_encoder_option(&encoder, "no-such-property", "1");
+        set_encoder_option(&encoder, "bitrate", "not-a-number");
+        set_encoder_option(&encoder, "usage", "no-such-preset");
+        assert_eq!(encoder.property::<u32>("bitrate"), 4321);
     }
 
     #[tokio::test]
