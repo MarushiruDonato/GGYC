@@ -272,6 +272,9 @@ struct _GstLanScreenCaptureSrc
   gboolean last_was_repeat;
   GstClockTime last_emit;
   GstClockTime last_pts;
+  /* GGYC: earliest "on schedule" time of the next frame, used to keep the
+   * rate at the configured framerate (see create_event) */
+  GstClockTime rate_tat;
   HANDLE timer;                 /* high resolution waitable timer */
   HANDLE wake_event;            /* signalled by unlock() */
   gboolean winmm_period;
@@ -1248,6 +1251,7 @@ gst_lan_screen_capture_src_start (GstBaseSrc * bsrc)
   self->min_latency = self->max_latency = GST_CLOCK_TIME_NONE;
 
   self->have_emitted = FALSE;
+  self->rate_tat = GST_CLOCK_TIME_NONE;
   self->last_fresh_emit = self->last_emit = self->last_sched = GST_CLOCK_TIME_NONE;
   self->last_was_repeat = FALSE;
   self->last_pts = GST_CLOCK_TIME_NONE;
@@ -2037,6 +2041,18 @@ gst_lan_screen_capture_src_create_event (GstBaseSrc * bsrc, guint64 offset,
     /* Phase B: precise wait.  Fresh content goes out at fresh_time (which is
      * "now" after an idle period), otherwise at the repeat time. */
     target = fresh_seen ? fresh_time : repeat_time;
+    /* GGYC: hard cap on the rate.  A fresh frame right after a repeat goes
+     * out immediately (low latency), and fresh frames may come `tolerance`
+     * early; with a busy high refresh rate desktop that added up to 63..87
+     * fps for a 60 fps stream, more than a 60 Hz viewer can show.
+     * Rule (GCRA): every frame moves the schedule one interval forward, and
+     * a frame may be at most one interval ahead of the schedule.  So one
+     * early frame after an idle period is still allowed, credit does not
+     * pile up during a stall, and the sustained rate is exactly the
+     * configured framerate. */
+    if (GST_CLOCK_TIME_IS_VALID (self->rate_tat) &&
+        self->rate_tat > interval && target < self->rate_tat - interval)
+      target = self->rate_tat - interval;
     sched = target;
     if (!gst_lan_screen_capture_src_sleep_until (self, clock, target)) {
       ret = GST_FLOW_FLUSHING;
@@ -2069,6 +2085,8 @@ gst_lan_screen_capture_src_create_event (GstBaseSrc * bsrc, guint64 offset,
   GST_BUFFER_DURATION (buffer) = interval;
 
   self->last_emit = acquire;
+  self->rate_tat = (GST_CLOCK_TIME_IS_VALID (self->rate_tat) &&
+      self->rate_tat > acquire ? self->rate_tat : acquire) + interval;
   self->last_sched = (!cap_info.fresh && GST_CLOCK_TIME_IS_VALID (sched) &&
       acquire <= sched + interval / 2) ? sched : acquire;
   if (cap_info.fresh) {
