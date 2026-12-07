@@ -18,6 +18,6 @@ pub use datagram::{
 };
 pub use fec::{packetize_frame, recover_group_shard};
 pub use input::{InputEvent, MouseButton};
-pub use profile::{Capabilities, Codec, MonitorInfo, Quality, VideoProfile, negotiate_codec};
+pub use profile::{Capabilities, Codec, MonitorInfo, Quality, VideoProfile, choose_codec, negotiate_codec};
 pub use quic::{LanServer, STREAM_ALPN, connect_lan, stream_transport_config};
 pub use rtx::{CompletedFrame, FrameReassembler, FrameSendCache, LossStats};

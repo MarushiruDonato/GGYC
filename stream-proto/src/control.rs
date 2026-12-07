@@ -22,6 +22,9 @@ pub enum ControlMessage {
         monitors: Vec<MonitorInfo>,
         active_monitor: i32,
         active_profile: VideoProfile,
+        /// 主机能编码的格式；旧版主机不带这个字段，按只支持 H.264 处理
+        #[serde(default)]
+        capabilities: Capabilities,
     },
     StartStream {
         profile: VideoProfile,

@@ -208,6 +208,18 @@ pub fn negotiate_codec(host: &Capabilities, client: &Capabilities, is_lan: bool)
         .find(|c| host.codecs.contains(c) && client.codecs.contains(c))
 }
 
+/// 决定一次会话用哪种编码：用户指定了并且双方都支持就用它，否则按 [`negotiate_codec`] 自动选。
+pub fn choose_codec(
+    host: &Capabilities,
+    client: &Capabilities,
+    is_lan: bool,
+    preferred: Option<Codec>,
+) -> Option<Codec> {
+    preferred
+        .filter(|c| host.codecs.contains(c) && client.codecs.contains(c))
+        .or_else(|| negotiate_codec(host, client, is_lan))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,5 +275,11 @@ mod tests {
         assert_eq!(negotiate_codec(&host, &m1_pro, true), Some(Codec::H264));
         assert_eq!(negotiate_codec(&host, &m1_pro, false), Some(Codec::Hevc));
         assert_eq!(negotiate_codec(&host, &modern, false), Some(Codec::Av1));
+
+        // 用户指定的编码优先；对方不支持时退回自动协商
+        assert_eq!(choose_codec(&host, &m1_pro, true, Some(Codec::Hevc)), Some(Codec::Hevc));
+        assert_eq!(choose_codec(&host, &m1_pro, false, Some(Codec::Av1)), Some(Codec::Hevc));
+        let h264_only = Capabilities::default();
+        assert_eq!(choose_codec(&h264_only, &m1_pro, false, Some(Codec::Hevc)), Some(Codec::H264));
     }
 }
