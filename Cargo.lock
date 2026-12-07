@@ -119,6 +119,8 @@ dependencies = [
  "clap",
  "media-mac",
  "media-win",
+ "peerlink",
+ "quinn",
  "serde_json",
  "stream-client",
  "stream-host",
@@ -2462,6 +2464,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "bytes",
  "dirs",
  "iroh",
  "quinn",

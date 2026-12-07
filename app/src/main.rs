@@ -1,8 +1,9 @@
-//! GGYC 命令行入口：主机（host）、控制端（connect）与本地回环基准（bench）。
+//! GGYC 命令行入口：主机（host）、控制端（connect）、设备配对（pair / devices）与本地回环基准（bench）。
 
 use std::{
     net::SocketAddr,
     path::PathBuf,
+    sync::Arc,
     time::Instant,
 };
 
@@ -11,7 +12,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use stream_client::{
     ClientOptions, ClientSessionSummary, DecodeSample, VideoSink, run_client_session,
 };
-use stream_proto::{Capabilities, Codec, CompletedFrame, Quality, VideoProfile, connect_lan};
+use peerlink::{Event, Sink, Store};
+use stream_proto::{
+    Codec, CompletedFrame, Quality, VideoProfile, connect_lan,
+    stream_transport_config,
+};
 
 #[derive(Parser)]
 #[command(name = "ggyc", version, about = "GGYC 低延迟远程桌面与串流")]
@@ -40,6 +45,23 @@ enum CaptureModeArg {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum CodecArg {
+    Auto,
+    H264,
+    Hevc,
+}
+
+impl From<CodecArg> for Option<Codec> {
+    fn from(value: CodecArg) -> Self {
+        match value {
+            CodecArg::Auto => None,
+            CodecArg::H264 => Some(Codec::H264),
+            CodecArg::Hevc => Some(Codec::Hevc),
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum QualityArg {
     Standard,
     High,
@@ -56,7 +78,22 @@ impl From<QualityArg> for Quality {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 启动 Windows 主机端，等待局域网控制端直连。
+    /// 设备配对。不带参数：显示配对码并等待对方；带配对码：向显示配对码的设备发起配对。
+    /// 配对期间本机的主机程序不能同时运行。
+    Pair {
+        /// 对方显示的配对码
+        code: Option<String>,
+        /// 本机在对方设备列表里显示的名字（默认用主机名）
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// 列出已配对的设备。
+    Devices,
+    /// 从设备列表里删除一台设备（按名字或设备 ID 前缀）。
+    Unpair { device: String },
+    /// 网络诊断：信令是否在线、局域网地址、公网地址与 NAT 类型。
+    Doctor,
+    /// 启动 Windows 主机端：等待局域网直连，以及已配对设备经打洞建立的直连。
     Host {
         #[arg(long, default_value = "0.0.0.0:50680")]
         bind: String,
@@ -82,6 +119,9 @@ enum Command {
         keyframe_interval: u32,
         #[arg(long)]
         plugin_dir: Option<PathBuf>,
+        /// 只接受局域网 IP 直连，不上线等待已配对设备
+        #[arg(long)]
+        no_p2p: bool,
         /// 调试用：把收到的键鼠事件追加写到这个文件（会记录每一次按键，排查完就关掉）
         #[arg(long)]
         input_log: Option<PathBuf>,
@@ -89,9 +129,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// 作为控制端连接局域网主机（Mac 上打开 Metal 零拷贝窗口）。
+    /// 作为控制端连接主机（Mac 上打开 Metal 零拷贝窗口）。
     Connect {
-        /// 主机地址，如 192.168.1.10 或 192.168.1.10:50680
+        /// 已配对设备的名字（经打洞直连，局域网和公网都可用），
+        /// 或主机的 IP 地址，如 192.168.1.10、192.168.1.10:50680（局域网直连，不校验对方身份）
         target: String,
         #[arg(long, default_value_t = 1080)]
         height: u16,
@@ -99,6 +140,9 @@ enum Command {
         fps: u8,
         #[arg(long, value_enum, default_value = "standard")]
         quality: QualityArg,
+        /// 视频编码：auto 按网络自动选（局域网 H.264，公网优先 HEVC），也可以指定 h264 / hevc
+        #[arg(long, value_enum, default_value = "auto")]
+        codec: CodecArg,
         #[arg(long, default_value_t = -1)]
         monitor: i32,
         #[arg(long, default_value_t = 0.0)]
@@ -138,6 +182,9 @@ enum Command {
         fps: u8,
         #[arg(long, value_enum, default_value = "standard")]
         quality: QualityArg,
+        /// 视频编码：auto 按网络自动选（局域网 H.264，公网优先 HEVC），也可以指定 h264 / hevc
+        #[arg(long, value_enum, default_value = "auto")]
+        codec: CodecArg,
         #[arg(long, default_value_t = 0.0)]
         loss: f64,
         #[arg(long, default_value_t = 30)]
@@ -164,6 +211,11 @@ impl NullVideoSink {
 }
 
 impl VideoSink for NullVideoSink {
+    fn supported_codecs(&self) -> Vec<Codec> {
+        // 不解码，收到什么都只计数
+        vec![Codec::H264, Codec::Hevc]
+    }
+
     fn push_encoded(&mut self, frame: &CompletedFrame) -> Result<()> {
         self.samples.push(DecodeSample {
             frame_id: frame.frame_id,
@@ -176,6 +228,134 @@ impl VideoSink for NullVideoSink {
 
     fn drain_decode_samples(&mut self) -> Vec<DecodeSample> {
         std::mem::take(&mut self.samples)
+    }
+}
+
+/// 命令行里把 peerlink 的事件打印到 stderr。
+fn cli_sink() -> Sink {
+    Arc::new(|event| match event {
+        Event::SignalingOffline => eprintln!("没连上信令服务器，对方可能找不到本机"),
+        Event::PairCode { code } => {
+            eprintln!("配对码：{code}");
+            eprintln!("在另一台设备上执行：ggyc pair {code}");
+            eprintln!("等待对方输入配对码……（Ctrl+C 取消）");
+        }
+        Event::PairRejected { failures, max } => {
+            eprintln!("收到一次口令错误的配对请求（{failures}/{max}）")
+        }
+        Event::PairError { error } => eprintln!("一次配对请求出错：{error}"),
+        Event::Connecting { device } => eprintln!("正在联系 {device}……"),
+        Event::Punching => eprintln!("正在打洞……"),
+        Event::Connected { device, addr } => eprintln!("已和 {device} 建立直连：{addr}"),
+        Event::Unpaired { id } => eprintln!("拒绝了一台未配对的设备：{id}"),
+        Event::TunnelFailed { device, error } => eprintln!("{device} 的连接请求失败：\n{error}"),
+        _ => {}
+    })
+}
+
+/// 配对、设备列表和网络诊断：两个平台通用。
+fn run_peer_command(cmd: Command) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let store = Store::open()?;
+    match cmd {
+        Command::Pair { code, name } => {
+            let name = name.unwrap_or_else(peerlink::host_name);
+            let saved = rt.block_on(async {
+                match code {
+                    Some(code) => peerlink::pair::join(&store, &code, &name).await,
+                    None => peerlink::pair::listen(&store, &name, &cli_sink()).await,
+                }
+            })?;
+            println!("配对成功，对方已保存为：{saved}");
+            Ok(())
+        }
+        Command::Devices => {
+            let devices = store.devices()?;
+            if devices.is_empty() {
+                println!("还没有配对的设备。在一台设备上执行 ggyc pair，在另一台上执行 ggyc pair <配对码>。");
+            }
+            for d in devices {
+                println!("{}\t{}", d.name, d.id);
+            }
+            Ok(())
+        }
+        Command::Unpair { device } => {
+            let removed = store.remove_device(&device)?;
+            println!("已删除：{}", removed.name);
+            Ok(())
+        }
+        Command::Doctor => {
+            let report = rt.block_on(peerlink::doctor::run(&store))?;
+            println!("{report}");
+            Ok(())
+        }
+        _ => unreachable!("不是配对类命令"),
+    }
+}
+
+/// 控制端的连接目标。
+enum Target {
+    /// 局域网 IP 直连：不校验对方身份，调试和测延迟时用
+    Addr(SocketAddr),
+    /// 已配对设备的名字：经信令找到对方并打洞直连
+    Device(String),
+}
+
+fn parse_target(raw: &str) -> Target {
+    match parse_target_addr(raw, 50680) {
+        Ok(addr) => Target::Addr(addr),
+        Err(_) => Target::Device(raw.to_string()),
+    }
+}
+
+/// 一条到主机的连接，以及维持它所需的端点。
+struct Link {
+    conn: quinn::Connection,
+    lan: Option<quinn::Endpoint>,
+    p2p: Option<(peerlink::punch::Tunnel, peerlink::tunnel::Endpoint)>,
+}
+
+impl Link {
+    async fn open(target: &Target) -> Result<Self> {
+        match target {
+            Target::Addr(addr) => {
+                let (ep, conn) = connect_lan(*addr).await?;
+                Ok(Self { conn, lan: Some(ep), p2p: None })
+            }
+            Target::Device(name) => {
+                let store = Store::open()?;
+                let endpoint = peerlink::tunnel::bind_client(&store).await?;
+                let connected = peerlink::tunnel::connect(
+                    &endpoint,
+                    &store,
+                    name,
+                    stream_transport_config(),
+                    &cli_sink(),
+                )
+                .await;
+                match connected {
+                    Ok((_device, tunnel, report)) => {
+                        eprintln!("{report}");
+                        Ok(Self { conn: tunnel.conn.clone(), lan: None, p2p: Some((tunnel, endpoint)) })
+                    }
+                    Err(err) => {
+                        endpoint.close().await;
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn close(self) {
+        self.conn.close(0u32.into(), b"done");
+        if let Some(ep) = self.lan {
+            ep.wait_idle().await;
+        }
+        if let Some((tunnel, endpoint)) = self.p2p {
+            tunnel.close().await;
+            endpoint.close().await;
+        }
     }
 }
 
@@ -274,8 +454,7 @@ fn fmt_opt(v: Option<f64>) -> String {
 
 #[cfg(target_os = "windows")]
 fn run_windows_command(cmd: Command) -> Result<()> {
-    use std::sync::Arc;
-    use media_win::{WinH264Decoder, WinPipelineFactory, init_gstreamer, verify_plugins_loaded};
+    use media_win::{WinPipelineFactory, WinVideoDecoder, init_gstreamer, verify_plugins_loaded};
     use stream_host::{
         CaptureApi, CaptureMode, CaptureSource, HostSessionConfig, run_host_session,
     };
@@ -299,6 +478,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             max_qp,
             keyframe_interval,
             plugin_dir,
+            no_p2p,
             input_log,
             json,
         } => {
@@ -371,25 +551,78 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                             .to_string(),
                     );
                 }
+                // 已配对设备经信令找到本机后打洞直连；信令端点起不来时只保留局域网 IP 直连
+                let p2p_sink = cli_sink();
+                let mut p2p = if no_p2p {
+                    None
+                } else {
+                    let opened = async {
+                        let store = Store::open()?;
+                        let endpoint = peerlink::tunnel::bind_host(&store).await?;
+                        anyhow::Ok((store, endpoint))
+                    }
+                    .await;
+                    match opened {
+                        Ok((store, endpoint)) => {
+                            let paired = store.devices().map(|d| d.len()).unwrap_or(0);
+                            info(format!(
+                                "已上线等待已配对设备（共 {paired} 台）。本机设备 ID：{}",
+                                endpoint.id()
+                            ));
+                            Some((store, endpoint))
+                        }
+                        Err(err) => {
+                            eprintln!("无法上线等待已配对设备，只接受局域网 IP 直连：{err:#}");
+                            None
+                        }
+                    }
+                };
                 emit(serde_json::json!({
                     "event": "ready",
                     "listen": server.local_addr().to_string(),
+                    "device_id": p2p.as_ref().map(|(_, ep)| ep.id().to_string()),
                     "monitors": monitors,
                 }));
                 'accept: loop {
-                    let incoming = tokio::select! {
+                    // 三个来源：Ctrl+C、局域网 IP 直连、已配对设备的打洞直连
+                    let accepted = tokio::select! {
                         _ = tokio::signal::ctrl_c() => break 'accept,
-                        incoming = server.accept() => incoming,
-                    };
-                    let Some(inc) = incoming else { break };
-                    let conn = match inc.await {
-                        Ok(conn) => conn,
-                        Err(err) => {
-                            eprintln!("握手失败: {err:#}");
-                            continue;
+                        incoming = server.accept() => {
+                            let Some(inc) = incoming else { break 'accept };
+                            match inc.await {
+                                Ok(conn) => {
+                                    let peer = conn.remote_address().to_string();
+                                    Some((conn, peer, None))
+                                }
+                                Err(err) => {
+                                    eprintln!("握手失败: {err:#}");
+                                    continue 'accept;
+                                }
+                            }
                         }
+                        res = async {
+                            match &p2p {
+                                Some((store, endpoint)) => {
+                                    peerlink::tunnel::accept(endpoint, store, stream_transport_config(), &p2p_sink).await
+                                }
+                                None => std::future::pending().await,
+                            }
+                        } => match res {
+                            Ok((device, tunnel, report)) => {
+                                info(format!("{report}"));
+                                let peer = format!("{}（{}）", device.name, tunnel.peer_addr());
+                                Some((tunnel.conn.clone(), peer, Some(tunnel)))
+                            }
+                            Err(err) => {
+                                eprintln!("已停止等待已配对设备：{err:#}");
+                                None
+                            }
+                        },
                     };
-                    let peer = conn.remote_address().to_string();
+                    let Some((conn, peer, tunnel)) = accepted else {
+                        p2p = None;
+                        continue;
+                    };
                     info(format!("控制端已连接: {peer}"));
                     emit(serde_json::json!({ "event": "connected", "peer": peer }));
                     // 会话放到独立任务里：Ctrl+C 时先关闭连接，让会话正常拆除管线后再退出
@@ -415,11 +648,17 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                             emit(serde_json::json!({ "event": "session_end", "peer": peer, "ok": false, "error": err.to_string() }));
                         }
                     }
+                    if let Some(tunnel) = tunnel {
+                        tunnel.close().await;
+                    }
                     if quit {
                         break;
                     }
                 }
                 info("收到退出信号，关闭主机...".into());
+                if let Some((_, endpoint)) = p2p {
+                    endpoint.close().await;
+                }
                 server.close();
                 Ok::<(), anyhow::Error>(())
             })?;
@@ -431,6 +670,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             height,
             fps,
             quality,
+            codec,
             monitor,
             loss,
             jitter_ms,
@@ -445,7 +685,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             if !(0.0..=0.2).contains(&loss) {
                 bail!("--loss 必须在 0.0..=0.2 之间");
             }
-            let addr = parse_target_addr(&target, 50680)?;
+            let target = parse_target(&target);
             let profile = build_profile(height, fps, quality)?;
             if !no_display {
                 let pdir = resolve_plugin_dir(plugin_dir)?;
@@ -454,7 +694,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             let sink: Box<dyn VideoSink> = if no_display {
                 Box::new(NullVideoSink::new())
             } else {
-                Box::new(WinH264Decoder::new()?)
+                Box::new(WinVideoDecoder::new()?)
             };
             let opts = ClientOptions {
                 desired_profile: profile,
@@ -462,14 +702,13 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                 jitter_ms,
                 simulated_loss: loss,
                 max_frames: frames,
-                capabilities: Capabilities::default(),
+                preferred_codec: codec.into(),
                 ..Default::default()
             };
             let summary = rt.block_on(async move {
-                let (ep, conn) = connect_lan(addr).await?;
-                let res = run_client_session(conn.clone(), sink, opts).await;
-                conn.close(0u32.into(), b"done");
-                ep.wait_idle().await;
+                let link = Link::open(&target).await?;
+                let res = run_client_session(link.conn.clone(), sink, opts).await;
+                link.close().await;
                 res
             })?;
             print_summary(&summary, json)
@@ -483,6 +722,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             height,
             fps,
             quality,
+            codec,
             loss,
             jitter_ms,
             switch_test,
@@ -514,6 +754,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                 keyframe_interval_secs: 2,
                 ..Default::default()
             };
+            let bench_codec = Option::<Codec>::from(codec).unwrap_or(Codec::H264);
             let switch_schedule = if switch_test {
                 vec![
                     (
@@ -522,10 +763,10 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                             height: 720,
                             fps,
                             quality: Quality::High,
-                            codec: Codec::H264,
+                            codec: bench_codec,
                         },
                     ),
-                    ((frames * 2 / 3).max(40), profile),
+                    ((frames * 2 / 3).max(40), VideoProfile { codec: bench_codec, ..profile }),
                 ]
             } else {
                 Vec::new()
@@ -536,7 +777,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                 simulated_loss: loss,
                 max_frames: Some(frames),
                 switch_schedule,
-                capabilities: Capabilities::default(),
+                preferred_codec: codec.into(),
                 ..Default::default()
             };
 
@@ -549,7 +790,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                     run_host_session(conn, factory, host_cfg).await
                 });
 
-                let decoder = Box::new(WinH264Decoder::new()?);
+                let decoder = Box::new(WinVideoDecoder::new()?);
                 let (ep, conn) = connect_lan(addr).await?;
                 let summary = run_client_session(conn.clone(), decoder, opts).await?;
                 conn.close(0u32.into(), b"bench-done");
@@ -558,6 +799,9 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                 Ok::<ClientSessionSummary, anyhow::Error>(summary)
             })?;
             print_summary(&summary, json)
+        }
+        Command::Pair { .. } | Command::Devices | Command::Unpair { .. } | Command::Doctor => {
+            unreachable!("配对类命令在 main 里已经处理")
         }
     }
 }
@@ -570,6 +814,7 @@ fn run_macos_command(cmd: Command) -> Result<()> {
             height,
             fps,
             quality,
+            codec,
             monitor,
             loss,
             jitter_ms,
@@ -584,7 +829,7 @@ fn run_macos_command(cmd: Command) -> Result<()> {
             if !(0.0..=0.2).contains(&loss) {
                 bail!("--loss 必须在 0.0..=0.2 之间");
             }
-            let addr = parse_target_addr(&target, 50680)?;
+            let target = parse_target(&target);
             let profile = build_profile(height, fps, quality)?;
             let opts = ClientOptions {
                 desired_profile: profile,
@@ -592,7 +837,7 @@ fn run_macos_command(cmd: Command) -> Result<()> {
                 jitter_ms,
                 simulated_loss: loss,
                 max_frames: frames,
-                capabilities: Capabilities::default(),
+                preferred_codec: codec.into(),
                 show_present_row: !no_display,
                 audio: !no_display && !no_audio,
                 ..Default::default()
@@ -607,17 +852,19 @@ fn run_macos_command(cmd: Command) -> Result<()> {
                     Box::new(media_mac::MacVideoSink::new("GGYC", display_sync, !view_only)?)
                 };
                 rt.block_on(async move {
-                    let (ep, conn) = connect_lan(addr).await?;
-                    let res = run_client_session(conn.clone(), sink, opts).await;
-                    conn.close(0u32.into(), b"done");
-                    ep.wait_idle().await;
+                    let link = Link::open(&target).await?;
+                    let res = run_client_session(link.conn.clone(), sink, opts).await;
+                    link.close().await;
                     res
                 })
             })?;
             print_summary(&summary, json)
         }
         Command::Host { .. } | Command::Bench { .. } => {
-            bail!("当前阶段（M1）仅 Windows 支持 host 与 bench，Mac 端请使用 `ggyc connect <HOST:PORT>`")
+            bail!("目前只有 Windows 支持 host 与 bench，Mac 端请使用 `ggyc connect <设备名或 IP>`")
+        }
+        Command::Pair { .. } | Command::Devices | Command::Unpair { .. } | Command::Doctor => {
+            unreachable!("配对类命令在 main 里已经处理")
         }
     }
 }
@@ -628,7 +875,16 @@ fn run_other_command(_cmd: Command) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    // 打洞用的 UDP 不经过 HTTP 代理，而信令请求走系统代理时常常失败。
+    // SAFETY: 此时还没有创建任何其他线程。
+    unsafe { peerlink::ignore_system_proxy() };
     let cli = Cli::parse();
+    if matches!(
+        cli.cmd,
+        Command::Pair { .. } | Command::Devices | Command::Unpair { .. } | Command::Doctor
+    ) {
+        return run_peer_command(cli.cmd);
+    }
     #[cfg(target_os = "windows")]
     return run_windows_command(cli.cmd);
     #[cfg(target_os = "macos")]

@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+peerlink = { path = "../peerlink" }
+quinn.workspace = true
 serde_json.workspace = true
 stream-client = { path = "../stream-client" }
 stream-proto = { path = "../stream-proto" }
