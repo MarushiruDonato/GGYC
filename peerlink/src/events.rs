@@ -48,6 +48,11 @@ pub enum Event {
     Unpaired { id: String },
     /// 一次接收失败（接收端继续运行）。
     ReceiveFailed { device: String, error: String },
+
+    // 串流隧道
+    /// 一台已配对设备请求建立串流隧道，但打洞失败（继续等待下一次）。
+    /// `error` 里带完整的打洞诊断信息。
+    TunnelFailed { device: String, error: String },
 }
 
 /// 事件接收者。可能在任意线程被调用，不要在里面做耗时的事。

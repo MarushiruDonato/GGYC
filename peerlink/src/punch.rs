@@ -14,9 +14,10 @@
 //! 端到端认证）告诉对方，拨号方只接受这个指纹。拨号方再出示信令里约定的一次性口令。
 
 use std::{
+    fmt,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -49,7 +50,11 @@ const ALPN: &[u8] = b"ggyc-data/1";
 const PREDICT_BEFORE: u16 = 64;
 const PREDICT_AFTER: u16 = 192;
 /// 观测到的端口相差超过这个数，就认为端口是随机分配的，无法预测。
-const PREDICT_MAX_SPREAD: u16 = 512;
+///
+/// 有的 NAT 给每个目的地各记一个递增的计数（实测：同一个 STUN 服务器两次探测的端口只差 1，
+/// 不同服务器之间差几百），端口都落在同一小段里。所以范围放宽到几千：一轮多发几千个包，
+/// 约 3 秒发完。真正在整个端口空间随机分配的 NAT，相差通常远大于这个数。
+const PREDICT_MAX_SPREAD: u16 = 4096;
 
 const SPRAY_INTERVAL: Duration = Duration::from_millis(500);
 const PUNCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -96,6 +101,93 @@ impl Tunnel {
     }
 }
 
+/// 一方的网络情况（诊断用）。
+#[derive(Debug, Clone)]
+pub struct PunchSide {
+    pub public_ip: Ipv4Addr,
+    /// 各 STUN 服务器看到的公网端口
+    pub ports: Vec<u16>,
+    pub nat: NatKind,
+    /// 局域网候选地址
+    pub local: Vec<SocketAddrV4>,
+}
+
+impl fmt::Display for PunchSide {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let nat = match self.nat {
+            NatKind::Fixed => "映射固定",
+            NatKind::SymmetricPredictable => "对称型（端口有规律）",
+            NatKind::SymmetricRandom => "对称型（端口随机）",
+        };
+        let local: Vec<String> = self.local.iter().map(|a| a.to_string()).collect();
+        write!(
+            f,
+            "公网 {}，端口 {:?}，NAT {nat}；局域网候选 {}",
+            self.public_ip,
+            self.ports,
+            if local.is_empty() { "无".to_string() } else { local.join(", ") }
+        )
+    }
+}
+
+/// 一次打洞的诊断信息：NAT 类型、双方候选地址、各阶段耗时和失败点。
+///
+/// 只陈述事实，不给操作建议。[`establish_with`] 失败时把它作为错误的上下文返回，
+/// 上层可以用 `err.downcast_ref::<PunchReport>()` 取出来单独展示。
+#[derive(Debug, Clone, Default)]
+pub struct PunchReport {
+    /// 进行到（或失败在）哪个阶段
+    pub stage: &'static str,
+    /// 失败原因；成功时为 None
+    pub error: Option<String>,
+    pub mine: Option<PunchSide>,
+    pub peer: Option<PunchSide>,
+    /// 本机是开门方还是拨号方（还没走到这一步时为 None）
+    pub i_open: Option<bool>,
+    pub try_lan: bool,
+    pub try_public: bool,
+    pub stun_ms: Option<u64>,
+    pub signal_ms: Option<u64>,
+    pub connect_ms: Option<u64>,
+}
+
+impl fmt::Display for PunchReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ms = |v: Option<u64>| v.map_or("未进行".to_string(), |v| format!("{v} ms"));
+        match &self.error {
+            Some(err) => writeln!(f, "打洞失败，失败在「{}」阶段：{err}", self.stage)?,
+            None => writeln!(f, "打洞成功")?,
+        }
+        match &self.mine {
+            Some(side) => writeln!(f, "  本机      {side}")?,
+            None => writeln!(f, "  本机      未探测到公网地址")?,
+        }
+        match &self.peer {
+            Some(side) => writeln!(f, "  对方      {side}")?,
+            None => writeln!(f, "  对方      未收到对方的地址")?,
+        }
+        let role = match self.i_open {
+            Some(true) => "本机开门，对方拨号",
+            Some(false) => "对方开门，本机拨号",
+            None => "未确定",
+        };
+        let path = match (self.try_lan, self.try_public) {
+            (true, true) => "局域网地址和公网地址同时尝试",
+            (true, false) => "只尝试局域网地址",
+            (false, true) => "只尝试公网地址",
+            (false, false) => "没有可尝试的地址",
+        };
+        writeln!(f, "  分工      {role}；{path}")?;
+        write!(
+            f,
+            "  耗时      STUN 探测 {}，交换候选地址 {}，打洞连接 {}",
+            ms(self.stun_ms),
+            ms(self.signal_ms),
+            ms(self.connect_ms)
+        )
+    }
+}
+
 /// 通过信令流和对方协调打洞，返回直连通道。`initiator` 是发起信令的一方，
 /// `local_ips` 是本机的局域网地址。
 pub async fn establish<W, R>(
@@ -108,8 +200,50 @@ where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
+    let mut report = PunchReport::default();
+    establish_inner(tx, rx, initiator, local_ips, transport(), &mut report).await
+}
+
+/// 同 [`establish`]，但直连通道使用调用方给的 QUIC 传输参数（串流需要数据报和更短的保活间隔），
+/// 并返回这次打洞的诊断信息。失败时诊断信息作为错误的上下文，可以 `downcast_ref::<PunchReport>()`。
+pub async fn establish_with<W, R>(
+    tx: &mut W,
+    rx: &mut R,
+    initiator: bool,
+    local_ips: &[Ipv4Addr],
+    transport: Arc<quinn::TransportConfig>,
+) -> Result<(Tunnel, PunchReport)>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    let mut report = PunchReport::default();
+    match establish_inner(tx, rx, initiator, local_ips, transport, &mut report).await {
+        Ok(tunnel) => Ok((tunnel, report)),
+        Err(err) => {
+            report.error = Some(format!("{err:#}"));
+            Err(err.context(report))
+        }
+    }
+}
+
+async fn establish_inner<W, R>(
+    tx: &mut W,
+    rx: &mut R,
+    initiator: bool,
+    local_ips: &[Ipv4Addr],
+    transport: Arc<quinn::TransportConfig>,
+    report: &mut PunchReport,
+) -> Result<Tunnel>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    report.stage = "STUN 探测";
+    let started = Instant::now();
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
     let (ip, ports) = stun_probe(&socket).await?;
+    report.stun_ms = Some(started.elapsed().as_millis() as u64);
     let fixed = ports.iter().all(|p| *p == ports[0]);
     let local_port = socket.local_addr()?.port();
 
@@ -125,6 +259,15 @@ where
         cert_fp: blake3::hash(&cert_der).to_hex().to_string(),
         token: crate::store::to_hex(&iroh::SecretKey::generate().to_bytes()),
     };
+    let side = |h: &Hello| PunchSide {
+        public_ip: h.ip,
+        ports: h.ports.clone(),
+        nat: classify(&h.ports),
+        local: h.local.clone(),
+    };
+    report.mine = Some(side(&mine));
+    report.stage = "交换候选地址";
+    let started = Instant::now();
     let peer: Hello = if initiator {
         write_frame(tx, &mine).await?;
         read_frame(rx).await?
@@ -133,6 +276,10 @@ where
         write_frame(tx, &mine).await?;
         peer
     };
+    report.signal_ms = Some(started.elapsed().as_millis() as u64);
+    if !peer.ports.is_empty() {
+        report.peer = Some(side(&peer));
+    }
     let token = if initiator { mine.token.clone() } else { peer.token.clone() };
     if peer.ports.is_empty() {
         bail!("对方没有给出公网地址");
@@ -163,28 +310,36 @@ where
         ),
     };
 
+    report.i_open = Some(i_open);
+    report.try_lan = try_lan;
+    report.try_public = public_opener.is_some();
+    report.stage = "打洞连接";
+    let started = Instant::now();
+
     let mut addrs: Vec<SocketAddr> = Vec::new();
     if try_lan {
         addrs.extend(peer.local.iter().map(|a| SocketAddr::V4(*a)));
     }
     let socket = socket.into_std()?;
-    if i_open {
+    let result = if i_open {
         if public_opener.is_some() {
             match spray_targets(&peer) {
                 Ok(targets) => addrs.extend(targets),
                 // 公网这条路走不通，还有局域网可以试。
-                Err(_) if try_lan => {}
+                Err(_) if try_lan => report.try_public = false,
                 Err(err) => return Err(err),
             }
         }
-        open_and_accept(socket, addrs, cert_der, key_der, &token, tx).await
+        open_and_accept(socket, addrs, cert_der, key_der, &token, tx, transport).await
     } else {
         let Signal::Opened = read_frame(rx).await?;
         if public_opener.is_some() {
             addrs.push(SocketAddr::V4(SocketAddrV4::new(peer.ip, peer.ports[0])));
         }
-        dial(socket, addrs, &peer.cert_fp, &token).await
-    }
+        dial(socket, addrs, &peer.cert_fp, &token, transport).await
+    };
+    report.connect_ms = Some(started.elapsed().as_millis() as u64);
+    result
 }
 
 /// 两组局域网地址里有没有在同一个 /24 网段的。
@@ -249,6 +404,7 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
     key: PrivatePkcs8KeyDer<'static>,
     token: &str,
     tx: &mut W,
+    transport: Arc<quinn::TransportConfig>,
 ) -> Result<Tunnel> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
@@ -257,7 +413,7 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
         .with_single_cert(vec![cert], key.into())?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    config.transport_config(transport());
+    config.transport_config(transport);
 
     // 发包用套接字的副本，和 QUIC 共用同一个本地端口，NAT 看到的是同一个来源。
     let sprayer = socket.try_clone()?;
@@ -343,6 +499,7 @@ async fn dial(
     servers: Vec<SocketAddr>,
     cert_fp: &str,
     token: &str,
+    transport: Arc<quinn::TransportConfig>,
 ) -> Result<Tunnel> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = PinnedCert { fingerprint: cert_fp.to_string(), provider: provider.clone() };
@@ -353,7 +510,7 @@ async fn dial(
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    config.transport_config(transport());
+    config.transport_config(transport);
 
     let mut endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),

@@ -10,6 +10,7 @@ pub mod pair;
 pub mod punch;
 pub mod store;
 pub mod transfer;
+pub mod tunnel;
 
 pub use events::{Event, Sink};
 pub use node::Node;
@@ -17,9 +18,17 @@ pub use store::{Device, Store};
 
 /// 本机主机名，用作配对时默认的设备名。
 pub fn host_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "device".to_string())
+    if let Ok(name) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+        return name;
+    }
+    // macOS 的非交互环境里没有 HOSTNAME，问一下系统；只取第一段（去掉 .local 之类的后缀）
+    std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|name| name.trim().split('.').next().map(str::to_string))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "device".to_string())
 }
 
 /// 让本进程忽略系统代理设置：打洞用的 UDP 本来就不经过 HTTP 代理，而地址查询请求
