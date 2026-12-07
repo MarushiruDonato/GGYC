@@ -12,7 +12,7 @@ pub mod rtx;
 
 pub use clock::ClockSync;
 pub use control::{ControlMessage, read_control, write_control};
-pub use cursor::CursorShape;
+pub use cursor::{CursorShape, SystemCursor};
 pub use datagram::{
     AudioPacket, ClockPing, ClockPong, Datagram, VideoFec, VideoNack, VideoShard,
 };

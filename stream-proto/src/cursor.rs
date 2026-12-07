@@ -8,6 +8,29 @@ use crate::control::ControlMessage;
 /// 光标边长上限（像素）。系统的"特大光标"也在这个范围内。
 pub const MAX_CURSOR_SIZE: u16 = 256;
 
+/// 系统自带的标准光标。
+///
+/// 主机上显示的是这些光标之一时，把是哪一个也告诉控制端，控制端就可以直接用自己系统里的同一个光标：
+/// 那是系统按本机分辨率画好的，比把主机的小位图传过来再放大清楚得多（单色、反色的指针样式尤其明显）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemCursor {
+    Arrow,
+    IBeam,
+    Hand,
+    Wait,
+    AppStarting,
+    Cross,
+    SizeAll,
+    SizeNs,
+    SizeWe,
+    SizeNwse,
+    SizeNesw,
+    No,
+    Help,
+    UpArrow,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorShape {
     pub width: u16,
@@ -20,6 +43,8 @@ pub struct CursorShape {
     pub scale_percent: u16,
     /// 自上而下、不预乘的 RGBA，长度为 `width * height * 4`
     pub rgba: Vec<u8>,
+    /// 这是哪个系统标准光标（应用自己画的光标为 None）。图像仍然照发，认不出来的控制端用图像。
+    pub system: Option<SystemCursor>,
 }
 
 impl CursorShape {
@@ -39,6 +64,7 @@ impl CursorShape {
             hot_y: self.hot_y,
             scale_percent: self.scale_percent,
             rgba_base64: STANDARD.encode(&self.rgba),
+            system: self.system,
         }
     }
 
@@ -53,7 +79,7 @@ impl CursorShape {
     ) -> Result<Self> {
         let rgba = STANDARD.decode(rgba_base64).context("光标图像不是合法的 base64")?;
         let scale_percent = scale_percent.clamp(25, 1600);
-        let shape = Self { width, height, hot_x, hot_y, scale_percent, rgba };
+        let shape = Self { width, height, hot_x, hot_y, scale_percent, rgba, system: None };
         if !shape.is_valid() {
             bail!("光标尺寸不合法: {width}x{height}，数据 {} 字节", shape.rgba.len());
         }
@@ -74,8 +100,9 @@ mod tests {
             hot_y: 0,
             scale_percent: 175,
             rgba: (0u8..24).collect(),
+            system: None,
         };
-        let ControlMessage::CursorShape { width, height, hot_x, hot_y, scale_percent, rgba_base64 } =
+        let ControlMessage::CursorShape { width, height, hot_x, hot_y, scale_percent, rgba_base64, .. } =
             shape.to_message()
         else {
             panic!("消息类型不对");

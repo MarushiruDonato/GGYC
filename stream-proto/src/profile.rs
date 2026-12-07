@@ -129,13 +129,14 @@ impl VideoProfile {
     }
 
     /// 按分辨率限制编码器最大 QP（720p/1080p=28, 2K=30, 4K=36）。
+    /// 编码器允许用到的最粗量化（数值越大画面越糊、码率越低）。
+    ///
+    /// 默认 51，也就是不设画质下限。原来按分辨率设成 28 / 30 / 36，画面变化大时编码器为了守住画质
+    /// 会远远超出目标码率（最坏情况实测 12 Mbps 的目标编出 530 Mbps），多出来的数据只能排队，
+    /// 表现为"慢动作"。不设下限时，变化剧烈的那一瞬间画面会糊一下，但码率守得住、延迟不涨；
+    /// 画面静下来后编码器自己会把画质补回去。想要回画质下限可以用主机的 `--max-qp`。
     pub fn max_qp(self, override_qp: Option<i32>) -> i32 {
-        override_qp.unwrap_or(match self.height {
-            720 | 1080 => 28,
-            1440 => 30,
-            2160 => 36,
-            _ => 28,
-        })
+        override_qp.unwrap_or(51)
     }
 
     pub fn resolution_label(self) -> &'static str {
@@ -247,10 +248,9 @@ mod tests {
 
     #[test]
     fn max_qp_matches_spec() {
-        assert_eq!(VideoProfile { height: 720, ..Default::default() }.max_qp(None), 28);
-        assert_eq!(VideoProfile { height: 1080, ..Default::default() }.max_qp(None), 28);
-        assert_eq!(VideoProfile { height: 1440, ..Default::default() }.max_qp(None), 30);
-        assert_eq!(VideoProfile { height: 2160, ..Default::default() }.max_qp(None), 36);
+        for height in [720, 1080, 1440, 2160] {
+            assert_eq!(VideoProfile { height, ..Default::default() }.max_qp(None), 51);
+        }
         assert_eq!(VideoProfile::default().max_qp(Some(24)), 24);
     }
 

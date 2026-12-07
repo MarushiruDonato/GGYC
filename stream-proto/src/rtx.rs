@@ -13,13 +13,26 @@ use crate::{
     profile::Codec,
 };
 
-const MAX_SEND_CACHE_FRAMES: usize = 48;
-const MAX_SEND_CACHE_AGE: Duration = Duration::from_millis(600);
-const MAX_SHARD_RETRIES: u8 = 2;
+/// 主机留着已发帧的分片供补发。要盖住控制端等关键帧的耐心（[`KEYFRAME_PATIENCE`]）。
+const MAX_SEND_CACHE_FRAMES: usize = 150;
+const MAX_SEND_CACHE_AGE: Duration = Duration::from_millis(2000);
+/// 每个分片最多请求补发的次数。普通帧等不了这么多轮就过期了，主要是给关键帧用的。
+const MAX_SHARD_RETRIES: u8 = 6;
+/// 正在等关键帧时，对一个没收齐的关键帧最多等这么久（期间不断请求补发缺的分片）。
+///
+/// 等关键帧的时候本来就没有别的画面可以显示，放弃它只能再要一个同样大的，
+/// 线路不好时会一直收不齐（公网实测：4K 关键帧每个丢 6%，按 45 毫秒就放弃，画面卡死）。
+pub const KEYFRAME_PATIENCE: Duration = Duration::from_millis(1500);
+/// 一个普通帧从第一个包到收齐最多等这么久，超过就放弃（哪怕包还在陆续到）。
+///
+/// 主机是限速发包的，一个大帧要几十到一两百毫秒才发得完。判断"这一帧丢了"要看它多久没有新包到，
+/// 而不是看它开始了多久：公网实测画面剧烈变化时一包没丢，却因为大帧 45 毫秒内发不完被当成丢帧，
+/// 反复要关键帧，造成卡顿。
+const MAX_INCOMPLETE_AGE: Duration = Duration::from_millis(400);
 /// 单帧分片数上限（4K 高清 IDR 约 1500 片，按最小 256 B 分片也够用）。超过的包直接丢弃。
 pub const MAX_SHARDS_PER_FRAME: usize = 8192;
 /// 同时在重组中的帧数上限，超出时丢弃最旧的帧。
-const MAX_PENDING_FRAMES: usize = 64;
+const MAX_PENDING_FRAMES: usize = 160;
 /// 只接受距最近已交付帧不超过这么多帧号的包，防止异常帧号把会话卡死。
 const MAX_FRAME_ID_AHEAD: u32 = 1024;
 /// 单个 NACK 最多携带的分片序号数（7 + 2×480 = 967 B，保证装得进一个 datagram）。
@@ -107,16 +120,26 @@ pub struct LossStats {
     pub packets_lost_raw: u64,
     pub packets_recovered_fec: u64,
     pub packets_recovered_rtx: u64,
+    /// 请求补发、但原包其实已经到了的次数（顺序被打乱造成的误判）
+    pub packets_rtx_unneeded: u64,
     pub frames_delivered: u64,
     pub frames_dropped: u64,
     /// 丢帧后、等到关键帧之前被跳过（不送解码）的完整帧数
     pub frames_skipped: u64,
 }
 
+/// 发现一个分片缺了之后，先等这么久再请求补发。
+///
+/// 网络会把包的先后顺序打乱：后发的先到，看上去像前面那个丢了，其实一两毫秒后它自己就到了。
+/// 公网实测（4K 90 帧）：一个包都没真丢，控制端却请求补发了 19 万个包，主机多发了三成流量，全是白发。
+pub const REORDER_WAIT: Duration = Duration::from_millis(3);
+
 struct PendingShardSlot {
     shard: Option<VideoShard>,
     nack_count: u8,
     last_nack: Option<Instant>,
+    /// 第一次发现这一片缺了（后面的片已经到了）的时间
+    gap_since: Option<Instant>,
 }
 
 struct PendingFrame {
@@ -127,6 +150,8 @@ struct PendingFrame {
     fec_group_size: usize,
     shard_count: usize,
     first_seen: Instant,
+    /// 最近一次收到这一帧的新分片或 FEC 的时间
+    last_progress: Instant,
     slots: Vec<PendingShardSlot>,
     fecs: Vec<Option<VideoFec>>,
     received_shards: usize,
@@ -151,6 +176,7 @@ impl PendingFrame {
                 shard: None,
                 nack_count: 0,
                 last_nack: None,
+                gap_since: None,
             })
             .collect();
         let fecs = vec![None; fec_count];
@@ -162,6 +188,7 @@ impl PendingFrame {
             fec_group_size: fec_group_size.max(1),
             shard_count,
             first_seen: now,
+            last_progress: now,
             slots,
             fecs,
             received_shards: 0,
@@ -247,6 +274,11 @@ impl PendingFrame {
                 }
             }
             let slot = &mut self.slots[idx];
+            // 刚发现缺口：可能只是到得晚，先等一小会儿
+            let gap_since = *slot.gap_since.get_or_insert(now);
+            if now.saturating_duration_since(gap_since) < REORDER_WAIT {
+                continue;
+            }
             let ready = match slot.last_nack {
                 None => true,
                 Some(t) => now.saturating_duration_since(t) >= cooldown,
@@ -310,6 +342,7 @@ pub struct FrameReassembler {
     packets_lost_raw: u64,
     packets_recovered_fec: u64,
     packets_recovered_rtx: u64,
+    packets_rtx_unneeded: u64,
     frames_delivered: u64,
     frames_dropped: u64,
     frames_skipped: u64,
@@ -330,6 +363,7 @@ impl FrameReassembler {
             packets_lost_raw: 0,
             packets_recovered_fec: 0,
             packets_recovered_rtx: 0,
+            packets_rtx_unneeded: 0,
             frames_delivered: 0,
             frames_dropped: 0,
             frames_skipped: 0,
@@ -458,12 +492,17 @@ impl FrameReassembler {
         }
 
         let slot = &mut frame.slots[shard_idx];
+        if slot.shard.is_some() && shard.is_retransmit {
+            // 补发的包到了，但原来那个包其实已经到了：这次补发是白要的
+            self.packets_rtx_unneeded += 1;
+        }
         if slot.shard.is_none() {
             if shard.is_retransmit {
                 self.packets_recovered_rtx += 1;
             }
             slot.shard = Some(shard);
             frame.received_shards += 1;
+            frame.last_progress = now;
             if shard_idx > frame.highest_shard_seen {
                 frame.highest_shard_seen = shard_idx;
             }
@@ -512,6 +551,7 @@ impl FrameReassembler {
             let group_end = ((group_idx + 1) * frame.fec_group_size).min(frame.shard_count);
             frame.highest_fec_group_end = frame.highest_fec_group_end.max(group_end);
             frame.fecs[group_idx] = Some(fec);
+            frame.last_progress = now;
             let rec = frame.try_recover_group(group_idx);
             self.packets_recovered_fec += rec as u64;
         }
@@ -592,7 +632,18 @@ impl FrameReassembler {
                 .iter()
                 .skip(1)
                 .any(|(_, f)| f.is_complete());
-            if head_age >= self.jitter_timeout || (has_newer_complete && head_age >= self.jitter_timeout / 2) {
+            // 正在等关键帧、队头就是一个没收齐的关键帧：多等，靠补发把它凑齐
+            let patient = head.is_keyframe && self.awaiting_keyframe_since.is_some();
+            // 还在陆续收到这一帧的包就继续等；很久没有新包到才算丢
+            let idle = now.saturating_duration_since(head.last_progress);
+            let give_up = if patient {
+                head_age >= KEYFRAME_PATIENCE
+            } else {
+                head_age >= MAX_INCOMPLETE_AGE
+                    || idle >= self.jitter_timeout
+                    || (has_newer_complete && idle >= self.jitter_timeout / 2)
+            };
+            if give_up {
                 let dropped = self.pending.remove(&head_id).unwrap();
                 let missing = dropped.shard_count.saturating_sub(dropped.received_shards) as u64;
                 self.frames_dropped += 1;
@@ -616,6 +667,13 @@ impl FrameReassembler {
 
         self.prune_window(now);
         (delivered, nacks)
+    }
+
+    /// 有没有一个关键帧正在接收、还没收齐也还没放弃。这段时间不要再请求新的关键帧。
+    pub fn keyframe_in_progress(&self, now: Instant) -> bool {
+        self.pending.values().any(|f| {
+            f.is_keyframe && !f.is_complete() && now.saturating_duration_since(f.first_seen) < KEYFRAME_PATIENCE
+        })
     }
 
     /// 取出并清除"需要关键帧"标记。冷却由调用方负责：调用方在冷却期内不要调用，
@@ -651,6 +709,7 @@ impl FrameReassembler {
             packets_lost_raw: self.packets_lost_raw,
             packets_recovered_fec: self.packets_recovered_fec,
             packets_recovered_rtx: self.packets_recovered_rtx,
+            packets_rtx_unneeded: self.packets_rtx_unneeded,
             frames_delivered: self.frames_delivered,
             frames_dropped: self.frames_dropped,
             frames_skipped: self.frames_skipped,
@@ -723,6 +782,10 @@ mod tests {
         }
         let (done, n) = reassembler.push_fec(fecs.into_iter().next().unwrap(), t0);
         assert!(done.is_empty());
+        nacks.extend(n);
+        // 刚发现缺口时先不要：可能只是到得晚
+        assert!(nacks.is_empty(), "should wait out reordering before NACKing");
+        let (_, n) = reassembler.tick(t0 + REORDER_WAIT);
         nacks.extend(n);
         assert!(!nacks.is_empty());
 
@@ -811,6 +874,33 @@ mod tests {
         assert!(r.awaiting_keyframe_since().is_some());
     }
 
+    /// 主机限速发包：一个大帧的分片在 200 毫秒里陆续到达，一个都没丢。不能因为超过抖动窗口就当成丢帧。
+    #[test]
+    fn slowly_arriving_frame_is_not_dropped() {
+        let mut r = FrameReassembler::new(Duration::from_millis(30));
+        let mut seq = 0u32;
+        let t0 = Instant::now();
+        // 先来一个关键帧，结束"等关键帧"状态
+        let (shards, fecs) = packetize_frame(1, 0, Codec::Hevc, true, &vec![1u8; 4000], 1000, &mut seq);
+        assert_eq!(deliver_all(&mut r, shards, fecs, t0).len() + r.tick(t0).0.len(), 1);
+
+        let (shards, fecs) = packetize_frame(2, 0, Codec::Hevc, false, &vec![2u8; 40_000], 1000, &mut seq);
+        let mut done = Vec::new();
+        let mut now = t0;
+        for shard in shards {
+            now += Duration::from_millis(5);
+            done.extend(r.push_shard(shard, now).0);
+            done.extend(r.tick(now).0);
+        }
+        for fec in fecs {
+            done.extend(r.push_fec(fec, now).0);
+        }
+        done.extend(r.tick(now).0);
+        assert!(now.duration_since(t0) > Duration::from_millis(150), "测试本身要覆盖比抖动窗口长得多的时间");
+        assert_eq!(done.len(), 1, "大帧应当完整交付");
+        assert!(!r.take_keyframe_request(), "没有丢包就不该要关键帧");
+    }
+
     #[test]
     fn far_future_frame_id_does_not_lock_up_stream() {
         let mut r = FrameReassembler::new(Duration::from_millis(30));
@@ -825,6 +915,27 @@ mod tests {
 
         let (s2, f2) = packetize_frame(2, 0, Codec::H264, false, &[2u8; 500], 1000, &mut seq);
         assert_eq!(deliver_all(&mut r, s2, f2, t0 + Duration::from_secs(1)).len(), 1);
+    }
+
+    /// 顺序被打乱（后发的先到）不算丢包：晚到的那片在等待时间内到了，就不该请求补发。
+    #[test]
+    fn reordered_shards_do_not_trigger_nack() {
+        let mut r = FrameReassembler::new(Duration::from_millis(30));
+        let mut seq = 1u32;
+        let t0 = Instant::now();
+        let (shards, _) = packetize_frame(1, 0, Codec::H264, true, &[5u8; 8000], 1000, &mut seq);
+        let mut nacks = Vec::new();
+        // 1 号和 2 号晚到 1 毫秒
+        for i in [0usize, 3, 4, 5, 6, 7] {
+            nacks.extend(r.push_shard(shards[i].clone(), t0).1);
+        }
+        let t1 = t0 + Duration::from_millis(1);
+        nacks.extend(r.push_shard(shards[1].clone(), t1).1);
+        let (done, n) = r.push_shard(shards[2].clone(), t1);
+        nacks.extend(n);
+        assert!(nacks.is_empty(), "late-but-arrived shards must not be NACKed");
+        assert_eq!(done.len(), 1);
+        assert!(r.tick(t0 + Duration::from_millis(20)).1.is_empty());
     }
 
     #[test]
@@ -852,6 +963,7 @@ mod tests {
         nacks.extend(r.push_shard(shards[1199].clone(), now).1);
         let (s2, _) = packetize_frame(2, 0, Codec::H264, false, &[1u8; 10], 1000, &mut seq);
         nacks.extend(r.push_shard(s2[0].clone(), now + Duration::from_millis(1)).1);
+        nacks.extend(r.tick(now + Duration::from_millis(1) + REORDER_WAIT).1);
         assert!(nacks.len() >= 3);
         let total: usize = nacks.iter().map(|n| n.missing_shards.len()).sum();
         assert_eq!(total, 1198);

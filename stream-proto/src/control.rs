@@ -68,6 +68,9 @@ pub enum ControlMessage {
         #[serde(default = "default_cursor_scale")]
         scale_percent: u16,
         rgba_base64: String,
+        /// 这是哪个系统标准光标；旧版主机不发，旧版控制端忽略
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system: Option<crate::cursor::SystemCursor>,
     },
     /// 主机 → 控制端：光标被应用隐藏 / 重新显示。
     CursorVisible {
