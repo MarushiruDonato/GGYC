@@ -19,7 +19,7 @@ pub mod displays;
 pub mod input;
 
 pub use capture::{WinCapturePipeline, WinPipelineFactory};
-pub use decoder::WinH264Decoder;
+pub use decoder::WinVideoDecoder;
 pub use displays::{display_layout_fingerprint, enumerate_monitors};
 pub use input::WinInputInjector;
 
@@ -28,10 +28,6 @@ const CUSTOM_PLUGINS: [(&str, &str); 2] = [
     ("amfcodec", "gstamfcodec.dll"),
 ];
 
-/// 初始化 GStreamer，并确保从 `plugin_dir` 加载自建的 `lanscreencap` 和打过补丁的 `amfcodec`。
-///
-/// GStreamer 官方包自带未打补丁的 `gstamfcodec.dll`；这里会先从注册表移除已有同名插件，
-/// 再显式加载 `plugin_dir` 中的版本，保证 `amfh264enc` 指向自建插件。
 /// 把进程设为"每显示器 DPI 感知"。主机启动时调用一次。
 ///
 /// 不设的话系统会按缩放比例给出虚拟化的坐标：显示器尺寸、光标位图大小和采集到的画面对不上，
@@ -44,7 +40,16 @@ pub fn init_dpi_awareness() {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
+/// 初始化 GStreamer，并确保从 `plugin_dir` 加载自建的 `lanscreencap` 和打过补丁的 `amfcodec`。
+///
+/// GStreamer 官方包自带未打补丁的 `gstamfcodec.dll`；这里会先从注册表移除已有同名插件，
+/// 再显式加载 `plugin_dir` 中的版本，保证 `amfh264enc` / `amfh265enc` 指向自建插件。
+///
+/// 可以重复调用；内部加锁，多个线程同时调用时不会重复替换插件。
 pub fn init_gstreamer(plugin_dir: &Path) -> Result<()> {
+    static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let plugin_dir = std::fs::canonicalize(plugin_dir)
         .with_context(|| format!("找不到插件目录 {}", plugin_dir.display()))?;
 

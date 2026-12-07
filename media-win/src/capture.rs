@@ -1,4 +1,4 @@
-//! Windows 事件驱动采集（lanscreencapsrc）+ 打过补丁的 AMF H.264 硬编码管线。
+//! Windows 事件驱动采集（lanscreencapsrc）+ 打过补丁的 AMF H.264 / HEVC 硬编码管线。
 
 use std::{
     collections::HashMap,
@@ -19,7 +19,7 @@ use stream_host::{
     CaptureApi, CaptureConfig, CaptureMode, CaptureSource, EncodedFrame, PipelineEvent,
     VideoPipeline, VideoPipelineFactory,
 };
-use stream_proto::{MonitorInfo, VideoProfile};
+use stream_proto::{Codec, MonitorInfo, VideoProfile};
 use tokio::sync::mpsc;
 
 use crate::displays::{display_layout_fingerprint, enumerate_monitors, monitor_handle};
@@ -51,6 +51,15 @@ pub struct WinPipelineFactory;
 impl VideoPipelineFactory for WinPipelineFactory {
     fn enumerate_monitors(&self) -> Vec<MonitorInfo> {
         enumerate_monitors()
+    }
+
+    fn supported_codecs(&self) -> Vec<Codec> {
+        let has = |name: &str| gst::ElementFactory::find(name).is_some();
+        let mut codecs = vec![Codec::H264];
+        if has("amfh265enc") && has("h265parse") {
+            codecs.push(Codec::Hevc);
+        }
+        codecs
     }
 
     fn create_input_injector(&self) -> Option<Box<dyn stream_host::InputInjector>> {
@@ -96,6 +105,7 @@ pub struct WinCapturePipeline {
     /// 桌面采集元素（测试源时没有），用于运行中切换是否画光标
     capture: Option<gst::Element>,
     encoder: gst::Element,
+    codec: Codec,
     format_filter: gst::Element,
     current_bitrate_kbps: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
@@ -150,12 +160,26 @@ impl WinCapturePipeline {
             }
         };
 
+        let codec = config.profile.codec;
+        // 两种编码都不用 B 帧（AMF 的 HEVC 编码器本来就没有），保证每进一帧就出一帧
+        let encode_desc = match codec {
+            Codec::H264 => format!(
+                "amfh264enc name=encoder usage=ultra-low-latency b-frames=0 gop-size={gop_size} bitrate={bitrate_kbps} max-qp={max_qp} ! \
+                 video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au ! \
+                 h264parse name=parse config-interval=-1"
+            ),
+            // profile=main 同时把输入限定为 8 位 NV12（编码器也接受 10 位 P010）
+            Codec::Hevc => format!(
+                "amfh265enc name=encoder usage=ultra-low-latency gop-size={gop_size} bitrate={bitrate_kbps} max-qp-i={max_qp} max-qp-p={max_qp} ! \
+                 video/x-h265,profile=main,stream-format=byte-stream,alignment=au ! \
+                 h265parse name=parse config-interval=-1"
+            ),
+            other => bail!("Windows 主机不支持 {other} 编码"),
+        };
         let pipeline_str = format!(
             "{source_desc} ! d3d11convert name=convert ! \
              capsfilter name=format caps=\"video/x-raw(memory:D3D11Memory),width={width},height={height},framerate={fps}/1,pixel-aspect-ratio=1/1\" ! \
-             amfh264enc name=encoder usage=ultra-low-latency b-frames=0 gop-size={gop_size} bitrate={bitrate_kbps} max-qp={max_qp} ! \
-             video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au ! \
-             h264parse name=parse config-interval=-1 ! \
+             {encode_desc} ! \
              appsink name=sink sync=false async=false max-buffers=2 drop=false emit-signals=false"
         );
 
@@ -336,6 +360,7 @@ impl WinCapturePipeline {
             capture: pipeline.by_name("capture"),
             pipeline,
             encoder,
+            codec,
             format_filter,
             current_bitrate_kbps: Arc::new(AtomicU32::new(bitrate_kbps)),
             stop,
@@ -359,9 +384,22 @@ impl VideoPipeline for WinCapturePipeline {
         let max_qp = profile.max_qp(max_qp_override);
         let gop_size = i32::from(fps) * keyframe_interval_secs as i32;
 
+        if profile.codec != self.codec {
+            bail!("换编码格式需要重建管线");
+        }
         self.encoder.set_property("bitrate", bitrate);
-        self.encoder.set_property("max-qp", max_qp);
-        self.encoder.set_property("gop-size", gop_size);
+        // 两个编码器的属性名和类型不一样
+        match self.codec {
+            Codec::Hevc => {
+                self.encoder.set_property("max-qp-i", max_qp);
+                self.encoder.set_property("max-qp-p", max_qp);
+                self.encoder.set_property("gop-size", gop_size as u32);
+            }
+            _ => {
+                self.encoder.set_property("max-qp", max_qp);
+                self.encoder.set_property("gop-size", gop_size);
+            }
+        }
         self.current_bitrate_kbps.store(bitrate, Ordering::Relaxed);
 
         let caps_str = format!(
@@ -434,9 +472,9 @@ mod tests {
     use std::{path::PathBuf, time::Duration};
 
     use super::*;
-    use crate::{WinH264Decoder, init_gstreamer};
+    use crate::{WinVideoDecoder, init_gstreamer};
     use stream_client::VideoSink;
-    use stream_proto::{CompletedFrame, Codec, Quality};
+    use stream_proto::{CompletedFrame, Quality};
 
     fn plugin_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -446,18 +484,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn videotestsrc_amf_encode_and_d3d11_decode_and_switch() {
+    async fn videotestsrc_amf_h264_encode_and_d3d11_decode_and_switch() {
+        encode_decode_and_switch(Codec::H264).await;
+    }
+
+    #[tokio::test]
+    async fn videotestsrc_amf_hevc_encode_and_d3d11_decode_and_switch() {
+        init_gstreamer(&plugin_dir()).unwrap();
+        assert!(WinPipelineFactory.supported_codecs().contains(&Codec::Hevc));
+        encode_decode_and_switch(Codec::Hevc).await;
+    }
+
+    async fn encode_decode_and_switch(codec: Codec) {
         init_gstreamer(&plugin_dir()).unwrap();
         let factory = WinPipelineFactory;
         let cfg = CaptureConfig {
             source: CaptureSource::Test,
-            profile: VideoProfile::default(),
+            profile: VideoProfile { codec, ..Default::default() },
             keyframe_interval_secs: 1,
             ..Default::default()
         };
         let (tx, mut rx) = mpsc::channel(32);
         let pipe = factory.create(&cfg, tx).unwrap();
-        let mut decoder = WinH264Decoder::new().unwrap();
+        let mut decoder = WinVideoDecoder::new().unwrap();
 
         let mut encoded_total = 0usize;
         let mut decoded_total = 0usize;
@@ -476,7 +525,7 @@ mod tests {
                         .push_encoded(&CompletedFrame {
                             frame_id: encoded_total as u32,
                             capture_ts_us: f.capture_ts_us,
-                            codec: Codec::H264,
+                            codec,
                             is_keyframe: f.is_keyframe,
                             payload: f.data,
                             first_packet_at: Instant::now(),
@@ -490,7 +539,7 @@ mod tests {
                                 height: 720,
                                 fps: 60,
                                 quality: Quality::High,
-                                codec: Codec::H264,
+                                codec,
                             },
                             None,
                             None,
