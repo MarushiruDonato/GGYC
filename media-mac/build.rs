@@ -15,7 +15,7 @@ fn build_presenter() {
         .flag("-Wno-deprecated-declarations")
         .compile("ggyc_mac_presenter");
 
-    for fw in ["Cocoa", "CoreGraphics", "CoreVideo", "Metal", "QuartzCore"] {
+    for fw in ["Cocoa", "CoreGraphics", "CoreMedia", "CoreVideo", "Metal", "QuartzCore", "VideoToolbox"] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }
     println!("cargo:rustc-link-lib=objc");

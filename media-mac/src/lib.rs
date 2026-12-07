@@ -81,6 +81,7 @@ mod macos_impl {
     use tokio::sync::mpsc;
 
     const PWP_CODEC_H264: c_int = 1;
+    const PWP_CODEC_HEVC: c_int = 3;
     const PWP_EVENT_QUIT: c_int = 2;
     const GGYC_ACTION_SET_PROFILE: i32 = 1;
     const GGYC_ACTION_SET_MONITOR: i32 = 2;
@@ -125,6 +126,14 @@ mod macos_impl {
         fn pwp_create(display_sync: c_int, drawables: c_int, title: *const c_char) -> *mut c_void;
         fn pwp_attach_sink(handle: *mut c_void, appsink: *mut c_void, codec: c_int) -> c_int;
         fn pwp_set_active(handle: *mut c_void, codec: c_int);
+        fn pwp_hevc_supported() -> c_int;
+        fn pwp_hevc_decode(
+            handle: *mut c_void,
+            data: *const u8,
+            len: usize,
+            pts: u64,
+            is_keyframe: c_int,
+        ) -> c_int;
         fn pwp_stop_sources(handle: *mut c_void);
         fn pwp_destroy(handle: *mut c_void);
         fn pwp_poll_event(handle: *mut c_void) -> c_int;
@@ -231,9 +240,51 @@ mod macos_impl {
             .map_err(|_| anyhow::anyhow!("macOS 工作线程意外崩溃"))?
     }
 
-    pub struct MacVideoSink {
+    /// H.264 的解码管线（GStreamer 的 vtdec_hw），输出端挂在展示器上。
+    ///
+    /// HEVC 不走这里：vtdec 给 HEVC 固定排一个 16 帧的重排队列（1080p60 下约 270 ms），
+    /// 没有开关可关，所以 HEVC 由展示器直接调用 VideoToolbox 解码（`pwp_hevc_decode`）。
+    struct H264Chain {
         pipeline: gst::Pipeline,
         appsrc: gst_app::AppSrc,
+    }
+
+    impl H264Chain {
+        fn start(presenter: *mut c_void) -> Result<Self> {
+            let pipe_str = "appsrc name=src is-live=true format=time \
+                 caps=\"video/x-h264,stream-format=byte-stream,alignment=au\" ! \
+                 h264parse ! vtdec_hw name=decoder ! video/x-raw,format=NV12 ! \
+                 appsink name=out sync=false async=false max-buffers=1 drop=true emit-signals=false";
+            let element = gst::parse::launch(pipe_str)
+                .with_context(|| format!("创建 Mac VideoToolbox 解码管线失败: {pipe_str}"))?;
+            let pipeline = element
+                .downcast::<gst::Pipeline>()
+                .map_err(|_| anyhow::anyhow!("管线不是 GstPipeline"))?;
+            let appsrc = pipeline
+                .by_name("src")
+                .context("找不到 appsrc")?
+                .downcast::<gst_app::AppSrc>()
+                .map_err(|_| anyhow::anyhow!("src 不是 AppSrc"))?;
+            let out = pipeline.by_name("out").context("找不到解码输出 appsink")?;
+
+            // 先启动再挂到展示器：展示器的拉取线程要求 appsink 已经在运行
+            pipeline
+                .set_state(gst::State::Playing)
+                .map_err(|err| anyhow::anyhow!("启动 H.264 解码管线失败: {err:?}"))?;
+            if unsafe { pwp_attach_sink(presenter, out.as_ptr() as *mut c_void, PWP_CODEC_H264) } != 0 {
+                let _ = pipeline.set_state(gst::State::Null);
+                bail!("挂载 H.264 解码输出到 Metal 窗口失败");
+            }
+            Ok(Self { pipeline, appsrc })
+        }
+    }
+
+    pub struct MacVideoSink {
+        h264: H264Chain,
+        /// 本机有 HEVC 硬件解码
+        hevc_supported: bool,
+        /// 当前在解的编码格式，跟着收到的帧切换
+        active: Codec,
         presenter: *mut c_void,
         /// pts → (frame_id, capture_ts_us, 推入解码器的时刻 [pwp_now 纳秒])
         pending_push: BTreeMap<u64, (u32, u64, u64)>,
@@ -267,25 +318,6 @@ mod macos_impl {
             }
             gst::init().context("GStreamer 初始化失败")?;
 
-            let pipe_str = "appsrc name=src is-live=true format=time \
-                            caps=\"video/x-h264,stream-format=byte-stream,alignment=au\" ! \
-                            h264parse ! vtdec_hw name=decoder ! video/x-raw,format=NV12 ! \
-                            appsink name=h264_sink sync=false async=false max-buffers=1 drop=true emit-signals=false";
-            let element = gst::parse::launch(pipe_str)
-                .with_context(|| format!("创建 Mac VideoToolbox 解码管线失败: {pipe_str}"))?;
-            let pipeline = element
-                .downcast::<gst::Pipeline>()
-                .map_err(|_| anyhow::anyhow!("管线不是 GstPipeline"))?;
-
-            let appsrc = pipeline
-                .by_name("src")
-                .context("找不到 appsrc")?
-                .downcast::<gst_app::AppSrc>()
-                .map_err(|_| anyhow::anyhow!("src 不是 AppSrc"))?;
-            let h264_sink = pipeline
-                .by_name("h264_sink")
-                .context("找不到 h264_sink")?;
-
             let c_title = CString::new(title).unwrap_or_else(|_| CString::new("GGYC").unwrap());
             let presenter = unsafe {
                 pwp_create(if display_sync { 1 } else { 0 }, 2, c_title.as_ptr())
@@ -294,22 +326,15 @@ mod macos_impl {
                 bail!("创建 Metal 渲染窗口失败: {}", last_pwp_error());
             }
 
-            let rc = unsafe {
-                pwp_attach_sink(presenter, h264_sink.as_ptr() as *mut c_void, PWP_CODEC_H264)
-            };
-            if rc != 0 {
-                unsafe { pwp_destroy(presenter) };
-                bail!("挂载 h264_sink 到 Metal 窗口失败");
-            }
-            unsafe { pwp_set_active(presenter, PWP_CODEC_H264) };
-
-            if let Err(err) = pipeline.set_state(gst::State::Playing) {
-                unsafe {
-                    pwp_stop_sources(presenter);
-                    pwp_destroy(presenter);
+            let h264 = match H264Chain::start(presenter) {
+                Ok(chain) => chain,
+                Err(err) => {
+                    unsafe { pwp_destroy(presenter) };
+                    return Err(err);
                 }
-                bail!("启动 VideoToolbox 解码管线失败: {err:?}");
-            }
+            };
+            unsafe { pwp_set_active(presenter, PWP_CODEC_H264) };
+            let hevc_supported = unsafe { pwp_hevc_supported() } != 0;
 
             let (tx, rx) = mpsc::unbounded_channel();
             let input_tx = Box::into_raw(Box::new(tx));
@@ -323,8 +348,9 @@ mod macos_impl {
                 audio_failed: false,
                 input_tx,
                 input_rx: Some(rx),
-                pipeline,
-                appsrc,
+                h264,
+                hevc_supported,
+                active: Codec::H264,
                 presenter,
                 pending_push: BTreeMap::new(),
                 decode_samples: VecDeque::new(),
@@ -337,7 +363,7 @@ mod macos_impl {
 
         /// 解码器出错时（例如 VideoToolbox 会话失效）返回错误，而不是静默冻结。
         fn check_bus(&self) -> Result<()> {
-            let Some(bus) = self.pipeline.bus() else {
+            let Some(bus) = self.h264.pipeline.bus() else {
                 return Ok(());
             };
             while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
@@ -403,8 +429,61 @@ mod macos_impl {
     }
 
     impl VideoSink for MacVideoSink {
+        fn supported_codecs(&self) -> Vec<Codec> {
+            let mut codecs = vec![Codec::H264];
+            if self.hevc_supported {
+                codecs.push(Codec::Hevc);
+            }
+            codecs
+        }
+
         fn push_encoded(&mut self, frame: &CompletedFrame) -> Result<()> {
             self.check_bus()?;
+
+            // 主机换了编码格式：从关键帧开始切到对应的解码管线
+            if self.active != frame.codec {
+                let pwp_codec = match frame.codec {
+                    Codec::H264 => PWP_CODEC_H264,
+                    Codec::Hevc if self.hevc_supported => PWP_CODEC_HEVC,
+                    other => bail!("收到本机不支持解码的 {other} 视频"),
+                };
+                if !frame.is_keyframe {
+                    self.keyframe_needed = true;
+                    return Ok(());
+                }
+                self.active = frame.codec;
+                self.dropping_until_keyframe = false;
+                unsafe { pwp_set_active(self.presenter, pwp_codec) };
+            }
+
+            if self.active == Codec::Hevc {
+                let pts_ns = u64::from(frame.frame_id) * 1_000_000;
+                while self.pending_push.len() >= MAX_PENDING_PUSH {
+                    self.pending_push.pop_first();
+                }
+                self.pending_push
+                    .insert(pts_ns, (frame.frame_id, frame.capture_ts_us, unsafe { pwp_now() }));
+                let rc = unsafe {
+                    pwp_hevc_decode(
+                        self.presenter,
+                        frame.payload.as_ptr(),
+                        frame.payload.len(),
+                        pts_ns,
+                        c_int::from(frame.is_keyframe),
+                    )
+                };
+                match rc {
+                    0 => {}
+                    // 解码器要从关键帧重新开始（会话失效或上一帧解码出错）
+                    1 => {
+                        self.pending_push.remove(&pts_ns);
+                        self.keyframe_needed = true;
+                    }
+                    _ => bail!("VideoToolbox HEVC 解码失败: {}", last_pwp_error()),
+                }
+                return Ok(());
+            }
+            let appsrc = &self.h264.appsrc;
 
             if self.dropping_until_keyframe {
                 if !frame.is_keyframe {
@@ -413,7 +492,7 @@ mod macos_impl {
                 self.dropping_until_keyframe = false;
             }
             // 解码队列积压：丢掉这一帧，之后的 P 帧也不能再解，等关键帧
-            let queued: u64 = self.appsrc.property("current-level-buffers");
+            let queued: u64 = appsrc.property("current-level-buffers");
             if queued > MAX_DECODE_QUEUE && !frame.is_keyframe {
                 eprintln!("mac: 解码队列积压 {queued} 帧，丢帧并请求关键帧");
                 self.dropping_until_keyframe = true;
@@ -435,7 +514,8 @@ mod macos_impl {
                 buf_ref.set_pts(gst::ClockTime::from_nseconds(pts_ns));
                 buf_ref.set_flags(gst::BufferFlags::MARKER);
             }
-            self.appsrc
+            self.h264
+                .appsrc
                 .push_buffer(buf)
                 .map_err(|e| anyhow::anyhow!("appsrc push_buffer 失败: {e:?}"))?;
             Ok(())
@@ -610,10 +690,10 @@ mod macos_impl {
             }
             self.finished = true;
             self.audio = None;
-            let _ = self.appsrc.end_of_stream();
+            let _ = self.h264.appsrc.end_of_stream();
             self.poll_presenter_stats();
             unsafe { pwp_stop_sources(self.presenter) };
-            let _ = self.pipeline.set_state(gst::State::Null);
+            let _ = self.h264.pipeline.set_state(gst::State::Null);
             Ok(())
         }
     }

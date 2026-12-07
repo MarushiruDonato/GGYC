@@ -12,9 +12,11 @@
 // GStreamer / GLib are NOT linked: every symbol is resolved at runtime (dlsym), like pyrowave_mac_rx.m.
 
 #import <Cocoa/Cocoa.h>
+#import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <VideoToolbox/VideoToolbox.h>
 
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -172,7 +174,7 @@ static void pwp_resolve_once(void)
 }
 
 // ---- Public structs (mirrored in media-mac) --------------------------------------------------
-enum { PWP_CODEC_NONE = 0, PWP_CODEC_H264 = 1, PWP_CODEC_PYROWAVE = 2 };
+enum { PWP_CODEC_NONE = 0, PWP_CODEC_H264 = 1, PWP_CODEC_PYROWAVE = 2, PWP_CODEC_HEVC = 3 };
 enum { PWP_EVENT_NONE = 0, PWP_EVENT_SETTINGS = 1, PWP_EVENT_QUIT = 2 };
 enum {
     GGYC_ACTION_NONE = 0,
@@ -272,6 +274,7 @@ typedef struct {
     id<MTLTexture> tex[3];
     CVMetalTextureRef cvtex[2];
     void *gstobj;  // sample / buffer reference released with the frame
+    CVPixelBufferRef pixbuf;  // decoded image kept alive with the frame (native HEVC path)
     float kr, kb;
     float full;
     uint64_t pts, decode_done_ns;
@@ -289,6 +292,9 @@ typedef struct {
     }
     if (gstobj) {
         G.gst_mini_object_unref(gstobj);
+    }
+    if (pixbuf) {
+        CVPixelBufferRelease(pixbuf);
     }
 }
 @end
@@ -1637,6 +1643,293 @@ static void *pull_thread_main(void *arg)
     return NULL;
 }
 
+// ---- HEVC: VideoToolbox used directly ---------------------------------------------------------------
+// GStreamer's vtdec holds HEVC output in a reorder queue whose length depends only on the resolution
+// (16 frames at 1080p, about 270 ms at 60 fps) and offers no way to turn it off. Our stream has no
+// B-frames, so we feed VideoToolbox ourselves and present every frame as soon as it is decoded.
+static void dec_ring_push(PwpPresenter *p, uint64_t pts, uint64_t done)
+{
+    pthread_mutex_lock(&p->ring_lock);
+    uint32_t di = (p->dec_head + p->dec_count) % PWP_DEC_RING;
+    p->dec_pts[di] = pts;
+    p->dec_done[di] = done;
+    if (p->dec_count < PWP_DEC_RING) {
+        p->dec_count++;
+    } else {
+        p->dec_head = (p->dec_head + 1) % PWP_DEC_RING;
+    }
+    pthread_mutex_unlock(&p->ring_lock);
+}
+
+typedef struct {
+    pthread_mutex_t lock;
+    VTDecompressionSessionRef session;
+    CMVideoFormatDescriptionRef fmt;
+    NSData *ps[3];  // VPS, SPS, PPS the current format description was built from
+    atomic_int failed;  // a decode error happened: wait for the next keyframe
+} PwpHevc;
+static PwpHevc g_hevc = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static void hevc_teardown_locked(void)
+{
+    if (g_hevc.session) {
+        VTDecompressionSessionWaitForAsynchronousFrames(g_hevc.session);
+        VTDecompressionSessionInvalidate(g_hevc.session);
+        CFRelease(g_hevc.session);
+        g_hevc.session = NULL;
+    }
+    if (g_hevc.fmt) {
+        CFRelease(g_hevc.fmt);
+        g_hevc.fmt = NULL;
+    }
+    for (int i = 0; i < 3; i++) {
+        g_hevc.ps[i] = nil;
+    }
+}
+
+static void hevc_output(void *refcon, void *frame_refcon, OSStatus status, VTDecodeInfoFlags info,
+                        CVImageBufferRef image, CMTime pts_time, CMTime duration)
+{
+    (void)refcon; (void)info; (void)pts_time; (void)duration;
+    uint64_t done = pwp_now_ns();
+    uint64_t pts = (uint64_t)(uintptr_t)frame_refcon;
+    PwpPresenter *p = g_presenter;
+    if (!p) {
+        return;
+    }
+    if (status != noErr || !image) {
+        atomic_store(&g_hevc.failed, 1);
+        pthread_mutex_lock(&p->lock);
+        p->c.errors++;
+        pthread_mutex_unlock(&p->lock);
+        return;
+    }
+    if (atomic_load(&p->active) != PWP_CODEC_HEVC) {
+        pthread_mutex_lock(&p->lock);
+        p->c.inactive_dropped++;
+        pthread_mutex_unlock(&p->lock);
+        return;
+    }
+    @autoreleasepool {
+        CVPixelBufferRef pb = (CVPixelBufferRef)image;
+        if (!CVPixelBufferGetIOSurface(pb) || CVPixelBufferGetPlaneCount(pb) != 2) {
+            atomic_store(&g_hevc.failed, 1);
+            return;
+        }
+        dec_ring_push(p, pts, done);
+        CVMetalTextureRef t0 = NULL, t1 = NULL;
+        CVReturn r0 = CVMetalTextureCacheCreateTextureFromImage(
+            NULL, p->cache, pb, NULL, MTLPixelFormatR8Unorm, CVPixelBufferGetWidthOfPlane(pb, 0),
+            CVPixelBufferGetHeightOfPlane(pb, 0), 0, &t0);
+        CVReturn r1 = CVMetalTextureCacheCreateTextureFromImage(
+            NULL, p->cache, pb, NULL, MTLPixelFormatRG8Unorm, CVPixelBufferGetWidthOfPlane(pb, 1),
+            CVPixelBufferGetHeightOfPlane(pb, 1), 1, &t1);
+        if (r0 != kCVReturnSuccess || r1 != kCVReturnSuccess || !t0 || !t1) {
+            if (t0) CFRelease(t0);
+            if (t1) CFRelease(t1);
+            pthread_mutex_lock(&p->lock);
+            p->c.errors++;
+            pthread_mutex_unlock(&p->lock);
+            return;
+        }
+        PwpFrame *f = [PwpFrame new];
+        f->kind = 0;
+        f->width = (int)CVPixelBufferGetWidth(pb);
+        f->height = (int)CVPixelBufferGetHeight(pb);
+        f->codec = PWP_CODEC_HEVC;
+        f->pts = pts;
+        f->decode_done_ns = done;
+        // BT.709 unless the stream says BT.601
+        f->kr = 0.2126f;
+        f->kb = 0.0722f;
+        CFTypeRef matrix = CVBufferGetAttachment(pb, kCVImageBufferYCbCrMatrixKey, NULL);
+        if (matrix && CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) {
+            f->kr = 0.299f;
+            f->kb = 0.114f;
+        }
+        f->full = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ? 1.0f : 0.0f;
+        f->cvtex[0] = t0;
+        f->cvtex[1] = t1;
+        f->tex[0] = CVMetalTextureGetTexture(t0);
+        f->tex[1] = CVMetalTextureGetTexture(t1);
+        f->pixbuf = CVPixelBufferRetain(pb);
+        if ((++p->cache_flush_n & 255) == 0) {
+            CVMetalTextureCacheFlush(p->cache, 0);
+        }
+        [p submit:f];
+    }
+}
+
+// (Re)creates the session when the parameter sets changed. Returns 0 on success.
+static int hevc_configure_locked(NSData *vps, NSData *sps, NSData *pps)
+{
+    if (g_hevc.session && [g_hevc.ps[0] isEqualToData:vps] && [g_hevc.ps[1] isEqualToData:sps] &&
+        [g_hevc.ps[2] isEqualToData:pps]) {
+        return 0;
+    }
+    const uint8_t *ptrs[3] = {vps.bytes, sps.bytes, pps.bytes};
+    const size_t sizes[3] = {vps.length, sps.length, pps.length};
+    CMVideoFormatDescriptionRef fmt = NULL;
+    OSStatus st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, 3, ptrs, sizes, 4, NULL, &fmt);
+    if (st != noErr || !fmt) {
+        pwp_set_error("HEVC parameter sets rejected");
+        return -1;
+    }
+    if (g_hevc.session && VTDecompressionSessionCanAcceptFormatDescription(g_hevc.session, fmt)) {
+        if (g_hevc.fmt) {
+            CFRelease(g_hevc.fmt);
+        }
+        g_hevc.fmt = fmt;
+    } else {
+        hevc_teardown_locked();
+        NSDictionary *spec = @{(id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder : @YES};
+        NSDictionary *attrs = @{
+            (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+            (id)kCVPixelBufferMetalCompatibilityKey : @YES,
+            (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
+        };
+        VTDecompressionOutputCallbackRecord cb = {hevc_output, NULL};
+        VTDecompressionSessionRef session = NULL;
+        st = VTDecompressionSessionCreate(NULL, fmt, (__bridge CFDictionaryRef)spec,
+                                          (__bridge CFDictionaryRef)attrs, &cb, &session);
+        if (st != noErr || !session) {
+            CFRelease(fmt);
+            pwp_set_error("VideoToolbox HEVC session creation failed");
+            return -1;
+        }
+        VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+        g_hevc.session = session;
+        g_hevc.fmt = fmt;
+    }
+    g_hevc.ps[0] = vps;
+    g_hevc.ps[1] = sps;
+    g_hevc.ps[2] = pps;
+    return 0;
+}
+
+PWP_EXPORT int pwp_hevc_supported(void)
+{
+    return VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) ? 1 : 0;
+}
+
+// Decodes one Annex-B access unit. Returns 0 = submitted, 1 = cannot decode until the next keyframe,
+// -1 = error (see pwp_last_error).
+PWP_EXPORT int pwp_hevc_decode(void *handle, const uint8_t *data, size_t len, uint64_t pts, int is_keyframe)
+{
+    if (!handle || !data || len < 5) {
+        return -1;
+    }
+    if (atomic_load(&g_hevc.failed)) {
+        if (!is_keyframe) {
+            return 1;
+        }
+        atomic_store(&g_hevc.failed, 0);
+    }
+    NSData *ps[3] = {nil, nil, nil};
+    uint8_t *out = malloc(len + 16);  // 3-byte start codes grow by one byte each; 16 is far more than an AU has
+    if (!out) {
+        return -1;
+    }
+    size_t out_len = 0, i = 0, nal_start = 0, n_vcl = 0, extra = 0;
+    int have_nal = 0;
+    // Walk the start codes; each NAL ends where the next start code begins.
+    while (i <= len) {
+        int sc = 0;
+        if (i + 3 <= len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+            sc = 3;
+        } else if (i + 4 <= len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) {
+            sc = 4;
+        }
+        if (sc || i == len) {
+            if (have_nal && i > nal_start) {
+                const uint8_t *nal = data + nal_start;
+                size_t n = i - nal_start;
+                int type = (nal[0] >> 1) & 0x3f;
+                if (type >= 32 && type <= 34) {
+                    ps[type - 32] = [NSData dataWithBytes:nal length:n];
+                } else if (type < 32) {
+                    if (out_len + 4 + n > len + 16 + extra) {
+                        extra = out_len + 4 + n;
+                        uint8_t *grown = realloc(out, len + 16 + extra);
+                        if (!grown) {
+                            free(out);
+                            return -1;
+                        }
+                        out = grown;
+                    }
+                    out[out_len] = (uint8_t)(n >> 24);
+                    out[out_len + 1] = (uint8_t)(n >> 16);
+                    out[out_len + 2] = (uint8_t)(n >> 8);
+                    out[out_len + 3] = (uint8_t)n;
+                    memcpy(out + out_len + 4, nal, n);
+                    out_len += 4 + n;
+                    n_vcl++;
+                }
+                // access unit delimiters and SEI are not needed for decoding
+            }
+            if (i == len) {
+                break;
+            }
+            i += sc;
+            nal_start = i;
+            have_nal = 1;
+        } else {
+            i++;
+        }
+    }
+    if (!n_vcl) {
+        free(out);
+        return 0;
+    }
+
+    pthread_mutex_lock(&g_hevc.lock);
+    if (ps[0] && ps[1] && ps[2] && hevc_configure_locked(ps[0], ps[1], ps[2]) != 0) {
+        pthread_mutex_unlock(&g_hevc.lock);
+        free(out);
+        return -1;
+    }
+    if (!g_hevc.session) {
+        pthread_mutex_unlock(&g_hevc.lock);
+        free(out);
+        return 1;
+    }
+    CMBlockBufferRef bb = NULL;
+    OSStatus st = CMBlockBufferCreateWithMemoryBlock(NULL, out, out_len, kCFAllocatorMalloc, NULL, 0, out_len, 0, &bb);
+    if (st != noErr || !bb) {
+        pthread_mutex_unlock(&g_hevc.lock);
+        free(out);
+        return -1;
+    }
+    CMSampleTimingInfo timing = {kCMTimeInvalid, CMTimeMake((int64_t)pts, 1000000000), kCMTimeInvalid};
+    CMSampleBufferRef sb = NULL;
+    st = CMSampleBufferCreateReady(NULL, bb, g_hevc.fmt, 1, 1, &timing, 1, &out_len, &sb);
+    CFRelease(bb);  // the block buffer owns `out` now
+    if (st != noErr || !sb) {
+        pthread_mutex_unlock(&g_hevc.lock);
+        return -1;
+    }
+    st = VTDecompressionSessionDecodeFrame(g_hevc.session, sb, kVTDecodeFrame_EnableAsynchronousDecompression,
+                                           (void *)(uintptr_t)pts, NULL);
+    CFRelease(sb);
+    int rc = 0;
+    if (st != noErr) {
+        // typically kVTInvalidSessionErr after sleep or a GPU switch: start over at the next keyframe
+        hevc_teardown_locked();
+        atomic_store(&g_hevc.failed, 1);
+        rc = 1;
+    }
+    pthread_mutex_unlock(&g_hevc.lock);
+    return rc;
+}
+
+static void hevc_shutdown(void)
+{
+    pthread_mutex_lock(&g_hevc.lock);
+    hevc_teardown_locked();
+    atomic_store(&g_hevc.failed, 0);
+    pthread_mutex_unlock(&g_hevc.lock);
+}
+
 // ---- C API ------------------------------------------------------------------------------------------
 PWP_EXPORT const char *pwp_last_error(void)
 {
@@ -1740,6 +2033,7 @@ PWP_EXPORT void pwp_stop_sources(void *handle)
         return;
     }
     atomic_store(&p->src_stop, 1);
+    hevc_shutdown();  // waits for decodes in flight, so no output callback runs after this
     for (int i = 0; i < p->n_sources; i++) {
         if (p->sources[i].running) {
             pthread_join(p->sources[i].thread, NULL);
