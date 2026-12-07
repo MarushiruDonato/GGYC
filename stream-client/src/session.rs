@@ -186,9 +186,9 @@ pub async fn run_client_session(
     if let Some(wanted) = opts.preferred_codec
         && wanted != codec
     {
-        eprintln!("client: 对方或本机不支持 {wanted}，改用 {codec}");
+        diag::warn!("client: 对方或本机不支持 {wanted}，改用 {codec}");
     }
-    eprintln!(
+    diag::warn!(
         "client: 视频编码 {codec}（{}，主机支持 {}，本机支持 {}）",
         if is_lan { "局域网" } else { "公网" },
         codec_list(&host_caps.codecs),
@@ -262,6 +262,10 @@ pub async fn run_client_session(
     let mut tick_10ms = tokio::time::interval(Duration::from_millis(10));
     let mut tick_500ms = tokio::time::interval(HEARTBEAT_INTERVAL);
     let mut tick_hud = tokio::time::interval(HUD_INTERVAL);
+    // 每秒写一行日志用的计数
+    let mut stat_frames = 0u64;
+    let mut stat_at = Instant::now();
+    diag::log!("client: 会话开始，主机 {}，档位 {}", conn.remote_address(), active_profile.display_label());
 
     let mut capture_samples: Vec<f64> = Vec::new();
     let mut encode_samples: Vec<f64> = Vec::new();
@@ -286,6 +290,9 @@ pub async fn run_client_session(
 
     let mut keyframe_requests_sent = 0u64;
     let mut last_keyframe_sent_at: Option<Instant> = None;
+    let mut kf_backoff = 0u32;
+    // 上一次请求之后，画面是否恢复过（不再处于"等关键帧"状态）
+    let mut kf_recovered = true;
     let mut next_switch_idx = 0usize;
     let mut sorted_switches = opts.switch_schedule.clone();
     sorted_switches.sort_by_key(|(f, _)| *f);
@@ -317,13 +324,14 @@ pub async fn run_client_session(
                             sink.set_remote_cursor(shape, source_width_px(&monitors_list, active_monitor));
                         }
                     }
-                    Some(Ok(ControlMessage::CursorShape { width, height, hot_x, hot_y, scale_percent, rgba_base64 })) => {
+                    Some(Ok(ControlMessage::CursorShape { width, height, hot_x, hot_y, scale_percent, rgba_base64, system })) => {
                         match CursorShape::from_message_fields(width, height, hot_x, hot_y, scale_percent, &rgba_base64) {
-                            Ok(shape) => {
+                            Ok(mut shape) => {
+                                shape.system = system;
                                 sink.set_remote_cursor(&shape, source_width_px(&monitors_list, active_monitor));
                                 remote_cursor = Some(shape);
                             }
-                            Err(err) => eprintln!("client: 忽略无效的光标形状: {err:#}"),
+                            Err(err) => diag::warn!("client: 忽略无效的光标形状: {err:#}"),
                         }
                     }
                     Some(Ok(ControlMessage::CursorVisible { visible })) => {
@@ -355,7 +363,7 @@ pub async fn run_client_session(
                     if tx.write_all(&buf).await.is_ok() {
                         input_events_sent += batch.len() as u64;
                     } else {
-                        eprintln!("client: 键鼠输入流已断开，停止发送键鼠");
+                        diag::warn!("client: 键鼠输入流已断开，停止发送键鼠");
                         input_tx = None;
                         input_rx = None;
                     }
@@ -471,25 +479,39 @@ pub async fn run_client_session(
                 }
                 // 丢帧触发关键帧请求；等关键帧（或请求后仍无新解码帧）超过 150ms 则重发。
                 // 冷却只在这里做一次：冷却期内不取标记，标记留到冷却结束再发。
-                if last_keyframe_sent_at
-                    .is_none_or(|t| now.saturating_duration_since(t) >= KEYFRAME_COOLDOWN)
+                // 上一次请求的关键帧还没完整收到之前，再请求的间隔逐次加倍（150 ms、300 ms……最长 2.4 秒）。
+                // 每次请求主机都会发一个很大的关键帧。公网实测（4K）：一次小丢包之后按固定 100 ms 连发请求，
+                // 主机每秒发十几个关键帧、码率冲到 60 Mbps，把线路挤到丢包 50%，关键帧更到不了，
+                // 画面卡了 10 秒。所以关键帧没到时必须等，不能因为又丢了帧就马上再要。
+                let stall_threshold = KEYFRAME_STALL_THRESHOLD * (1u32 << kf_backoff.min(4));
+                if reassembler.awaiting_keyframe_since().is_none() {
+                    kf_recovered = true;
+                }
+                let min_gap = if kf_recovered { KEYFRAME_COOLDOWN } else { stall_threshold };
+                // 已经有一个关键帧在路上（收到了一部分，正在补缺的分片）时不再要新的
+                if !reassembler.keyframe_in_progress(now)
+                    && last_keyframe_sent_at.is_none_or(|t| now.saturating_duration_since(t) >= min_gap)
                 {
                     let mut req_kf = reassembler.take_keyframe_request();
                     if let Some(since) = reassembler.awaiting_keyframe_since() {
                         let ref_t = last_keyframe_sent_at.map_or(since, |t| t.max(since));
-                        if now.saturating_duration_since(ref_t) >= KEYFRAME_STALL_THRESHOLD {
+                        if now.saturating_duration_since(ref_t) >= stall_threshold {
                             req_kf = true;
                         }
                     }
                     if let Some(last_kf) = last_keyframe_sent_at
                         && last_decoded_at.is_none_or(|d| d < last_kf)
-                        && now.saturating_duration_since(last_kf) >= KEYFRAME_STALL_THRESHOLD
+                        && now.saturating_duration_since(last_kf) >= stall_threshold
                     {
                         req_kf = true;
                     }
                     if req_kf {
+                        // 上次请求的关键帧到了没有：没到就继续拉长间隔，到过就从头算
+                        kf_backoff = if kf_recovered { 0 } else { kf_backoff + 1 };
+                        kf_recovered = false;
                         last_keyframe_sent_at = Some(now);
                         keyframe_requests_sent += 1;
+                        diag::log!("client: 请求关键帧（第 {keyframe_requests_sent} 次），已解码 {frames_decoded} 帧");
                         let _ = write_control(&mut ctrl_tx, &ControlMessage::RequestKeyframe).await;
                     }
                 }
@@ -603,6 +625,30 @@ pub async fn run_client_session(
                     active_monitor,
                 };
                 sink.update_hud(&hud);
+                if diag::enabled() && stat_at.elapsed() >= Duration::from_secs(1) {
+                    let secs = stat_at.elapsed().as_secs_f64();
+                    let ms = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.1}"));
+                    let path = conn.stats().path;
+                    diag::log!(
+                        "client: 统计 解码 {:.0} 帧/秒，采集到解码 {} ms，解码 {} ms，主机采集 {} ms 编码 {} ms，往返 {} ms，收 {rx_mbps:.2} Mbps，网络丢包 {}% 恢复后 {}%，白要的补发 {} 包，累计关键帧请求 {keyframe_requests_sent}，超过 100 ms 的卡顿 {freeze_over_100ms} 次，声音 收 {} 丢 {}；链路 往返 {:.1} ms，累计丢包 {}/{}",
+                        (frames_decoded - stat_frames) as f64 / secs,
+                        ms(hud.capture_to_decode_ms),
+                        ms(hud.decode_ms),
+                        ms(hud.capture_ms),
+                        ms(hud.encode_ms),
+                        ms(hud.rtt_ms),
+                        ms(hud.net_loss_pct),
+                        ms(hud.final_loss_pct),
+                        loss.packets_rtx_unneeded,
+                        audio_stats.0,
+                        audio_stats.1,
+                        path.rtt.as_secs_f64() * 1000.0,
+                        path.lost_packets,
+                        path.sent_packets,
+                    );
+                    stat_frames = frames_decoded;
+                    stat_at = Instant::now();
+                }
             }
         }
     }
