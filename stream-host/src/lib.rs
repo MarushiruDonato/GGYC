@@ -52,7 +52,7 @@ impl Default for CaptureConfig {
             profile: VideoProfile::default(),
             bitrate_override_kbps: None,
             max_qp_override: None,
-            keyframe_interval_secs: 10,
+            keyframe_interval_secs: 0,
             cursor_embedded: true,
         }
     }

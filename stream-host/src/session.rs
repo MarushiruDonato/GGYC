@@ -31,6 +31,78 @@ const LAYOUT_SETTLE_DELAY: Duration = Duration::from_secs(1);
 const STALL_TIMEOUT: Duration = Duration::from_secs(3);
 const STATS_INTERVAL: Duration = Duration::from_millis(500);
 const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(100);
+/// 两次强制关键帧相隔不到这么久，就算"连续请求"，冷却时间逐次加倍。
+const KEYFRAME_STREAK_WINDOW: Duration = Duration::from_secs(3);
+
+/// 强制关键帧的冷却时间：连续请求时逐次加倍（100 ms 到 1.6 秒）。
+/// 关键帧很大，线路已经在丢包时连着发只会更堵（公网实测 4K 每秒十几个关键帧、60 Mbps、丢包 50%）。
+fn keyframe_cooldown(streak: u32) -> Duration {
+    KEYFRAME_COOLDOWN * (1u32 << streak.min(4))
+}
+
+/// 视频数据报的发送节奏：一次最多连着发这么多字节，超出的部分按限定的速率匀着发。
+const PACE_BURST_BYTES: f64 = 64.0 * 1024.0;
+/// 限速至少这么高（字节每秒），码率很低的档位也不会把普通帧拖慢。
+const PACE_MIN_RATE: u64 = 1_500_000;
+
+/// 发送速率（字节每秒）：目标码率的 3 倍，限制在 30～60 Mbps 之间，但任何时候都不低于目标码率的 1.5 倍。
+///
+/// 最后这一条是公网实测补上的：4K 90 帧的目标码率是 72 Mbps，上限却卡在 60 Mbps，
+/// 编码器正常出的数据都发不完，延迟每秒涨 100 多毫秒，40 秒涨到 4.5 秒。
+/// 1.5 倍是给冗余包、包头和编码器的短时波动留的余量。
+///
+/// 限速只是为了把一个大帧摊开，不让瞬时速率冲垮线路，不能压住平均流量：
+/// 最初设成码率的 1.25 倍，画面变化大时编码器输出超过它，数据在队列里越排越长，延迟涨到几秒。
+/// 公网实测这条线路摊开发 50 Mbps 不丢包，瞬间 84 Mbps 会丢。
+fn pace_rate_for(bitrate_kbps: u32) -> u64 {
+    let bytes_per_sec = u64::from(bitrate_kbps) * 1000 / 8;
+    (bytes_per_sec * 3).clamp(3_750_000, 7_500_000).max(bytes_per_sec * 3 / 2).max(PACE_MIN_RATE)
+}
+
+/// 把视频数据报匀速发出去。
+///
+/// 一个 4K 关键帧有 2 MB、近两千个包。原来是一口气全部交给网络，瞬时速率远超家用宽带的上行，
+/// 公网实测每个关键帧丢 6% 左右，控制端永远收不齐，画面卡死。平常的帧很小，在突发额度之内，不受影响；
+/// 只有大帧会被摊到几十到几百毫秒里发完。
+fn spawn_pacer(
+    conn: quinn::Connection,
+    rate: Arc<AtomicU64>,
+    sent_bytes: Arc<AtomicU64>,
+) -> mpsc::UnboundedSender<bytes::Bytes> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<bytes::Bytes>();
+    tokio::spawn(async move {
+        let mut tokens = PACE_BURST_BYTES;
+        let mut last = Instant::now();
+        while let Some(packet) = rx.recv().await {
+            let need = packet.len() as f64;
+            loop {
+                let per_sec = rate.load(Ordering::Relaxed).max(PACE_MIN_RATE) as f64;
+                let now = Instant::now();
+                tokens = (tokens + now.saturating_duration_since(last).as_secs_f64() * per_sec).min(PACE_BURST_BYTES);
+                last = now;
+                if tokens >= need {
+                    break;
+                }
+                // 至少睡 1 毫秒：系统定时器的精度就这么高，睡得更短只是空转
+                let wait = ((need - tokens) / per_sec).max(0.001);
+                tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+            }
+            tokens -= need;
+            sent_bytes.fetch_add(packet.len() as u64, Ordering::Relaxed);
+            if conn.send_datagram(packet).is_err() {
+                break;
+            }
+        }
+    });
+    tx
+}
+
+fn next_keyframe_streak(streak: u32, last_forced_at: Option<Instant>) -> u32 {
+    match last_forced_at {
+        Some(at) if at.elapsed() < KEYFRAME_STREAK_WINDOW => streak + 1,
+        _ => 0,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct HostSessionConfig {
@@ -61,7 +133,7 @@ impl Default for HostSessionConfig {
             default_profile: VideoProfile::default(),
             bitrate_override_kbps: None,
             max_qp_override: None,
-            keyframe_interval_secs: 10,
+            keyframe_interval_secs: 0,
             max_frames: None,
             heartbeat_timeout: HEARTBEAT_TIMEOUT,
             stall_timeout: STALL_TIMEOUT,
@@ -135,7 +207,7 @@ async fn run_input_task(
             .create(true)
             .append(true)
             .open(&p)
-            .map_err(|err| eprintln!("host: 打不开键鼠日志 {}: {err}", p.display()))
+            .map_err(|err| diag::warn!("host: 打不开键鼠日志 {}: {err}", p.display()))
             .ok()
     });
     let log_start = Instant::now();
@@ -166,7 +238,7 @@ async fn run_input_task(
                     .0
                     .inject(ev, unpack_input_target(target.load(Ordering::Relaxed))),
                 Err(err) => {
-                    eprintln!("host: 键鼠输入流出错（{err:#}），关闭这条流");
+                    diag::warn!("host: 键鼠输入流出错（{err:#}），关闭这条流");
                     break;
                 }
             }
@@ -230,7 +302,7 @@ fn resolve_monitor(factory: &dyn VideoPipelineFactory, requested: i32) -> i32 {
     if monitors.iter().any(|m| m.index as i32 == requested) {
         requested
     } else {
-        eprintln!("host: 显示器序号 {requested} 不存在（当前 {} 个），改用主屏", monitors.len());
+        diag::warn!("host: 显示器序号 {requested} 不存在（当前 {} 个），改用主屏", monitors.len());
         -1
     }
 }
@@ -268,7 +340,7 @@ pub async fn run_host_session(
         host_caps.codecs.iter().copied().filter(|c| client_caps.codecs.contains(c)).collect();
     let fix_codec = move |mut profile: VideoProfile| {
         if !usable_codecs.contains(&profile.codec) {
-            eprintln!("host: 双方不都支持 {}，改用 H.264", profile.codec);
+            diag::warn!("host: 双方不都支持 {}，改用 H.264", profile.codec);
             profile.codec = Codec::H264;
         }
         profile
@@ -316,6 +388,15 @@ pub async fn run_host_session(
     let dgram_cache = send_cache.clone();
     let dgram_clock = clock.clone();
     let dgram_rtx = rtx_count.clone();
+    let pace_rate = Arc::new(AtomicU64::new(pace_rate_for(
+        VideoProfile::default().target_bitrate_kbps(config.bitrate_override_kbps),
+    )));
+    // 交给限速器的字节数和它已经发出去的字节数，差值就是正在排队的量
+    let pace_queued = Arc::new(AtomicU64::new(0));
+    let pace_sent = Arc::new(AtomicU64::new(0));
+    let pacer = spawn_pacer(conn.clone(), pace_rate.clone(), pace_sent.clone());
+    let dgram_pacer = pacer.clone();
+    let dgram_queued = pace_queued.clone();
     let dgram_task = tokio::spawn(async move {
         while let Ok(bytes) = dgram_conn.read_datagram().await {
             let Ok(msg) = Datagram::decode(&bytes) else {
@@ -334,8 +415,11 @@ pub async fn run_host_session(
                 }
                 Datagram::VideoNack(nack) => {
                     let shards = dgram_cache.lock().unwrap().handle_nack(&nack);
+                    // 重传的包也走限速：线路已经在丢包了，更不能一口气补
                     for shard in shards {
-                        if dgram_conn.send_datagram(shard.encode()).is_ok() {
+                        let packet = shard.encode();
+                        dgram_queued.fetch_add(packet.len() as u64, Ordering::Relaxed);
+                        if dgram_pacer.send(packet).is_ok() {
                             dgram_rtx.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -391,6 +475,9 @@ pub async fn run_host_session(
     let mut last_frame_at = Instant::now();
     let mut started_at = Instant::now();
     let mut last_keyframe_at = Instant::now() - KEYFRAME_COOLDOWN;
+    // 只统计应控制端请求而强制的关键帧；管线启动、切档位自带的关键帧不算
+    let mut keyframe_streak = 0u32;
+    let mut last_forced_at: Option<Instant> = None;
     let mut keyframe_pending = false;
     let mut last_layout = if config.source == CaptureSource::Desktop {
         Some(factory.display_layout_fingerprint())
@@ -405,6 +492,10 @@ pub async fn run_host_session(
     let mut tick_100ms = tokio::time::interval(Duration::from_millis(100));
     let mut tick_layout = tokio::time::interval(LAYOUT_CHECK_INTERVAL);
     let mut tick_stats = tokio::time::interval(STATS_INTERVAL);
+    // 每秒写一行日志用的计数
+    let (mut stat_frames, mut stat_bytes, mut stat_keyframes, mut stat_kf_requests) = (0u64, 0u64, 0u64, 0u64);
+    let mut stat_at = Instant::now();
+    diag::log!("host: 会话开始，对方 {}，主机能编码 {:?}，控制端能解码 {:?}", conn.remote_address(), host_caps.codecs, client_caps.codecs);
 
     loop {
         input_target.store(pack_input_target(active_monitor, active_profile), Ordering::Relaxed);
@@ -446,14 +537,14 @@ pub async fn run_host_session(
                         && active_api == CaptureApi::Wgc
                         && !capture_confirmed
                     {
-                        eprintln!("host: WGC 启动失败 ({err:#})，改用 DXGI");
+                        diag::warn!("host: WGC 启动失败 ({err:#})，改用 DXGI");
                         active_api = CaptureApi::Dxgi;
                         summary.fell_back_to_dxgi = true;
                         rebuild_at = Some(Instant::now());
                     } else {
                         failures += 1;
                         let delay_ms = (500u64 << (failures - 1).min(4)).min(5000);
-                        eprintln!("host: 采集管线启动失败 ({err:#})，{delay_ms} ms 后重试");
+                        diag::warn!("host: 采集管线启动失败 ({err:#})，{delay_ms} ms 后重试");
                         rebuild_at = Some(Instant::now() + Duration::from_millis(delay_ms));
                     }
                 }
@@ -464,6 +555,7 @@ pub async fn run_host_session(
             ctrl_msg = ctrl_in_rx.recv() => {
                 match ctrl_msg {
                     Some(Ok(ControlMessage::StartStream { profile, monitor_index })) => {
+                        diag::log!("host: 控制端请求开始串流，档位 {}，显示器 {monitor_index}", profile.display_label());
                         if profile.is_valid() {
                             active_profile = fix_codec(profile);
                         }
@@ -505,7 +597,7 @@ pub async fn run_host_session(
                                             summary.keyframes_forced += 1;
                                         }
                                         Err(err) => {
-                                            eprintln!("host: 动态切换档位失败 ({err:#})，重建管线");
+                                            diag::warn!("host: 动态切换档位失败 ({err:#})，重建管线");
                                             rebuild = true;
                                         }
                                     }
@@ -540,7 +632,7 @@ pub async fn run_host_session(
                                 .ok()
                                 .flatten();
                             if audio_capture.is_none() {
-                                eprintln!("host: 无法采集系统声音，本次会话没有声音");
+                                diag::warn!("host: 无法采集系统声音，本次会话没有声音");
                             }
                         }
                     }
@@ -559,16 +651,19 @@ pub async fn run_host_session(
                             if let Some(p) = slot.pipeline.as_ref()
                                 && let Err(err) = p.set_cursor_embedded(cursor_embedded)
                             {
-                                eprintln!("host: 切换画面内光标失败: {err:#}");
+                                diag::warn!("host: 切换画面内光标失败: {err:#}");
                             }
                         }
                     }
                     Some(Ok(ControlMessage::RequestKeyframe)) => {
+                        stat_kf_requests += 1;
                         // 冷却期外立即执行；冷却期内的请求合并到冷却结束时
                         if let Some(p) = slot.pipeline.as_ref()
-                            && last_keyframe_at.elapsed() >= KEYFRAME_COOLDOWN
+                            && last_keyframe_at.elapsed() >= keyframe_cooldown(keyframe_streak)
                         {
                             let _ = p.force_keyframe();
+                            keyframe_streak = next_keyframe_streak(keyframe_streak, last_forced_at);
+                            last_forced_at = Some(Instant::now());
                             last_keyframe_at = Instant::now();
                             keyframe_pending = false;
                             summary.keyframes_forced += 1;
@@ -617,17 +712,16 @@ pub async fn run_host_session(
                             &mut seq,
                         );
                         send_cache.lock().unwrap().insert(frame_id, shards.clone(), now);
-                        for shard in shards {
-                            if conn.send_datagram(shard.encode()).is_err() {
-                                break;
-                            }
-                        }
-                        for fec in fecs {
-                            if conn.send_datagram(fec.encode()).is_err() {
+                        for packet in shards.iter().map(|s| s.encode()).chain(fecs.iter().map(|f| f.encode())) {
+                            pace_queued.fetch_add(packet.len() as u64, Ordering::Relaxed);
+                            if pacer.send(packet).is_err() {
                                 break;
                             }
                         }
                         summary.frames_sent += 1;
+                        stat_frames += 1;
+                        stat_bytes += frame.data.len() as u64;
+                        stat_keyframes += u64::from(frame.is_keyframe);
                         if let Some(limit) = config.max_frames
                             && summary.frames_sent >= limit
                         {
@@ -635,7 +729,7 @@ pub async fn run_host_session(
                         }
                     }
                     Some(PipelineEvent::Error { source, message }) => {
-                        eprintln!("host: 管线错误 [{source}]: {message}");
+                        diag::warn!("host: 管线错误 [{source}]: {message}");
                         slot.stop();
                         summary.rebuild_count += 1;
                         if config.capture_api == CaptureApi::Auto
@@ -669,7 +763,7 @@ pub async fn run_host_session(
             _ = tick_100ms.tick() => {
                 let hb_age = heartbeat_age();
                 if streaming && hb_age >= config.heartbeat_timeout {
-                    eprintln!("host: {:?} 未收到心跳，暂停推流", hb_age);
+                    diag::warn!("host: {:?} 未收到心跳，暂停推流", hb_age);
                     streaming = false;
                     paused_by_timeout = true;
                     summary.heartbeat_pauses += 1;
@@ -680,7 +774,7 @@ pub async fn run_host_session(
                 }
                 if !streaming && paused_by_timeout && hb_age < config.heartbeat_timeout {
                     // 控制端只发一次 StartStream：心跳恢复后主机自己恢复推流，避免永久黑屏
-                    eprintln!("host: 心跳恢复，重新开始推流");
+                    diag::warn!("host: 心跳恢复，重新开始推流");
                     streaming = true;
                     paused_by_timeout = false;
                     rebuild_at = Some(Instant::now());
@@ -688,7 +782,7 @@ pub async fn run_host_session(
                 }
                 if streaming && let Some(p) = slot.pipeline.as_ref() {
                     if config.source == CaptureSource::Desktop && last_frame_at.elapsed() >= config.stall_timeout {
-                        eprintln!("host: 桌面采集超过 {:?} 无输出，重建管线", config.stall_timeout);
+                        diag::warn!("host: 桌面采集超过 {:?} 无输出，重建管线", config.stall_timeout);
                         slot.stop();
                         failures += 1;
                         summary.rebuild_count += 1;
@@ -696,8 +790,10 @@ pub async fn run_host_session(
                         rebuild_at = Some(Instant::now() + Duration::from_millis(delay_ms));
                         continue;
                     }
-                    if keyframe_pending && last_keyframe_at.elapsed() >= KEYFRAME_COOLDOWN {
+                    if keyframe_pending && last_keyframe_at.elapsed() >= keyframe_cooldown(keyframe_streak) {
                         let _ = p.force_keyframe();
+                        keyframe_streak = next_keyframe_streak(keyframe_streak, last_forced_at);
+                        last_forced_at = Some(Instant::now());
                         last_keyframe_at = Instant::now();
                         keyframe_pending = false;
                         summary.keyframes_forced += 1;
@@ -758,6 +854,25 @@ pub async fn run_host_session(
             }
 
             _ = tick_stats.tick() => {
+                if diag::enabled() && stat_at.elapsed() >= Duration::from_secs(1) {
+                    let secs = stat_at.elapsed().as_secs_f64();
+                    let path = conn.stats().path;
+                    let backlog = pace_queued.load(Ordering::Relaxed).saturating_sub(pace_sent.load(Ordering::Relaxed));
+                    let backlog_ms = backlog as f64 * 1000.0 / pace_rate.load(Ordering::Relaxed).max(1) as f64;
+                    diag::log!(
+                        "host: 统计 发出 {:.0} 帧/秒 {:.2} Mbps，发送排队 {backlog_ms:.0} ms，关键帧 {stat_keyframes}，收到关键帧请求 {stat_kf_requests}，累计重传 {} 包；链路 往返 {:.1} ms，拥塞窗口 {} 字节，累计丢包 {}/{}，拥塞事件 {}；串流中={streaming}",
+                        stat_frames as f64 / secs,
+                        stat_bytes as f64 * 8.0 / 1e6 / secs,
+                        rtx_count.load(Ordering::Relaxed),
+                        path.rtt.as_secs_f64() * 1000.0,
+                        path.cwnd,
+                        path.lost_packets,
+                        path.sent_packets,
+                        path.congestion_events,
+                    );
+                    (stat_frames, stat_bytes, stat_keyframes, stat_kf_requests) = (0, 0, 0, 0);
+                    stat_at = Instant::now();
+                }
                 if streaming && let Some(p) = slot.pipeline.as_ref() && !timing_samples.is_empty() {
                     let mut caps: Vec<u32> = timing_samples.iter().map(|s| s.0).collect();
                     let mut encs: Vec<u32> = timing_samples.iter().map(|s| s.1).collect();
@@ -766,6 +881,7 @@ pub async fn run_host_session(
                     let capture_us = caps[caps.len() / 2];
                     let encode_us = encs[encs.len() / 2];
                     timing_samples.clear();
+                    pace_rate.store(pace_rate_for(p.current_bitrate_kbps()), Ordering::Relaxed);
                     let msg = ControlMessage::HostStats {
                         capture_us,
                         encode_us,
@@ -785,6 +901,7 @@ pub async fn run_host_session(
     dgram_task.abort();
     summary.rtx_packets_sent = rtx_count.load(Ordering::Relaxed);
     summary.input_events = input_count.load(Ordering::Relaxed);
+    diag::log!("host: 会话结束 {summary:?}");
     Ok(summary)
 }
 
@@ -980,6 +1097,7 @@ mod tests {
                 hot_y: 0,
                 scale_percent: 175,
                 rgba: vec![1, 2, 3, 255, 4, 5, 6, 0],
+                system: None,
             };
             let _ = tx.send(CursorUpdate::Shape(shape));
             let _ = tx.send(CursorUpdate::Visible(true));
@@ -1363,7 +1481,7 @@ mod tests {
         write_control(&mut c.tx, &ControlMessage::SetCursorMode { embedded: false }).await.unwrap();
         let msgs = next_cursor_msgs(&mut c.rx, 2).await;
         assert_eq!(msgs.len(), 2);
-        let ControlMessage::CursorShape { width, height, hot_x, hot_y, scale_percent, rgba_base64 } =
+        let ControlMessage::CursorShape { width, height, hot_x, hot_y, scale_percent, rgba_base64, .. } =
             &msgs[0]
         else {
             panic!("第一条应是光标形状: {:?}", msgs[0]);
