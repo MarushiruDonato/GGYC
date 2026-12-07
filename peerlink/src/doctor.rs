@@ -1,6 +1,6 @@
 //! 网络诊断：用和实际打洞相同的 STUN 探测，报告本机的 NAT 情况。
 
-use std::{fmt, net::Ipv4Addr, time::Duration};
+use std::{fmt, net::{Ipv4Addr, SocketAddrV6}, time::Duration};
 
 use anyhow::Result;
 
@@ -13,6 +13,8 @@ pub struct Report {
     pub signaling_online: bool,
     pub lan_ips: Vec<Ipv4Addr>,
     pub nat: Nat,
+    /// 本机的公网 IPv6 地址（没有可用的 IPv6 时为 None）。双方都有时可以不打洞直接连。
+    pub ipv6: Option<SocketAddrV6>,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +37,10 @@ impl fmt::Display for Report {
         writeln!(f, "信令服务器     {signaling}")?;
         let lan: Vec<String> = self.lan_ips.iter().map(|ip| ip.to_string()).collect();
         writeln!(f, "局域网地址     {}", if lan.is_empty() { "无".into() } else { lan.join(", ") })?;
+        match &self.ipv6 {
+            Some(addr) => writeln!(f, "公网 IPv6      {}（对方也有 IPv6 时可以不打洞直接连）", addr.ip())?,
+            None => writeln!(f, "公网 IPv6      无")?,
+        }
         match &self.nat {
             Nat::Unknown { error } => {
                 writeln!(f, "公网地址       探测失败")?;
@@ -79,6 +85,7 @@ pub(crate) async fn run_with(endpoint: &iroh::Endpoint) -> Report {
     let lan_ips = net::lan_ips(endpoint);
     let id = endpoint.id().to_string();
 
+    let ipv6 = punch::probe_v6().await;
     let nat = match punch::probe().await {
         Ok((public_ip, ports)) => {
             let kind = punch::classify(&ports);
@@ -86,5 +93,5 @@ pub(crate) async fn run_with(endpoint: &iroh::Endpoint) -> Report {
         }
         Err(err) => Nat::Unknown { error: format!("{err:#}") },
     };
-    Report { id, signaling_online, lan_ips, nat }
+    Report { id, signaling_online, lan_ips, nat, ipv6 }
 }

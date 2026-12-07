@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+diag = { path = "../diag" }
 anyhow.workspace = true
 blake3 = "1.8.7"
 dirs = "7.0.0"

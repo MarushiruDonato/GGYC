@@ -15,7 +15,7 @@
 
 use std::{
     fmt,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -56,8 +56,28 @@ const PREDICT_AFTER: u16 = 192;
 /// 约 3 秒发完。真正在整个端口空间随机分配的 NAT，相差通常远大于这个数。
 const PREDICT_MAX_SPREAD: u16 = 4096;
 
-const SPRAY_INTERVAL: Duration = Duration::from_millis(500);
-const PUNCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// 开门方每隔这么久把已经启用的各级目标重发一轮。
+const TIER_INTERVAL: Duration = Duration::from_millis(300);
+/// 开门方等拨号方"可以开始了"通知的时限，超时照常开门。
+const READY_TIMEOUT: Duration = Duration::from_secs(4);
+/// IPv6 直连：拨号方尝试这么久，不通就改走 IPv4 打洞。
+const V6_DIAL_TIMEOUT: Duration = Duration::from_millis(3500);
+/// IPv6 直连：等连接的一方最多等这么久（拨号方放弃时会提前通知，一般等不到这个时限）。
+const V6_ACCEPT_TIMEOUT: Duration = Duration::from_secs(8);
+const V6_STUN_SERVERS: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
+/// 拨号方每隔这么久重新发起一次连接：QUIC 自己的重发间隔是 1、2、4 秒，太稀。
+const REDIAL_INTERVAL: Duration = Duration::from_millis(400);
+/// 拨号方发起 QUIC 之前先"敲门"并等开门方的包，最多等这么久。
+///
+/// 一轮打洞故意很短：实测能通的时候 0.3～0.6 秒就通了，不通的时候等再久也不通，
+/// 而换一对新套接字重来一轮又有相当的机会成功。所以每轮只等几秒，由上层连续多试几轮
+/// （见 `tunnel.rs`），而不是在一轮里死等。
+const KNOCK_PHASE: Duration = Duration::from_millis(1200);
+const KNOCK_INTERVAL: Duration = Duration::from_millis(100);
+/// 开门方等连接的总时限：要盖住拨号方的敲门阶段加连接阶段。
+const OPEN_TIMEOUT: Duration = Duration::from_millis(3000);
+/// 拨号方敲门之后发起连接的时限。
+const PUNCH_TIMEOUT: Duration = Duration::from_millis(1200);
 /// 连接进来后，拨号方出示口令的时限。
 const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -75,12 +95,39 @@ struct Hello {
     cert_fp: String,
     /// 发起方生成的一次性口令。
     token: String,
+    /// 本方为这次打洞开的 IPv6 套接字在公网上的地址（没有可用的 IPv6 时为空）。
+    /// IPv6 没有地址转换，对方直接往这个地址发包就行，不用猜端口。
+    #[serde(default)]
+    v6: Option<SocketAddrV6>,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Signal {
     /// 开门方已经发完第一轮包，拨号方可以开始连接。
     Opened,
+    /// 拨号方准备好走 IPv4 打洞了（IPv6 没有或没打通），开门方可以开始发包。
+    Ready,
+}
+
+/// 上层记住的关于对方的信息，帮开门方把包发到更可能的地方。
+#[derive(Debug, Clone, Default)]
+pub struct PeerHints {
+    /// 对方以前出现过的公网 IP。有的网络有多条出口线路，这些 IP 也一并发包。
+    pub ips: Vec<Ipv4Addr>,
+    /// 上次打通时对方实际使用的公网端口。对称型 NAT 给同一个目的地分配的端口通常是递增的，
+    /// 下一次多半就在它后面不远。
+    pub last_port: Option<u16>,
+    /// 历史上见过的对方最小的公网端口。实测的 NAT 给每个目的地都从同一个起点往上找空闲端口，
+    /// 连本机用的端口总在这个起点往上一点；而它这次探测到的端口会随着探测次数增加越来越大，
+    /// 只按这次的最小值定位会把起点附近漏掉。
+    pub min_port: Option<u16>,
+}
+
+/// 开门方的一级目标：打洞开始 `after` 之后启用，之后每轮都发。
+struct Tier {
+    after: Duration,
+    label: &'static str,
+    targets: Vec<SocketAddr>,
 }
 
 /// 建立好的直连通道。
@@ -149,6 +196,19 @@ pub struct PunchReport {
     pub stun_ms: Option<u64>,
     pub signal_ms: Option<u64>,
     pub connect_ms: Option<u64>,
+    /// 拨号方：敲门阶段收到了多少个开门方的包（None 表示本机不是拨号方或没走到这一步）
+    pub probes_heard: Option<u32>,
+    /// 拨号方：收到的开门包是发往本机哪个公网端口的（开门方写在包里）
+    pub probe_port: Option<u16>,
+    /// 开门方：有多少条连接请求到达了本机（None 表示本机不是开门方或没走到这一步）
+    pub incoming: Option<u32>,
+    /// 开门方：除了对方这次报告的公网 IP，还向哪些它以前出现过的 IP 发了包
+    pub alt_ips: Vec<Ipv4Addr>,
+    /// 本机这次打洞用的 IPv6 地址（没有可用的 IPv6 时为 None）
+    pub v6_mine: Option<SocketAddrV6>,
+    pub v6_peer: Option<SocketAddrV6>,
+    /// IPv6 直连的结果说明（没有尝试时为 None）
+    pub v6_result: Option<String>,
 }
 
 impl fmt::Display for PunchReport {
@@ -178,6 +238,24 @@ impl fmt::Display for PunchReport {
             (false, false) => "没有可尝试的地址",
         };
         writeln!(f, "  分工      {role}；{path}")?;
+        {
+            let show = |a: &Option<SocketAddrV6>| a.map_or("无".to_string(), |a| a.to_string());
+            let result = self.v6_result.as_deref().unwrap_or("没有尝试");
+            writeln!(f, "  IPv6      本机 {}，对方 {}；{result}", show(&self.v6_mine), show(&self.v6_peer))?;
+        }
+        match (self.probes_heard, self.probe_port) {
+            (Some(0), _) => writeln!(f, "  开门包    等了 {} 秒，一个都没收到", KNOCK_PHASE.as_secs())?,
+            (Some(n), Some(port)) => writeln!(f, "  开门包    收到 {n} 个，对方打到的本机端口是 {port}")?,
+            (Some(n), None) => writeln!(f, "  开门包    收到 {n} 个")?,
+            (None, _) => {}
+        }
+        if let Some(n) = self.incoming {
+            writeln!(f, "  来访连接  {n} 条到达本机")?;
+        }
+        if !self.alt_ips.is_empty() {
+            let ips: Vec<String> = self.alt_ips.iter().map(|ip| ip.to_string()).collect();
+            writeln!(f, "  其他地址  同时向对方出现过的公网 IP 发包：{}", ips.join(", "))?;
+        }
         write!(
             f,
             "  耗时      STUN 探测 {}，交换候选地址 {}，打洞连接 {}",
@@ -201,24 +279,27 @@ where
     R: AsyncRead + Unpin,
 {
     let mut report = PunchReport::default();
-    establish_inner(tx, rx, initiator, local_ips, transport(), &mut report).await
+    establish_inner(tx, rx, initiator, local_ips, transport(), &PeerHints::default(), &mut report).await
 }
 
 /// 同 [`establish`]，但直连通道使用调用方给的 QUIC 传输参数（串流需要数据报和更短的保活间隔），
 /// 并返回这次打洞的诊断信息。失败时诊断信息作为错误的上下文，可以 `downcast_ref::<PunchReport>()`。
+///
+/// `hints` 是上层记住的关于对方的信息（见 [`PeerHints`]），本机做开门方时用。
 pub async fn establish_with<W, R>(
     tx: &mut W,
     rx: &mut R,
     initiator: bool,
     local_ips: &[Ipv4Addr],
     transport: Arc<quinn::TransportConfig>,
+    hints: &PeerHints,
 ) -> Result<(Tunnel, PunchReport)>
 where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
     let mut report = PunchReport::default();
-    match establish_inner(tx, rx, initiator, local_ips, transport, &mut report).await {
+    match establish_inner(tx, rx, initiator, local_ips, transport, hints, &mut report).await {
         Ok(tunnel) => Ok((tunnel, report)),
         Err(err) => {
             report.error = Some(format!("{err:#}"));
@@ -233,6 +314,7 @@ async fn establish_inner<W, R>(
     initiator: bool,
     local_ips: &[Ipv4Addr],
     transport: Arc<quinn::TransportConfig>,
+    hints: &PeerHints,
     report: &mut PunchReport,
 ) -> Result<Tunnel>
 where
@@ -242,10 +324,24 @@ where
     report.stage = "STUN 探测";
     let started = Instant::now();
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
-    let (ip, ports) = stun_probe(&socket).await?;
+    // IPv6 套接字开不出来（系统没有 IPv6）就只走 IPv4
+    let socket6 = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await.ok();
+    let (v4, my_v6) = tokio::join!(stun_probe(&socket), async {
+        match &socket6 {
+            Some(socket6) => probe_v6_on(socket6).await,
+            None => None,
+        }
+    });
+    let (ip, ports) = v4?;
+    diag::log!("punch: 本机 IPv6 地址 {my_v6:?}");
+    report.v6_mine = my_v6;
     report.stun_ms = Some(started.elapsed().as_millis() as u64);
     let fixed = ports.iter().all(|p| *p == ports[0]);
     let local_port = socket.local_addr()?.port();
+    diag::log!(
+        "punch: 开始，本机是{}；本地端口 {local_port}，公网 {ip}，各服务器看到的端口 {ports:?}，局域网地址 {local_ips:?}",
+        if initiator { "发起方" } else { "被发起方" }
+    );
 
     let cert = rcgen::generate_simple_self_signed(vec!["ggyc".to_string()])?;
     let cert_der = cert.cert.der().clone();
@@ -258,6 +354,7 @@ where
         local: local_ips.iter().map(|ip| SocketAddrV4::new(*ip, local_port)).collect(),
         cert_fp: blake3::hash(&cert_der).to_hex().to_string(),
         token: crate::store::to_hex(&iroh::SecretKey::generate().to_bytes()),
+        v6: my_v6,
     };
     let side = |h: &Hello| PunchSide {
         public_ip: h.ip,
@@ -277,6 +374,10 @@ where
         peer
     };
     report.signal_ms = Some(started.elapsed().as_millis() as u64);
+    diag::log!(
+        "punch: 收到对方地址，公网 {}，端口 {:?}，映射固定={}，局域网候选 {:?}；上层记住的对方信息 {hints:?}",
+        peer.ip, peer.ports, peer.fixed, peer.local
+    );
     if !peer.ports.is_empty() {
         report.peer = Some(side(&peer));
     }
@@ -290,6 +391,49 @@ where
     // 公网 IP 不同也可能在同一个局域网（路由器有多条出口时就是这样）。双方有同网段的
     // 地址时，局域网地址和公网地址一起试；碰巧同网段的两个不同局域网只是多发几个包。
     let try_lan = same_nat || shares_subnet(&mine.local, &peer.local);
+
+    // 双方都有公网 IPv6 时先试 IPv6 直连：地址和端口都是确定的，两边同时往对方发包，
+    // 各自的防火墙就会放行回程，不需要猜端口。同一个局域网时不走这条路（局域网地址更直接）。
+    report.v6_peer = peer.v6;
+    let mut got_ready = false;
+    match (socket6, my_v6, peer.v6) {
+        // GGYC_FORCE_V6：同一个局域网里也走 IPv6（本机自测这条路径用）
+        (Some(socket6), Some(_), Some(peer_v6)) if !try_lan || std::env::var_os("GGYC_FORCE_V6").is_some() => {
+            report.stage = "IPv6 直连";
+            let started = Instant::now();
+            let outcome = if initiator {
+                dial_v6(socket6.into_std()?, peer_v6, &peer.cert_fp, &token, transport.clone()).await
+            } else {
+                accept_v6(
+                    socket6.into_std()?,
+                    peer_v6,
+                    cert_der.clone(),
+                    key_der.clone_key(),
+                    &token,
+                    transport.clone(),
+                    rx,
+                    &mut got_ready,
+                )
+                .await
+            };
+            match outcome {
+                Ok(tunnel) => {
+                    let ms = started.elapsed().as_millis();
+                    diag::log!("punch: IPv6 直连成功，对方 {}，用了 {ms} ms", tunnel.peer_addr());
+                    report.v6_result = Some(format!("直连成功（{ms} ms）"));
+                    report.connect_ms = Some(ms as u64);
+                    return Ok(tunnel);
+                }
+                Err(err) => {
+                    diag::log!("punch: IPv6 没有打通（{} ms）：{err:#}，改走 IPv4", started.elapsed().as_millis());
+                    report.v6_result = Some(format!("没有打通（{err:#}）"));
+                }
+            }
+        }
+        (_, None, _) => report.v6_result = Some("本机没有可用的 IPv6".to_string()),
+        (_, _, None) => report.v6_result = Some("对方没有可用的 IPv6".to_string()),
+        _ => report.v6_result = Some("双方在同一个局域网，不需要".to_string()),
+    }
 
     // 走公网时由映射固定的一方开门，都固定时由被发起方开门；两边都不固定就走不了公网。
     let public_opener = match (mine.fixed, peer.fixed) {
@@ -310,36 +454,294 @@ where
         ),
     };
 
+    diag::log!(
+        "punch: 分工 本机{}；同一个 NAT={same_nat}，尝试局域网={try_lan}，尝试公网={}",
+        if i_open { "开门" } else { "拨号" },
+        public_opener.is_some()
+    );
     report.i_open = Some(i_open);
     report.try_lan = try_lan;
     report.try_public = public_opener.is_some();
     report.stage = "打洞连接";
     let started = Instant::now();
 
-    let mut addrs: Vec<SocketAddr> = Vec::new();
-    if try_lan {
-        addrs.extend(peer.local.iter().map(|a| SocketAddr::V4(*a)));
-    }
-    let socket = socket.into_std()?;
+    let lan: Vec<SocketAddr> =
+        if try_lan { peer.local.iter().map(|a| SocketAddr::V4(*a)).collect() } else { Vec::new() };
     let result = if i_open {
+        let mut tiers = vec![Tier { after: Duration::ZERO, label: "局域网地址", targets: lan }];
         if public_opener.is_some() {
-            match spray_targets(&peer) {
-                Ok(targets) => addrs.extend(targets),
+            report.alt_ips = hints.ips.iter().copied().filter(|ip| *ip != peer.ip).collect();
+            match public_tiers(&peer, hints) {
+                Ok(public) => tiers.extend(public),
                 // 公网这条路走不通，还有局域网可以试。
                 Err(_) if try_lan => report.try_public = false,
                 Err(err) => return Err(err),
             }
         }
-        open_and_accept(socket, addrs, cert_der, key_der, &token, tx, transport).await
-    } else {
-        let Signal::Opened = read_frame(rx).await?;
-        if public_opener.is_some() {
-            addrs.push(SocketAddr::V4(SocketAddrV4::new(peer.ip, peer.ports[0])));
+        tiers.retain(|t| !t.targets.is_empty());
+        // 等拨号方说可以开始（它可能刚试完 IPv6）。旧版本的对方不会发这个通知，超时就照常开门。
+        let ready = if got_ready {
+            Ok(Ok(Signal::Ready))
+        } else {
+            tokio::time::timeout(READY_TIMEOUT, read_frame::<_, Signal>(rx)).await
+        };
+        match ready {
+            Ok(Ok(Signal::Ready)) => {
+                diag::log!("punch: 对方通知可以开门（等了 {} ms）", started.elapsed().as_millis())
+            }
+            Ok(Ok(Signal::Opened)) => bail!("打洞协商出错：开门方收到了开门通知"),
+            Ok(Err(err)) => return Err(err),
+            Err(_) => diag::log!("punch: 没等到对方的通知，照常开门"),
         }
-        dial(socket, addrs, &peer.cert_fp, &token, transport).await
+        open_and_accept(socket.into_std()?, tiers, cert_der, key_der, &token, tx, transport, report).await
+    } else {
+        let mut servers = lan;
+        if public_opener.is_some() {
+            servers.push(SocketAddr::V4(SocketAddrV4::new(peer.ip, peer.ports[0])));
+        }
+        // 顺序不能反：开门方先发包，本机收到"已开门"之后才向对方发第一个包。
+        // 本机的包先到的话，开门方那边的路由器可能记下一条陌生来包的记录，之后就对不上了。
+        // （试过让本机先敲门建好映射再让对方发包，公网实测没有改善，已撤回。）
+        write_frame(tx, &Signal::Ready).await?;
+        match read_frame(rx).await? {
+            Signal::Opened => {}
+            Signal::Ready => bail!("打洞协商出错：拨号方收到了映射通知"),
+        }
+        diag::log!("punch: 对方通知已开门（等了 {} ms）", started.elapsed().as_millis());
+        dial(socket.into_std()?, servers, &peer.cert_fp, &token, transport, report).await
     };
     report.connect_ms = Some(started.elapsed().as_millis() as u64);
+    match &result {
+        Ok(tunnel) => diag::log!(
+            "punch: 成功，对方地址 {}，打洞连接用了 {} ms",
+            tunnel.peer_addr(),
+            started.elapsed().as_millis()
+        ),
+        Err(err) => diag::log!("punch: 失败（{} ms）：{err:#}", started.elapsed().as_millis()),
+    }
     result
+}
+
+fn quic_server_config(
+    cert: CertificateDer<'static>,
+    key: PrivatePkcs8KeyDer<'static>,
+    transport: Arc<quinn::TransportConfig>,
+) -> Result<quinn::ServerConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key.into())?;
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    config.transport_config(transport);
+    Ok(config)
+}
+
+fn quic_client_config(cert_fp: &str, transport: Arc<quinn::TransportConfig>) -> Result<quinn::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = PinnedCert { fingerprint: cert_fp.to_string(), provider: provider.clone() };
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+    let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    config.transport_config(transport);
+    Ok(config)
+}
+
+/// IPv6 直连里等连接的一方：一边往对方地址发小包（让本方防火墙放行对方的来包），一边等对方连进来。
+///
+/// 对方放弃 IPv6 时会接着走 IPv4 流程，发来 [`Signal::Ready`]；这里读到它就立刻返回，
+/// 并用 `got_ready` 告诉调用方这条通知已经读走了。
+#[allow(clippy::too_many_arguments)]
+async fn accept_v6<R: AsyncRead + Unpin>(
+    socket: std::net::UdpSocket,
+    peer: SocketAddrV6,
+    cert: CertificateDer<'static>,
+    key: PrivatePkcs8KeyDer<'static>,
+    token: &str,
+    transport: Arc<quinn::TransportConfig>,
+    rx: &mut R,
+    got_ready: &mut bool,
+) -> Result<Tunnel> {
+    let sprayer = socket.try_clone()?;
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(quic_server_config(cert, key, transport)?),
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    let target = SocketAddr::V6(peer);
+    diag::log!("punch: IPv6 等对方连接，同时向 {target} 发包");
+    let keep_open = tokio::spawn(async move {
+        loop {
+            let _ = sprayer.send_to(&[0u8], target);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    // 读信令的动作只创建一次、跨循环保留：读到一半被别的分支打断再重读，会把一条消息读坏
+    let already = *got_ready;
+    let mut signal_seen = false;
+    let next_signal = read_frame::<_, Signal>(rx);
+    tokio::pin!(next_signal);
+    let accepted = tokio::time::timeout(V6_ACCEPT_TIMEOUT, async {
+        let mut candidates = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                incoming = endpoint.accept() => {
+                    let incoming = incoming.context("通道已关闭")?;
+                    diag::log!("punch: IPv6 有连接请求到达，来自 {}", incoming.remote_address());
+                    candidates.spawn(check_candidate(incoming, token.to_string()));
+                }
+                Some(joined) = candidates.join_next() => {
+                    if let Ok(Some(conn)) = joined {
+                        return anyhow::Ok(Some(conn));
+                    }
+                }
+                signal = &mut next_signal, if !already && !signal_seen => {
+                    match signal? {
+                        Signal::Ready => signal_seen = true,
+                        Signal::Opened => bail!("打洞协商出错：开门方收到了开门通知"),
+                    }
+                    // 已经有连接在校验口令时再等一下，否则对方确实放弃了
+                    if candidates.is_empty() {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    keep_open.abort();
+    if signal_seen {
+        *got_ready = true;
+    }
+    match accepted {
+        Ok(Ok(Some(conn))) => Ok(Tunnel { conn, endpoint }),
+        Ok(Ok(None)) => bail!("对方放弃了 IPv6"),
+        Ok(Err(err)) => Err(err),
+        Err(_) => bail!("{} 秒内没有连接进来", V6_ACCEPT_TIMEOUT.as_secs()),
+    }
+}
+
+/// IPv6 直连里发起连接的一方：反复向对方的 IPv6 地址发起 QUIC 连接。
+async fn dial_v6(
+    socket: std::net::UdpSocket,
+    peer: SocketAddrV6,
+    cert_fp: &str,
+    token: &str,
+    transport: Arc<quinn::TransportConfig>,
+) -> Result<Tunnel> {
+    let mut endpoint =
+        quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, Arc::new(quinn::TokioRuntime))?;
+    endpoint.set_default_client_config(quic_client_config(cert_fp, transport)?);
+    let target = SocketAddr::V6(peer);
+    diag::log!("punch: IPv6 向 {target} 发起连接");
+    let mut attempts = tokio::task::JoinSet::new();
+    let mut last_err = String::new();
+    let first_ok = async {
+        let mut redial = tokio::time::interval(Duration::from_millis(300));
+        loop {
+            tokio::select! {
+                _ = redial.tick() => match endpoint.connect(target, "ggyc") {
+                    Ok(connecting) => { attempts.spawn(connecting); }
+                    Err(err) => last_err = err.to_string(),
+                },
+                Some(joined) = attempts.join_next() => match joined {
+                    Ok(Ok(conn)) => return conn,
+                    Ok(Err(err)) => last_err = err.to_string(),
+                    Err(err) => last_err = err.to_string(),
+                },
+            }
+        }
+    };
+    let Ok(conn) = tokio::time::timeout(V6_DIAL_TIMEOUT, first_ok).await else {
+        bail!("{} ms 内没有连上", V6_DIAL_TIMEOUT.as_millis());
+    };
+    let mut stream = conn.open_uni().await?;
+    stream.write_all(token.as_bytes()).await?;
+    stream.finish()?;
+    Ok(Tunnel { conn, endpoint })
+}
+
+/// 单独探测本机有没有可用的公网 IPv6（诊断用）。
+pub async fn probe_v6() -> Option<SocketAddrV6> {
+    let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await.ok()?;
+    probe_v6_on(&socket).await
+}
+
+/// 这个 IPv6 套接字在公网上的地址：问 STUN 服务器；问不到时，如果本机出口地址是公网地址就直接用它
+/// （IPv6 一般没有地址转换，本机地址和端口就是对方看到的）。
+async fn probe_v6_on(socket: &UdpSocket) -> Option<SocketAddrV6> {
+    let local_port = socket.local_addr().ok()?.port();
+    let mut tids = Vec::new();
+    for server in V6_STUN_SERVERS {
+        let Ok(mut addrs) = tokio::net::lookup_host(server).await else { continue };
+        let Some(addr) = addrs.find(|a| a.is_ipv6()) else { continue };
+        let mut tid = [0u8; 12];
+        tid.copy_from_slice(&iroh::SecretKey::generate().to_bytes()[..12]);
+        let mut request = [0u8; 20];
+        request[1] = 1; // Binding Request
+        request[4..8].copy_from_slice(&STUN_MAGIC.to_be_bytes());
+        request[8..].copy_from_slice(&tid);
+        if socket.send_to(&request, addr).await.is_ok() {
+            tids.push((server, tid));
+        }
+    }
+    let mut buf = [0u8; 1024];
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+    while !tids.is_empty() {
+        let Ok(Ok((len, _))) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await else {
+            break;
+        };
+        let data = &buf[..len];
+        if len < 20 {
+            continue;
+        }
+        if let Some((server, tid)) = tids.iter().find(|(_, tid)| tid[..] == data[8..20])
+            && let Some(mapped) = parse_mapped_address_v6(data, tid)
+        {
+            diag::log!("stun: {server} 看到本机的 IPv6 是 {mapped}");
+            return Some(mapped);
+        }
+    }
+    // STUN 问不到（服务器被屏蔽等）：看本机访问公网 IPv6 时用的出口地址
+    let probe = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+    probe.connect(("2400:3200::1", 53)).ok()?;
+    match probe.local_addr().ok()?.ip() {
+        // 2000::/3 是公网单播地址
+        std::net::IpAddr::V6(ip) if ip.segments()[0] & 0xe000 == 0x2000 => {
+            diag::log!("stun: IPv6 的 STUN 没有回应，按本机出口地址 {ip} 估计");
+            Some(SocketAddrV6::new(ip, local_port, 0, 0))
+        }
+        _ => None,
+    }
+}
+
+fn parse_mapped_address_v6(data: &[u8], tid: &[u8; 12]) -> Option<SocketAddrV6> {
+    let mut pos = 20;
+    while pos + 4 <= data.len() {
+        let kind = u16::from_be_bytes([data[pos], data[pos + 1]]);
+        let len = usize::from(u16::from_be_bytes([data[pos + 2], data[pos + 3]]));
+        let value = data.get(pos + 4..pos + 4 + len)?;
+        // XOR-MAPPED-ADDRESS，地址族 2 = IPv6
+        if kind == 0x0020 && len >= 20 && value[1] == 2 {
+            let port = u16::from_be_bytes([value[2], value[3]]) ^ (STUN_MAGIC >> 16) as u16;
+            let mut mask = [0u8; 16];
+            mask[..4].copy_from_slice(&STUN_MAGIC.to_be_bytes());
+            mask[4..].copy_from_slice(tid);
+            let mut ip = [0u8; 16];
+            for (i, byte) in ip.iter_mut().enumerate() {
+                *byte = value[4 + i] ^ mask[i];
+            }
+            return Some(SocketAddrV6::new(Ipv6Addr::from(ip), port, 0, 0));
+        }
+        pos += 4 + len + (4 - len % 4) % 4;
+    }
+    None
 }
 
 /// 两组局域网地址里有没有在同一个 /24 网段的。
@@ -376,6 +778,63 @@ pub async fn probe() -> Result<(Ipv4Addr, Vec<u16>)> {
     stun_probe(&socket).await
 }
 
+/// 开门方在公网上的各级目标，从最可能的少量端口开始，逐级扩大。
+///
+/// 对称型 NAT 连本机时用哪个端口事先不知道，只能猜。实测的规律是：每个目的地各记一个递增的计数，
+/// 都从同一个起点开始，所以连本机的端口在"观测到的最小端口"往上不远，并且每连一次往后挪一点。
+///
+/// 一上来就向几百上千个端口发包效果反而差（实测成功率三成，失败时两个方向都不通，疑似被当成扫描）。
+/// 所以先只发几十个，隔一秒没通再扩大（一轮总共只有几秒，后面两级基本只在最后一两秒起作用）：
+/// 1. 最小观测端口附近，以及上次打通的端口往后的一小段；
+/// 2. 对方出现过的其他公网 IP 上的同一段，和每个观测端口周围的一小段；
+/// 3. 最小观测端口往后更长的一段；
+/// 4. 整段预测范围。
+fn public_tiers(peer: &Hello, hints: &PeerHints) -> Result<Vec<Tier>> {
+    let on = |ip: Ipv4Addr, ports: &std::collections::BTreeSet<u16>| -> Vec<SocketAddr> {
+        ports.iter().map(|port| SocketAddr::V4(SocketAddrV4::new(ip, *port))).collect()
+    };
+    let span = |ports: &mut std::collections::BTreeSet<u16>, center: u16, before: u16, after: u16| {
+        ports.extend(center.saturating_sub(before).max(1024)..=center.saturating_add(after));
+    };
+    let others: Vec<Ipv4Addr> = hints.ips.iter().copied().filter(|ip| *ip != peer.ip).collect();
+    let lo = *peer.ports.iter().min().context("对方没有给出公网地址")?;
+
+    if peer.fixed {
+        let mut targets = vec![SocketAddr::V4(SocketAddrV4::new(peer.ip, lo))];
+        targets.extend(others.iter().map(|ip| SocketAddr::V4(SocketAddrV4::new(*ip, lo))));
+        return Ok(vec![Tier { after: Duration::ZERO, label: "对方的固定地址", targets }]);
+    }
+    // 端口无法预测时在这里报错，不发任何包
+    let full = spray_targets(peer)?;
+
+    let mut likely = std::collections::BTreeSet::new();
+    span(&mut likely, lo, 8, 64);
+    if let Some(base) = hints.min_port.filter(|base| *base < lo) {
+        // 从历史起点一直盖到这次的最小端口
+        likely.extend(base.saturating_sub(8).max(1024)..=lo);
+    }
+    if let Some(last) = hints.last_port {
+        span(&mut likely, last, 8, 48);
+    }
+    let mut around = std::collections::BTreeSet::new();
+    for &seen in &peer.ports {
+        span(&mut around, seen, 4, 16);
+    }
+    let mut wider = std::collections::BTreeSet::new();
+    span(&mut wider, lo, 64, 256);
+
+    let mut second = on(peer.ip, &around);
+    for ip in &others {
+        second.extend(on(*ip, &likely));
+    }
+    Ok(vec![
+        Tier { after: Duration::ZERO, label: "最可能的端口", targets: on(peer.ip, &likely) },
+        Tier { after: Duration::from_millis(500), label: "其他公网 IP 和各观测端口附近", targets: second },
+        Tier { after: Duration::from_millis(1000), label: "最小端口往后更长的一段", targets: on(peer.ip, &wider) },
+        Tier { after: Duration::from_millis(1500), label: "整段预测范围", targets: full },
+    ])
+}
+
 /// 开门方要发包的目标地址。
 fn spray_targets(peer: &Hello) -> Result<Vec<SocketAddr>> {
     if peer.fixed {
@@ -397,14 +856,17 @@ fn spray_targets(peer: &Hello) -> Result<Vec<SocketAddr>> {
 }
 
 /// 开门方：反复向目标地址发包，同时等待对方的 QUIC 连接进来。
+///
+/// `tiers` 是分级的目标：先发最早启用的那一级，通知对方，之后每 [`TIER_INTERVAL`] 把已启用的各级重发一轮。
 async fn open_and_accept<W: AsyncWrite + Unpin>(
     socket: std::net::UdpSocket,
-    targets: Vec<SocketAddr>,
+    tiers: Vec<Tier>,
     cert: CertificateDer<'static>,
     key: PrivatePkcs8KeyDer<'static>,
     token: &str,
     tx: &mut W,
     transport: Arc<quinn::TransportConfig>,
+    report: &mut PunchReport,
 ) -> Result<Tunnel> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
@@ -424,23 +886,69 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
         Arc::new(quinn::TokioRuntime),
     )?;
 
-    spray(&sprayer, &targets).await;
+    for tier in &tiers {
+        let mut ips: Vec<String> = tier.targets.iter().map(|a| a.ip().to_string()).collect();
+        ips.dedup();
+        let (lo, hi) = (
+            tier.targets.iter().map(|a| a.port()).min().unwrap_or(0),
+            tier.targets.iter().map(|a| a.port()).max().unwrap_or(0),
+        );
+        diag::log!(
+            "punch: 开门目标「{}」{} 个，{} ms 后启用，IP {ips:?}，端口 {lo}..={hi}",
+            tier.label,
+            tier.targets.len(),
+            tier.after.as_millis()
+        );
+    }
+    let open_started = Instant::now();
+    for tier in tiers.iter().filter(|t| t.after.is_zero()) {
+        spray(&sprayer, &tier.targets).await;
+    }
+    diag::log!("punch: 第一轮开门包发完（{} ms），通知对方", open_started.elapsed().as_millis());
     write_frame(tx, &Signal::Opened).await?;
     let keep_open = tokio::spawn(async move {
+        let mut active = tiers.iter().filter(|t| t.after.is_zero()).count();
+        let mut rounds = 1u32;
         loop {
-            tokio::time::sleep(SPRAY_INTERVAL).await;
-            spray(&sprayer, &targets).await;
+            tokio::time::sleep(TIER_INTERVAL).await;
+            let elapsed = open_started.elapsed();
+            let now_active = tiers.iter().filter(|t| t.after <= elapsed).count();
+            if now_active > active {
+                for tier in tiers.iter().filter(|t| t.after <= elapsed).skip(active) {
+                    diag::log!(
+                        "punch: {} ms 仍未连上，扩大到「{}」（{} 个）",
+                        elapsed.as_millis(),
+                        tier.label,
+                        tier.targets.len()
+                    );
+                }
+                active = now_active;
+            }
+            for tier in tiers.iter().filter(|t| t.after <= elapsed) {
+                spray(&sprayer, &tier.targets).await;
+            }
+            rounds += 1;
+            if rounds % 10 == 0 {
+                diag::log!("punch: 仍在开门，第 {rounds} 轮");
+            }
         }
     });
 
     // 拨号方可能经多个地址同时发起连接，只留下最先成功的那条，其余的随即关闭。
     // 每条进来的连接各自校验，一条被关掉或卡住的不影响其他的。
-    let accepted = tokio::time::timeout(PUNCH_TIMEOUT, async {
+    let arrived = std::sync::atomic::AtomicU32::new(0);
+    let accepted = tokio::time::timeout(OPEN_TIMEOUT, async {
         let mut candidates = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 incoming = endpoint.accept() => {
                     let incoming = incoming.context("通道已关闭")?;
+                    arrived.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    diag::log!(
+                        "punch: 有连接请求到达，来自 {}（开门后 {} ms）",
+                        incoming.remote_address(),
+                        open_started.elapsed().as_millis()
+                    );
                     candidates.spawn(check_candidate(incoming, token.to_string()));
                 }
                 // 模式只写 `Some`：模式不匹配时 select! 会在本轮禁用这个分支，
@@ -449,17 +957,22 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
                     if let Ok(Some(conn)) = joined {
                         return anyhow::Ok(conn);
                     }
+                    diag::log!("punch: 一条连接请求没有通过（握手失败、超时或口令不对）");
                 }
             }
         }
     })
     .await;
     keep_open.abort();
+    report.incoming = Some(arrived.load(std::sync::atomic::Ordering::Relaxed));
 
     match accepted {
         Ok(Ok(conn)) => Ok(Tunnel { conn, endpoint }),
         Ok(Err(err)) => Err(err),
-        Err(_) => bail!("打洞失败：已向对方开门，但 15 秒内没有收到对方的连接"),
+        Err(_) => bail!(
+            "打洞失败：已向对方开门，但 {} 秒内没有连接成功",
+            OPEN_TIMEOUT.as_secs()
+        ),
     }
 }
 
@@ -482,14 +995,77 @@ async fn check_candidate(incoming: quinn::Incoming, token: String) -> Option<qui
 }
 
 async fn spray(socket: &std::net::UdpSocket, targets: &[SocketAddr]) {
-    for chunk in targets.chunks(16) {
+    for chunk in targets.chunks(8) {
         for target in chunk {
             // 套接字是非阻塞的，偶尔发不出去没关系，下一轮会再发。
-            let _ = socket.send_to(&[0u8], target);
+            // 包里写上目标端口：对方收到后就知道自己在公网上用的是哪个端口（诊断用）。
+            let port = target.port().to_be_bytes();
+            let _ = socket.send_to(&[0u8, port[0], port[1]], target);
         }
         // 放慢节奏：短时间内向大量端口发包容易被路由器当成扫描丢弃。
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// 拨号方在发起 QUIC 之前先"敲门"：向开门方的地址发小包（在自己的 NAT 上建立映射），
+/// 同时听开门方发来的包。听到了说明开门方已经打中本机的端口，路是通的，可以马上连接；
+/// 一直听不到也会在 [`KNOCK_PHASE`] 之后照常尝试连接。
+///
+/// 返回 (收到的开门包个数, 包里写的本机公网端口)。
+async fn knock(socket: &UdpSocket, servers: &[SocketAddr]) -> (u32, Option<u16>) {
+    let deadline = tokio::time::Instant::now() + KNOCK_PHASE;
+    let mut tick = tokio::time::interval(KNOCK_INTERVAL);
+    let mut buf = [0u8; 64];
+    let (mut heard, mut port) = (0u32, None);
+    let (mut strangers, mut errors) = (0u32, 0u32);
+    diag::log!("punch: 开始敲门，目标 {servers:?}");
+    // 听到第一个之后再多听一小会儿，统计个数
+    let mut until = deadline;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(until) => break,
+            _ = tick.tick() => {
+                for server in servers {
+                    let _ = socket.send_to(&[0u8], server).await;
+                }
+            }
+            got = socket.recv_from(&mut buf) => match got {
+                Ok((len, from)) if servers.contains(&from) => {
+                    if heard < 5 {
+                        diag::log!(
+                            "punch: 收到开门包，来自 {from}，{len} 字节，敲门开始后 {} ms",
+                            (KNOCK_PHASE.saturating_sub(deadline.saturating_duration_since(tokio::time::Instant::now()))).as_millis()
+                        );
+                    }
+                    if heard == 0 {
+                        until = (tokio::time::Instant::now() + Duration::from_millis(150)).min(deadline);
+                    }
+                    heard += 1;
+                    if len >= 3 && buf[0] == 0 {
+                        port = Some(u16::from_be_bytes([buf[1], buf[2]]));
+                    }
+                }
+                Ok((len, from)) => {
+                    strangers += 1;
+                    if strangers <= 5 {
+                        diag::log!("punch: 敲门时收到别的地址发来的包，来自 {from}，{len} 字节");
+                    }
+                }
+                // Windows 上对方回"端口不可达"时这里会报错，不是致命问题
+                Err(err) => {
+                    errors += 1;
+                    if errors <= 3 {
+                        diag::log!("punch: 敲门时接收出错：{err}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await
+                }
+            }
+        }
+    }
+    diag::log!(
+        "punch: 敲门结束，收到开门包 {heard} 个，包里写的本机公网端口 {port:?}，其他地址的包 {strangers} 个，接收出错 {errors} 次"
+    );
+    (heard, port)
 }
 
 /// 拨号方：向开门方的地址发起 QUIC 连接，只接受指纹匹配的证书。
@@ -500,7 +1076,14 @@ async fn dial(
     cert_fp: &str,
     token: &str,
     transport: Arc<quinn::TransportConfig>,
+    report: &mut PunchReport,
 ) -> Result<Tunnel> {
+    let socket = UdpSocket::from_std(socket)?;
+    let (heard, port) = knock(&socket, &servers).await;
+    report.probes_heard = Some(heard);
+    report.probe_port = port;
+    let socket = socket.into_std()?;
+
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = PinnedCert { fingerprint: cert_fp.to_string(), provider: provider.clone() };
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -520,25 +1103,52 @@ async fn dial(
     )?;
     endpoint.set_default_client_config(config);
 
+    // 每隔一小段时间向每个地址重新发起一次连接，直到有一条握手成功或总时限到。
+    // 开门方是分批、分阶段开门的，拨号方的包要够密，才能在门刚打开时就进去。
     let mut attempts = tokio::task::JoinSet::new();
-    for server in &servers {
-        attempts.spawn(endpoint.connect(*server, "ggyc")?);
-    }
+    let last_err = std::sync::Mutex::new(String::new());
     let first_ok = async {
-        let mut last_err = None;
-        while let Some(joined) = attempts.join_next().await {
-            match joined {
-                Ok(Ok(conn)) => return Ok(conn),
-                Ok(Err(err)) => last_err = Some(err.to_string()),
-                Err(err) => last_err = Some(err.to_string()),
+        let (mut dials, mut failures) = (0u32, 0u32);
+        let mut redial = tokio::time::interval(REDIAL_INTERVAL);
+        loop {
+            tokio::select! {
+                _ = redial.tick() => {
+                    for server in &servers {
+                        match endpoint.connect(*server, "ggyc") {
+                            Ok(connecting) => {
+                                dials += 1;
+                                attempts.spawn(connecting);
+                            }
+                            Err(err) => *last_err.lock().unwrap() = err.to_string(),
+                        }
+                    }
+                }
+                Some(joined) = attempts.join_next() => {
+                    match joined {
+                        Ok(Ok(conn)) => {
+                            diag::log!("punch: 第 {dials} 次发起连接之后握手成功，对方 {}", conn.remote_address());
+                            return conn;
+                        }
+                        Ok(Err(err)) => {
+                            failures += 1;
+                            if failures <= 3 || failures % 10 == 0 {
+                                diag::log!("punch: 一次连接尝试失败（累计 {failures} 次）：{err}");
+                            }
+                            *last_err.lock().unwrap() = err.to_string();
+                        }
+                        Err(err) => *last_err.lock().unwrap() = err.to_string(),
+                    }
+                }
             }
         }
-        Err(last_err.unwrap_or_default())
     };
     let conn = match tokio::time::timeout(PUNCH_TIMEOUT, first_ok).await {
-        Ok(Ok(conn)) => conn,
-        Ok(Err(err)) => bail!("打洞失败：连接对方 {servers:?} 出错：{err}"),
-        Err(_) => bail!("打洞失败：对方 {servers:?} 已开门，但本机的包没能打通"),
+        Ok(conn) => conn,
+        Err(_) => bail!(
+            "打洞失败：对方 {servers:?} 已开门，但 {} 秒内本机的包没能打通（最后一次连接的结果：{}）",
+            PUNCH_TIMEOUT.as_secs(),
+            last_err.lock().unwrap()
+        ),
     };
     let mut stream = conn.open_uni().await?;
     stream.write_all(token.as_bytes()).await?;
@@ -619,14 +1229,16 @@ async fn stun_probe(socket: &UdpSocket) -> Result<(Ipv4Addr, Vec<u16>)> {
 
     let mut answers: Vec<Option<SocketAddrV4>> = vec![None; pending.len()];
     let mut buf = [0u8; 1024];
-    // 发两轮，防止个别包丢失。
+    // 发两轮，防止个别包丢失。有 3 个以上服务器回应之后最多再等 150 毫秒就够用了：
+    // 常有一两个服务器不回应，等满时限每轮打洞要白等一两秒。
+    const ENOUGH: usize = 3;
     for _ in 0..2 {
         for (i, (addr, _, request)) in pending.iter().enumerate() {
             if answers[i].is_none() {
                 let _ = socket.send_to(request, addr).await;
             }
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+        let mut deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
         while answers.iter().any(Option::is_none) {
             let Ok(Ok((len, _))) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await else {
                 break;
@@ -638,12 +1250,21 @@ async fn stun_probe(socket: &UdpSocket) -> Result<(Ipv4Addr, Vec<u16>)> {
             if let Some(i) = pending.iter().position(|(_, tid, _)| tid[..] == data[8..20]) {
                 answers[i] = parse_mapped_address(data);
             }
+            if answers.iter().flatten().count() >= ENOUGH {
+                deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(150));
+            }
         }
-        if answers.iter().all(Option::is_some) {
+        if answers.iter().flatten().count() >= ENOUGH {
             break;
         }
     }
 
+    for ((server, _, _), answer) in pending.iter().zip(&answers) {
+        match answer {
+            Some(mapped) => diag::log!("stun: {server} 看到本机是 {mapped}"),
+            None => diag::log!("stun: {server} 没有回应"),
+        }
+    }
     let seen: Vec<SocketAddrV4> = answers.into_iter().flatten().collect();
     if seen.len() < 2 {
         bail!("探测不到本机的公网地址：UDP 可能被屏蔽（{} 个 STUN 服务器只有 {} 个有回应）", pending.len(), seen.len());

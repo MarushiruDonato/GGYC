@@ -7,7 +7,7 @@
 //! 认证链：iroh 连接由双方的设备密钥端到端认证 → 主机只接受设备列表里的设备 →
 //! 直连通道的证书指纹和一次性口令都是经这条已认证的信令交换的。
 
-use std::{sync::Arc, time::Duration};
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 pub use iroh::Endpoint;
@@ -23,6 +23,10 @@ pub const ALPN_STREAM: &[u8] = b"ggyc/stream/1";
 
 /// 经信令联系对方的时限（含找到对方和握手）。
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(20);
+/// 控制端最多连续打洞这么多轮、这么久。每轮换一对新套接字，几秒钟一轮。
+/// 实测单轮成功率只有三成左右，但能通的时候不到一秒就通，所以靠多试几轮把成功率堆上去。
+const MAX_ROUNDS: u32 = 25;
+const ROUNDS_BUDGET: Duration = Duration::from_secs(90);
 const CLOSE_NOT_PAIRED: &[u8] = b"not paired";
 const CLOSE_FAILED_PREFIX: &str = "failed: ";
 
@@ -36,6 +40,88 @@ pub async fn bind_host(store: &Store) -> Result<Endpoint> {
 /// 控制端的信令端点：只发起连接，不接受连接。
 pub async fn bind_client(store: &Store) -> Result<Endpoint> {
     net::bind(store.secret_key()?, &[]).await
+}
+
+/// 每台设备最多记住这么多个公网 IP（最近出现的排前面）。
+const MAX_KNOWN_IPS: usize = 6;
+
+/// 记在数据目录里的、关于一台设备的打洞线索。
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SavedHints {
+    #[serde(default)]
+    ips: Vec<Ipv4Addr>,
+    #[serde(default)]
+    last_port: Option<u16>,
+    #[serde(default)]
+    min_port: Option<u16>,
+}
+
+fn hints_path(store: &Store) -> std::path::PathBuf {
+    store.dir().join("peer-hints.json")
+}
+
+fn load_hints(store: &Store) -> std::collections::HashMap<String, SavedHints> {
+    std::fs::read(hints_path(store))
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_default()
+}
+
+/// 上次和这台设备打洞时记下的线索。
+fn peer_hints(store: &Store, device: &Device) -> punch::PeerHints {
+    let saved = load_hints(store).remove(&device.id.to_string()).unwrap_or_default();
+    punch::PeerHints { ips: saved.ips, last_port: saved.last_port, min_port: saved.min_port }
+}
+
+/// 把这次打洞里看到的对方公网地址记下来：它自己探测到的 IP，以及成功时实际连过来的 IP 和端口。
+/// 记不下来不影响本次连接。
+fn remember_hints(store: &Store, device: &Device, outcome: &Result<(Tunnel, PunchReport)>) {
+    let public = |ip: &Ipv4Addr| !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified());
+    let mut seen: Vec<Ipv4Addr> = Vec::new();
+    let mut port = None;
+    let report = match outcome {
+        Ok((tunnel, report)) => {
+            if let std::net::SocketAddr::V4(addr) = tunnel.peer_addr()
+                && public(addr.ip())
+            {
+                seen.push(*addr.ip());
+                port = Some(addr.port());
+            }
+            Some(report)
+        }
+        Err(err) => err.downcast_ref::<PunchReport>(),
+    };
+    let mut lowest = port;
+    if let Some(side) = report.and_then(|r| r.peer.as_ref()) {
+        seen.push(side.public_ip);
+        // 对方是对称型时才有意义：映射固定的一方每次端口都不同，没有"起点"可言
+        if side.nat != punch::NatKind::Fixed {
+            lowest = side.ports.iter().copied().chain(port).min();
+        }
+    }
+    seen.retain(public);
+    if seen.is_empty() {
+        return;
+    }
+    let mut all = load_hints(store);
+    let entry = all.entry(device.id.to_string()).or_default();
+    let before = entry.clone();
+    for ip in seen.into_iter().rev() {
+        entry.ips.retain(|known| *known != ip);
+        entry.ips.insert(0, ip);
+    }
+    entry.ips.truncate(MAX_KNOWN_IPS);
+    if port.is_some() {
+        entry.last_port = port;
+    }
+    if let Some(low) = lowest {
+        entry.min_port = Some(entry.min_port.map_or(low, |old| old.min(low)));
+    }
+    if *entry != before
+        && let Ok(data) = serde_json::to_vec_pretty(&all)
+    {
+        let _ = std::fs::write(hints_path(store), data);
+    }
 }
 
 /// 等下一台已配对的设备连进来并打通直连通道。
@@ -60,24 +146,39 @@ pub async fn accept(
             }
         };
         sink(Event::Punching);
+        diag::log!("tunnel: 已配对设备 {}（{}）经信令连进来，开始打洞", device.name, device.id);
 
+        // 对方会在同一条信令连接上一轮一轮地试，每轮开一条新的流；它放弃或断开时这里的 accept_bi 出错。
         let local_ips = net::lan_ips(endpoint);
-        let established = async {
-            let (mut tx, mut rx) = conn.accept_bi().await.context("对方没有发起打洞协商")?;
-            punch::establish_with(&mut tx, &mut rx, false, &local_ips, transport.clone()).await
-        }
-        .await;
-        match established {
-            Ok((tunnel, report)) => {
+        let mut rounds = 0u32;
+        let mut last_err: Option<anyhow::Error> = None;
+        let outcome = loop {
+            let Ok((mut tx, mut rx)) = conn.accept_bi().await else { break None };
+            rounds += 1;
+            diag::log!("tunnel: 第 {rounds} 轮打洞");
+            let hints = peer_hints(store, &device);
+            let established =
+                punch::establish_with(&mut tx, &mut rx, false, &local_ips, transport.clone(), &hints).await;
+            remember_hints(store, &device, &established);
+            match established {
+                Ok(done) => break Some(done),
+                Err(err) => {
+                    diag::log!("tunnel: 第 {rounds} 轮没有打通：{err:#}");
+                    last_err = Some(err);
+                }
+            }
+        };
+        match outcome {
+            Some((tunnel, report)) => {
                 sink(Event::Connected { device: device.name.clone(), addr: tunnel.peer_addr() });
                 return Ok((device, tunnel, report));
             }
-            Err(err) => {
-                // 把本端看到的失败原因告诉对方，再继续等下一次
-                let brief = format!("{CLOSE_FAILED_PREFIX}{:#}", err.root_cause());
-                let reason: String = brief.chars().take(200).collect();
-                conn.close(2u32.into(), reason.as_bytes());
-                sink(Event::TunnelFailed { device: device.name, error: format!("{err:#}") });
+            None => {
+                let error = match last_err {
+                    Some(err) => format!("{rounds} 轮都没有打通，最后一轮：\n{err:#}"),
+                    None => "对方没有发起打洞协商就断开了".to_string(),
+                };
+                sink(Event::TunnelFailed { device: device.name, error });
             }
         }
     }
@@ -95,6 +196,7 @@ pub async fn connect(
 ) -> Result<(Device, Tunnel, PunchReport)> {
     let device = store.find(device)?;
     sink(Event::Connecting { device: device.name.clone() });
+    diag::log!("tunnel: 正在经信令联系 {}（{}）", device.name, device.id);
 
     let conn = tokio::time::timeout(SIGNAL_TIMEOUT, endpoint.connect(device.id, ALPN_STREAM))
         .await
@@ -102,13 +204,40 @@ pub async fn connect(
         .context("联系不上对方：信令超时，确认对方的主机程序正在运行并且能上网")?
         .context("联系不上对方，确认对方的主机程序正在运行")?;
     sink(Event::Punching);
+    diag::log!("tunnel: 经信令联系上 {}（{}），开始打洞", device.name, device.id);
 
     let local_ips = net::lan_ips(endpoint);
-    let established = async {
-        let (mut tx, mut rx) = conn.open_bi().await?;
-        punch::establish_with(&mut tx, &mut rx, true, &local_ips, transport).await
-    }
-    .await;
+    let began = std::time::Instant::now();
+    let mut round = 0u32;
+    let established = loop {
+        round += 1;
+        diag::log!("tunnel: 第 {round} 轮打洞");
+        let hints = peer_hints(store, &device);
+        let attempt = async {
+            let (mut tx, mut rx) = conn.open_bi().await?;
+            punch::establish_with(&mut tx, &mut rx, true, &local_ips, transport.clone(), &hints).await
+        }
+        .await;
+        remember_hints(store, &device, &attempt);
+        let err = match attempt {
+            Ok(done) => break Ok(done),
+            Err(err) => err,
+        };
+        diag::log!("tunnel: 第 {round} 轮没有打通：{err:#}");
+        // 只有"地址都交换好了、包没打通"这种情况值得换端口重试；
+        // 探测不到公网地址、两边都是对称型之类的结果重试也不会变。
+        let retryable = err
+            .downcast_ref::<PunchReport>()
+            .is_some_and(|r| r.i_open.is_some() && matches!(r.stage, "打洞连接" | "IPv6 直连"));
+        if !retryable
+            || round >= MAX_ROUNDS
+            || began.elapsed() >= ROUNDS_BUDGET
+            || conn.close_reason().is_some()
+        {
+            break Err(err.context(format!("连续试了 {round} 轮（{} 秒）都没有打通", began.elapsed().as_secs())));
+        }
+        sink(Event::Retrying { error: format!("第 {round} 轮没有打通，换端口再试（最多 {MAX_ROUNDS} 轮）") });
+    };
     match established {
         Ok((tunnel, report)) => {
             sink(Event::Connected { device: device.name.clone(), addr: tunnel.peer_addr() });
