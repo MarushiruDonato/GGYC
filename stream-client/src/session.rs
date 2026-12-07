@@ -2,14 +2,16 @@
 
 use std::{
     collections::VecDeque,
+    net::IpAddr,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 use stream_proto::{
-    Capabilities, ClockSync, ControlMessage, CursorShape, Datagram, FrameReassembler, InputEvent,
-    MonitorInfo, VideoProfile,
+    Capabilities, ClockSync, Codec, ControlMessage, CursorShape, Datagram, FrameReassembler,
+    InputEvent,
+    MonitorInfo, VideoProfile, choose_codec,
     clock::MonotonicClock,
     control::{PROTOCOL_VERSION, read_control, write_control},
     datagram::ClockPing,
@@ -33,7 +35,10 @@ pub struct ClientOptions {
     pub simulated_loss: f64,
     pub max_frames: Option<u64>,
     pub switch_schedule: Vec<(u64, VideoProfile)>,
+    /// 分辨率 / 帧率上限；其中的 `codecs` 会被解码后端实际支持的格式覆盖
     pub capabilities: Capabilities,
+    /// 指定编码；`None` 表示自动（局域网 H.264，公网优先 HEVC）。对方不支持时退回自动。
+    pub preferred_codec: Option<Codec>,
     pub show_present_row: bool,
     /// 是否让主机传输系统声音（需要后端实现 `push_audio`）
     pub audio: bool,
@@ -49,6 +54,7 @@ impl Default for ClientOptions {
             max_frames: None,
             switch_schedule: Vec::new(),
             capabilities: Capabilities::default(),
+            preferred_codec: None,
             show_present_row: false,
             audio: false,
         }
@@ -97,6 +103,26 @@ fn source_width_px(monitors: &[MonitorInfo], active_monitor: i32) -> u32 {
         .map_or(0, |m| m.width)
 }
 
+/// 对方地址是不是局域网地址（私有、链路本地或回环）。编码协商按这个区分局域网和公网。
+fn is_lan_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+            // fc00::/7 唯一本地地址、fe80::/10 链路本地地址
+            None => {
+                v6.is_loopback()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        },
+    }
+}
+
+fn codec_list(codecs: &[Codec]) -> String {
+    codecs.iter().map(|c| c.label()).collect::<Vec<_>>().join(" / ")
+}
+
 /// 没有键鼠来源时永远挂起，让 select! 的这个分支不触发。
 async fn recv_input(rx: &mut Option<mpsc::UnboundedReceiver<InputEvent>>) -> Option<InputEvent> {
     match rx {
@@ -128,29 +154,47 @@ pub async fn run_client_session(
     opts: ClientOptions,
 ) -> Result<ClientSessionSummary> {
     let (mut ctrl_tx, mut ctrl_rx) = conn.open_bi().await.context("打开控制流失败")?;
+    let client_caps = Capabilities { codecs: sink.supported_codecs(), ..opts.capabilities.clone() };
     write_control(
         &mut ctrl_tx,
         &ControlMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
             role: "client".into(),
-            capabilities: opts.capabilities.clone(),
+            capabilities: client_caps.clone(),
         },
     )
     .await?;
 
     let host_state = read_control(&mut ctrl_rx).await?;
-    let (monitors, mut active_monitor, mut active_profile) = match host_state {
+    let (monitors, mut active_monitor, mut active_profile, host_caps) = match host_state {
         ControlMessage::HostState {
             monitors,
             active_monitor,
             active_profile,
-        } => (monitors, active_monitor, active_profile),
+            capabilities,
+        } => (monitors, active_monitor, active_profile, capabilities),
         other => anyhow::bail!("主机首条回复不是 HostState: {other:?}"),
     };
 
     if opts.desired_profile.is_valid() {
         active_profile = opts.desired_profile;
     }
+    // 编码协商：用户指定的优先，否则局域网用 H.264、公网优先 HEVC
+    let is_lan = is_lan_addr(conn.remote_address().ip());
+    let codec = choose_codec(&host_caps, &client_caps, is_lan, opts.preferred_codec)
+        .context("主机和本机没有共同支持的视频编码")?;
+    if let Some(wanted) = opts.preferred_codec
+        && wanted != codec
+    {
+        eprintln!("client: 对方或本机不支持 {wanted}，改用 {codec}");
+    }
+    eprintln!(
+        "client: 视频编码 {codec}（{}，主机支持 {}，本机支持 {}）",
+        if is_lan { "局域网" } else { "公网" },
+        codec_list(&host_caps.codecs),
+        codec_list(&client_caps.codecs),
+    );
+    active_profile.codec = codec;
     if opts.desired_monitor != -1 {
         active_monitor = opts.desired_monitor;
     }
@@ -464,7 +508,9 @@ pub async fn run_client_session(
                 // 轮询控制端界面动作
                 while let Some(action) = sink.poll_ui_action() {
                     match action {
-                        UiAction::SetProfile(profile) => {
+                        UiAction::SetProfile(mut profile) => {
+                            // 界面只选分辨率 / 帧率 / 画质，编码沿用协商结果
+                            profile.codec = active_profile.codec;
                             if profile != active_profile && profile.is_valid() {
                                 active_profile = profile;
                                 let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile }).await;

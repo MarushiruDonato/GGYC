@@ -65,6 +65,11 @@ pub struct HudRow {
 pub trait VideoSink: Send {
     fn push_encoded(&mut self, frame: &CompletedFrame) -> Result<()>;
 
+    /// 本机能解码的格式，连接时告诉主机用于协商。
+    fn supported_codecs(&self) -> Vec<stream_proto::Codec> {
+        vec![stream_proto::Codec::H264]
+    }
+
     fn drain_decode_samples(&mut self) -> Vec<DecodeSample>;
 
     fn drain_present_samples(&mut self) -> Vec<PresentSample> {
