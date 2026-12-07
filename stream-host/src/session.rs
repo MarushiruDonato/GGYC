@@ -248,7 +248,7 @@ pub async fn run_host_session(
     let hello = read_control(&mut ctrl_rx).await?;
     let ControlMessage::Hello {
         protocol_version,
-        capabilities: _client_caps,
+        capabilities: client_caps,
         ..
     } = hello
     else {
@@ -258,13 +258,23 @@ pub async fn run_host_session(
         anyhow::bail!("协议版本不匹配: {protocol_version}");
     }
 
-    let _host_caps = Capabilities {
-        codecs: vec![Codec::H264],
+    let host_caps = Capabilities {
+        codecs: factory.supported_codecs(),
         max_height: 2160,
         max_fps: 90,
     };
+    // 只用双方都支持的编码；控制端要了别的就退回 H.264（所有设备必选）
+    let usable_codecs: Vec<Codec> =
+        host_caps.codecs.iter().copied().filter(|c| client_caps.codecs.contains(c)).collect();
+    let fix_codec = move |mut profile: VideoProfile| {
+        if !usable_codecs.contains(&profile.codec) {
+            eprintln!("host: 双方不都支持 {}，改用 H.264", profile.codec);
+            profile.codec = Codec::H264;
+        }
+        profile
+    };
 
-    let mut active_profile = config.default_profile;
+    let mut active_profile = fix_codec(config.default_profile);
     let mut active_monitor = resolve_monitor(factory.as_ref(), config.default_monitor);
     write_control(
         &mut ctrl_tx,
@@ -272,6 +282,7 @@ pub async fn run_host_session(
             monitors: factory.enumerate_monitors(),
             active_monitor,
             active_profile,
+            capabilities: host_caps.clone(),
         },
     )
     .await?;
@@ -454,7 +465,7 @@ pub async fn run_host_session(
                 match ctrl_msg {
                     Some(Ok(ControlMessage::StartStream { profile, monitor_index })) => {
                         if profile.is_valid() {
-                            active_profile = profile;
+                            active_profile = fix_codec(profile);
                         }
                         active_monitor = resolve_monitor(factory.as_ref(), monitor_index);
                         streaming = true;
@@ -472,6 +483,7 @@ pub async fn run_host_session(
                         send_cache.lock().unwrap().clear();
                     }
                     Some(Ok(ControlMessage::SetProfile { profile })) => {
+                        let profile = fix_codec(profile);
                         if profile.is_valid() && profile != active_profile {
                             // 帧率变化需要采集端重新协商，在线改 caps 容易触发 not-negotiated，直接重建
                             let needs_rebuild = profile.codec != active_profile.codec
@@ -708,6 +720,7 @@ pub async fn run_host_session(
                                 monitors: factory.enumerate_monitors(),
                                 active_monitor,
                                 active_profile,
+                                capabilities: host_caps.clone(),
                             },
                         )
                         .await;
@@ -840,6 +853,8 @@ mod tests {
 
     #[derive(Default)]
     struct MockFactory {
+        /// 空表示只支持 H.264（trait 的默认值）
+        codecs: Vec<Codec>,
         injected: Arc<Mutex<Vec<(Option<InputEvent>, Option<InputTarget>)>>>,
         /// 管线收到的 set_cursor_embedded 调用，以及每次建管线时配置里的 cursor_embedded
         cursor_embedded: Arc<Mutex<Vec<bool>>>,
@@ -853,6 +868,10 @@ mod tests {
     }
 
     impl VideoPipelineFactory for MockFactory {
+        fn supported_codecs(&self) -> Vec<Codec> {
+            if self.codecs.is_empty() { vec![Codec::H264] } else { self.codecs.clone() }
+        }
+
         fn enumerate_monitors(&self) -> Vec<MonitorInfo> {
             vec![
                 MonitorInfo {
@@ -976,6 +995,16 @@ mod tests {
     }
 
     async fn start(factory: Arc<MockFactory>, cfg: HostSessionConfig) -> (TestClient, JoinHandle<HostSessionSummary>) {
+        let (client, host_task, _) = start_with(factory, cfg, Capabilities::default()).await;
+        (client, host_task)
+    }
+
+    /// 同 `start`，但可以指定控制端的能力，并返回主机报告的能力。
+    async fn start_with(
+        factory: Arc<MockFactory>,
+        cfg: HostSessionConfig,
+        client_caps: Capabilities,
+    ) -> (TestClient, JoinHandle<HostSessionSummary>, Capabilities) {
         let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = server.local_addr();
         let host_task = tokio::spawn(async move {
@@ -990,14 +1019,15 @@ mod tests {
             &ControlMessage::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 role: "client".into(),
-                capabilities: Capabilities::default(),
+                capabilities: client_caps,
             },
         )
         .await
         .unwrap();
-        let state = read_control(&mut rx).await.unwrap();
-        assert!(matches!(state, ControlMessage::HostState { .. }));
-        (TestClient { _ep: ep, conn, tx, rx }, host_task)
+        let ControlMessage::HostState { capabilities, .. } = read_control(&mut rx).await.unwrap() else {
+            panic!("主机首条回复应该是 HostState");
+        };
+        (TestClient { _ep: ep, conn, tx, rx }, host_task, capabilities)
     }
 
     /// 在 `within` 内是否收到视频分片
@@ -1164,6 +1194,74 @@ mod tests {
         c.conn.close(0u32.into(), b"bye");
         let summary = host_task.await.unwrap();
         assert!(summary.rebuild_count >= 3);
+    }
+
+    #[tokio::test]
+    async fn codec_is_limited_to_what_both_sides_support() {
+        async fn video_codec(conn: &quinn::Connection) -> Codec {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok(Ok(dg)) = tokio::time::timeout(Duration::from_millis(100), conn.read_datagram()).await
+                    && let Ok(Datagram::VideoShard(shard)) = Datagram::decode(&dg)
+                {
+                    return shard.codec;
+                }
+            }
+            panic!("2 秒内没有收到视频");
+        }
+        let both = || Capabilities { codecs: vec![Codec::H264, Codec::Hevc], ..Default::default() };
+        let hevc = VideoProfile { codec: Codec::Hevc, ..Default::default() };
+        let host_cfg = || HostSessionConfig { layout_settle_delay: Duration::from_millis(50), ..Default::default() };
+        let new_factory = |codecs: Vec<Codec>| {
+            Arc::new(MockFactory {
+                codecs,
+                layout_version: Arc::new(AtomicUsize::new(1)),
+                emit_frames: Arc::new(AtomicBool::new(true)),
+                ..Default::default()
+            })
+        };
+
+        // 双方都支持 HEVC：主机报告能力，按要求用 HEVC 编码
+        let factory = new_factory(vec![Codec::H264, Codec::Hevc]);
+        let created = factory.created.clone();
+        let (mut c, host_task, host_caps) = start_with(factory, host_cfg(), both()).await;
+        assert_eq!(host_caps.codecs, vec![Codec::H264, Codec::Hevc]);
+        write_control(&mut c.tx, &ControlMessage::StartStream { profile: hevc, monitor_index: -1 })
+            .await
+            .unwrap();
+        assert_eq!(video_codec(&c.conn).await, Codec::Hevc);
+        assert_eq!(created.lock().unwrap().last().unwrap().2.codec, Codec::Hevc);
+
+        // 运行中要求主机不支持的 AV1：退回 H.264，并重建管线
+        let av1 = VideoProfile { codec: Codec::Av1, ..Default::default() };
+        write_control(&mut c.tx, &ControlMessage::SetProfile { profile: av1 }).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while video_codec(&c.conn).await != Codec::H264 {
+            assert!(Instant::now() < deadline, "主机一直没有换成 H.264");
+        }
+        assert_eq!(created.lock().unwrap().last().unwrap().2.codec, Codec::H264);
+        c.conn.close(0u32.into(), b"done");
+        host_task.await.unwrap();
+
+        // 控制端只能解 H.264：即使要求 HEVC，主机也只发 H.264
+        let factory = new_factory(vec![Codec::H264, Codec::Hevc]);
+        let (mut c, host_task, _) = start_with(factory, host_cfg(), Capabilities::default()).await;
+        write_control(&mut c.tx, &ControlMessage::StartStream { profile: hevc, monitor_index: -1 })
+            .await
+            .unwrap();
+        assert_eq!(video_codec(&c.conn).await, Codec::H264);
+        c.conn.close(0u32.into(), b"done");
+        host_task.await.unwrap();
+
+        // 主机只能编 H.264
+        let (mut c, host_task, host_caps) = start_with(new_factory(Vec::new()), host_cfg(), both()).await;
+        assert_eq!(host_caps.codecs, vec![Codec::H264]);
+        write_control(&mut c.tx, &ControlMessage::StartStream { profile: hevc, monitor_index: -1 })
+            .await
+            .unwrap();
+        assert_eq!(video_codec(&c.conn).await, Codec::H264);
+        c.conn.close(0u32.into(), b"done");
+        host_task.await.unwrap();
     }
 
     #[tokio::test]

@@ -108,6 +108,11 @@ pub trait VideoPipeline: Send + Sync {
 pub trait VideoPipelineFactory: Send + Sync {
     fn enumerate_monitors(&self) -> Vec<MonitorInfo>;
 
+    /// 本机能编码的格式。
+    fn supported_codecs(&self) -> Vec<stream_proto::Codec> {
+        vec![stream_proto::Codec::H264]
+    }
+
     fn display_layout_fingerprint(&self) -> Vec<(isize, i32, i32, i32, i32)>;
 
     fn create(
