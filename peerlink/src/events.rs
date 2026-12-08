@@ -8,8 +8,8 @@ pub enum Event {
     SignalingOffline,
 
     // 配对
-    /// 配对码已生成，等待对方输入。
-    PairCode { code: String },
+    /// 配对码已生成，等待对方输入。`expires_in_secs` 秒后过期，到时会换一个新的再报告一次。
+    PairCode { code: String, expires_in_secs: u64 },
     /// 收到一次口令错误的配对请求。
     PairRejected { failures: usize, max: usize },
     /// 一次配对请求出错（不影响继续等待）。
@@ -20,6 +20,8 @@ pub enum Event {
     // 建立连接
     /// 正在通过信令联系对方。
     Connecting { device: String },
+    /// 临时连接：已找到对方，正在等对方的用户点“允许”。
+    AwaitingApproval,
     /// 已连上对方信令，正在探测并交换候选地址。
     Exchanging,
     /// 正在打洞。

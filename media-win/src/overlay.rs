@@ -9,16 +9,17 @@ use std::{
     time::Instant,
 };
 
-use stream_client::{HudSnapshot, RouteKind, UiAction, hud::build_hud_rows};
+use stream_client::{HudSnapshot, RouteKind, UiAction};
 use stream_proto::{Codec, InputEvent, Quality, VideoProfile};
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT, RECT},
     Graphics::Gdi::{
         BitBlt, CLEARTYPE_QUALITY, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
-        CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS,
+        CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, GM_ADVANCED, MWT_IDENTITY, ModifyWorldTransform,
+        SetGraphicsMode, SetWorldTransform, XFORM, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
         DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
         DeleteObject, DrawTextW, FillRect, HDC, LineTo, MoveToEx, PS_SOLID, RoundRect,
-        SRCCOPY, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+        SRCCOPY, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, GetWindowRgnBox, TRANSPARENT,
     },
     System::{
         DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
@@ -65,6 +66,10 @@ pub enum SessionStage {
         reason: String,
         diagnostics: String,
     },
+    /// 对方主动结束了会话：不自动重连，也不给重试按钮。
+    Ended {
+        reason: String,
+    },
 }
 
 /// 会话窗口发回给主窗口 / 后台控制任务的事件。
@@ -103,11 +108,13 @@ pub struct HitRect<T> {
 }
 
 pub const TOOLBAR_HEIGHT: i32 = 44;
+/// 工具条最宽多少（逻辑像素）。
+pub const TOOLBAR_MAX_W: i32 = 860;
 pub const TOOLBAR_TOP_MARGIN: i32 = 12;
 pub const STATS_COMPACT_W: i32 = 256;
 pub const STATS_COMPACT_H: i32 = 54;
-pub const STATS_EXPANDED_W: i32 = 280;
-pub const STATS_EXPANDED_H: i32 = 304;
+pub const STATS_EXPANDED_W: i32 = 232;
+pub const STATS_EXPANDED_H: i32 = 100;
 
 pub fn rgb(r: u8, g: u8, b: u8) -> u32 {
     u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
@@ -203,6 +210,14 @@ fn draw_text_in(hdc: HDC, text: &str, mut rc: RECT, color: u32, flags: u32) {
     }
 }
 
+/// 带 45° 投影的文字：先往右下各错开 1 像素画一层深色字当影子，再画正文。
+/// 底板透明时，亮的画面上也能靠影子把字托出来。
+fn draw_text_outlined(hdc: HDC, text: &str, rc: RECT, color: u32, flags: u32) {
+    let shadow = RECT { left: rc.left + 1, top: rc.top + 1, right: rc.right + 1, bottom: rc.bottom + 1 };
+    draw_text_in(hdc, text, shadow, rgb(15, 23, 42), flags);
+    draw_text_in(hdc, text, rc, color, flags);
+}
+
 /// 直角像素状态块（呼应 GG 像素 Logo 风格）。
 fn draw_dot(hdc: HDC, cx: i32, cy: i32, r: i32, color: u32) {
     unsafe {
@@ -279,22 +294,32 @@ fn draw_pixel_card_accents(hdc: HDC, card: RECT) {
 }
 
 /// 在双缓冲 HDC 上绘制主窗口遮罩层（浅色柔光连接进度 / 断线重连 / 连接失败页），返回按钮命中区域。
+///
+/// 按 `scale`（窗口 DPI / 96）放大绘制；返回的命中区域是逻辑像素，相对 `rc` 的左上角。
 pub fn paint_stage_screen(
     hdc: HDC,
     rc: RECT,
+    scale: f32,
     device_name: &str,
     stage: &SessionStage,
     hover_btn: Option<MainButtonKind>,
     copied_notice: bool,
 ) -> Vec<HitRect<MainButtonKind>> {
-    let w = (rc.right - rc.left).max(1);
-    let h = (rc.bottom - rc.top).max(1);
+    let pw = (rc.right - rc.left).max(1);
+    let ph = (rc.bottom - rc.top).max(1);
+    let scale = scale.max(1.0);
+    // 下面的布局都按逻辑像素算，由世界变换放大到物理像素
+    let w = (pw as f32 / scale).round() as i32;
+    let h = (ph as f32 / scale).round() as i32;
     let mut hits = Vec::new();
 
     unsafe {
         let mem_dc = CreateCompatibleDC(hdc);
-        let bmp = CreateCompatibleBitmap(hdc, w, h);
+        let bmp = CreateCompatibleBitmap(hdc, pw, ph);
         let old_bmp = SelectObject(mem_dc, bmp);
+        SetGraphicsMode(mem_dc, GM_ADVANCED as i32);
+        let xf = XFORM { eM11: scale, eM12: 0.0, eM21: 0.0, eM22: scale, eDx: 0.0, eDy: 0.0 };
+        SetWorldTransform(mem_dc, &xf);
         SetBkMode(mem_dc, TRANSPARENT as i32);
 
         // 柔和浅灰蓝画布底色
@@ -607,6 +632,49 @@ pub fn paint_stage_screen(
                 );
                 hits.push(HitRect { rect: close_rc, kind: MainButtonKind::Cancel });
             }
+            SessionStage::Ended { reason } => {
+                // 对方主动结束：一句话加“关闭”，不提供重试
+                let _ = device_name;
+                let card_w = 360.min(w - 48).max(280);
+                let card_h = if reason.is_empty() { 132 } else { 172 };
+                let left = (w - card_w) / 2;
+                let top = (h - card_h) / 2;
+                let card = RECT { left, top, right: left + card_w, bottom: top + card_h };
+                fill_round_rect(mem_dc, card, 20, rgb(255, 255, 255), rgb(226, 232, 240));
+
+                draw_dot(mem_dc, left + 32, top + 38, 7, rgb(161, 161, 170));
+                SelectObject(mem_dc, f_title);
+                draw_text_in(
+                    mem_dc,
+                    "被对方断开",
+                    RECT { left: left + 48, top: top + 22, right: card.right - 24, bottom: top + 54 },
+                    rgb(24, 24, 27),
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
+                if !reason.is_empty() {
+                    SelectObject(mem_dc, f_sub);
+                    draw_text_in(
+                        mem_dc,
+                        reason,
+                        RECT { left: left + 24, top: top + 64, right: card.right - 24, bottom: card.bottom - 60 },
+                        rgb(82, 82, 91),
+                        DT_LEFT | DT_WORDBREAK,
+                    );
+                }
+
+                SelectObject(mem_dc, f_btn);
+                let brc = RECT { left: card.right - 24 - 96, top: card.bottom - 52, right: card.right - 24, bottom: card.bottom - 18 };
+                let hovered = hover_btn == Some(MainButtonKind::Cancel);
+                fill_round_rect(
+                    mem_dc,
+                    brc,
+                    12,
+                    if hovered { rgb(29, 78, 216) } else { rgb(37, 99, 235) },
+                    rgb(37, 99, 235),
+                );
+                draw_text_in(mem_dc, "关闭", brc, rgb(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                hits.push(HitRect { rect: brc, kind: MainButtonKind::Cancel });
+            }
             SessionStage::Streaming => {}
         }
 
@@ -616,12 +684,178 @@ pub fn paint_stage_screen(
         DeleteObject(f_btn);
         DeleteObject(f_mono);
 
-        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+        // 画到 rc 指定的位置（会话窗口有自绘标题栏时，进度页从标题栏下面开始）。
+        // 先撤掉缩放，否则拷贝时会被再放大一次。
+        ModifyWorldTransform(mem_dc, null(), MWT_IDENTITY);
+        BitBlt(hdc, rc.left, rc.top, pw, ph, mem_dc, 0, 0, SRCCOPY);
         SelectObject(mem_dc, old_bmp);
         DeleteObject(bmp);
         DeleteDC(mem_dc);
     }
     hits
+}
+
+// ─── 自绘标题栏 ───────────────────────────────────────────────────────────────
+
+/// 自绘标题栏在 96 DPI 下的高度。
+pub const CAPTION_HEIGHT_96: i32 = 36;
+/// 每个窗口按钮在 96 DPI 下的宽度。
+const CAPTION_BUTTON_W_96: i32 = 46;
+
+/// 标题栏右侧的三个窗口按钮。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptionButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// 窗口当前的 DPI 缩放（96 DPI 为 1.0）。
+pub fn window_scale(hwnd: HWND) -> f32 {
+    let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
+    if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+}
+
+/// 自绘标题栏的实际高度（像素）。全屏（窗口没有标题栏样式）时为 0。
+pub fn caption_height(hwnd: HWND) -> i32 {
+    if hwnd.is_null() {
+        return 0;
+    }
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    if style & WS_CAPTION != WS_CAPTION {
+        return 0;
+    }
+    (CAPTION_HEIGHT_96 as f32 * window_scale(hwnd)).round() as i32
+}
+
+/// 三个窗口按钮的位置（客户区坐标），从左到右：最小化、最大化、关闭。
+pub fn caption_buttons(width: i32, cap_h: i32, scale: f32) -> [(CaptionButton, RECT); 3] {
+    let bw = (CAPTION_BUTTON_W_96 as f32 * scale).round() as i32;
+    let at = |i: i32| RECT { left: width - bw * (3 - i), top: 0, right: width - bw * (2 - i), bottom: cap_h };
+    [(CaptionButton::Minimize, at(0)), (CaptionButton::Maximize, at(1)), (CaptionButton::Close, at(2))]
+}
+
+/// 双缓冲绘制会话窗口的标题栏：浅色底、左边像素 Logo 和标题，右边最小化 / 最大化 / 关闭。
+/// 配色和进度页、主窗口一致。
+pub fn paint_caption(
+    hdc: HDC,
+    width: i32,
+    cap_h: i32,
+    scale: f32,
+    title: &str,
+    subtitle: &str,
+    maximized: bool,
+    hover: Option<CaptionButton>,
+) {
+    let w = width.max(1);
+    let h = cap_h.max(1);
+    let s = |v: i32| (v as f32 * scale).round() as i32;
+    unsafe {
+        let mem_dc = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, w, h);
+        let old_bmp = SelectObject(mem_dc, bmp);
+        SetBkMode(mem_dc, TRANSPARENT as i32);
+
+        let bg = CreateSolidBrush(rgb(241, 245, 250));
+        FillRect(mem_dc, &RECT { left: 0, top: 0, right: w, bottom: h }, bg);
+        DeleteObject(bg);
+        // 底部细分割线
+        let line = CreateSolidBrush(rgb(226, 232, 240));
+        FillRect(mem_dc, &RECT { left: 0, top: h - 1, right: w, bottom: h }, line);
+        DeleteObject(line);
+
+        // 左边：青紫两格像素点缀 + 标题
+        let cell = s(4).max(3);
+        let cy = h / 2;
+        let lx = s(14);
+        let cyan = CreateSolidBrush(rgb(34, 211, 238));
+        let violet = CreateSolidBrush(rgb(139, 92, 246));
+        FillRect(mem_dc, &RECT { left: lx, top: cy - cell, right: lx + cell, bottom: cy }, cyan);
+        FillRect(mem_dc, &RECT { left: lx + cell + 2, top: cy - cell, right: lx + cell * 2 + 2, bottom: cy }, violet);
+        FillRect(mem_dc, &RECT { left: lx + cell + 2, top: cy + 2, right: lx + cell * 2 + 2, bottom: cy + cell + 2 }, violet);
+        DeleteObject(cyan);
+        DeleteObject(violet);
+
+        let buttons = caption_buttons(w, h, scale);
+        let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+        let text_right = buttons[0].1.left - s(8);
+        let font = make_font(s(13), 600);
+        let old_font = SelectObject(mem_dc, font);
+        let mut title_rc = RECT { left: lx + cell * 2 + s(12), top: 0, right: text_right, bottom: h };
+        draw_text_in(mem_dc, title, title_rc, rgb(24, 24, 27), flags);
+        // 量出设备名的宽度，灰字接在后面
+        let wt = wide(title);
+        DrawTextW(mem_dc, wt.as_ptr(), -1, &mut title_rc, flags | DT_CALCRECT);
+        SelectObject(mem_dc, old_font);
+        DeleteObject(font);
+        if !subtitle.is_empty() && title_rc.right + s(16) < text_right {
+            let small = make_font(s(12), 400);
+            let old = SelectObject(mem_dc, small);
+            let sub_rc = RECT { left: title_rc.right + s(16), top: 0, right: text_right, bottom: h };
+            draw_text_in(mem_dc, subtitle, sub_rc, rgb(113, 113, 122), flags);
+            SelectObject(mem_dc, old);
+            DeleteObject(small);
+        }
+
+        // 右边三个按钮
+        for (kind, rc) in buttons {
+            let hovered = hover == Some(kind);
+            let (fill, ink) = match (kind, hovered) {
+                (CaptionButton::Close, true) => (Some(rgb(225, 29, 72)), rgb(255, 255, 255)),
+                (_, true) => (Some(rgb(226, 232, 240)), rgb(24, 24, 27)),
+                _ => (None, rgb(82, 82, 91)),
+            };
+            if let Some(fill) = fill {
+                let b = CreateSolidBrush(fill);
+                FillRect(mem_dc, &RECT { bottom: rc.bottom - 1, ..rc }, b);
+                DeleteObject(b);
+            }
+            let pen = CreatePen(PS_SOLID as i32, s(1).max(1), ink);
+            let old_pen = SelectObject(mem_dc, pen);
+            let (mx, my) = ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
+            let r = s(5);
+            match kind {
+                CaptionButton::Minimize => {
+                    MoveToEx(mem_dc, mx - r, my, null_mut());
+                    LineTo(mem_dc, mx + r + 1, my);
+                }
+                CaptionButton::Maximize if maximized => {
+                    // 还原：两个错开的方框
+                    let d = s(2);
+                    draw_box(mem_dc, mx - r, my - r + d, mx + r - d, my + r);
+                    MoveToEx(mem_dc, mx - r + d, my - r + d, null_mut());
+                    LineTo(mem_dc, mx - r + d, my - r);
+                    LineTo(mem_dc, mx + r, my - r);
+                    LineTo(mem_dc, mx + r, my + r - d);
+                    LineTo(mem_dc, mx + r - d, my + r - d);
+                }
+                CaptionButton::Maximize => draw_box(mem_dc, mx - r, my - r, mx + r, my + r),
+                CaptionButton::Close => {
+                    MoveToEx(mem_dc, mx - r, my - r, null_mut());
+                    LineTo(mem_dc, mx + r + 1, my + r + 1);
+                    MoveToEx(mem_dc, mx + r, my - r, null_mut());
+                    LineTo(mem_dc, mx - r - 1, my + r + 1);
+                }
+            }
+            SelectObject(mem_dc, old_pen);
+            DeleteObject(pen);
+        }
+
+        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(bmp);
+        DeleteDC(mem_dc);
+    }
+}
+
+fn draw_box(hdc: HDC, l: i32, t: i32, r: i32, b: i32) {
+    unsafe {
+        MoveToEx(hdc, l, t, null_mut());
+        LineTo(hdc, r, t);
+        LineTo(hdc, r, b);
+        LineTo(hdc, l, b);
+        LineTo(hdc, l, t);
+    }
 }
 
 /// 顶部居中悬浮胶囊工具条数据快照。
@@ -636,59 +870,54 @@ pub struct ToolbarDrawInfo<'a> {
     pub toast: Option<&'a str>,
 }
 
-/// 双缓冲绘制乳白浅色磨玻璃风格顶部居中胶囊工具条（glass_06_session_hud），返回命中矩形。
+/// 绘制顶部居中胶囊工具条，返回命中矩形。直接画在 `hdc` 上，坐标是 96 DPI 下的逻辑像素
+/// （由 [`crate::layered::render_layered`] 负责放大、抗锯齿和透明度）。
 pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitRect<ToolbarItemKind>> {
     let w = (rc.right - rc.left).max(1);
     let h = (rc.bottom - rc.top).max(1);
     let mut hits = Vec::new();
 
     unsafe {
-        let mem_dc = CreateCompatibleDC(hdc);
-        let bmp = CreateCompatibleBitmap(hdc, w, h);
-        let old_bmp = SelectObject(mem_dc, bmp);
-        SetBkMode(mem_dc, TRANSPARENT as i32);
+        SetBkMode(hdc, TRANSPARENT as i32);
 
-        // 乳白柔和磨玻璃风格胶囊底板 + 细浅边框
-        let full = RECT { left: 0, top: 0, right: w, bottom: h };
-        let bg_fill = CreateSolidBrush(rgb(248, 250, 253));
-        FillRect(mem_dc, &full, bg_fill);
-        DeleteObject(bg_fill);
-        fill_round_rect(
-            mem_dc,
-            RECT { left: 0, top: 0, right: w - 1, bottom: h - 1 },
-            h,
-            rgb(248, 250, 253),
-            rgb(218, 226, 238),
-        );
+        // 底板（毛玻璃）和外轮廓描边由 layered::present 画，这里只画内容
 
         let f_name = make_font(13, 600);
         let f_item = make_font(12, 500);
 
         // 左侧：线路圆点 + 设备名
         let route = info.hud.map_or(RouteKind::Lan, |h| h.route_kind);
-        draw_dot(mem_dc, 20, h / 2, 5, route_color(route));
-        SelectObject(mem_dc, f_name);
-        let name_w = (info.device_name.chars().count() as i32 * 10).clamp(64, 148);
-        draw_text_in(
-            mem_dc,
-            info.device_name,
-            RECT { left: 32, top: 0, right: 32 + name_w, bottom: h },
-            rgb(24, 24, 27),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-        let mut lx = 32 + name_w + 10;
+        draw_dot(hdc, 20, h / 2, 5, route_color(route));
+        // 设备名只在放得下时显示：按钮优先（窗口模式下标题栏里已经有设备名）
+        let monitors_w = info.hud.map_or(0, |h| h.monitors.len().min(4) as i32 * 58);
+        let buttons_w = 58 + 54 + 62 + 60 + 54 + 62 + 66 + 7 * 6 + 12;
+        let room = w - 32 - 22 - monitors_w - buttons_w - 8;
+        let name_w = (info.device_name.chars().count() as i32 * 10).clamp(64, 148).min(room);
+        let mut lx = if name_w >= 56 {
+            SelectObject(hdc, f_name);
+            draw_text_in(
+                hdc,
+                info.device_name,
+                RECT { left: 32, top: 0, right: 32 + name_w, bottom: h },
+                rgb(24, 24, 27),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            32 + name_w + 10
+        } else {
+            32
+        };
 
         // 细竖分割线
         let div_pen = CreatePen(PS_SOLID as i32, 1, rgb(226, 232, 240));
-        let op = SelectObject(mem_dc, div_pen);
-        MoveToEx(mem_dc, lx, 12, null_mut());
-        LineTo(mem_dc, lx, h - 12);
-        SelectObject(mem_dc, op);
+        let op = SelectObject(hdc, div_pen);
+        MoveToEx(hdc, lx, 12, null_mut());
+        LineTo(hdc, lx, h - 12);
+        SelectObject(hdc, op);
         DeleteObject(div_pen);
         lx += 12;
 
         // 屏幕切换胶囊（屏 1 / 屏 2）
-        SelectObject(mem_dc, f_item);
+        SelectObject(hdc, f_item);
         if let Some(hud) = info.hud {
             let monitors = &hud.monitors;
             let active_idx = if hud.active_monitor < 0 {
@@ -708,10 +937,12 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
                 } else if hovered {
                     (rgb(235, 240, 246), rgb(235, 240, 246), rgb(24, 24, 27))
                 } else {
-                    (rgb(241, 245, 249), rgb(241, 245, 249), rgb(82, 82, 91))
+                    (rgb(241, 245, 249), rgb(241, 245, 249), rgb(63, 63, 70))
                 };
-                fill_round_rect(mem_dc, brc, h - 16, fill, border);
-                draw_text_in(mem_dc, &label, brc, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                if active || hovered {
+                    fill_round_rect(hdc, brc, h - 16, fill, border);
+                }
+                draw_text_in(hdc, &label, brc, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 hits.push(HitRect { rect: brc, kind: ToolbarItemKind::Monitor(idx) });
                 lx += bw + 6;
             }
@@ -720,7 +951,7 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
         // 中间可选提示
         if let Some(toast) = info.toast {
             draw_text_in(
-                mem_dc,
+                hdc,
                 toast,
                 RECT { left: lx + 8, top: 0, right: (w - 490).max(lx + 100), bottom: h },
                 rgb(180, 83, 9),
@@ -794,8 +1025,11 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
                     rgb(24, 24, 27),
                 ),
             };
-            fill_round_rect(mem_dc, brc, pill_r, fill, border);
-            draw_text_in(mem_dc, label, brc, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            // 普通按钮平时透明，露出毛玻璃；悬停时才有底
+            if style != 0 || hovered {
+                fill_round_rect(hdc, brc, pill_r, fill, border);
+            }
+            draw_text_in(hdc, label, brc, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             hits.push(HitRect { rect: brc, kind });
             rx -= bw + 6;
         }
@@ -803,212 +1037,121 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
         DeleteObject(f_name);
         DeleteObject(f_item);
 
-        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-        SelectObject(mem_dc, old_bmp);
-        DeleteObject(bmp);
-        DeleteDC(mem_dc);
     }
     hits
 }
 
-/// 双缓冲绘制乳白浅色磨玻璃风格右下角状态角标（glass_06_session_hud）。
-pub fn paint_stats_badge(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>, expanded: bool) {
+/// 绘制状态角标。和工具条一样直接画在 `hdc` 上，逻辑像素坐标。
+///
+/// 一共四行加一条细折线（2026-12-08 精简）：
+/// 1. 线路 · 分辨率 帧率 编码，右边是已连接时长
+/// 2. 画面延迟（采集到解码）和网络往返
+/// 3. 各环节耗时：采集、编码、解码
+/// 4. 码率和丢包（网络丢包 / 补发后仍丢）
+/// 5. 最近 30 秒往返延迟的走势
+///
+/// `_expanded` 保留参数位置：角标现在不挡鼠标、不能点开收起，始终是这一种样子。
+pub fn paint_stats_badge(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>, _expanded: bool) {
     let w = (rc.right - rc.left).max(1);
     let h = (rc.bottom - rc.top).max(1);
 
     unsafe {
-        let mem_dc = CreateCompatibleDC(hdc);
-        let bmp = CreateCompatibleBitmap(hdc, w, h);
-        let old_bmp = SelectObject(mem_dc, bmp);
-        SetBkMode(mem_dc, TRANSPARENT as i32);
-
+        SetBkMode(hdc, TRANSPARENT as i32);
+        // 底板几乎全透明（由 layered::present 画），字用白色加深色描边，任何画面上都看得清
         let full = RECT { left: 0, top: 0, right: w, bottom: h };
-        let bg = CreateSolidBrush(rgb(248, 250, 253));
-        FillRect(mem_dc, &full, bg);
-        DeleteObject(bg);
-        fill_round_rect(
-            mem_dc,
-            RECT { left: 0, top: 0, right: w - 1, bottom: h - 1 },
-            24,
-            rgb(248, 250, 253),
-            rgb(218, 226, 238),
-        );
-
-        let f_bold = make_font(13, 600);
-        let f_small = make_font(12, 400);
-        let f_tiny = make_font(11, 500);
+        let f_head = make_font(12, 600);
+        let f_line = make_font(11, 500);
+        let fonts = [f_head, f_line];
+        let white = rgb(255, 255, 255);
+        let soft = rgb(226, 232, 240);
+        let one_line = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
 
         let Some(hud) = hud else {
-            SelectObject(mem_dc, f_small);
-            draw_text_in(
-                mem_dc,
-                "等待统计数据…",
-                full,
-                rgb(113, 113, 122),
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-            DeleteObject(f_bold);
-            DeleteObject(f_small);
-            DeleteObject(f_tiny);
-            BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-            SelectObject(mem_dc, old_bmp);
-            DeleteObject(bmp);
-            DeleteDC(mem_dc);
+            SelectObject(hdc, f_line);
+            draw_text_outlined(hdc, "等待统计数据…", full, soft, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            for f in fonts {
+                DeleteObject(f);
+            }
             return;
         };
 
-        let r_col = route_color(hud.route_kind);
-        let ms = |v: Option<f64>| v.map_or("—".to_string(), |m| format!("{m:.1} ms"));
-        let loss = hud.net_loss_pct.map_or("0.0%".to_string(), |p| format!("{p:.1}%"));
+        let ms = |v: Option<f64>| v.map_or("—".to_string(), |m| format!("{m:.1}"));
+        let pct = |v: Option<f64>| v.map_or("0.0%".to_string(), |p| format!("{p:.1}%"));
+        let (pad, line_h) = (12, 17);
+        let row = |i: i32| RECT { left: pad, top: 6 + i * line_h, right: w - pad, bottom: 6 + (i + 1) * line_h };
 
-        if !expanded {
-            draw_dot(mem_dc, 16, 17, 4, r_col);
-            SelectObject(mem_dc, f_bold);
-            let line1 = format!(
-                "{}  {}  {:.0} fps",
-                hud.route_kind.label(),
-                ms(hud.rtt_ms),
-                hud.fps
-            );
-            draw_text_in(
-                mem_dc,
-                &line1,
-                RECT { left: 28, top: 7, right: w - 12, bottom: 27 },
-                rgb(24, 24, 27),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
+        // 1. 线路 · 档位，右边时长
+        draw_dot(hdc, pad + 3, 6 + line_h / 2, 3, route_color(hud.route_kind));
+        SelectObject(hdc, f_head);
+        let head = format!(
+            "{} · {} {:.0}fps {}",
+            hud.route_kind.label(),
+            hud.active_profile.resolution_label(),
+            hud.fps,
+            hud.active_profile.codec.label(),
+        );
+        let first = row(0);
+        draw_text_outlined(hdc, &head, RECT { left: pad + 12, right: w - pad - 40, ..first }, white, DT_LEFT | one_line);
+        SelectObject(hdc, f_line);
+        let elapsed = format!("{:02}:{:02}", hud.elapsed_secs / 60, hud.elapsed_secs % 60);
+        draw_text_outlined(hdc, &elapsed, first, soft, DT_RIGHT | one_line);
 
-            SelectObject(mem_dc, f_tiny);
-            let line2 = format!(
-                "{:.1} Mbps · 丢包 {} · {} {}",
-                hud.rx_mbps,
-                loss,
-                hud.active_profile.resolution_label(),
-                hud.active_profile.codec.label(),
-            );
-            draw_text_in(
-                mem_dc,
-                &line2,
-                RECT { left: 14, top: 28, right: w - 12, bottom: 48 },
-                rgb(100, 116, 139),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-        } else {
-            draw_dot(mem_dc, 18, 20, 4, r_col);
-            SelectObject(mem_dc, f_bold);
-            draw_text_in(
-                mem_dc,
-                hud.route_kind.label(),
-                RECT { left: 28, top: 10, right: w - 76, bottom: 30 },
-                rgb(24, 24, 27),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-            SelectObject(mem_dc, f_small);
-            let mins = hud.elapsed_secs / 60;
-            let secs = hud.elapsed_secs % 60;
-            draw_text_in(
-                mem_dc,
-                &format!("{:02}:{:02} ⌃", mins, secs),
-                RECT { left: w - 76, top: 10, right: w - 14, bottom: 30 },
-                rgb(100, 116, 139),
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-            );
+        // 2. 画面延迟 + 往返
+        draw_text_outlined(
+            hdc,
+            &format!("画面延迟 {} ms · 往返 {} ms", ms(hud.capture_to_decode_ms), ms(hud.rtt_ms)),
+            row(1),
+            white,
+            DT_LEFT | one_line,
+        );
+        // 3. 各环节
+        draw_text_outlined(
+            hdc,
+            &format!("采集 {} · 编码 {} · 解码 {} ms", ms(hud.capture_ms), ms(hud.encode_ms), ms(hud.decode_ms)),
+            row(2),
+            soft,
+            DT_LEFT | one_line,
+        );
+        // 4. 码率和丢包
+        draw_text_outlined(
+            hdc,
+            &format!("{:.1} Mbps · 丢包 {}（补发后 {}）", hud.rx_mbps, pct(hud.net_loss_pct), pct(hud.final_loss_pct)),
+            row(3),
+            soft,
+            DT_LEFT | one_line,
+        );
 
-            // 钴蓝档位与带宽副标题
-            SelectObject(mem_dc, f_tiny);
-            draw_text_in(
-                mem_dc,
-                &format!(
-                    "{} · {:.0} fps · {} · {:.1} Mbps",
-                    hud.active_profile.resolution_label(),
-                    hud.fps,
-                    hud.active_profile.codec.label(),
-                    hud.rx_mbps,
-                ),
-                RECT { left: 14, top: 32, right: w - 14, bottom: 50 },
-                rgb(37, 99, 235),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-
-            // 分阶段延迟/丢包行
-            let rows = build_hud_rows(hud);
-            let mut y = 56;
-            SelectObject(mem_dc, f_small);
-            for row in rows {
-                draw_text_in(
-                    mem_dc,
-                    &row.label,
-                    RECT { left: 14, top: y, right: w / 2 + 16, bottom: y + 18 },
-                    rgb(100, 116, 139),
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                );
-                draw_text_in(
-                    mem_dc,
-                    &row.value,
-                    RECT { left: w / 2, top: y, right: w - 14, bottom: y + 18 },
-                    rgb(24, 24, 27),
-                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-                );
-                y += 19;
+        // 5. 往返延迟走势：一条细线，不画坐标和标题
+        let (g_left, g_right) = (pad, w - pad);
+        let (plot_top, plot_bottom) = (6 + 4 * line_h + 3, h - 6);
+        let peak = hud.rtt_history.iter().filter_map(|(_, r)| *r).fold(0.0f32, f32::max);
+        let ceiling = (2.0f32).powf(peak.max(1.0).log2().ceil()).max(5.0);
+        let line_pen = CreatePen(PS_SOLID as i32, 2, rgb(147, 197, 253));
+        let op = SelectObject(hdc, line_pen);
+        let mut prev: Option<(i32, i32, f32)> = None;
+        for &(age_s, rtt_opt) in &hud.rtt_history {
+            let Some(val) = rtt_opt else {
+                prev = None;
+                continue;
+            };
+            let tn = 1.0 - (age_s / 30.0).clamp(0.0, 1.0);
+            let x = g_left + (tn * (g_right - g_left) as f32).round() as i32;
+            let yn = (val / ceiling).clamp(0.0, 1.0);
+            let py = plot_bottom - (yn * (plot_bottom - plot_top).max(2) as f32).round() as i32;
+            if let Some((px, ppy, prev_age)) = prev
+                && (prev_age - age_s).abs() <= 0.85
+            {
+                MoveToEx(hdc, px, ppy, null_mut());
+                LineTo(hdc, x, py);
             }
-
-            // 底部柔和浅冰蓝 30s RTT 趋势折线槽
-            let g_left = 14;
-            let g_right = w - 14;
-            let g_top = (h - 62).max(y + 8);
-            let g_bottom = h - 14;
-            let g_rc = RECT { left: g_left, top: g_top, right: g_right, bottom: g_bottom };
-            fill_round_rect(mem_dc, g_rc, 12, rgb(239, 244, 252), rgb(226, 234, 246));
-
-            SelectObject(mem_dc, f_tiny);
-            draw_text_in(
-                mem_dc,
-                "30s RTT 趋势",
-                RECT { left: g_left + 8, top: g_top + 4, right: g_right - 8, bottom: g_top + 20 },
-                rgb(100, 116, 139),
-                DT_LEFT | DT_SINGLELINE,
-            );
-
-            let plot_top = g_top + 20;
-            let plot_bottom = g_bottom - 6;
-            let peak = hud
-                .rtt_history
-                .iter()
-                .filter_map(|(_, r)| *r)
-                .fold(0.0f32, f32::max);
-            let ceiling = (2.0f32).powf(peak.max(1.0).log2().ceil()).max(5.0);
-            let line_pen = CreatePen(PS_SOLID as i32, 2, rgb(37, 99, 235));
-            let op = SelectObject(mem_dc, line_pen);
-            let mut prev: Option<(i32, i32, f32)> = None;
-            for &(age_s, rtt_opt) in &hud.rtt_history {
-                let Some(val) = rtt_opt else {
-                    prev = None;
-                    continue;
-                };
-                let tn = 1.0 - (age_s / 30.0).clamp(0.0, 1.0);
-                let x = g_left + 8 + (tn * (g_right - g_left - 16) as f32).round() as i32;
-                let yn = (val / ceiling).clamp(0.0, 1.0);
-                let py = plot_bottom - (yn * (plot_bottom - plot_top).max(4) as f32).round() as i32;
-                if let Some((px, ppy, prev_age)) = prev
-                    && (prev_age - age_s).abs() <= 0.85
-                {
-                    MoveToEx(mem_dc, px, ppy, null_mut());
-                    LineTo(mem_dc, x, py);
-                }
-                prev = Some((x, py, age_s));
-            }
-            SelectObject(mem_dc, op);
-            DeleteObject(line_pen);
+            prev = Some((x, py, age_s));
         }
+        SelectObject(hdc, op);
+        DeleteObject(line_pen);
 
-        DeleteObject(f_bold);
-        DeleteObject(f_small);
-        DeleteObject(f_tiny);
-
-        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-        SelectObject(mem_dc, old_bmp);
-        DeleteObject(bmp);
-        DeleteDC(mem_dc);
+        for f in fonts {
+            DeleteObject(f);
+        }
     }
 }
 
@@ -1159,7 +1302,11 @@ pub fn show_special_keys_menu(owner: HWND, screen_pt: POINT) -> Vec<InputEvent> 
     }
 }
 
-/// 将叠加窗口对齐到会话窗口顶部居中（圆角悬浮胶囊）和右下角（圆角状态角标）。
+/// 将叠加窗口摆好：工具条在标题栏下方居中，状态角标在视频画面右下角、对方任务栏上方。
+///
+/// 尺寸按窗口 DPI 放大。`top_inset` 是自绘标题栏的高度；`video` 是视频画面在主窗口客户区里的位置，
+/// 没有时按整个客户区算。只负责位置和大小，内容由调用方随后重画。
+#[allow(clippy::too_many_arguments)]
 pub fn sync_overlay_positions(
     main_hwnd: HWND,
     toolbar_hwnd: HWND,
@@ -1167,6 +1314,8 @@ pub fn sync_overlay_positions(
     streaming: bool,
     toolbar_visible: bool,
     stats_expanded: bool,
+    top_inset: i32,
+    video: Option<RECT>,
 ) {
     unsafe {
         if main_hwnd.is_null() || IsIconic(main_hwnd) != 0 || !streaming {
@@ -1182,6 +1331,8 @@ pub fn sync_overlay_positions(
         if GetClientRect(main_hwnd, &mut crc) == 0 {
             return;
         }
+        let scale = window_scale(main_hwnd);
+        let px = |v: i32| (v as f32 * scale).round() as i32;
         let cw = (crc.right - crc.left).max(1);
         let ch = (crc.bottom - crc.top).max(1);
         let mut tl = POINT { x: 0, y: 0 };
@@ -1189,21 +1340,26 @@ pub fn sync_overlay_positions(
 
         if !toolbar_hwnd.is_null() {
             if toolbar_visible {
-                let tb_w = (cw - 32).min(860).max(460.min(cw - 16).max(240));
-                let tb_x = tl.x + (cw - tb_w) / 2;
-                let tb_y = tl.y + TOOLBAR_TOP_MARGIN;
+                let tb_w = (cw - px(32)).min(px(TOOLBAR_MAX_W)).max(px(460).min(cw - px(16)).max(px(240)));
+                let tb_h = px(TOOLBAR_HEIGHT);
                 SetWindowPos(
                     toolbar_hwnd,
                     HWND_TOP,
-                    tb_x,
-                    tb_y,
+                    tl.x + (cw - tb_w) / 2,
+                    tl.y + top_inset + px(TOOLBAR_TOP_MARGIN),
                     tb_w,
-                    TOOLBAR_HEIGHT,
+                    tb_h,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
-                let rgn = CreateRoundRectRgn(0, 0, tb_w + 1, TOOLBAR_HEIGHT + 1, TOOLBAR_HEIGHT, TOOLBAR_HEIGHT);
-                if !rgn.is_null() {
-                    SetWindowRgn(toolbar_hwnd, rgn, 1);
+                // 系统模糊铺满整个窗口矩形，按胶囊形状裁掉圆角外面（内容自己的圆角边缘是抗锯齿的）。
+                // 只在尺寸变了时重设，免得每次挪窗口都重设区域、让分层窗口重绘
+                let mut rgn_box: RECT = std::mem::zeroed();
+                let current = GetWindowRgnBox(toolbar_hwnd, &mut rgn_box);
+                if current == 0 || rgn_box.right - rgn_box.left != tb_w || rgn_box.bottom - rgn_box.top != tb_h {
+                    let rgn = CreateRoundRectRgn(0, 0, tb_w + 1, tb_h + 1, tb_h, tb_h);
+                    if !rgn.is_null() {
+                        SetWindowRgn(toolbar_hwnd, rgn, 0);
+                    }
                 }
             } else {
                 ShowWindow(toolbar_hwnd, SW_HIDE);
@@ -1211,25 +1367,18 @@ pub fn sync_overlay_positions(
         }
         if !stats_hwnd.is_null() {
             let (sw, sh) = if stats_expanded {
-                (STATS_EXPANDED_W, STATS_EXPANDED_H)
+                (px(STATS_EXPANDED_W), px(STATS_EXPANDED_H))
             } else {
-                (STATS_COMPACT_W, STATS_COMPACT_H)
+                (px(STATS_COMPACT_W), px(STATS_COMPACT_H))
             };
-            let sx = tl.x + (cw - sw - 16).max(8);
-            let sy = tl.y + (ch - sh - 16).max(TOOLBAR_TOP_MARGIN + TOOLBAR_HEIGHT + 8);
-            SetWindowPos(
-                stats_hwnd,
-                HWND_TOP,
-                sx,
-                sy,
-                sw,
-                sh,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            let rgn = CreateRoundRectRgn(0, 0, sw + 1, sh + 1, 24, 24);
-            if !rgn.is_null() {
-                SetWindowRgn(stats_hwnd, rgn, 1);
-            }
+            // 贴着视频画面（不是窗口）的右下角，再往上让出对方的任务栏：
+            // 任务栏通常占对方屏幕高度的 3%–5%，这里让出 6%，通知区和时钟都露在外面。
+            let v = video.unwrap_or(RECT { left: 0, top: top_inset, right: cw, bottom: ch });
+            let taskbar = ((v.bottom - v.top) as f32 * 0.06).round() as i32;
+            let min_y = top_inset + px(TOOLBAR_TOP_MARGIN + TOOLBAR_HEIGHT + 8);
+            let sx = tl.x + (v.right - sw - px(12)).max(v.left + px(8));
+            let sy = tl.y + (v.bottom - taskbar - sh - px(8)).max(min_y);
+            SetWindowPos(stats_hwnd, HWND_TOP, sx, sy, sw, sh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
 }
@@ -1251,12 +1400,12 @@ pub fn cursor_in_top_trigger(main_hwnd: HWND, currently_visible: bool) -> bool {
             return false;
         }
         let rx = pt.x - tl.x;
-        let ry = pt.y - tl.y;
-        let zone_h = if currently_visible {
-            TOOLBAR_TOP_MARGIN + TOOLBAR_HEIGHT + 18
-        } else {
-            18
-        };
+        // 从自绘标题栏下沿算起：鼠标停在标题栏上（比如要拖窗口）不弹工具条
+        let ry = pt.y - tl.y - caption_height(main_hwnd);
+        let scale = window_scale(main_hwnd);
+        let zone_h = (if currently_visible { TOOLBAR_TOP_MARGIN + TOOLBAR_HEIGHT + 18 } else { 18 } as f32
+            * scale)
+            .round() as i32;
         rx >= 0 && rx <= (crc.right - crc.left) && ry >= 0 && ry <= zone_h
     }
 }

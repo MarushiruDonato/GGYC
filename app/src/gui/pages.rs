@@ -24,7 +24,7 @@ use crate::{
         seg_item, seg_track,
     },
     platform,
-    state::{SessionRecord, format_duration, format_relative_time},
+    state::{TempCodeRotation, format_relative_time},
 };
 
 fn tonal_block() -> Div {
@@ -230,6 +230,34 @@ impl GgycApp {
                 ),
             };
 
+        // 临时连接码：主机运行时才有效
+        let host_running = matches!(
+            self.snap.host_status,
+            HostStatus::Listening { .. } | HostStatus::Controlled { .. }
+        );
+        let temp_code = self
+            .snap
+            .ui_state
+            .temp_code
+            .as_ref()
+            .and_then(|st| peerlink::code::ShortCode::parse(&st.code).ok())
+            .map(|c| c.display())
+            .filter(|_| host_running);
+        let temp_hint = format!(
+            "把码告诉对方，对方在“临时连接”里输入 · {} · {}",
+            match settings.temp_code_rotation {
+                TempCodeRotation::EachSession => "每次连接后换码",
+                TempCodeRotation::Daily => "每天换码",
+                TempCodeRotation::Manual => "只在手动时换码",
+            },
+            if settings.temp_require_confirm {
+                "连进来时要你点“允许”"
+            } else {
+                "不用确认，拿到码就能直接连"
+            }
+        );
+        let show_temp = self.show_temp_code;
+
         let monitors = self.snap.monitors.clone();
         let (enc_name, enc_ok) = short_encoder_name(&self.snap.encoder_label);
 
@@ -319,6 +347,78 @@ impl GgycApp {
                         )
                     }),
             )
+            // 临时连接码
+            .when_some(temp_code, |el, code| {
+                let shown = if show_temp { code.clone() } else { "••••-••••".to_string() };
+                el.child(
+                    tonal_block()
+                        .px(px(18.0))
+                        .py(px(14.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(14.0))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(c_ink())
+                                                .child("临时连接码"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_lg()
+                                                .font_family("Consolas")
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(c_ink())
+                                                .child(shown),
+                                        ),
+                                )
+                                .child(div().text_xs().text_color(c_ink_muted()).child(temp_hint)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icon_square_btn(
+                                    "temp-code-eye",
+                                    if show_temp { IconName::EyeOff } else { IconName::Eye },
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_temp_code = !this.show_temp_code;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(icon_square_btn(
+                                    "temp-code-copy",
+                                    IconName::Copy,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.copy_text(&code, "临时连接码", cx);
+                                    }),
+                                ))
+                                .child(icon_square_btn(
+                                    "temp-code-rotate",
+                                    IconName::RefreshCw,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.backend.rotate_temp_code();
+                                        this.show_toast("已换新的临时连接码，旧码立即失效");
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+            })
             // 正在被控柔和浅玫警示条
             .when_some(controlled, |el, (peer, since)| {
                 let b = self.backend.clone();
@@ -662,13 +762,6 @@ impl GgycApp {
             .cloned()
             .unwrap_or_default();
         let preset = self.snap.ui_state.preset_for_device(&device_id);
-        let records: Vec<SessionRecord> = self
-            .snap
-            .ui_state
-            .records_for_target(&device_id)
-            .into_iter()
-            .cloned()
-            .collect();
 
         let is_renaming = self.renaming_device.as_deref() == Some(device_id.as_str());
         let is_confirming_unpair = self.confirm_unpair.as_deref() == Some(device_id.as_str());
@@ -1054,179 +1147,123 @@ impl GgycApp {
                         }),
                     )),
             )
-            // 最近连接（无重框极简行）
-            .child(self.render_records_section("最近连接", records, cx))
             .into_any_element()
     }
 
-    fn render_records_section(
-        &self,
-        title: &'static str,
-        records: Vec<SessionRecord>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c_ink())
-                    .child(title),
-            )
-            .child(if records.is_empty() {
-                div()
-                    .py(px(8.0))
-                    .text_xs()
-                    .text_color(c_ink_muted())
-                    .child("暂无连接记录")
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .children(records.into_iter().map(|rec| {
-                        let expanded = self.expanded_record_id == Some(rec.id);
-                        let rec_id = rec.id;
-                        let detail_copy = rec.detail.clone();
-                        let rtt_str = rec
-                            .rtt_ms
-                            .map_or("—".to_string(), |m| format!("{m:.1} ms"));
-                        let route_str = rec
-                            .route_kind
-                            .map_or("未建立".to_string(), |r| r.label().to_string());
-                        let loss_str = rec
-                            .net_loss_pct
-                            .map(|v| format!("{v:.1}% 丢包"))
-                            .unwrap_or_default();
-
-                        div()
-                            .id(SharedString::from(format!("record-{}", rec.id)))
-                            .py(px(10.0))
-                            .px(px(6.0))
-                            .border_b_1()
-                            .border_color(c_hairline())
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(c_block()))
-                            .cursor_pointer()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.expanded_record_id =
-                                    if this.expanded_record_id == Some(rec_id) {
-                                        None
-                                    } else {
-                                        Some(rec_id)
-                                    };
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(14.0))
-                                    .child(pixel_dot(6.0, if rec.ok { c_green() } else { c_rose() }))
-                                    .child(
-                                        div()
-                                            .w(px(76.0))
-                                            .text_xs()
-                                            .text_color(c_ink())
-                                            .child(format_relative_time(rec.started_at)),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(78.0))
-                                            .text_xs()
-                                            .text_color(c_ink_sub())
-                                            .child(format_duration(rec.duration_secs)),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(72.0))
-                                            .text_xs()
-                                            .text_color(c_ink_sub())
-                                            .child(route_str),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(68.0))
-                                            .text_xs()
-                                            .text_color(c_ink_sub())
-                                            .child(rtt_str),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_xs()
-                                            .text_color(c_ink_muted())
-                                            .child(loss_str),
-                                    ),
-                            )
-                            .when(expanded, |el| {
-                                el.child(
-                                    div()
-                                        .px(px(12.0))
-                                        .py(px(10.0))
-                                        .rounded(px(8.0))
-                                        .bg(c_block())
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(12.0))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .text_xs()
-                                                .text_color(c_ink_sub())
-                                                .child(rec.detail.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "copy-rec-{}",
-                                                    rec.id
-                                                )))
-                                                .px(px(10.0))
-                                                .py(px(4.0))
-                                                .rounded(px(6.0))
-                                                .bg(c_card())
-                                                .hover(|s| s.bg(c_block_hover()))
-                                                .cursor_pointer()
-                                                .text_xs()
-                                                .text_color(c_ink())
-                                                .child("复制")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.copy_text(&detail_copy, "记录摘要", cx);
-                                                })),
-                                        ),
-                                )
-                            })
-                    }))
-                    .into_any_element()
-            })
-    }
-
-    // ─── 3. 局域网直连页（glass_04 背景） ────────────────────────────────────
+    // ─── 3. 局域网页：自动发现同一网络里开着主机的电脑 ─────────────────────
 
     pub(crate) fn render_lan_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let preset = self.snap.ui_state.settings.default_preset.clone();
         let backend_p = self.backend.clone();
-        let history = self.snap.ui_state.lan_history.clone();
-        let lan_records: Vec<SessionRecord> = self
-            .snap
-            .ui_state
-            .records
-            .iter()
-            .filter(|r| r.target_key.starts_with("lan:"))
-            .take(6)
-            .cloned()
-            .collect();
-
+        let found = self.snap.lan_found.clone();
+        let scanning = self.snap.lan_scanning;
+        let scanned = self.snap.lan_scanned;
+        let local_id = self.snap.local_device_id.clone();
+        let paired: std::collections::HashSet<String> =
+            self.snap.devices.iter().map(|d| d.id.to_string()).collect();
+        let manual_open = self.lan_manual_open;
         let p_ctrl = preset.clone();
         let p_view = preset.clone();
+
+        let list: AnyElement = if found.is_empty() {
+            tonal_block()
+                .py(px(26.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(c_ink_sub())
+                        .child(if scanned { "没有找到" } else { "正在查找…" }),
+                )
+                .when(scanned, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(c_ink_muted())
+                            .child("确认对方开着“允许远程控制”，并且和本机连在同一个路由器上"),
+                    )
+                })
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .children(found.into_iter().enumerate().map(|(i, host)| {
+                    let is_self = host.device_id == local_id;
+                    let is_paired = paired.contains(&host.device_id);
+                    // 只显示要连的那个地址（多网卡时其余的多半是虚拟网卡）
+                    let addr_text = host.addrs.first().map(|a| a.ip().to_string()).unwrap_or_default();
+                    let (h_ctrl, h_view) = (host.clone(), host.clone());
+                    let (pc, pv) = (preset.clone(), preset.clone());
+                    tonal_block()
+                        .px(px(18.0))
+                        .py(px(14.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(icon_el(IconName::Monitor, 18.0, c_ink_sub()))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(c_ink())
+                                                        .child(host.name.clone()),
+                                                )
+                                                .when(is_self, |el| el.child(lan_tag("本机", c_block_hover(), c_ink_sub())))
+                                                .when(is_paired, |el| {
+                                                    el.child(lan_tag("已配对", c_green_soft(), c_green_text()))
+                                                }),
+                                        )
+                                        .child(div().text_xs().text_color(c_ink_muted()).child(addr_text)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(primary_btn(
+                                    SharedString::from(format!("lan-found-ctrl-{i}")),
+                                    Some(IconName::MousePointer),
+                                    "远程控制",
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.backend.connect_found(h_ctrl.clone(), pc.clone(), true);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(soft_btn(
+                                    SharedString::from(format!("lan-found-view-{i}")),
+                                    Some(IconName::Eye),
+                                    "仅观看",
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.backend.connect_found(h_view.clone(), pv.clone(), false);
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                }))
+                .into_any_element()
+        };
 
         div()
             .flex()
@@ -1235,153 +1272,103 @@ impl GgycApp {
             .max_w(px(740.0))
             .child(
                 div()
-                    .text_xl()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(c_ink())
-                    .child("局域网直连"),
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c_ink())
+                                    .child("局域网"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c_ink_muted())
+                                    .child("自动列出同一网络里开着“允许远程控制”的电脑，不用填地址。"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("lan-rescan")
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .hover(|s| s.bg(c_block()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(icon_el(IconName::RefreshCw, 13.0, c_ink_muted()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c_ink_sub())
+                                    .child(if scanning { "查找中…" } else { "重新查找" }),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.backend.scan_lan();
+                                cx.notify();
+                            })),
+                    ),
             )
-            // 输入框与连接按钮
+            .child(list)
+            // 找不到时的退路：手动填地址（广播被路由器拦掉、或者不在同一网段时用）
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap(px(10.0))
-                    .child(div().flex_1().child(Input::new(&self.lan_input)))
-                    .child(primary_btn(
-                        "lan-connect-ctrl",
-                        Some(IconName::MousePointer),
-                        "远程控制",
-                        cx.listener(move |this, _, _, cx| {
-                            let addr = this.lan_input.read(cx).value().to_string();
-                            this.backend.connect_lan(addr, p_ctrl.clone(), true);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(soft_btn(
-                        "lan-connect-view",
-                        Some(IconName::Eye),
-                        "仅观看",
-                        cx.listener(move |this, _, _, cx| {
-                            let addr = this.lan_input.read(cx).value().to_string();
-                            this.backend.connect_lan(addr, p_view.clone(), false);
-                            cx.notify();
-                        }),
-                    )),
-            )
-            // 最近使用的局域网地址胶囊
-            .when(!history.is_empty(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(
+                    .child(
+                        div()
+                            .id("lan-manual-toggle")
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(c_ink_muted())
+                            .hover(|s| s.text_color(c_ink()))
+                            .child(if manual_open { "收起手动输入" } else { "找不到？手动输入地址" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.lan_manual_open = !this.lan_manual_open;
+                                cx.notify();
+                            })),
+                    )
+                    .when(manual_open, |el| {
+                        el.child(
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(c_ink_muted())
-                                        .child("最近地址"),
-                                )
-                                .child(
-                                    div()
-                                        .id("clear-lan-history")
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(c_ink_muted())
-                                        .hover(|s| s.text_color(c_ink()))
-                                        .child("清空")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.backend
-                                                .mutate_ui_state(|u| u.lan_history.clear());
-                                            cx.notify();
-                                        })),
-                                ),
+                                .gap(px(10.0))
+                                .child(div().flex_1().child(Input::new(&self.lan_input)))
+                                .child(primary_btn(
+                                    "lan-connect-ctrl",
+                                    Some(IconName::MousePointer),
+                                    "远程控制",
+                                    cx.listener(move |this, _, _, cx| {
+                                        let addr = this.lan_input.read(cx).value().to_string();
+                                        this.backend.connect_lan(addr, p_ctrl.clone(), true);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(soft_btn(
+                                    "lan-connect-view",
+                                    Some(IconName::Eye),
+                                    "仅观看",
+                                    cx.listener(move |this, _, _, cx| {
+                                        let addr = this.lan_input.read(cx).value().to_string();
+                                        this.backend.connect_lan(addr, p_view.clone(), false);
+                                        cx.notify();
+                                    }),
+                                )),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(8.0))
-                                .children(history.into_iter().enumerate().map(|(i, item)| {
-                                    let addr_fill = item.addr.clone();
-                                    let addr_del = item.addr.clone();
-                                    let rtt_txt = item
-                                        .last_rtt_ms
-                                        .map(|m| format!(" · {m:.1} ms"))
-                                        .unwrap_or_default();
-                                    div()
-                                        .px(px(12.0))
-                                        .py(px(6.0))
-                                        .rounded_full()
-                                        .bg(c_block())
-                                        .hover(|s| s.bg(c_block_hover()))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "lan-hist-use-{i}"
-                                                )))
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    div()
-                                                        .size(px(5.5))
-                                                        .rounded_full()
-                                                        .bg(if item.last_rtt_ms.is_some() {
-                                                            c_green()
-                                                        } else {
-                                                            rgb(0xcbd5e1).into()
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(c_ink())
-                                                        .child(format!("{}{rtt_txt}", item.addr)),
-                                                )
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.lan_input.update(cx, |s, cx| {
-                                                            s.set_value(
-                                                                addr_fill.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "lan-hist-del-{i}"
-                                                )))
-                                                .cursor_pointer()
-                                                .text_xs()
-                                                .text_color(c_ink_muted())
-                                                .hover(|s| s.text_color(c_ink()))
-                                                .child("×")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.backend.mutate_ui_state(|u| {
-                                                        u.remove_lan_history(&addr_del);
-                                                    });
-                                                    cx.notify();
-                                                })),
-                                        )
-                                })),
-                        ),
-                )
-            })
+                    }),
+            )
             // 预设块
             .child(
                 div()
@@ -1403,7 +1390,87 @@ impl GgycApp {
                         }),
                     )),
             )
-            .child(self.render_records_section("最近局域网会话", lan_records, cx))
+    }
+
+    // ─── 临时连接页：用对方给的临时连接码连一次，不配对 ─────────────────────
+
+    pub(crate) fn render_temp_connect_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let preset = self.snap.ui_state.settings.default_preset.clone();
+        let backend_p = self.backend.clone();
+        let p_ctrl = preset.clone();
+        let p_view = preset.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .max_w(px(740.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c_ink())
+                            .child("临时连接"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c_ink_muted())
+                            .child("不用配对，连一次就断。请对方在本机页上把“临时连接码”告诉你，连上前对方要点一次“允许”。两边都不会保存对方。"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(div().flex_1().child(Input::new(&self.temp_input)))
+                    .child(primary_btn(
+                        "temp-connect-ctrl",
+                        Some(IconName::MousePointer),
+                        "远程控制",
+                        cx.listener(move |this, _, _, cx| {
+                            let code = this.temp_input.read(cx).value().to_string();
+                            this.backend.connect_temp(code, p_ctrl.clone(), true);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(soft_btn(
+                        "temp-connect-view",
+                        Some(IconName::Eye),
+                        "仅观看",
+                        cx.listener(move |this, _, _, cx| {
+                            let code = this.temp_input.read(cx).value().to_string();
+                            this.backend.connect_temp(code, p_view.clone(), false);
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c_ink())
+                            .child("预设"),
+                    )
+                    .child(self.render_preset_editor(
+                        "temp-preset",
+                        preset,
+                        Arc::new(move |next| {
+                            backend_p.update_settings(|s| s.default_preset = next);
+                        }),
+                    )),
+            )
     }
 
     // ─── 4. 网络诊断页（glass_03_doctor） ───────────────────────────────────
@@ -1977,8 +2044,9 @@ impl GgycApp {
 
     fn render_settings_security(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = &self.snap.ui_state.settings;
-        let b1 = self.backend.clone();
         let idle = s.idle_disconnect_mins;
+        let rotation = s.temp_code_rotation;
+        let b_confirm = self.backend.clone();
         let devices = self.snap.devices.clone();
 
         div()
@@ -1990,14 +2058,6 @@ impl GgycApp {
                     .p(px(0.0))
                     .flex()
                     .flex_col()
-                    .child(setting_toggle_row(
-                        "set-controlled-banner",
-                        IconName::Shield,
-                        "被控时显示桌面浮条",
-                        s.show_controlled_banner,
-                        false,
-                        move |v| b1.update_settings(|st| st.show_controlled_banner = v),
-                    ))
                     .child(
                         div()
                             .px(px(16.0))
@@ -2037,6 +2097,64 @@ impl GgycApp {
                                             },
                                         )
                                     }),
+                            )),
+                    ),
+            )
+            // 临时连接码
+            .child(
+                tonal_block()
+                    .p(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(setting_toggle_row(
+                        "set-temp-confirm",
+                        IconName::Shield,
+                        "临时连接需要我点“允许”",
+                        s.temp_require_confirm,
+                        false,
+                        move |v| b_confirm.update_settings(|st| st.temp_require_confirm = v),
+                    ))
+                    .child(
+                        div()
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .border_t_1()
+                            .border_color(c_hairline())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(icon_el(IconName::Ticket, 16.0, c_ink_sub()))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c_ink())
+                                            .child("临时连接码自动更换"),
+                                    ),
+                            )
+                            .child(seg_track().children(
+                                [
+                                    TempCodeRotation::EachSession,
+                                    TempCodeRotation::Daily,
+                                    TempCodeRotation::Manual,
+                                ]
+                                .into_iter()
+                                .map(|r| {
+                                    let b = self.backend.clone();
+                                    seg_item(
+                                        format!("temp-rot-{}", r.label()),
+                                        r.label(),
+                                        rotation == r,
+                                        move || {
+                                            b.update_settings(|st| st.temp_code_rotation = r);
+                                        },
+                                    )
+                                }),
                             )),
                     ),
             )
@@ -2269,10 +2387,13 @@ impl GgycApp {
                                 .justify_center()
                                 .text_xs()
                                 .text_color(c_ink_sub())
-                                .child("正在生成一次性配对码…")
+                                .child("正在生成配对码…")
                                 .into_any_element(),
-                            PairListenStatus::Waiting { code, note } => {
+                            PairListenStatus::Waiting { code, note, expires_at } => {
                                 let code_copy = code.clone();
+                                let left = expires_at.saturating_duration_since(std::time::Instant::now()).as_secs();
+                                let countdown =
+                                    format!("{}:{:02} 后过期，到时自动换新码", left / 60, left % 60);
                                 div()
                                     .flex()
                                     .flex_col()
@@ -2281,16 +2402,28 @@ impl GgycApp {
                                         div()
                                             .relative()
                                             .px(px(18.0))
-                                            .py(px(20.0))
+                                            .py(px(18.0))
                                             .rounded(px(12.0))
                                             .bg(c_ice_block())
                                             .flex()
-                                            .justify_center()
-                                            .text_base()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(c_ink())
+                                            .flex_col()
+                                            .items_center()
+                                            .gap(px(6.0))
                                             .child(pixel_corner_ornament())
-                                            .child(code.clone()),
+                                            .child(
+                                                div()
+                                                    .text_3xl()
+                                                    .font_family("Consolas")
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(c_ink())
+                                                    .child(code.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(c_ink_muted())
+                                                    .child(countdown),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -2556,4 +2689,15 @@ fn shortcut_row(icon: IconName, label: &'static str, keys: &[&'static str]) -> i
                         .child(k)
                 })),
         )
+}
+
+fn lan_tag(label: &'static str, bg: Hsla, fg: Hsla) -> impl IntoElement {
+    div()
+        .px(px(7.0))
+        .py(px(1.0))
+        .rounded(px(5.0))
+        .bg(bg)
+        .text_xs()
+        .text_color(fg)
+        .child(label)
 }

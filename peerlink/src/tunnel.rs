@@ -11,8 +11,10 @@ use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 pub use iroh::Endpoint;
+use iroh::endpoint::Connection;
 
 use crate::{
+    code::{CodeKind, ShortCode},
     events::{Event, Sink},
     net,
     punch::{self, PunchReport, Tunnel},
@@ -52,13 +54,14 @@ pub async fn probe_online(endpoint: &Endpoint, id: iroh::EndpointId) -> bool {
     }
 }
 
-/// 常驻程序（图形界面）用的信令端点：主机、连接、在线探测、网络诊断、配对全部共用这一个。
+/// 常驻程序（图形界面）用的设备端点：主机、发起连接、在线探测、网络诊断、输入配对码全部共用这一个。
 ///
 /// 同一个设备密钥同时开两个端点时，信令服务器只认其中一个，另一个收不到对方的回应，
 /// 表现为“信令超时”；所以常驻程序必须只开一个。没人 `accept` 时，进来的连接握手不会完成，
-/// 对方按超时处理（主机没开时在线探测显示离线）。
+/// 对方按超时处理（主机没开时在线探测显示离线）。显示配对码和临时连接码用的是由码推出的
+/// 临时身份，另开端点，不受这个限制。
 pub async fn bind_shared(store: &Store) -> Result<Endpoint> {
-    net::bind(store.secret_key()?, &[ALPN_STREAM, ALPN_PING, net::ALPN_PAIR]).await
+    net::bind(store.secret_key()?, &[ALPN_STREAM, ALPN_PING]).await
 }
 
 /// 控制端的信令端点：只发起连接，不接受连接。
@@ -173,7 +176,6 @@ pub async fn accept(
             conn.close(0u32.into(), b"pong");
             continue;
         }
-        // 共用端点时也可能收到配对之类的连接，主机这边不处理
         if conn.alpn() != ALPN_STREAM {
             conn.close(1u32.into(), b"not streaming");
             continue;
@@ -181,40 +183,55 @@ pub async fn accept(
         sink(Event::Punching);
         diag::log!("tunnel: 已配对设备 {}（{}）经信令连进来，开始打洞", device.name, device.id);
 
-        // 对方会在同一条信令连接上一轮一轮地试，每轮开一条新的流；它放弃或断开时这里的 accept_bi 出错。
         let local_ips = net::lan_ips(endpoint);
-        let mut rounds = 0u32;
-        let mut last_err: Option<anyhow::Error> = None;
-        let outcome = loop {
-            let Ok((mut tx, mut rx)) = conn.accept_bi().await else { break None };
-            rounds += 1;
-            diag::log!("tunnel: 第 {rounds} 轮打洞");
-            let hints = peer_hints(store, &device);
-            let established =
-                punch::establish_with(&mut tx, &mut rx, false, &local_ips, transport.clone(), &hints).await;
-            remember_hints(store, &device, &established);
-            match established {
-                Ok(done) => break Some(done),
-                Err(err) => {
-                    diag::log!("tunnel: 第 {rounds} 轮没有打通：{err:#}");
-                    last_err = Some(err);
-                }
-            }
-        };
+        let outcome = answer_rounds(
+            &conn,
+            &local_ips,
+            &transport,
+            || peer_hints(store, &device),
+            |result| remember_hints(store, &device, result),
+        )
+        .await;
         match outcome {
-            Some((tunnel, report)) => {
+            Ok((tunnel, report)) => {
                 sink(Event::Connected { device: device.name.clone(), addr: tunnel.peer_addr() });
                 return Ok((device, tunnel, report));
             }
-            None => {
-                let error = match last_err {
-                    Some(err) => format!("{rounds} 轮都没有打通，最后一轮：\n{err:#}"),
-                    None => "对方没有发起打洞协商就断开了".to_string(),
-                };
-                sink(Event::TunnelFailed { device: device.name, error });
+            Err(error) => sink(Event::TunnelFailed { device: device.name, error }),
+        }
+    }
+}
+
+/// 被动的一方：对方在同一条信令连接上一轮一轮地试，每轮开一条新的流；
+/// 它放弃或断开时 `accept_bi` 出错，返回给 [`Event::TunnelFailed`] 用的说明。
+async fn answer_rounds(
+    conn: &Connection,
+    local_ips: &[Ipv4Addr],
+    transport: &Arc<quinn::TransportConfig>,
+    hints: impl Fn() -> punch::PeerHints,
+    remember: impl Fn(&Result<(Tunnel, PunchReport)>),
+) -> std::result::Result<(Tunnel, PunchReport), String> {
+    let mut rounds = 0u32;
+    let mut last_err: Option<anyhow::Error> = None;
+    loop {
+        let Ok((mut tx, mut rx)) = conn.accept_bi().await else { break };
+        rounds += 1;
+        diag::log!("tunnel: 第 {rounds} 轮打洞");
+        let established =
+            punch::establish_with(&mut tx, &mut rx, false, local_ips, transport.clone(), &hints()).await;
+        remember(&established);
+        match established {
+            Ok(done) => return Ok(done),
+            Err(err) => {
+                diag::log!("tunnel: 第 {rounds} 轮没有打通：{err:#}");
+                last_err = Some(err);
             }
         }
     }
+    Err(match last_err {
+        Some(err) => format!("{rounds} 轮都没有打通，最后一轮：\n{err:#}"),
+        None => "对方没有发起打洞协商就断开了".to_string(),
+    })
 }
 
 /// 连接一台已配对的设备（按名字或设备 ID 前缀查找），打通直连通道。
@@ -241,19 +258,41 @@ pub async fn connect(
     diag::log!("tunnel: 经信令联系上 {}（{}），开始打洞", device.name, device.id);
 
     let local_ips = net::lan_ips(endpoint);
+    let (tunnel, report) = initiate_rounds(
+        &conn,
+        &local_ips,
+        &transport,
+        sink,
+        || peer_hints(store, &device),
+        |result| remember_hints(store, &device, result),
+    )
+    .await?;
+    sink(Event::Connected { device: device.name.clone(), addr: tunnel.peer_addr() });
+    Ok((device, tunnel, report))
+}
+
+/// 主动的一方：在信令连接上一轮一轮地开流打洞，能重试的失败换端口再试。
+async fn initiate_rounds(
+    conn: &Connection,
+    local_ips: &[Ipv4Addr],
+    transport: &Arc<quinn::TransportConfig>,
+    sink: &Sink,
+    hints: impl Fn() -> punch::PeerHints,
+    remember: impl Fn(&Result<(Tunnel, PunchReport)>),
+) -> Result<(Tunnel, PunchReport)> {
     let began = std::time::Instant::now();
     let mut round = 0u32;
     let established = loop {
         round += 1;
         sink(Event::PunchRound { round, max: MAX_ROUNDS });
         diag::log!("tunnel: 第 {round} 轮打洞");
-        let hints = peer_hints(store, &device);
+        let hints = hints();
         let attempt = async {
             let (mut tx, mut rx) = conn.open_bi().await?;
-            punch::establish_with(&mut tx, &mut rx, true, &local_ips, transport.clone(), &hints).await
+            punch::establish_with(&mut tx, &mut rx, true, local_ips, transport.clone(), &hints).await
         }
         .await;
-        remember_hints(store, &device, &attempt);
+        remember(&attempt);
         let err = match attempt {
             Ok(done) => break Ok(done),
             Err(err) => err,
@@ -274,10 +313,9 @@ pub async fn connect(
         sink(Event::Retrying { error: format!("第 {round} 轮没有打通，换端口再试（最多 {MAX_ROUNDS} 轮）") });
     };
     match established {
-        Ok((tunnel, report)) => {
-            sink(Event::Connected { device: device.name.clone(), addr: tunnel.peer_addr() });
+        Ok(done) => {
             conn.close(0u32.into(), b"done");
-            Ok((device, tunnel, report))
+            Ok(done)
         }
         Err(err) => {
             // 对方主动断开时，优先给出它的理由，而不是本端看到的读写错误
@@ -294,4 +332,172 @@ pub async fn connect(
             Err(err)
         }
     }
+}
+
+// ─── 临时连接 ─────────────────────────────────────────────────────────────────
+//
+// 被控方用临时连接码推出的临时身份上线（见 [`crate::code`]），控制方推出同一个身份去连。
+// 连上之后控制方先在第一条流上出示口令和自己的名字，被控方核对口令、问过本机用户后回复是否允许，
+// 之后和已配对设备一样一轮一轮打洞。双方都不把对方存进设备列表。
+
+/// 临时连接码连续输错这么多次后，被控方应当换一个新码（[`accept_temp`] 返回 [`TempCodeExhausted`]）。
+pub const MAX_TEMP_FAILURES: usize = 5;
+
+/// 控制方等被控方点“允许”的时限。被控方那边的确认框应当比这个短。
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TempHello {
+    token: String,
+    name: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TempVerdict {
+    ok: bool,
+    #[serde(default)]
+    reason: String,
+}
+
+/// 用临时连接码连进来的一方。
+#[derive(Debug, Clone)]
+pub struct TempPeer {
+    /// 对方自报的名字（没经过配对，只作显示用）。
+    pub name: String,
+    /// 对方的设备 ID。
+    pub id: iroh::EndpointId,
+}
+
+/// 被控方询问本机用户是否允许：参数是对方自报的名字，返回是否允许。
+pub type Approver =
+    Arc<dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
+
+/// 临时连接码连续输错次数到了上限，调用方应当换一个新码。
+#[derive(Debug)]
+pub struct TempCodeExhausted;
+
+impl std::fmt::Display for TempCodeExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "临时连接码连续 {MAX_TEMP_FAILURES} 次口令不对，需要换一个新码")
+    }
+}
+
+impl std::error::Error for TempCodeExhausted {}
+
+/// 被控方：用临时连接码推出的身份上线。和本机设备端点不冲突。
+pub async fn bind_temp(code: &ShortCode) -> Result<Endpoint> {
+    net::bind(code.secret_key(CodeKind::Temp), &[ALPN_STREAM]).await
+}
+
+/// 被控方：等下一个用临时连接码连进来、并经本机用户允许的控制方，打通直连通道。
+///
+/// 口令不对或用户拒绝时继续等；口令连续错到 [`MAX_TEMP_FAILURES`] 次返回 [`TempCodeExhausted`]。
+pub async fn accept_temp(
+    endpoint: &Endpoint,
+    code: &ShortCode,
+    approve: &Approver,
+    transport: Arc<quinn::TransportConfig>,
+    sink: &Sink,
+) -> Result<(TempPeer, Tunnel, PunchReport)> {
+    let token = code.token(CodeKind::Temp);
+    let mut failures = 0usize;
+    loop {
+        let incoming = endpoint.accept().await.context("临时连接端点已关闭")?;
+        let Ok(conn) = incoming.await else { continue };
+        if conn.alpn() != ALPN_STREAM {
+            conn.close(1u32.into(), b"not streaming");
+            continue;
+        }
+        let Ok(Ok((mut tx, mut rx))) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await else {
+            conn.close(1u32.into(), b"no hello");
+            continue;
+        };
+        let hello: TempHello = match tokio::time::timeout(Duration::from_secs(10), net::read_frame(&mut rx)).await {
+            Ok(Ok(hello)) => hello,
+            _ => {
+                conn.close(1u32.into(), b"bad hello");
+                continue;
+            }
+        };
+        let peer = TempPeer { name: hello.name.chars().take(64).collect(), id: conn.remote_id() };
+
+        let verdict = if hello.token != token {
+            failures += 1;
+            diag::warn!("tunnel: 有人用错误的临时连接口令连进来（{failures}/{MAX_TEMP_FAILURES}）");
+            TempVerdict { ok: false, reason: "临时连接码不对".into() }
+        } else {
+            diag::log!("tunnel: {}（{}）用临时连接码连进来，等本机用户确认", peer.name, peer.id);
+            if approve(peer.name.clone()).await {
+                TempVerdict { ok: true, reason: String::new() }
+            } else {
+                TempVerdict { ok: false, reason: "对方拒绝了这次连接".into() }
+            }
+        };
+        let ok = verdict.ok;
+        let _ = net::write_frame(&mut tx, &verdict).await;
+        let _ = tx.finish();
+        if !ok {
+            // 等对方读完回复后自己断开
+            let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+            if failures >= MAX_TEMP_FAILURES {
+                return Err(TempCodeExhausted.into());
+            }
+            continue;
+        }
+
+        sink(Event::Punching);
+        let local_ips = net::lan_ips(endpoint);
+        match answer_rounds(&conn, &local_ips, &transport, punch::PeerHints::default, |_| {}).await {
+            Ok((tunnel, report)) => {
+                sink(Event::Connected { device: peer.name.clone(), addr: tunnel.peer_addr() });
+                return Ok((peer, tunnel, report));
+            }
+            Err(error) => sink(Event::TunnelFailed { device: peer.name, error }),
+        }
+    }
+}
+
+/// 控制方：用对方给的临时连接码连过去，等对方允许后打通直连通道。
+///
+/// `endpoint` 用本机的设备端点即可（对方只看口令，不要求配对）。
+pub async fn connect_temp(
+    endpoint: &Endpoint,
+    code: &str,
+    my_name: &str,
+    transport: Arc<quinn::TransportConfig>,
+    sink: &Sink,
+) -> Result<(Tunnel, PunchReport)> {
+    let code = ShortCode::parse(code)?;
+    let target = code.endpoint_id(CodeKind::Temp);
+    sink(Event::Connecting { device: code.display() });
+    diag::log!("tunnel: 正在按临时连接码查找对方（临时身份 {target}）");
+
+    let conn = tokio::time::timeout(SIGNAL_TIMEOUT, endpoint.connect(target, ALPN_STREAM))
+        .await
+        .ok()
+        .context("找不到这个临时连接码对应的设备：确认码没输错，对方开着“允许远程控制”并且能上网")?
+        .context("找不到这个临时连接码对应的设备：确认码没输错，对方开着“允许远程控制”")?;
+
+    let (mut tx, mut rx) = conn.open_bi().await?;
+    net::write_frame(&mut tx, &TempHello { token: code.token(CodeKind::Temp), name: my_name.to_string() }).await?;
+    tx.finish()?;
+    sink(Event::AwaitingApproval);
+    let verdict: TempVerdict = tokio::time::timeout(APPROVAL_TIMEOUT, net::read_frame(&mut rx))
+        .await
+        .ok()
+        .context("对方一直没有回应，可能没人在电脑前确认")?
+        .context("对方断开了连接")?;
+    if !verdict.ok {
+        conn.close(0u32.into(), b"refused");
+        bail!("{}", if verdict.reason.is_empty() { "对方拒绝了这次连接" } else { &verdict.reason });
+    }
+
+    sink(Event::Exchanging);
+    sink(Event::Punching);
+    diag::log!("tunnel: 对方已允许临时连接，开始打洞");
+    let local_ips = net::lan_ips(endpoint);
+    let (tunnel, report) =
+        initiate_rounds(&conn, &local_ips, &transport, sink, punch::PeerHints::default, |_| {}).await?;
+    sink(Event::Connected { device: code.display(), addr: tunnel.peer_addr() });
+    Ok((tunnel, report))
 }

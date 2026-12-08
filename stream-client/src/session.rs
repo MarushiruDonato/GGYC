@@ -102,6 +102,8 @@ pub struct ClientSessionSummary {
     pub duration_secs: u64,
     /// 会话是否由用户主动关闭（用于区分正常退出与异常断线）
     pub user_closed: bool,
+    /// 会话是否由主机那边主动结束（被控端点了断开等）。这种情况控制端不应自动重连。
+    pub host_ended: bool,
 }
 
 /// 根据主机当前显示器的物理像素高度，挑出不超过它的最高支持档位（避免把小屏幕放大后再传）。
@@ -792,7 +794,7 @@ pub async fn run_client_session(
         }
     }
 
-    Ok(finalize_summary(
+    let mut summary = finalize_summary(
         &mut reassembler,
         Instant::now(),
         total_rx_bytes,
@@ -812,7 +814,15 @@ pub async fn run_client_session(
         route_kind,
         active_profile.display_label(),
         false,
-    ))
+    );
+    // 主机带着“主动结束”的理由关掉连接：告诉上层别自动重连
+    if let Some(quinn::ConnectionError::ApplicationClosed(close)) = conn.close_reason()
+        && stream_proto::host_ended_on_purpose(&close.reason)
+    {
+        diag::log!("client: 主机主动结束了会话（{}）", String::from_utf8_lossy(&close.reason));
+        summary.host_ended = true;
+    }
+    Ok(summary)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -879,6 +889,7 @@ fn finalize_summary(
         active_profile_label,
         duration_secs: elapsed.as_secs(),
         user_closed,
+        host_ended: false,
     }
 }
 

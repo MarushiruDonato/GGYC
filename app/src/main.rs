@@ -243,11 +243,12 @@ impl VideoSink for NullVideoSink {
 fn cli_sink() -> Sink {
     Arc::new(|event| match event {
         Event::SignalingOffline => diag::warn!("没连上信令服务器，对方可能找不到本机"),
-        Event::PairCode { code } => {
-            diag::warn!("配对码：{code}");
+        Event::PairCode { code, expires_in_secs } => {
+            diag::warn!("配对码：{code}（{} 分钟内有效，过期自动换新的）", expires_in_secs / 60);
             diag::warn!("在另一台设备上执行：ggyc pair {code}");
             diag::warn!("等待对方输入配对码……（Ctrl+C 取消）");
         }
+        Event::AwaitingApproval => diag::warn!("已找到对方，等对方点“允许”……"),
         Event::PairRejected { failures, max } => {
             diag::warn!("收到一次口令错误的配对请求（{failures}/{max}）")
         }
@@ -656,7 +657,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                     let (res, quit) = tokio::select! {
                         res = &mut session => (res, false),
                         _ = tokio::signal::ctrl_c() => {
-                            conn.close(0u32.into(), b"host-exit");
+                            conn.close(0u32.into(), &stream_proto::host_ended_reason("exit"));
                             (session.await, true)
                         }
                     };

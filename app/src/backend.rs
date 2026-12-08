@@ -12,17 +12,20 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use peerlink::{Device, Event, Sink, Store};
+use peerlink::{Device, Event, Sink, Store, code::ShortCode};
 use stream_client::{ClientOptions, run_client_session};
 use stream_proto::{Codec, MonitorInfo, connect_lan, stream_transport_config};
 use tokio::sync::Notify;
 
 use crate::{
-    platform::{self, ControlledBanner},
+    platform,
     state::{
-        AppSettings, ConnectionPreset, SessionRecord, UiState, now_unix_secs,
+        AppSettings, ConnectionPreset, SessionRecord, TempCodeRotation, UiState, now_unix_secs,
     },
 };
+
+/// 有人用临时连接码连进来时，确认框等本机用户多少秒（要比控制方等待的 45 秒短）。
+const TEMP_CONFIRM_SECS: u32 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceOnline {
@@ -61,7 +64,7 @@ pub enum DoctorStatus {
 pub enum PairListenStatus {
     Idle,
     Starting,
-    Waiting { code: String, note: Option<String> },
+    Waiting { code: String, note: Option<String>, expires_at: Instant },
     Succeeded(String),
     Error(String),
 }
@@ -93,6 +96,12 @@ pub struct BackendSnapshot {
     pub banner_message: Option<String>,
     pub open_diagnostics_flag: bool,
     pub newly_paired_device: Option<String>,
+    /// 局域网自动发现的结果。
+    pub lan_found: Vec<stream_proto::discovery::FoundHost>,
+    /// 正在查找局域网主机。
+    pub lan_scanning: bool,
+    /// 至少查找完成过一次（区分“还没找”和“找了没有”）。
+    pub lan_scanned: bool,
 }
 
 struct HostControl {
@@ -106,7 +115,8 @@ pub struct Backend {
     store: Store,
     snap: Arc<Mutex<BackendSnapshot>>,
     host_ctrl: Arc<Mutex<Option<HostControl>>>,
-    host_paused_for_pair: Arc<AtomicBool>,
+    /// 临时连接码换了（手动换、或设置改了），通知主机重新用新码上线。
+    temp_code_changed: Arc<Notify>,
     pair_listen_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// 本进程唯一的信令端点（见 [`signal_endpoint`]）。
     signal: SignalSlot,
@@ -198,6 +208,9 @@ impl Backend {
             banner_message: None,
             open_diagnostics_flag: false,
             newly_paired_device: None,
+            lan_found: Vec::new(),
+            lan_scanning: false,
+            lan_scanned: false,
         };
 
         let backend = Arc::new(Self {
@@ -205,7 +218,7 @@ impl Backend {
             store,
             snap: Arc::new(Mutex::new(snap)),
             host_ctrl: Arc::new(Mutex::new(None)),
-            host_paused_for_pair: Arc::new(AtomicBool::new(false)),
+            temp_code_changed: Arc::new(Notify::new()),
             pair_listen_task: Arc::new(Mutex::new(None)),
             signal: Arc::new(tokio::sync::Mutex::new(None)),
             version: Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -376,6 +389,33 @@ impl Backend {
         });
     }
 
+    // ─── 局域网自动发现 ─────────────────────────────────────────────────────
+
+    /// 广播查找局域网里开着主机的机器，约 1.5 秒后更新结果。正在找时再调用不重复发起。
+    pub fn scan_lan(self: &Arc<Self>) {
+        {
+            let mut s = self.snap.lock().unwrap();
+            if s.lan_scanning {
+                return;
+            }
+            s.lan_scanning = true;
+        }
+        self.bump();
+        let this = self.clone();
+        self.rt.spawn(async move {
+            let found = stream_proto::discovery::discover(Duration::from_millis(1500)).await;
+            let mut s = this.snap.lock().unwrap();
+            match found {
+                Ok(found) => s.lan_found = found,
+                Err(err) => diag::warn!("gui: 局域网查找失败：{err:#}"),
+            }
+            s.lan_scanning = false;
+            s.lan_scanned = true;
+            drop(s);
+            this.bump();
+        });
+    }
+
     // ─── 网络诊断 ───────────────────────────────────────────────────────────
 
     pub fn run_doctor(self: &Arc<Self>) {
@@ -407,11 +447,7 @@ impl Backend {
 
     pub fn start_pair_listen(self: &Arc<Self>) {
         self.cancel_pair_listen();
-        // 配对和主机共用一个信令端点，同时只能有一方在等连接：配对期间自动暂停主机监听
-        if self.host_ctrl.lock().unwrap().is_some() {
-            self.host_paused_for_pair.store(true, Ordering::Relaxed);
-            self.stop_host();
-        }
+        // 配对码用的是由码推出的临时身份，和主机的设备端点不冲突，主机不用暂停
         self.snap.lock().unwrap().pair_listen = PairListenStatus::Starting;
         self.bump();
 
@@ -420,9 +456,12 @@ impl Backend {
             let name = peerlink::host_name();
             let this_sink = this.clone();
             let sink: Sink = Arc::new(move |ev| match ev {
-                Event::PairCode { code } => {
-                    this_sink.snap.lock().unwrap().pair_listen =
-                        PairListenStatus::Waiting { code, note: None };
+                Event::PairCode { code, expires_in_secs } => {
+                    this_sink.snap.lock().unwrap().pair_listen = PairListenStatus::Waiting {
+                        code,
+                        note: None,
+                        expires_at: Instant::now() + Duration::from_secs(expires_in_secs),
+                    };
                     this_sink.bump();
                 }
                 Event::SignalingOffline => {
@@ -452,11 +491,7 @@ impl Backend {
                 _ => {}
             });
 
-            let res = match signal_endpoint(&this.signal, &this.store).await {
-                Ok(ep) => peerlink::pair::listen_with(&ep, &this.store, &name, &sink).await,
-                Err(err) => Err(err),
-            };
-            match res {
+            match peerlink::pair::listen(&this.store, &name, &sink).await {
                 Ok(saved) => {
                     this.refresh_devices();
                     let mut s = this.snap.lock().unwrap();
@@ -472,22 +507,17 @@ impl Backend {
                     this.bump();
                 }
             }
-            if this.host_paused_for_pair.swap(false, Ordering::Relaxed) {
-                this.start_host();
-            }
         });
         *self.pair_listen_task.lock().unwrap() = Some(handle);
     }
 
     pub fn cancel_pair_listen(self: &Arc<Self>) {
+        // 中止任务时临时身份的端点随之释放，配对码立即失效
         if let Some(h) = self.pair_listen_task.lock().unwrap().take() {
             h.abort();
         }
         self.snap.lock().unwrap().pair_listen = PairListenStatus::Idle;
         self.bump();
-        if self.host_paused_for_pair.swap(false, Ordering::Relaxed) {
-            self.start_host();
-        }
     }
 
     pub fn start_pair_join(self: &Arc<Self>, code: String) {
@@ -581,6 +611,22 @@ impl Backend {
             };
             let lan_addr = server.local_addr().to_string();
 
+            // 回答局域网里的自动发现请求，带上实际的串流端口；主机停了就不再回答
+            let discovery = {
+                let s = this.snap.lock().unwrap();
+                let announce = stream_proto::discovery::Announce {
+                    name: s.local_name.clone(),
+                    device_id: s.local_device_id.clone(),
+                    port: server.local_addr().port(),
+                };
+                drop(s);
+                tokio::spawn(async move {
+                    if let Err(err) = stream_proto::discovery::serve(announce).await {
+                        diag::warn!("gui-host: 局域网自动发现不可用（仍可手动按 IP 连接）：{err:#}");
+                    }
+                })
+            };
+
             let p2p_sink: Sink = Arc::new(|ev| {
                 diag::log!("gui-host-p2p: {ev:?}");
             });
@@ -599,7 +645,38 @@ impl Backend {
                 ..Default::default()
             };
 
+            // 临时连接：用临时连接码推出的临时身份另开一个端点等人，和设备端点互不干扰
+            let approver: peerlink::tunnel::Approver = {
+                let this = this.clone();
+                Arc::new(move |name: String| {
+                    let need_confirm = this.snap.lock().unwrap().ui_state.settings.temp_require_confirm;
+                    Box::pin(async move {
+                        if !need_confirm {
+                            return true;
+                        }
+                        tokio::task::spawn_blocking(move || {
+                            platform::ask_allow_incoming(&name, TEMP_CONFIRM_SECS)
+                        })
+                        .await
+                        .unwrap_or(false)
+                    })
+                })
+            };
+            let mut temp: Option<(peerlink::tunnel::Endpoint, ShortCode)> = None;
+
             while !stop.load(Ordering::Relaxed) {
+                // 码换了（手动换、按天到期、口令错太多次、被用过）就用新码重新上线
+                let code = this.current_temp_code();
+                if temp.as_ref().map(|(_, c)| c) != Some(&code) {
+                    if let Some((ep, _)) = temp.take() {
+                        ep.close().await;
+                    }
+                    match peerlink::tunnel::bind_temp(&code).await {
+                        Ok(ep) => temp = Some((ep, code)),
+                        Err(err) => diag::warn!("gui-host: 临时连接端点启动失败：{err:#}"),
+                    }
+                }
+
                 this.snap.lock().unwrap().host_status = HostStatus::Listening {
                     lan_addr: lan_addr.clone(),
                     p2p_online: p2p.is_some(),
@@ -608,16 +685,42 @@ impl Backend {
 
                 let accepted = tokio::select! {
                     _ = stop_notify.notified() => break,
+                    _ = this.temp_code_changed.notified() => continue,
+                    // 定期回到循环开头，检查临时连接码是否按天到期
+                    _ = tokio::time::sleep(Duration::from_secs(600)) => continue,
                     incoming = server.accept() => {
                         let Some(inc) = incoming else { break };
                         match inc.await {
                             Ok(conn) => {
                                 let peer = conn.remote_address().to_string();
-                                Some((conn, peer, None))
+                                Some((conn, peer, None, false))
                             }
                             Err(_) => continue,
                         }
                     }
+                    res = async {
+                        match &temp {
+                            Some((ep, code)) => peerlink::tunnel::accept_temp(ep, code, &approver, stream_transport_config(), &p2p_sink).await,
+                            None => std::future::pending().await,
+                        }
+                    } => match res {
+                        Ok((peer, tunnel, _report)) => {
+                            let label = format!("{}（临时连接）", peer.name);
+                            Some((tunnel.conn.clone(), label, Some(tunnel), true))
+                        }
+                        Err(err) => {
+                            if err.is::<peerlink::tunnel::TempCodeExhausted>() {
+                                diag::warn!("gui-host: {err}，已自动换码");
+                                this.mutate_ui_state(|u| {
+                                    u.rotate_temp_code();
+                                });
+                            } else {
+                                diag::warn!("gui-host: 临时连接停止等待：{err:#}");
+                                temp = None;
+                            }
+                            continue;
+                        }
+                    },
                     res = async {
                         match &p2p {
                             Some(ep) => peerlink::tunnel::accept(ep, &this.store, stream_transport_config(), &p2p_sink).await,
@@ -626,7 +729,7 @@ impl Backend {
                     } => match res {
                         Ok((dev, tunnel, _report)) => {
                             let peer = format!("{}（{}）", dev.name, tunnel.peer_addr());
-                            Some((tunnel.conn.clone(), peer, Some(tunnel)))
+                            Some((tunnel.conn.clone(), peer, Some(tunnel), false))
                         }
                         Err(err) => {
                             diag::warn!("gui-host: P2P 停止等待：{err:#}");
@@ -635,7 +738,7 @@ impl Backend {
                         }
                     }
                 };
-                let Some((conn, peer, tunnel)) = accepted else {
+                let Some((conn, peer, tunnel, via_temp_code)) = accepted else {
                     continue;
                 };
 
@@ -647,20 +750,6 @@ impl Backend {
                 };
                 this.bump();
 
-                // 按安全设置展示被控桌面浮条
-                let show_banner = this.snap.lock().unwrap().ui_state.settings.show_controlled_banner;
-                let conn_for_banner = conn.clone();
-                let _banner = if show_banner {
-                    Some(ControlledBanner::show(
-                        peer.clone(),
-                        Arc::new(move || {
-                            conn_for_banner.close(0u32.into(), b"host-banner-disconnect");
-                        }),
-                    ))
-                } else {
-                    None
-                };
-
                 // 无人操作自动断开计时
                 let idle_mins = this.snap.lock().unwrap().ui_state.settings.idle_disconnect_mins;
                 let mut session =
@@ -669,7 +758,7 @@ impl Backend {
                 tokio::select! {
                     _ = &mut session => {}
                     _ = stop_notify.notified() => {
-                        conn.close(0u32.into(), b"host-stopped");
+                        conn.close(0u32.into(), &stream_proto::host_ended_reason("stopped"));
                         let _ = session.await;
                     }
                     _ = async {
@@ -680,19 +769,29 @@ impl Backend {
                         }
                     } => {
                         diag::warn!("gui-host: 会话达到 {idle_mins} 分钟安全上限，自动断开");
-                        conn.close(0u32.into(), b"idle-timeout");
+                        conn.close(0u32.into(), &stream_proto::host_ended_reason("idle-timeout"));
                         let _ = session.await;
                     }
                 }
-                drop(_banner);
                 *disconnect_peer.lock().unwrap() = None;
                 if let Some(t) = tunnel {
                     t.close().await;
                 }
+                // 设置为“每次连接后换”时，用过的临时连接码作废
+                let rotation = this.snap.lock().unwrap().ui_state.settings.temp_code_rotation;
+                if via_temp_code && rotation == TempCodeRotation::EachSession {
+                    this.mutate_ui_state(|u| {
+                        u.rotate_temp_code();
+                    });
+                }
             }
 
-            // 信令端点是共用的，停主机时不关它
+            // 信令端点是共用的，停主机时不关它；临时连接端点随主机关掉，码立即失效
+            discovery.abort();
             drop(p2p);
+            if let Some((ep, _)) = temp.take() {
+                ep.close().await;
+            }
             server.close();
             this.snap.lock().unwrap().host_status = HostStatus::Off;
             *this.host_ctrl.lock().unwrap() = None;
@@ -707,7 +806,7 @@ impl Backend {
         if let Some(ctrl) = self.host_ctrl.lock().unwrap().take() {
             ctrl.stop.store(true, Ordering::Relaxed);
             if let Some(conn) = ctrl.disconnect_peer.lock().unwrap().take() {
-                conn.close(0u32.into(), b"host-stop");
+                conn.close(0u32.into(), &stream_proto::host_ended_reason("stop"));
             }
             ctrl.stop_notify.notify_waiters();
         }
@@ -717,11 +816,33 @@ impl Backend {
         }
     }
 
+    /// 当前的临时连接码，没有或到期就先换一个新的。
+    fn current_temp_code(&self) -> ShortCode {
+        let mut s = self.snap.lock().unwrap();
+        let (code, fresh) = s.ui_state.ensure_temp_code();
+        if fresh {
+            if let Err(err) = s.ui_state.save(self.store.dir()) {
+                diag::warn!("gui: 保存界面状态失败: {err:#}");
+            }
+            drop(s);
+            self.bump();
+        }
+        code
+    }
+
+    /// 手动换一个临时连接码，旧码立即失效。
+    pub fn rotate_temp_code(&self) {
+        self.mutate_ui_state(|u| {
+            u.rotate_temp_code();
+        });
+        self.temp_code_changed.notify_one();
+    }
+
     pub fn disconnect_incoming_peer(&self) {
         if let Some(ctrl) = self.host_ctrl.lock().unwrap().as_ref()
             && let Some(conn) = ctrl.disconnect_peer.lock().unwrap().take()
         {
-            conn.close(0u32.into(), b"host-disconnect");
+            conn.close(0u32.into(), &stream_proto::host_ended_reason("disconnect"));
         }
     }
 
@@ -757,8 +878,41 @@ impl Backend {
             ));
             return;
         }
-        self.mutate_ui_state(|u| u.touch_lan_history(&trimmed, None));
-        self.launch_session(ConnectTarget::Lan(trimmed), preset, control);
+        self.clear_banner();
+        self.launch_session(ConnectTarget::Lan { addr: trimmed, name: None }, preset, control);
+    }
+
+    /// 连接局域网自动发现到的主机。多网卡主机有好几个地址时用最先回答的那个。
+    pub fn connect_found(
+        self: &Arc<Self>,
+        host: stream_proto::discovery::FoundHost,
+        preset: ConnectionPreset,
+        control: bool,
+    ) {
+        let Some(addr) = host.addrs.first() else {
+            return;
+        };
+        self.clear_banner();
+        self.launch_session(
+            ConnectTarget::Lan { addr: addr.to_string(), name: Some(host.name) },
+            preset,
+            control,
+        );
+    }
+
+    /// 用对方给的临时连接码连过去。码写错时只在主窗口提示，不开会话窗口。
+    pub fn connect_temp(self: &Arc<Self>, code_raw: String, preset: ConnectionPreset, control: bool) {
+        if code_raw.trim().is_empty() {
+            self.set_banner("请先输入对方给的临时连接码");
+            return;
+        }
+        match ShortCode::parse(&code_raw) {
+            Ok(code) => {
+                self.clear_banner();
+                self.launch_session(ConnectTarget::Temp(code), preset, control);
+            }
+            Err(err) => self.set_banner(format!("临时连接码不对：{err:#}")),
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -844,8 +998,9 @@ impl Backend {
                     ConnectStep::Contacting,
                     None,
                     match &target {
-                        ConnectTarget::Lan(a) => format!("正在连接局域网主机 {a}…"),
+                        ConnectTarget::Lan { addr, .. } => format!("正在连接局域网主机 {addr}…"),
                         ConnectTarget::Device { name, .. } => format!("正在通过信令联系 {name}…"),
+                        ConnectTarget::Temp(_) => "正在按临时连接码查找对方…".to_string(),
                     },
                 );
 
@@ -929,11 +1084,6 @@ impl Backend {
                     let rounds = punch_rounds.load(Ordering::Relaxed);
                     match res {
                         Ok(summary) => {
-                            if let ConnectTarget::Lan(addr) = &target {
-                                self.mutate_ui_state(|u| {
-                                    u.touch_lan_history(addr, summary.rtt_ms_median);
-                                });
-                            }
                             let detail = format!(
                                 "线路：{} | 档位：{} | 往返延迟：{} ms | 采集到解码：{} ms | 带宽：{:.1} Mbps | 网络丢包：{} | 解码 {} 帧",
                                 summary.route_kind.label(),
@@ -965,6 +1115,33 @@ impl Backend {
                             });
                             if summary.user_closed {
                                 break 'session_loop;
+                            }
+                            // 被控端主动断开：不自动重连，也不给重试
+                            if summary.host_ended {
+                                // 页面上只写“被对方断开”
+                                handle.lock().unwrap().set_ended("");
+                                while !matches!(
+                                    wait_failure_action(&handle).await,
+                                    FailureDecision::Close
+                                ) {}
+                                break 'session_loop;
+                            }
+                            // 临时连接不自动重连：对方可能已经换了码，重连还要对方再点一次“允许”
+                            if matches!(target, ConnectTarget::Temp(_)) {
+                                handle.lock().unwrap().set_failed(
+                                    "连接已断开",
+                                    "临时连接断开后不会自动重连。点“重试”会用同一个码再连一次（对方要重新点“允许”）；如果对方设置了每次连接后换码，需要请对方给新的码。",
+                                );
+                                match wait_failure_action(&handle).await {
+                                    FailureDecision::Retry => continue 'session_loop,
+                                    FailureDecision::OpenDiagnostics => {
+                                        self.snap.lock().unwrap().open_diagnostics_flag = true;
+                                        self.bump();
+                                        self.run_doctor();
+                                        break 'session_loop;
+                                    }
+                                    FailureDecision::Close => break 'session_loop,
+                                }
                             }
                             // 意外断线：自动重连（最多 3 次），超时转失败页
                             let mut last_err = ("连接意外中断".to_string(), "对端连接已关闭或网络超时".to_string());
@@ -1070,7 +1247,7 @@ impl Backend {
 
         let connect_fut = async move {
             match target_c {
-                ConnectTarget::Lan(raw) => {
+                ConnectTarget::Lan { addr: raw, .. } => {
                     let addr = parse_addr(&raw, 50680)?;
                     handle_c.lock().unwrap().set_connecting(
                         ConnectStep::Exchanging,
@@ -1084,7 +1261,7 @@ impl Backend {
                         p2p: None,
                     })
                 }
-                ConnectTarget::Device { id_str, .. } => {
+                remote @ (ConnectTarget::Device { .. } | ConnectTarget::Temp(_)) => {
                     let endpoint = signal_endpoint(&signal, &store).await?;
                     let sink: Sink = Arc::new(move |ev| match ev {
                         Event::Connecting { device } => {
@@ -1092,6 +1269,13 @@ impl Backend {
                                 ConnectStep::Contacting,
                                 None,
                                 format!("正在通过信令寻找 {device}…"),
+                            );
+                        }
+                        Event::AwaitingApproval => {
+                            handle_c.lock().unwrap().set_connecting(
+                                ConnectStep::Contacting,
+                                None,
+                                "已找到对方，正在等对方点“允许”（最多 30 秒）…",
                             );
                         }
                         Event::Exchanging => {
@@ -1126,22 +1310,26 @@ impl Backend {
                         }
                         _ => {}
                     });
-                    match peerlink::tunnel::connect(
-                        &endpoint,
-                        &store,
-                        &id_str,
-                        stream_transport_config(),
-                        &sink,
-                    )
-                    .await
-                    {
-                        Ok((_dev, tunnel, _report)) => Ok(GuiLink {
-                            conn: tunnel.conn.clone(),
-                            lan: None,
-                            p2p: Some(tunnel),
-                        }),
-                        Err(err) => Err(err),
-                    }
+                    let tunnel = match remote {
+                        ConnectTarget::Device { id_str, .. } => {
+                            peerlink::tunnel::connect(&endpoint, &store, &id_str, stream_transport_config(), &sink)
+                                .await?
+                                .1
+                        }
+                        ConnectTarget::Temp(code) => {
+                            peerlink::tunnel::connect_temp(
+                                &endpoint,
+                                code.as_str(),
+                                &peerlink::host_name(),
+                                stream_transport_config(),
+                                &sink,
+                            )
+                            .await?
+                            .0
+                        }
+                        ConnectTarget::Lan { .. } => unreachable!("局域网直连在上一个分支处理"),
+                    };
+                    Ok(GuiLink { conn: tunnel.conn.clone(), lan: None, p2p: Some(tunnel) })
                 }
             }
         };
@@ -1177,21 +1365,28 @@ impl Backend {
 #[derive(Clone)]
 enum ConnectTarget {
     Device { name: String, id_str: String },
-    Lan(String),
+    /// 局域网直连。`name` 是自动发现到的主机名，手动填地址时没有。
+    Lan { addr: String, name: Option<String> },
+    /// 用对方给的临时连接码连，不存设备。
+    Temp(ShortCode),
 }
 
 impl ConnectTarget {
     fn display_name(&self) -> String {
         match self {
             Self::Device { name, .. } => name.clone(),
-            Self::Lan(addr) => addr.clone(),
+            Self::Lan { addr, name: None } => addr.clone(),
+            Self::Lan { name: Some(name), .. } => format!("{name}（局域网）"),
+            // 码就是钥匙，窗口标题里只露前半截
+            Self::Temp(code) => format!("临时连接 {}-****", &code.as_str()[..4]),
         }
     }
 
     fn key(&self) -> String {
         match self {
             Self::Device { id_str, .. } => id_str.clone(),
-            Self::Lan(addr) => format!("lan:{addr}"),
+            Self::Lan { addr, .. } => format!("lan:{addr}"),
+            Self::Temp(_) => "temp".to_string(),
         }
     }
 }

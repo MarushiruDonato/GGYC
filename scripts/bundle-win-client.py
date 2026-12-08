@@ -21,7 +21,8 @@ GST = os.environ.get("GSTREAMER_1_0_ROOT_MSVC_X86_64", r"D:\gstreamer\1.0\msvc_x
 GST_BIN = os.path.join(GST, "bin")
 GST_PLUGINS = os.path.join(GST, "lib", "gstreamer-1.0")
 OBJDUMP = shutil.which("objdump") or r"C:\msys64\mingw64\bin\objdump.exe"
-EXE = os.path.join(ROOT, "target", "release", "app.exe")
+# 默认打包 target\release\app.exe；那个程序正在运行、没法重新编译时，可以编译到别的目录再用这个变量指过去
+EXE = os.environ.get("GGYC_BUNDLE_EXE") or os.path.join(ROOT, "target", "release", "app.exe")
 OUT = os.path.join(ROOT, "target", "ggyc-portable")
 
 # 控制端管线用到的元素所在的插件：appsrc、h264parse / h265parse、d3d11 解码和上屏、

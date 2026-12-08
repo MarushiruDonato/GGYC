@@ -46,7 +46,7 @@ async fn paired_devices_get_a_direct_tunnel_and_strangers_are_rejected() {
     let code = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let found = pair_events.lock().unwrap().iter().find_map(|e| match e {
-                Event::PairCode { code } => Some(code.clone()),
+                Event::PairCode { code, .. } => Some(code.clone()),
                 _ => None,
             });
             if let Some(code) = found {
@@ -129,6 +129,75 @@ async fn paired_devices_get_a_direct_tunnel_and_strangers_are_rejected() {
     drop(host_tunnel);
     client_ep.close().await;
     host_ep.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn temporary_code_connects_without_pairing_after_approval() {
+    let host_store = Store::at(scratch("temp-host")).unwrap();
+    let client_store = Store::at(scratch("temp-client")).unwrap();
+    let code = peerlink::code::ShortCode::generate();
+
+    // 被控方：用临时连接码推出的身份上线。第一次拒绝，第二次允许。
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let approve: tunnel::Approver = {
+        let asked = asked.clone();
+        Arc::new(move |name| {
+            let mut asked = asked.lock().unwrap();
+            asked.push(name);
+            let allow = asked.len() >= 2;
+            Box::pin(async move { allow })
+        })
+    };
+    let temp_ep = tunnel::bind_temp(&code).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), temp_ep.online()).await.expect("临时身份没能上线");
+    let (host_sink, _) = recorder();
+    let accepting = tokio::spawn({
+        let (ep, code) = (temp_ep.clone(), code.clone());
+        async move { tunnel::accept_temp(&ep, &code, &approve, transport(), &host_sink).await }
+    });
+
+    let client_ep = tunnel::bind_client(&client_store).await.unwrap();
+    let (quiet, _) = recorder();
+
+    // 码不对：找不到对方（推出的是另一个临时身份）
+    let wrong = if code.as_str().starts_with('0') { "1" } else { "0" }.to_string() + &code.as_str()[1..];
+    let Err(err) = tunnel::connect_temp(&client_ep, &wrong, "test-client", transport(), &quiet).await else {
+        panic!("错误的临时连接码不应该连得上");
+    };
+    assert!(format!("{err:#}").contains("找不到"), "{err:#}");
+
+    // 被控方拒绝
+    let Err(err) = tunnel::connect_temp(&client_ep, &code.display(), "test-client", transport(), &quiet).await else {
+        panic!("被拒绝时不应该连得上");
+    };
+    assert!(format!("{err:#}").contains("拒绝"), "{err:#}");
+
+    // 被控方允许：打通直连，输入时大小写和短横线随意
+    let input = code.as_str().to_lowercase();
+    let (client_tunnel, _) = tunnel::connect_temp(&client_ep, &input, "test-client", transport(), &quiet)
+        .await
+        .unwrap_or_else(|err| panic!("临时连接失败: {err:#}"));
+    let (peer, host_tunnel, _) = accepting.await.unwrap().unwrap();
+    assert_eq!(peer.name, "test-client");
+    assert_eq!(peer.id, client_ep.id());
+    assert_eq!(asked.lock().unwrap().as_slice(), ["test-client", "test-client"]);
+
+    client_tunnel.conn.send_datagram(bytes_of(b"temp")).unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), host_tunnel.conn.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got[..], b"temp");
+
+    // 双方都没有把对方存进设备列表
+    assert!(host_store.devices().unwrap().is_empty());
+    assert!(client_store.devices().unwrap().is_empty());
+
+    client_tunnel.close().await;
+    drop(host_tunnel);
+    client_ep.close().await;
+    temp_ep.close().await;
+    let _ = host_store;
 }
 
 #[test]

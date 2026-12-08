@@ -57,6 +57,7 @@ use crate::{
 pub enum NavPage {
     LocalHost,
     Device(String),
+    TempConnect,
     LanDirect,
     Diagnostics,
     Settings,
@@ -197,8 +198,15 @@ pub struct GgycApp {
     pub(crate) device_more_open: bool,
     pub(crate) confirm_unpair: Option<String>,
 
-    // 历史记录展开项
-    pub(crate) expanded_record_id: Option<u64>,
+    // 本机页上的临时连接码是否明文显示
+    pub(crate) show_temp_code: bool,
+    // 临时连接页的输入框
+    pub(crate) temp_input: Entity<InputState>,
+    // 配对码倒计时：上次按秒刷新的时刻
+    last_tick_sec: u64,
+    // 局域网页：是否展开手动输入地址；上次自动查找的时刻
+    pub(crate) lan_manual_open: bool,
+    last_lan_scan: Option<Instant>,
 
     // 临时轻提示（如“已复制”）
     pub(crate) local_toast: Option<(String, Instant)>,
@@ -217,15 +225,12 @@ impl GgycApp {
             .map(|d| NavPage::Device(d.id.to_string()))
             .unwrap_or(NavPage::LocalHost);
 
-        let pair_code_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("粘贴对方配对码（设备ID:口令）"));
+        let pair_code_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("输入对方显示的 8 位配对码，如 K7QM-3XFD"));
+        let temp_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("输入对方给的 8 位临时连接码，如 R4TN-8WKC"));
         let lan_input = cx.new(|cx| {
-            let s = InputState::new(window, cx).placeholder("输入局域网 IP，如 192.168.1.10");
-            if let Some(first) = snap.ui_state.lan_history.first() {
-                s.default_value(first.addr.clone())
-            } else {
-                s
-            }
+            InputState::new(window, cx).placeholder("输入局域网 IP，如 192.168.1.10（端口可省）")
         });
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入新设备名"));
 
@@ -270,6 +275,23 @@ impl GgycApp {
                         {
                             view.local_toast = None;
                             changed = true;
+                        }
+                        // 局域网页开着时每 5 秒自动重新查找一次，新开机的电脑会自己出现
+                        if view.nav == NavPage::LanDirect
+                            && view.last_lan_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                        {
+                            view.last_lan_scan = Some(Instant::now());
+                            view.backend.scan_lan();
+                        }
+                        // 配对码显示中：每秒刷新一次倒计时
+                        if view.show_pair_modal
+                            && matches!(view.snap.pair_listen, crate::backend::PairListenStatus::Waiting { .. })
+                        {
+                            let sec = crate::state::now_unix_secs();
+                            if sec != view.last_tick_sec {
+                                view.last_tick_sec = sec;
+                                changed = true;
+                            }
                         }
                         if ver != view.last_version {
                             view.last_version = ver;
@@ -321,7 +343,11 @@ impl GgycApp {
             rename_input,
             device_more_open: false,
             confirm_unpair: None,
-            expanded_record_id: None,
+            show_temp_code: false,
+            temp_input,
+            last_tick_sec: 0,
+            lan_manual_open: false,
+            last_lan_scan: None,
             local_toast: None,
             _tray: tray,
         }
@@ -680,7 +706,7 @@ impl GgycApp {
                             })),
                     ),
             )
-            // 3. 底部三项极简工具入口：局域网 / 诊断 / 设置
+            // 3. 底部工具入口：临时连接 / 局域网 / 诊断 / 设置
             .child(
                 div()
                     .pt(px(10.0))
@@ -690,6 +716,17 @@ impl GgycApp {
                     .flex_col()
                     .gap(px(2.0))
                     .child(self.sidebar_nav_item(
+                        "nav-temp",
+                        IconName::Ticket,
+                        "临时连接",
+                        self.nav == NavPage::TempConnect,
+                        cx.listener(|this, _, _, cx| {
+                            this.nav = NavPage::TempConnect;
+                            this.device_more_open = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.sidebar_nav_item(
                         "nav-lan",
                         IconName::Share2,
                         "局域网",
@@ -697,6 +734,9 @@ impl GgycApp {
                         cx.listener(|this, _, _, cx| {
                             this.nav = NavPage::LanDirect;
                             this.device_more_open = false;
+                            // 进页面立即查找一次
+                            this.last_lan_scan = Some(Instant::now());
+                            this.backend.scan_lan();
                             cx.notify();
                         }),
                     ))
@@ -959,6 +999,7 @@ impl Render for GgycApp {
         let right_content: AnyElement = match &self.nav {
             NavPage::LocalHost => self.render_local_host_page(cx).into_any_element(),
             NavPage::Device(id) => self.render_device_page(id.clone(), cx).into_any_element(),
+            NavPage::TempConnect => self.render_temp_connect_page(cx).into_any_element(),
             NavPage::LanDirect => self.render_lan_page(cx).into_any_element(),
             NavPage::Diagnostics => self.render_diagnostics_page(cx).into_any_element(),
             NavPage::Settings => self.render_settings_page(cx).into_any_element(),
@@ -1134,6 +1175,11 @@ pub fn run_gui() -> Result<()> {
         .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // 组件库默认给整个窗口铺一层主题底色（白色），会把系统的磨玻璃完全盖住。
+            // 改成透明，各区域的底色由界面自己画：左栏半透明露出磨玻璃，右侧画布不透明。
+            gpui_kit::component::Theme::update(cx, |theme| {
+                theme.colors.background = gpui_kit::transparent_black();
+            });
 
             let bounds = Bounds::centered(None, size(px(980.0), px(640.0)), cx);
             let options = WindowOptions {

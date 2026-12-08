@@ -14,8 +14,6 @@ use serde::{Deserialize, Serialize};
 use stream_client::RouteKind;
 use stream_proto::{Codec, Quality, VideoProfile};
 
-const MAX_LAN_HISTORY: usize = 12;
-const MAX_SESSION_RECORDS: usize = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionPreset {
@@ -136,12 +134,16 @@ pub struct AppSettings {
     #[serde(default = "default_mac_cmd")]
     pub mac_command_key: String,
 
-    // 安全
-    #[serde(default = "default_true")]
-    pub show_controlled_banner: bool,
+    // 安全（被控桌面浮条 2026-12-08 按用户要求去掉，旧的 show_controlled_banner 读入时忽略）
     /// 无人操作自动断开分钟数；0 表示关闭。
     #[serde(default)]
     pub idle_disconnect_mins: u32,
+    /// 临时连接码什么时候自动换。
+    #[serde(default)]
+    pub temp_code_rotation: TempCodeRotation,
+    /// 有人用临时连接码连进来时，是否要本机用户点“允许”。
+    #[serde(default = "default_true")]
+    pub temp_require_confirm: bool,
 
     // 本机被控配置
     #[serde(default = "default_true")]
@@ -161,13 +163,44 @@ impl Default for AppSettings {
             default_preset: ConnectionPreset::default(),
             adaptive_bitrate: false,
             mac_command_key: default_mac_cmd(),
-            show_controlled_banner: true,
             idle_disconnect_mins: 0,
+            temp_code_rotation: TempCodeRotation::default(),
+            temp_require_confirm: true,
             allow_host: cfg!(target_os = "windows"),
             host_monitor: -1,
             host_port: 50680,
         }
     }
+}
+
+/// 临时连接码自动更换的时机。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TempCodeRotation {
+    /// 每次有人用它连过之后换。
+    #[default]
+    EachSession,
+    /// 每 24 小时换一次。
+    Daily,
+    /// 只在手动点“换一个”时换。
+    Manual,
+}
+
+impl TempCodeRotation {
+    pub fn label(self) -> &'static str {
+        match self {
+            TempCodeRotation::EachSession => "每次连接后",
+            TempCodeRotation::Daily => "每天",
+            TempCodeRotation::Manual => "手动",
+        }
+    }
+}
+
+/// 当前的临时连接码（不带短横线）和生成时间。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TempCodeState {
+    pub code: String,
+    pub created_at: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -182,15 +215,6 @@ pub struct DeviceMeta {
     pub last_punch_rounds: Option<u32>,
     #[serde(default)]
     pub last_connected_at: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LanHistoryEntry {
-    pub addr: String,
-    #[serde(default)]
-    pub last_used_at: u64,
-    #[serde(default)]
-    pub last_rtt_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,12 +247,11 @@ pub struct UiState {
     pub settings: AppSettings,
     #[serde(default)]
     pub device_meta: HashMap<String, DeviceMeta>,
+    // 旧版本还存了连接记录（records / next_record_id）和最近用过的局域网地址（lan_history）。
+    // 界面不再显示这些，读入时忽略，下次保存时就从文件里去掉了。
+    /// 本机的临时连接码；还没生成过时为空。
     #[serde(default)]
-    pub lan_history: Vec<LanHistoryEntry>,
-    #[serde(default)]
-    pub records: Vec<SessionRecord>,
-    #[serde(default)]
-    pub next_record_id: u64,
+    pub temp_code: Option<TempCodeState>,
 }
 
 impl UiState {
@@ -264,30 +287,12 @@ impl UiState {
         self.device_meta.entry(device_id.to_string()).or_default().preset = Some(preset);
     }
 
-    pub fn touch_lan_history(&mut self, addr: &str, rtt_ms: Option<f64>) {
-        let trimmed = addr.trim();
-        if trimmed.is_empty() {
+    /// 记下一次会话的结果。连接记录本身不保存，只更新设备页上显示的“上次线路和延迟”。
+    pub fn push_record(&mut self, record: SessionRecord) {
+        // 只有已配对设备有设备页；局域网直连和临时连接不记
+        if record.target_key.starts_with("lan:") || record.target_key == "temp" {
             return;
         }
-        self.lan_history.retain(|e| !e.addr.eq_ignore_ascii_case(trimmed));
-        self.lan_history.insert(
-            0,
-            LanHistoryEntry {
-                addr: trimmed.to_string(),
-                last_used_at: now_unix_secs(),
-                last_rtt_ms: rtt_ms,
-            },
-        );
-        self.lan_history.truncate(MAX_LAN_HISTORY);
-    }
-
-    pub fn remove_lan_history(&mut self, addr: &str) {
-        self.lan_history.retain(|e| !e.addr.eq_ignore_ascii_case(addr));
-    }
-
-    pub fn push_record(&mut self, mut record: SessionRecord) {
-        self.next_record_id = self.next_record_id.saturating_add(1);
-        record.id = self.next_record_id;
         if let Some(meta) = self.device_meta.get_mut(&record.target_key) {
             if record.ok {
                 meta.last_route = record.route_kind;
@@ -307,16 +312,29 @@ impl UiState {
                 },
             );
         }
-        self.records.insert(0, record);
-        self.records.truncate(MAX_SESSION_RECORDS);
     }
 
-    pub fn records_for_target(&self, target_key: &str) -> Vec<&SessionRecord> {
-        self.records
-            .iter()
-            .filter(|r| r.target_key == target_key)
-            .take(10)
-            .collect()
+    /// 当前的临时连接码；没有、或者按“每天换”已经过了 24 小时，就换一个新的。
+    /// 返回码，以及是否换了新码（换了就要保存）。
+    pub fn ensure_temp_code(&mut self) -> (peerlink::code::ShortCode, bool) {
+        let expired = |st: &TempCodeState| {
+            self.settings.temp_code_rotation == TempCodeRotation::Daily
+                && now_unix_secs().saturating_sub(st.created_at) >= 24 * 3600
+        };
+        if let Some(st) = &self.temp_code
+            && !expired(st)
+            && let Ok(code) = peerlink::code::ShortCode::parse(&st.code)
+        {
+            return (code, false);
+        }
+        (self.rotate_temp_code(), true)
+    }
+
+    /// 换一个新的临时连接码。
+    pub fn rotate_temp_code(&mut self) -> peerlink::code::ShortCode {
+        let code = peerlink::code::ShortCode::generate();
+        self.temp_code = Some(TempCodeState { code: code.as_str().to_string(), created_at: now_unix_secs() });
+        code
     }
 }
 
@@ -344,16 +362,6 @@ pub fn format_relative_time(ts: u64) -> String {
     }
 }
 
-pub fn format_duration(secs: u64) -> String {
-    if secs < 60 {
-        format!("{secs} 秒")
-    } else if secs < 3600 {
-        format!("{} 分 {:02} 秒", secs / 60, secs % 60)
-    } else {
-        format!("{} 小时 {} 分", secs / 3600, (secs % 3600) / 60)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,11 +373,6 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let mut state = UiState::default();
-        state.touch_lan_history("192.168.1.10", Some(2.3));
-        state.touch_lan_history("192.168.1.20:50680", None);
-        state.touch_lan_history("192.168.1.10", Some(1.8));
-        assert_eq!(state.lan_history.len(), 2);
-        assert_eq!(state.lan_history[0].addr, "192.168.1.10");
 
         state.push_record(SessionRecord {
             id: 0,
@@ -389,9 +392,29 @@ mod tests {
         state.save(&dir).unwrap();
 
         let loaded = UiState::load(&dir);
-        assert_eq!(loaded.lan_history.len(), 2);
-        assert_eq!(loaded.records.len(), 1);
+        // 连接记录不保存，只留下设备页用的“上次线路和延迟”
+        assert!(!fs::read_to_string(UiState::file_path(&dir)).unwrap().contains("records"));
         assert_eq!(loaded.device_meta["dev-1"].last_punch_rounds, Some(2));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_code_rotates_by_setting() {
+        let mut state = UiState::default();
+        let (first, fresh) = state.ensure_temp_code();
+        assert!(fresh);
+        assert_eq!(state.ensure_temp_code(), (first.clone(), false));
+
+        // 按“每天换”：过了 24 小时就换
+        state.settings.temp_code_rotation = TempCodeRotation::Daily;
+        state.temp_code.as_mut().unwrap().created_at -= 25 * 3600;
+        let (second, fresh) = state.ensure_temp_code();
+        assert!(fresh);
+        assert_ne!(second, first);
+
+        // 手动：再旧也不换
+        state.settings.temp_code_rotation = TempCodeRotation::Manual;
+        state.temp_code.as_mut().unwrap().created_at = 0;
+        assert_eq!(state.ensure_temp_code(), (second, false));
     }
 }

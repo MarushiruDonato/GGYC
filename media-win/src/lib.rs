@@ -18,6 +18,7 @@ pub mod cursor;
 pub mod decoder;
 pub mod displays;
 pub mod input;
+mod layered;
 pub mod overlay;
 
 pub use capture::{EncoderVendor, WinCapturePipeline, WinPipelineFactory};

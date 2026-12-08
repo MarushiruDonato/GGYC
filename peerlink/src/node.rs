@@ -111,7 +111,7 @@ impl Node {
 
     /// 用对方显示的配对码发起配对，返回保存到设备列表里的对方名字。
     pub async fn join(&self, code: &str) -> Result<String> {
-        pair::join_with(&self.inner.endpoint, &self.inner.store, code, &self.inner.name).await
+        pair::join_direct(&self.inner.endpoint, &self.inner.store, code, &self.inner.name).await
     }
 
     /// 向已配对的设备发送文件或文件夹。这次发送的事件报告给 `sink`。
@@ -154,7 +154,7 @@ impl Inner {
             conn.close(1u32.into(), b"not pairing");
             return;
         };
-        match pair::answer(&self.store, &conn, &secret, &self.name).await {
+        match pair::answer(&self.store, &conn, &secret, &self.name, None).await {
             Ok(Some(device)) => {
                 *self.pairing.lock().unwrap() = None;
                 (self.sink)(Event::Paired { device });

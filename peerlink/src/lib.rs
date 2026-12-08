@@ -2,6 +2,7 @@
 //!
 //! 库不读写终端，进度和状态通过 [`events::Sink`] 报告，供命令行和图形界面复用。
 
+pub mod code;
 pub mod doctor;
 pub mod events;
 pub mod net;
