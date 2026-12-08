@@ -1,4 +1,9 @@
-//! GGYC 命令行入口：主机（host）、控制端（connect）、设备配对（pair / devices）与本地回环基准（bench）。
+//! GGYC 入口：不带参数或 `gui` 启动桌面图形界面；子命令支持主机（host）、控制端（connect）、设备配对（pair / devices）与本地回环基准（bench）。
+
+mod backend;
+mod gui;
+mod platform;
+mod state;
 
 use std::{
     net::SocketAddr,
@@ -22,7 +27,7 @@ use stream_proto::{
 #[command(name = "ggyc", version, about = "GGYC 低延迟远程桌面与串流")]
 struct Cli {
     #[command(subcommand)]
-    cmd: Command,
+    cmd: Option<Command>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -78,6 +83,8 @@ impl From<QualityArg> for Quality {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 启动桌面图形界面（不带子命令直接运行程序时默认进入）。
+    Gui,
     /// 设备配对。不带参数：显示配对码并等待对方；带配对码：向显示配对码的设备发起配对。
     /// 配对期间本机的主机程序不能同时运行。
     Pair {
@@ -821,8 +828,8 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             })?;
             print_summary(&summary, json)
         }
-        Command::Pair { .. } | Command::Devices | Command::Unpair { .. } | Command::Doctor => {
-            unreachable!("配对类命令在 main 里已经处理")
+        Command::Gui | Command::Pair { .. } | Command::Devices | Command::Unpair { .. } | Command::Doctor => {
+            unreachable!("GUI 与配对类命令在 main 里已经处理")
         }
     }
 }
@@ -884,8 +891,8 @@ fn run_macos_command(cmd: Command) -> Result<()> {
         Command::Host { .. } | Command::Bench { .. } => {
             bail!("目前只有 Windows 支持 host 与 bench，Mac 端请使用 `ggyc connect <设备名或 IP>`")
         }
-        Command::Pair { .. } | Command::Devices | Command::Unpair { .. } | Command::Doctor => {
-            unreachable!("配对类命令在 main 里已经处理")
+        Command::Gui | Command::Pair { .. } | Command::Devices | Command::Unpair { .. } | Command::Doctor => {
+            unreachable!("GUI 与配对类命令在 main 里已经处理")
         }
     }
 }
@@ -900,14 +907,25 @@ fn main() -> Result<()> {
     // SAFETY: 此时还没有创建任何其他线程。
     unsafe { peerlink::ignore_system_proxy() };
     let cli = Cli::parse();
+    let cmd = cli.cmd.unwrap_or(Command::Gui);
+    if matches!(cmd, Command::Gui) {
+        platform::hide_own_console();
+        start_log(&cmd);
+        let result = gui::run_gui();
+        match &result {
+            Ok(()) => diag::log!("app: GUI 正常退出"),
+            Err(err) => diag::log!("app: GUI 出错退出：{err:#}"),
+        }
+        return result;
+    }
     if matches!(
-        cli.cmd,
+        cmd,
         Command::Pair { .. } | Command::Devices | Command::Unpair { .. } | Command::Doctor
     ) {
-        return run_peer_command(cli.cmd);
+        return run_peer_command(cmd);
     }
-    start_log(&cli.cmd);
-    let result = run_platform_command(cli.cmd);
+    start_log(&cmd);
+    let result = run_platform_command(cmd);
     match &result {
         Ok(()) => diag::log!("app: 正常退出"),
         Err(err) => diag::log!("app: 出错退出：{err:#}"),
@@ -919,6 +937,7 @@ fn main() -> Result<()> {
 /// 建不了日志文件不影响运行。
 fn start_log(cmd: &Command) {
     let role = match cmd {
+        Command::Gui => "gui",
         Command::Host { .. } => "host",
         Command::Connect { .. } => "client",
         _ => return,

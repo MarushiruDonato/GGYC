@@ -1,5 +1,6 @@
 """打 Windows 免安装包：ggyc.exe、它用到的 GStreamer 运行库、需要的几个官方插件，以及主机用的两个自建插件。
 
+双击包里的 ggyc.exe 进入桌面界面（设备列表、远程控制、允许被控都在里面）；命令行用法照旧，
 同一个包既能当控制端（connect）也能当主机（host）。当主机要求那台机器是 AMD 或 NVIDIA 显卡（AMD 用自建的 AMF 插件，NVIDIA 用官方的 nvcodec）。
 
 目标机器不用安装 GStreamer。用法（在仓库根目录，先 cargo build --release -p app）：

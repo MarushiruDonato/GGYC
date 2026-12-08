@@ -1,0 +1,1171 @@
+//! GPUI 桌面主窗口入口、柔光浅色平面 + 透明磨玻璃主题、状态管理与极简双栏布局。
+
+mod pages;
+pub(crate) mod pixel;
+
+use std::{
+    borrow::Cow,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::Result;
+use gpui_kit::{
+    assets::{AllAssets, IconName},
+    component::{Icon, IconName as ComponentIconName, input::InputState, switch::Switch},
+    prelude::FluentBuilder as _,
+    *,
+};
+
+const LOGO_SQUARE_PNG: &[u8] = include_bytes!("../../../assets/logo/logo-square.png");
+const LOGO_PNG: &[u8] = include_bytes!("../../../assets/logo/logo.png");
+const LOGO_SVG: &[u8] = include_bytes!("../../../assets/logo/logo.svg");
+
+/// 组合应用内置 Logo 资源与 `gpui_kit::assets::AllAssets`。
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        match path {
+            "logo/logo-square.png" => Ok(Some(Cow::Borrowed(LOGO_SQUARE_PNG))),
+            "logo/logo.png" => Ok(Some(Cow::Borrowed(LOGO_PNG))),
+            "logo/logo.svg" => Ok(Some(Cow::Borrowed(LOGO_SVG))),
+            _ => AllAssets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        let mut items = AllAssets.list(path)?;
+        for p in ["logo/logo-square.png", "logo/logo.png", "logo/logo.svg"] {
+            if p.starts_with(path) {
+                items.push(p.into());
+            }
+        }
+        Ok(items)
+    }
+}
+use stream_proto::{Codec, Quality};
+
+use crate::{
+    backend::{Backend, BackendSnapshot, DeviceOnline, HostStatus},
+    gui::pixel::{pixel_accent_bar, pixel_dot, pixel_gg_watermark, pixel_nav_indicator},
+    platform::{TrayEvent, TrayHandle},
+    state::ConnectionPreset,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavPage {
+    LocalHost,
+    Device(String),
+    LanDirect,
+    Diagnostics,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Media,
+    Keyboard,
+    Security,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairTab {
+    ShowCode,
+    EnterCode,
+}
+
+// ─── 柔光浅色平面 + 透明磨玻璃色板 ───────────────────────────────────────────
+
+/// 右侧纯净平面主画布
+pub(crate) fn c_canvas() -> Hsla {
+    rgba(0xfffffffa).into()
+}
+/// 左侧透明磨玻璃导航栏（搭配 WindowBackgroundAppearance::Blurred）
+pub(crate) fn c_glass_rail() -> Hsla {
+    rgba(0xf4f7fcc8).into()
+}
+/// 磨玻璃栏内选中胶囊
+pub(crate) fn c_glass_active() -> Hsla {
+    rgba(0xfffffff4).into()
+}
+/// 磨玻璃栏内悬停浅底
+pub(crate) fn c_glass_hover() -> Hsla {
+    rgba(0xffffff80).into()
+}
+/// 柔和无框平面色块
+pub(crate) fn c_block() -> Hsla {
+    rgb(0xf4f6f9).into()
+}
+pub(crate) fn c_block_hover() -> Hsla {
+    rgb(0xebf0f6).into()
+}
+/// 分段控件浅底槽
+pub(crate) fn c_seg_track() -> Hsla {
+    rgb(0xeceff4).into()
+}
+/// 极细结构分割线
+pub(crate) fn c_hairline() -> Hsla {
+    rgba(0x0f172a12).into()
+}
+pub(crate) fn c_card() -> Hsla {
+    rgb(0xffffff).into()
+}
+pub(crate) fn c_ink() -> Hsla {
+    rgb(0x18181b).into()
+}
+pub(crate) fn c_ink_sub() -> Hsla {
+    rgb(0x52525b).into()
+}
+pub(crate) fn c_ink_muted() -> Hsla {
+    rgb(0x71717a).into()
+}
+pub(crate) fn c_blue() -> Hsla {
+    rgb(0x2563eb).into()
+}
+pub(crate) fn c_blue_hover() -> Hsla {
+    rgb(0x1d4ed8).into()
+}
+pub(crate) fn c_blue_soft() -> Hsla {
+    rgb(0xeff6ff).into()
+}
+pub(crate) fn c_blue_border() -> Hsla {
+    rgb(0x3b82f6).into()
+}
+pub(crate) fn c_ice_block() -> Hsla {
+    rgb(0xf1f5fb).into()
+}
+pub(crate) fn c_green() -> Hsla {
+    rgb(0x10b981).into()
+}
+pub(crate) fn c_green_soft() -> Hsla {
+    rgb(0xecfdf5).into()
+}
+pub(crate) fn c_green_text() -> Hsla {
+    rgb(0x059669).into()
+}
+pub(crate) fn c_amber() -> Hsla {
+    rgb(0xf59e0b).into()
+}
+pub(crate) fn c_amber_soft() -> Hsla {
+    rgb(0xfffbeb).into()
+}
+pub(crate) fn c_amber_text() -> Hsla {
+    rgb(0xb45309).into()
+}
+pub(crate) fn c_rose() -> Hsla {
+    rgb(0xe11d48).into()
+}
+pub(crate) fn c_rose_hover() -> Hsla {
+    rgb(0xbe123c).into()
+}
+pub(crate) fn c_rose_soft() -> Hsla {
+    rgb(0xfff1f2).into()
+}
+pub(crate) fn c_violet() -> Hsla {
+    rgb(0x7c3aed).into()
+}
+pub(crate) fn c_violet_soft() -> Hsla {
+    rgb(0xf3e8ff).into()
+}
+
+pub(crate) fn icon_el(name: IconName, sz: f32, color: Hsla) -> impl IntoElement {
+    Icon::new(name).size(px(sz)).text_color(color)
+}
+
+pub struct GgycApp {
+    pub(crate) backend: Arc<Backend>,
+    pub(crate) snap: BackendSnapshot,
+    pub(crate) last_version: u64,
+    pub(crate) nav: NavPage,
+    pub(crate) settings_tab: SettingsTab,
+
+    // 添加设备磨玻璃模态框
+    pub(crate) show_pair_modal: bool,
+    pub(crate) pair_tab: PairTab,
+    pub(crate) pair_code_input: Entity<InputState>,
+
+    // 局域网直连输入框
+    pub(crate) lan_input: Entity<InputState>,
+
+    // 设备改名内联编辑
+    pub(crate) renaming_device: Option<String>,
+    pub(crate) rename_input: Entity<InputState>,
+
+    // 设备页“···”更多操作菜单与取消配对确认
+    pub(crate) device_more_open: bool,
+    pub(crate) confirm_unpair: Option<String>,
+
+    // 历史记录展开项
+    pub(crate) expanded_record_id: Option<u64>,
+
+    // 临时轻提示（如“已复制”）
+    pub(crate) local_toast: Option<(String, Instant)>,
+
+    // 系统托盘句柄（随主视图生命周期存活）
+    _tray: Option<TrayHandle>,
+}
+
+impl GgycApp {
+    fn new(backend: Arc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let snap = backend.snapshot();
+        let last_version = backend.version();
+        let initial_nav = snap
+            .devices
+            .first()
+            .map(|d| NavPage::Device(d.id.to_string()))
+            .unwrap_or(NavPage::LocalHost);
+
+        let pair_code_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("粘贴对方配对码（设备ID:口令）"));
+        let lan_input = cx.new(|cx| {
+            let s = InputState::new(window, cx).placeholder("输入局域网 IP，如 192.168.1.10");
+            if let Some(first) = snap.ui_state.lan_history.first() {
+                s.default_value(first.addr.clone())
+            } else {
+                s
+            }
+        });
+        let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入新设备名"));
+
+        let tray_action = Arc::new(std::sync::Mutex::new(None::<TrayEvent>));
+        let tray_cb_slot = tray_action.clone();
+        let tray = Some(TrayHandle::start(Arc::new(move |ev| {
+            *tray_cb_slot.lock().unwrap() = Some(ev);
+        })));
+
+        let backend_poll = backend.clone();
+        let tray_poll = tray_action.clone();
+        let win_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let pending_tray = tray_poll.lock().unwrap().take();
+                let ver = backend_poll.version();
+                let mut bring_to_front = false;
+                let stop = this
+                    .update(cx, |view, cx| {
+                        let mut changed = false;
+                        if let Some(ev) = pending_tray {
+                            match ev {
+                                TrayEvent::ShowMain => {
+                                    cx.activate(true);
+                                    bring_to_front = true;
+                                    changed = true;
+                                }
+                                TrayEvent::QuitApp => {
+                                    view.backend.stop_host();
+                                    cx.quit();
+                                    return;
+                                }
+                            }
+                        }
+                        if view
+                            .local_toast
+                            .as_ref()
+                            .is_some_and(|(_, t)| Instant::now() >= *t)
+                        {
+                            view.local_toast = None;
+                            changed = true;
+                        }
+                        if ver != view.last_version {
+                            view.last_version = ver;
+                            view.snap = view.backend.snapshot();
+                            if view.backend.take_open_diagnostics_flag() {
+                                view.nav = NavPage::Diagnostics;
+                                cx.activate(true);
+                                bring_to_front = true;
+                            }
+                            if let Some(saved_name) = view.backend.take_newly_paired_device() {
+                                if let Some(dev) =
+                                    view.snap.devices.iter().find(|d| d.name == saved_name)
+                                {
+                                    view.nav = NavPage::Device(dev.id.to_string());
+                                }
+                                view.show_pair_modal = false;
+                                view.show_toast(format!("已添加设备：{saved_name}"));
+                            }
+                            changed = true;
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    })
+                    .is_err();
+                if bring_to_front {
+                    let _ = win_handle.update(cx, |_, window, _| {
+                        window.activate_window();
+                    });
+                }
+                if stop {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            backend,
+            snap,
+            last_version,
+            nav: initial_nav,
+            settings_tab: SettingsTab::General,
+            show_pair_modal: false,
+            pair_tab: PairTab::ShowCode,
+            pair_code_input,
+            lan_input,
+            renaming_device: None,
+            rename_input,
+            device_more_open: false,
+            confirm_unpair: None,
+            expanded_record_id: None,
+            local_toast: None,
+            _tray: tray,
+        }
+    }
+
+    pub(crate) fn show_toast(&mut self, msg: impl Into<String>) {
+        self.local_toast = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
+    }
+
+    pub(crate) fn copy_text(&mut self, text: &str, label: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        self.show_toast(format!("已复制{label}"));
+        cx.notify();
+    }
+
+    pub(crate) fn open_pair_modal(&mut self, tab: PairTab, cx: &mut Context<Self>) {
+        self.show_pair_modal = true;
+        self.pair_tab = tab;
+        self.backend.reset_pair_join();
+        if tab == PairTab::ShowCode {
+            self.backend.start_pair_listen();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_pair_modal(&mut self, cx: &mut Context<Self>) {
+        self.show_pair_modal = false;
+        self.backend.cancel_pair_listen();
+        self.backend.reset_pair_join();
+        cx.notify();
+    }
+
+    fn sorted_devices(&self) -> Vec<(peerlink::Device, DeviceOnline)> {
+        let mut items: Vec<_> = self
+            .snap
+            .devices
+            .iter()
+            .cloned()
+            .map(|d| {
+                let st = self
+                    .snap
+                    .online_map
+                    .get(&d.id.to_string())
+                    .copied()
+                    .unwrap_or(DeviceOnline::Unknown);
+                (d, st)
+            })
+            .collect();
+        items.sort_by_key(|(d, st)| {
+            let rank = match st {
+                DeviceOnline::Online => 0u8,
+                DeviceOnline::Checking => 1,
+                DeviceOnline::Unknown => 2,
+                DeviceOnline::Offline => 3,
+            };
+            (rank, d.name.to_lowercase())
+        });
+        items
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_local_selected = self.nav == NavPage::LocalHost;
+        let allow_host = self.snap.ui_state.settings.allow_host;
+
+        let host_dot_col = match &self.snap.host_status {
+            HostStatus::Listening { .. } => c_green(),
+            HostStatus::Controlled { .. } => c_rose(),
+            HostStatus::Starting => c_amber(),
+            HostStatus::Off | HostStatus::Unavailable(_) => rgb(0xcbd5e1).into(),
+            HostStatus::Error(_) => c_rose(),
+        };
+
+        let devices = self.sorted_devices();
+
+        div()
+            .w(px(228.0))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(c_glass_rail())
+            .border_r_1()
+            .border_color(c_hairline())
+            .px(px(12.0))
+            .py(px(14.0))
+            // 顶部品牌（可拖拽窗口）+ 添加设备 "+" 圆钮
+            .child(
+                div()
+                    .px(px(4.0))
+                    .pb(px(14.0))
+                    .when(cfg!(target_os = "macos"), |el| el.pt(px(22.0)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(30.0))
+                            .pl(px(2.0))
+                            .window_control_area(WindowControlArea::Drag)
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                img("logo/logo-square.png")
+                                    .size(px(22.0))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .line_height(px(18.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(c_ink())
+                                            .child("GG远程"),
+                                    )
+                                    .child(pixel_accent_bar()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-add-device")
+                            .size(px(28.0))
+                            .rounded_full()
+                            .bg(rgba(0xffffffb8))
+                            .hover(|s| s.bg(c_glass_active()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon_el(IconName::Plus, 15.0, c_ink_sub()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_pair_modal(PairTab::ShowCode, cx);
+                            })),
+                    ),
+            )
+            // 1. 紧凑本机行（单击进本机页，右侧直控开关）
+            .child(
+                div()
+                    .id("local-host-row")
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(10.0))
+                    .bg(if is_local_selected {
+                        c_glass_active()
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(|s| {
+                        if is_local_selected {
+                            s
+                        } else {
+                            s.bg(c_glass_hover())
+                        }
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.nav = NavPage::LocalHost;
+                        this.device_more_open = false;
+                        this.backend.refresh_monitors();
+                        cx.notify();
+                    }))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(is_local_selected, |el| el.child(pixel_nav_indicator()))
+                            .child(icon_el(
+                                IconName::Monitor,
+                                15.0,
+                                if is_local_selected { c_ink() } else { c_ink_sub() },
+                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(if is_local_selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(c_ink())
+                                    .child("本机"),
+                            )
+                            .child(pixel_dot(6.0, host_dot_col)),
+                    )
+                    .when(cfg!(target_os = "windows"), |el| {
+                        let backend = self.backend.clone();
+                        el.child(
+                            div().on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                Switch::new("sidebar-host-switch")
+                                    .checked(allow_host)
+                                    .color(c_blue())
+                                    .on_click(move |checked, _, _| {
+                                        let v = *checked;
+                                        backend.update_settings(|s| s.allow_host = v);
+                                    }),
+                            ),
+                        )
+                    }),
+            )
+            // 2. 已配对设备列表（极简留白）
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .mt(px(14.0))
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .pb(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c_ink_muted())
+                                    .child("设备"),
+                            )
+                            .child(
+                                div()
+                                    .id("refresh-online-btn")
+                                    .size(px(22.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c_glass_hover()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon_el(IconName::RefreshCw, 12.0, c_ink_muted()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.backend.refresh_devices();
+                                        this.backend.probe_online_all();
+                                        this.show_toast("正在刷新在线状态");
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .id("device-scroll-list")
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .when(devices.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(10.0))
+                                        .text_xs()
+                                        .text_color(c_ink_muted())
+                                        .child("点击右上角 + 配对设备"),
+                                )
+                            })
+                            .children(devices.into_iter().map(|(dev, online)| {
+                                let id_str = dev.id.to_string();
+                                let selected = self.nav == NavPage::Device(id_str.clone());
+                                let rtt_label = self
+                                    .snap
+                                    .ui_state
+                                    .device_meta
+                                    .get(&id_str)
+                                    .and_then(|m| m.last_rtt_ms)
+                                    .filter(|_| online == DeviceOnline::Online)
+                                    .map(|ms| {
+                                        if ms < 10.0 {
+                                            format!("{ms:.1} ms")
+                                        } else {
+                                            format!("{ms:.0} ms")
+                                        }
+                                    });
+                                let (dot, name_col) = match online {
+                                    DeviceOnline::Online => (c_green(), c_ink()),
+                                    DeviceOnline::Checking => (c_amber(), c_ink_sub()),
+                                    DeviceOnline::Offline | DeviceOnline::Unknown => {
+                                        (rgb(0xcbd5e1).into(), c_ink_muted())
+                                    }
+                                };
+                                let id_for_click = id_str.clone();
+                                div()
+                                    .id(SharedString::from(format!("dev-row-{id_str}")))
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .rounded(px(10.0))
+                                    .cursor_pointer()
+                                    .bg(if selected {
+                                        c_glass_active()
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .hover(|s| {
+                                        if selected {
+                                            s
+                                        } else {
+                                            s.bg(c_glass_hover())
+                                        }
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.nav = NavPage::Device(id_for_click.clone());
+                                        this.renaming_device = None;
+                                        this.device_more_open = false;
+                                        this.confirm_unpair = None;
+                                        cx.notify();
+                                    }))
+                                    .when(selected, |el| el.child(pixel_nav_indicator()))
+                                    .child(icon_el(
+                                        IconName::Monitor,
+                                        14.0,
+                                        if selected { c_ink() } else { c_ink_muted() },
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_sm()
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(name_col)
+                                            .truncate()
+                                            .child(dev.name),
+                                    )
+                                    .child(pixel_dot(6.0, dot))
+                                    .when_some(rtt_label, |el, rtt| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(c_ink_muted())
+                                                .flex_shrink_0()
+                                                .child(rtt),
+                                        )
+                                    })
+                            })),
+                    ),
+            )
+            // 3. 底部三项极简工具入口：局域网 / 诊断 / 设置
+            .child(
+                div()
+                    .pt(px(10.0))
+                    .border_t_1()
+                    .border_color(c_hairline())
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(self.sidebar_nav_item(
+                        "nav-lan",
+                        IconName::Share2,
+                        "局域网",
+                        self.nav == NavPage::LanDirect,
+                        cx.listener(|this, _, _, cx| {
+                            this.nav = NavPage::LanDirect;
+                            this.device_more_open = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.sidebar_nav_item(
+                        "nav-doctor",
+                        IconName::Activity,
+                        "诊断",
+                        self.nav == NavPage::Diagnostics,
+                        cx.listener(|this, _, _, cx| {
+                            this.nav = NavPage::Diagnostics;
+                            this.device_more_open = false;
+                            if matches!(this.snap.doctor, crate::backend::DoctorStatus::Idle) {
+                                this.backend.run_doctor();
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.sidebar_nav_item(
+                        "nav-settings",
+                        IconName::Settings,
+                        "设置",
+                        self.nav == NavPage::Settings,
+                        cx.listener(|this, _, _, cx| {
+                            this.nav = NavPage::Settings;
+                            this.device_more_open = false;
+                            cx.notify();
+                        }),
+                    )),
+            )
+    }
+
+    fn sidebar_nav_item(
+        &self,
+        id: &'static str,
+        icon: IconName,
+        label: &'static str,
+        active: bool,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(10.0))
+            .cursor_pointer()
+            .bg(if active {
+                c_glass_active()
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .hover(|s| if active { s } else { s.bg(c_glass_hover()) })
+            .flex()
+            .items_center()
+            .gap(px(9.0))
+            .when(active, |el| el.child(pixel_nav_indicator()))
+            .child(icon_el(icon, 15.0, if active { c_ink() } else { c_ink_sub() }))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active { c_ink() } else { c_ink_sub() })
+                    .child(label),
+            )
+            .on_click(on_click)
+    }
+
+    /// 通用柔和浅色分段式连接预设块（无重框，白色活跃胶囊）。
+    pub(crate) fn render_preset_editor(
+        &self,
+        id_prefix: &'static str,
+        preset: ConnectionPreset,
+        on_change: Arc<dyn Fn(ConnectionPreset) + Send + Sync>,
+    ) -> impl IntoElement {
+        let p_res = preset.clone();
+        let cb_res = on_change.clone();
+        let res_items: [(bool, u16, &'static str); 5] = [
+            (true, preset.height, "跟随"),
+            (false, 720, "720p"),
+            (false, 1080, "1080p"),
+            (false, 1440, "2K"),
+            (false, 2160, "4K"),
+        ];
+
+        let p_fps = preset.clone();
+        let cb_fps = on_change.clone();
+        let p_q = preset.clone();
+        let cb_q = on_change.clone();
+        let p_c = preset.clone();
+        let cb_c = on_change.clone();
+        let p_a = preset.clone();
+        let cb_a = on_change.clone();
+
+        div()
+            .p(px(16.0))
+            .rounded(px(12.0))
+            .bg(c_block())
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            // 分辨率
+            .child(preset_row(
+                "分辨率",
+                seg_track().children(res_items.into_iter().enumerate().map(
+                    move |(i, (follow, h, label))| {
+                        let active = if follow {
+                            p_res.follow_host_resolution
+                        } else {
+                            !p_res.follow_host_resolution && p_res.height == h
+                        };
+                        let mut next = p_res.clone();
+                        next.follow_host_resolution = follow;
+                        next.height = h;
+                        let cb = cb_res.clone();
+                        seg_item(format!("{id_prefix}-res-{i}"), label, active, move || {
+                            cb(next.clone());
+                        })
+                    },
+                )),
+            ))
+            // 帧率
+            .child(preset_row(
+                "帧率",
+                seg_track().children([30u8, 60, 90].into_iter().map(move |fps| {
+                    let active = p_fps.fps == fps;
+                    let mut next = p_fps.clone();
+                    next.fps = fps;
+                    let cb = cb_fps.clone();
+                    seg_item(
+                        format!("{id_prefix}-fps-{fps}"),
+                        format!("{fps}"),
+                        active,
+                        move || cb(next.clone()),
+                    )
+                })),
+            ))
+            // 画质
+            .child(preset_row(
+                "画质",
+                seg_track().children([Quality::Standard, Quality::High].into_iter().map(
+                    move |q| {
+                        let active = p_q.quality == q;
+                        let mut next = p_q.clone();
+                        next.quality = q;
+                        let cb = cb_q.clone();
+                        seg_item(
+                            format!("{id_prefix}-q-{}", q as u8),
+                            q.label(),
+                            active,
+                            move || cb(next.clone()),
+                        )
+                    },
+                )),
+            ))
+            // 编码
+            .child(preset_row(
+                "编码",
+                seg_track().children(
+                    [
+                        (None, "自动"),
+                        (Some(Codec::Hevc), "HEVC"),
+                        (Some(Codec::H264), "H.264"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(i, (codec, label))| {
+                        let active = p_c.codec == codec;
+                        let mut next = p_c.clone();
+                        next.codec = codec;
+                        let cb = cb_c.clone();
+                        seg_item(format!("{id_prefix}-codec-{i}"), label, active, move || {
+                            cb(next.clone());
+                        })
+                    }),
+                ),
+            ))
+            // 声音
+            .child(preset_row(
+                "声音",
+                Switch::new(SharedString::from(format!("{id_prefix}-audio")))
+                    .checked(p_a.audio)
+                    .color(c_blue())
+                    .on_click(move |checked, _, _| {
+                        let mut next = p_a.clone();
+                        next.audio = *checked;
+                        cb_a(next);
+                    }),
+            ))
+    }
+}
+
+fn preset_row(label: &'static str, control: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(14.0))
+        .child(
+            div()
+                .w(px(52.0))
+                .text_xs()
+                .text_color(c_ink_muted())
+                .child(label),
+        )
+        .child(control)
+}
+
+pub(crate) fn seg_track() -> Div {
+    div()
+        .p(px(3.0))
+        .rounded(px(9.0))
+        .bg(c_seg_track())
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+}
+
+pub(crate) fn seg_item(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    active: bool,
+    on_click: impl Fn() + 'static,
+) -> impl IntoElement {
+    let id: SharedString = id.into();
+    let label: SharedString = label.into();
+    div()
+        .id(id)
+        .px(px(12.0))
+        .py(px(4.0))
+        .rounded(px(7.0))
+        .cursor_pointer()
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .bg(if active {
+            c_card()
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .text_color(if active { c_ink() } else { c_ink_sub() })
+        .hover(|s| if active { s } else { s.bg(rgba(0xffffff77)) })
+        .child(label)
+        .on_click(move |_, _, _| on_click())
+}
+
+impl Render for GgycApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let banner = self
+            .local_toast
+            .as_ref()
+            .map(|(s, _)| s.clone())
+            .or_else(|| self.snap.banner_message.clone());
+
+        let is_maximized = window.is_maximized();
+        let right_content: AnyElement = match &self.nav {
+            NavPage::LocalHost => self.render_local_host_page(cx).into_any_element(),
+            NavPage::Device(id) => self.render_device_page(id.clone(), cx).into_any_element(),
+            NavPage::LanDirect => self.render_lan_page(cx).into_any_element(),
+            NavPage::Diagnostics => self.render_diagnostics_page(cx).into_any_element(),
+            NavPage::Settings => self.render_settings_page(cx).into_any_element(),
+        };
+
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .bg(gpui_kit::transparent_black())
+            .text_color(c_ink())
+            .font_family("Microsoft YaHei UI")
+            .child(self.render_sidebar(cx))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .h_full()
+                    .bg(c_canvas())
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    // 右下角极浅像素 GG 矩阵水印
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(18.0))
+                            .right(px(26.0))
+                            .child(pixel_gg_watermark()),
+                    )
+                    // 自绘无边框顶部拖拽区与 Windows 窗口控制按钮（最小化 / 最大化 / 关闭）
+                    .child(render_window_titlebar_strip(is_maximized))
+                    .child(
+                        div()
+                            .id("main-right-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .px(px(34.0))
+                            .pt(px(4.0))
+                            .pb(px(28.0))
+                            .child(right_content),
+                    )
+                    // 底部轻盈悬浮 Toast（左侧带青紫像素点缀条）
+                    .when_some(banner, |el, msg| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom(px(18.0))
+                                .right(px(24.0))
+                                .px(px(14.0))
+                                .py(px(8.0))
+                                .rounded(px(10.0))
+                                .bg(rgba(0x18181be6))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(pixel_nav_indicator())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xf8fafc))
+                                        .child(msg),
+                                )
+                                .child(
+                                    div()
+                                        .id("dismiss-banner")
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgb(0x94a3b8))
+                                        .hover(|s| s.text_color(rgb(0xffffff)))
+                                        .child("×")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.local_toast = None;
+                                            this.backend.clear_banner();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+            // 透明磨玻璃添加设备模态框
+            .when(self.show_pair_modal, |el| {
+                el.child(self.render_pair_modal(cx))
+            })
+    }
+}
+
+/// 右侧顶部自绘标题栏拖拽条与 Windows 窗口控制按钮（无原生黑条，无缝融入浅色画布）。
+fn render_window_titlebar_strip(is_maximized: bool) -> impl IntoElement {
+    div()
+        .h(px(36.0))
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .flex_1()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag),
+        )
+        .when(!cfg!(target_os = "macos"), |el| {
+            let max_icon = if is_maximized {
+                ComponentIconName::WindowRestore
+            } else {
+                ComponentIconName::WindowMaximize
+            };
+            el.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h_full()
+                    .child(win_caption_btn(
+                        "win-btn-min",
+                        ComponentIconName::WindowMinimize,
+                        WindowControlArea::Min,
+                        false,
+                    ))
+                    .child(win_caption_btn(
+                        "win-btn-max",
+                        max_icon,
+                        WindowControlArea::Max,
+                        false,
+                    ))
+                    .child(win_caption_btn(
+                        "win-btn-close",
+                        ComponentIconName::WindowClose,
+                        WindowControlArea::Close,
+                        true,
+                    )),
+            )
+        })
+}
+
+fn win_caption_btn(
+    id: &'static str,
+    icon: ComponentIconName,
+    area: WindowControlArea,
+    is_close: bool,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(44.0))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(c_ink_sub())
+        .hover(move |s| {
+            if is_close {
+                s.bg(c_rose()).text_color(rgb(0xffffff))
+            } else {
+                s.bg(c_block()).text_color(c_ink())
+            }
+        })
+        .active(move |s| {
+            if is_close {
+                s.bg(c_rose_hover()).text_color(rgb(0xffffff))
+            } else {
+                s.bg(c_block_hover()).text_color(c_ink())
+            }
+        })
+        .window_control_area(area)
+        .child(Icon::new(icon).size(px(14.0)))
+}
+
+/// 启动 GG远程 桌面图形界面主窗口。
+pub fn run_gui() -> Result<()> {
+    let backend = Backend::new()?;
+    let backend_for_app = backend.clone();
+
+    gpui_kit::application()
+        .with_assets(AppAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+
+            let bounds = Bounds::centered(None, size(px(980.0), px(640.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(820.0), px(540.0))),
+                window_background: WindowBackgroundAppearance::Blurred,
+                titlebar: Some(TitlebarOptions {
+                    title: Some("GG远程".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(12.0), px(12.0))),
+                }),
+                ..Default::default()
+            };
+
+            let backend_close = backend_for_app.clone();
+            let _ = gpui_kit::open_window(options, cx, move |window, cx| {
+                let b_should_close = backend_close.clone();
+                window.on_window_should_close(cx, move |window, cx| {
+                    if b_should_close.snapshot().ui_state.settings.minimize_to_tray
+                        && cfg!(target_os = "windows")
+                    {
+                        window.minimize_window();
+                        return false;
+                    }
+                    b_should_close.stop_host();
+                    cx.quit();
+                    true
+                });
+                cx.new(|cx| GgycApp::new(backend_for_app, window, cx))
+            });
+        });
+
+    backend.stop_host();
+    Ok(())
+}
