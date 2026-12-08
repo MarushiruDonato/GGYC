@@ -18,9 +18,11 @@ pub mod cursor;
 pub mod decoder;
 pub mod displays;
 pub mod input;
+pub mod overlay;
 
-pub use capture::{WinCapturePipeline, WinPipelineFactory};
-pub use client::WinVideoSink;
+pub use capture::{EncoderVendor, WinCapturePipeline, WinPipelineFactory};
+pub use client::{WinSessionHandle, WinVideoSink};
+pub use overlay::{ConnectStep, SessionStage, SessionWindowEvent};
 pub use decoder::WinVideoDecoder;
 pub use displays::{display_layout_fingerprint, enumerate_monitors};
 pub use input::WinInputInjector;
