@@ -19,7 +19,7 @@ use stream_proto::{
 };
 use tokio::sync::mpsc;
 
-use crate::{HudSnapshot, UiAction, VideoSink};
+use crate::{HudSnapshot, RouteKind, UiAction, VideoSink};
 
 /// 心跳与对时探测共用这个节拍（需求：两者都是每 500ms 一次）
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
@@ -42,6 +42,8 @@ pub struct ClientOptions {
     pub show_present_row: bool,
     /// 是否让主机传输系统声音（需要后端实现 `push_audio`）
     pub audio: bool,
+    /// 是否让分辨率跟随主机当前显示器的实际高度（不放大超过主机屏幕）
+    pub follow_host_resolution: bool,
 }
 
 impl Default for ClientOptions {
@@ -57,6 +59,7 @@ impl Default for ClientOptions {
             preferred_codec: None,
             show_present_row: false,
             audio: false,
+            follow_host_resolution: false,
         }
     }
 }
@@ -91,6 +94,33 @@ pub struct ClientSessionSummary {
     /// 收到的音频帧数（每帧 10 ms）与按序号算出的丢失帧数
     pub audio_packets_received: u64,
     pub audio_packets_lost: u64,
+    /// 会话实际走的网络线路
+    pub route_kind: RouteKind,
+    /// 会话结束时的视频档位描述
+    pub active_profile_label: String,
+    /// 会话持续时长（秒）
+    pub duration_secs: u64,
+    /// 会话是否由用户主动关闭（用于区分正常退出与异常断线）
+    pub user_closed: bool,
+}
+
+/// 根据主机当前显示器的物理像素高度，挑出不超过它的最高支持档位（避免把小屏幕放大后再传）。
+pub fn follow_host_height(monitors: &[MonitorInfo], active_monitor: i32) -> u16 {
+    let target = monitors
+        .iter()
+        .find(|m| i64::from(m.index) == i64::from(active_monitor))
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first())
+        .map_or(1080, |m| m.height);
+    if target >= 2160 {
+        2160
+    } else if target >= 1440 {
+        1440
+    } else if target >= 1080 {
+        1080
+    } else {
+        720
+    }
 }
 
 /// 被串流的显示器的像素宽度（序号 -1 表示主屏）；用于把远端光标缩放到和画面一致。
@@ -179,8 +209,22 @@ pub async fn run_client_session(
     if opts.desired_profile.is_valid() {
         active_profile = opts.desired_profile;
     }
+    if opts.desired_monitor != -1 {
+        active_monitor = opts.desired_monitor;
+    }
+    let mut follow_host = opts.follow_host_resolution;
+    if follow_host {
+        active_profile.height = follow_host_height(&monitors, active_monitor);
+    }
     // 编码协商：用户指定的优先，否则局域网用 H.264、公网优先 HEVC
+    let route_kind = RouteKind::from_ip(conn.remote_address().ip());
     let is_lan = is_lan_addr(conn.remote_address().ip());
+    let available_codecs: Vec<Codec> = host_caps
+        .codecs
+        .iter()
+        .copied()
+        .filter(|c| client_caps.codecs.contains(c))
+        .collect();
     let codec = choose_codec(&host_caps, &client_caps, is_lan, opts.preferred_codec)
         .context("主机和本机没有共同支持的视频编码")?;
     if let Some(wanted) = opts.preferred_codec
@@ -190,14 +234,11 @@ pub async fn run_client_session(
     }
     diag::warn!(
         "client: 视频编码 {codec}（{}，主机支持 {}，本机支持 {}）",
-        if is_lan { "局域网" } else { "公网" },
+        route_kind.label(),
         codec_list(&host_caps.codecs),
         codec_list(&client_caps.codecs),
     );
     active_profile.codec = codec;
-    if opts.desired_monitor != -1 {
-        active_monitor = opts.desired_monitor;
-    }
 
     write_control(
         &mut ctrl_tx,
@@ -219,7 +260,8 @@ pub async fn run_client_session(
     };
     let mut input_events_sent = 0u64;
 
-    if opts.audio {
+    let mut audio_enabled = opts.audio;
+    if audio_enabled {
         write_control(&mut ctrl_tx, &ControlMessage::SetAudio { enabled: true }).await?;
     }
     let mut audio_stats = (0u64, 0u64); // (收到, 丢失)
@@ -281,6 +323,7 @@ pub async fn run_client_session(
     let mut latest_present_ms: Option<f64> = None;
 
     let mut bytes_window: VecDeque<(Instant, usize)> = VecDeque::new();
+    let mut decoded_window: VecDeque<Instant> = VecDeque::new();
     let mut total_rx_bytes = 0u64;
     let session_start = Instant::now();
     let mut frames_decoded = 0u64;
@@ -452,6 +495,7 @@ pub async fn run_client_session(
                         }
                     }
                     last_decoded_at = Some(ds.decoded_at);
+                    decoded_window.push_back(ds.decoded_at);
                     frames_decoded += 1;
                     latest_decode_ms = Some(ds.decode_ms);
                     decode_samples.push(ds.decode_ms);
@@ -531,17 +575,57 @@ pub async fn run_client_session(
                 while let Some(action) = sink.poll_ui_action() {
                     match action {
                         UiAction::SetProfile(mut profile) => {
-                            // 界面只选分辨率 / 帧率 / 画质，编码沿用协商结果
-                            profile.codec = active_profile.codec;
+                            // 界面切分辨率/帧率/画质时，若编码未指定或不支持则沿用当前编码
+                            if !available_codecs.contains(&profile.codec) {
+                                profile.codec = active_profile.codec;
+                            }
+                            if profile.height != active_profile.height {
+                                follow_host = false;
+                            }
                             if profile != active_profile && profile.is_valid() {
                                 active_profile = profile;
                                 let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile }).await;
+                            }
+                        }
+                        UiAction::SetCodec(codec) => {
+                            if available_codecs.contains(&codec) && active_profile.codec != codec {
+                                active_profile.codec = codec;
+                                let _ = write_control(
+                                    &mut ctrl_tx,
+                                    &ControlMessage::SetProfile { profile: active_profile },
+                                )
+                                .await;
+                            }
+                        }
+                        UiAction::SetFollowHostResolution(enable) => {
+                            follow_host = enable;
+                            if follow_host {
+                                let target_h = follow_host_height(&monitors_list, active_monitor);
+                                if active_profile.height != target_h {
+                                    active_profile.height = target_h;
+                                    let _ = write_control(
+                                        &mut ctrl_tx,
+                                        &ControlMessage::SetProfile { profile: active_profile },
+                                    )
+                                    .await;
+                                }
                             }
                         }
                         UiAction::SetMonitor(monitor_index) => {
                             if monitor_index != active_monitor {
                                 active_monitor = monitor_index;
                                 let _ = write_control(&mut ctrl_tx, &ControlMessage::SetMonitor { monitor_index }).await;
+                                if follow_host {
+                                    let target_h = follow_host_height(&monitors_list, active_monitor);
+                                    if active_profile.height != target_h {
+                                        active_profile.height = target_h;
+                                        let _ = write_control(
+                                            &mut ctrl_tx,
+                                            &ControlMessage::SetProfile { profile: active_profile },
+                                        )
+                                        .await;
+                                    }
+                                }
                                 if let Some(shape) = &remote_cursor {
                                     sink.set_remote_cursor(shape, source_width_px(&monitors_list, active_monitor));
                                 }
@@ -550,6 +634,12 @@ pub async fn run_client_session(
                         UiAction::SetControl(on) => {
                             // 控制时本地绘制光标（没有视频延迟），仅观看时让主机把光标画进视频
                             let _ = write_control(&mut ctrl_tx, &ControlMessage::SetCursorMode { embedded: !on }).await;
+                        }
+                        UiAction::SetAudio(enabled) => {
+                            if audio_enabled != enabled {
+                                audio_enabled = enabled;
+                                let _ = write_control(&mut ctrl_tx, &ControlMessage::SetAudio { enabled }).await;
+                            }
                         }
                         UiAction::Quit => {
                             let _ = write_control(&mut ctrl_tx, &ControlMessage::StopStream).await;
@@ -571,6 +661,9 @@ pub async fn run_client_session(
                                 keyframe_requests_sent,
                                 input_events_sent,
                                 audio_stats,
+                                route_kind,
+                                active_profile.display_label(),
+                                true,
                             ));
                         }
                     }
@@ -604,6 +697,14 @@ pub async fn run_client_session(
                         break;
                     }
                 }
+                while let Some(&t) = decoded_window.front() {
+                    if now.saturating_duration_since(t) > Duration::from_secs(1) {
+                        decoded_window.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                let fps = decoded_window.len() as f64;
                 let recent_bytes: usize = bytes_window.iter().map(|(_, b)| *b).sum();
                 let rx_mbps = (recent_bytes as f64 * 8.0) / 1_000_000.0;
                 let loss = reassembler.stats(now);
@@ -616,6 +717,7 @@ pub async fn run_client_session(
                     decode_to_present_ms: latest_present_ms,
                     show_present_row: opts.show_present_row,
                     rx_mbps,
+                    fps,
                     net_loss_pct: loss.net_loss_pct,
                     final_loss_pct: loss.final_loss_pct,
                     rtt_history: clock_sync.rtt_history(),
@@ -623,6 +725,11 @@ pub async fn run_client_session(
                     active_profile,
                     monitors: monitors_list.clone(),
                     active_monitor,
+                    route_kind,
+                    audio_enabled,
+                    available_codecs: available_codecs.clone(),
+                    elapsed_secs: session_start.elapsed().as_secs(),
+                    follow_host_resolution: follow_host,
                 };
                 sink.update_hud(&hud);
                 if diag::enabled() && stat_at.elapsed() >= Duration::from_secs(1) {
@@ -702,6 +809,9 @@ pub async fn run_client_session(
         keyframe_requests_sent,
         input_events_sent,
         audio_stats,
+        route_kind,
+        active_profile.display_label(),
+        false,
     ))
 }
 
@@ -723,6 +833,9 @@ fn finalize_summary(
     keyframe_requests_sent: u64,
     input_events_sent: u64,
     audio_stats: (u64, u64),
+    route_kind: RouteKind,
+    active_profile_label: String,
+    user_closed: bool,
 ) -> ClientSessionSummary {
     let loss = reassembler.stats(now);
     let secs = elapsed.as_secs_f64().max(0.001);
@@ -762,6 +875,10 @@ fn finalize_summary(
         input_events_sent,
         audio_packets_received: audio_stats.0,
         audio_packets_lost: audio_stats.1,
+        route_kind,
+        active_profile_label,
+        duration_secs: elapsed.as_secs(),
+        user_closed,
     }
 }
 

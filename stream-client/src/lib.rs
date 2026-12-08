@@ -1,17 +1,62 @@
 //! GGYC 控制端角色核心调度、HUD 渲染与平台隔离接口。
 
-use std::time::Instant;
+use std::{net::IpAddr, time::Instant};
 
 use anyhow::Result;
-use serde::Serialize;
-use stream_proto::{CompletedFrame, CursorShape, InputEvent, MonitorInfo, VideoProfile};
+use serde::{Deserialize, Serialize};
+use stream_proto::{Codec, CompletedFrame, CursorShape, InputEvent, MonitorInfo, VideoProfile};
 use tokio::sync::mpsc;
 
 pub mod hud;
 pub mod session;
 
 pub use hud::render_hud_bgra;
-pub use session::{ClientOptions, ClientSessionSummary, run_client_session};
+pub use session::{ClientOptions, ClientSessionSummary, follow_host_height, run_client_session};
+
+/// 串流通道的实际网络线路类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteKind {
+    #[default]
+    Lan,
+    WanDirect,
+    Ipv6,
+}
+
+impl RouteKind {
+    pub fn from_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => {
+                if v4.is_private() || v4.is_loopback() || v4.is_link_local() {
+                    Self::Lan
+                } else {
+                    Self::WanDirect
+                }
+            }
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => Self::from_ip(IpAddr::V4(v4)),
+                None => {
+                    if v6.is_loopback()
+                        || (v6.segments()[0] & 0xfe00) == 0xfc00
+                        || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    {
+                        Self::Lan
+                    } else {
+                        Self::Ipv6
+                    }
+                }
+            },
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lan => "局域网",
+            Self::WanDirect => "公网直连",
+            Self::Ipv6 => "IPv6 直连",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct DecodeSample {
@@ -30,9 +75,15 @@ pub struct PresentSample {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
     SetProfile(VideoProfile),
+    /// 切换视频编码格式（立即生效）。
+    SetCodec(Codec),
+    /// 切换“跟随对方屏幕”分辨率模式。
+    SetFollowHostResolution(bool),
     SetMonitor(i32),
     /// 用户打开 / 关闭了"控制远程电脑"。控制时光标由本地绘制，不控制时画进视频。
     SetControl(bool),
+    /// 打开 / 关闭系统声音传输。
+    SetAudio(bool),
     Quit,
 }
 
@@ -46,6 +97,7 @@ pub struct HudSnapshot {
     pub decode_to_present_ms: Option<f64>,
     pub show_present_row: bool,
     pub rx_mbps: f64,
+    pub fps: f64,
     pub net_loss_pct: Option<f64>,
     pub final_loss_pct: Option<f64>,
     pub rtt_history: Vec<(f32, Option<f32>)>,
@@ -53,6 +105,11 @@ pub struct HudSnapshot {
     pub active_profile: VideoProfile,
     pub monitors: Vec<MonitorInfo>,
     pub active_monitor: i32,
+    pub route_kind: RouteKind,
+    pub audio_enabled: bool,
+    pub available_codecs: Vec<Codec>,
+    pub elapsed_secs: u64,
+    pub follow_host_resolution: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -113,3 +170,37 @@ pub trait VideoDecoder: Send {}
 
 /// 视频上屏展示抽象（平台后端细化）。
 pub trait Presenter: Send {}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use super::*;
+
+    #[test]
+    fn route_kind_classifies_lan_wan_ipv6() {
+        assert_eq!(RouteKind::from_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))), RouteKind::Lan);
+        assert_eq!(RouteKind::from_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))), RouteKind::Lan);
+        assert_eq!(RouteKind::from_ip(IpAddr::V4(Ipv4Addr::new(124, 90, 144, 97))), RouteKind::WanDirect);
+        assert_eq!(
+            RouteKind::from_ip(IpAddr::V6("2408:8207::1".parse::<Ipv6Addr>().unwrap())),
+            RouteKind::Ipv6
+        );
+        assert_eq!(
+            RouteKind::from_ip(IpAddr::V6("fe80::1".parse::<Ipv6Addr>().unwrap())),
+            RouteKind::Lan
+        );
+    }
+
+    #[test]
+    fn follow_host_height_never_upscales() {
+        let mons = vec![
+            MonitorInfo { index: 0, name: "M1".into(), width: 2560, height: 1440, is_primary: true },
+            MonitorInfo { index: 1, name: "M2".into(), width: 1920, height: 1080, is_primary: false },
+            MonitorInfo { index: 2, name: "M3".into(), width: 3840, height: 2160, is_primary: false },
+        ];
+        assert_eq!(follow_host_height(&mons, -1), 1440);
+        assert_eq!(follow_host_height(&mons, 1), 1080);
+        assert_eq!(follow_host_height(&mons, 2), 2160);
+    }
+}

@@ -177,6 +177,7 @@ mod tests {
             decode_to_present_ms: Some(2.1),
             show_present_row: true,
             rx_mbps: 12.34,
+            fps: 60.0,
             net_loss_pct: Some(0.0),
             final_loss_pct: Some(0.0),
             rtt_history: vec![(5.0, Some(2.4)), (0.0, Some(2.1))],
@@ -184,6 +185,11 @@ mod tests {
             active_profile: VideoProfile::default(),
             monitors: Vec::new(),
             active_monitor: -1,
+            route_kind: crate::RouteKind::Lan,
+            audio_enabled: true,
+            available_codecs: vec![stream_proto::Codec::H264, stream_proto::Codec::Hevc],
+            elapsed_secs: 42,
+            follow_host_resolution: true,
         };
         let rows = build_hud_rows(&hud);
         assert_eq!(rows.len(), 9);
