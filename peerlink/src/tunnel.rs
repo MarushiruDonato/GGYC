@@ -20,6 +20,8 @@ use crate::{
 };
 
 pub const ALPN_STREAM: &[u8] = b"ggyc/stream/1";
+/// 轻量在线探测 ALPN：用于界面刷新已配对设备的在线圆点，不触发打洞。
+pub const ALPN_PING: &[u8] = b"ggyc/ping/1";
 
 /// 经信令联系对方的时限（含找到对方和握手）。
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -34,7 +36,29 @@ const CLOSE_FAILED_PREFIX: &str = "failed: ";
 ///
 /// 同一个设备密钥同时只能有一个端点在线，所以主机运行期间不能同时执行配对命令。
 pub async fn bind_host(store: &Store) -> Result<Endpoint> {
-    net::bind(store.secret_key()?, &[ALPN_STREAM]).await
+    net::bind(store.secret_key()?, &[ALPN_STREAM, ALPN_PING]).await
+}
+
+/// 轻量探测一台已配对设备的主机端是否在线（不触发打洞）。
+pub async fn probe_online(endpoint: &Endpoint, id: iroh::EndpointId) -> bool {
+    match tokio::time::timeout(Duration::from_secs(4), endpoint.connect(id, ALPN_PING)).await {
+        Ok(Ok(conn)) => {
+            conn.close(0u32.into(), b"ok");
+            true
+        }
+        // 旧版主机只注册了 ALPN_STREAM，收到 ALPN_PING 会立即拒绝而非超时，也能证明在线
+        Ok(Err(err)) if format!("{err:#}").to_ascii_lowercase().contains("alpn") => true,
+        _ => false,
+    }
+}
+
+/// 常驻程序（图形界面）用的信令端点：主机、连接、在线探测、网络诊断、配对全部共用这一个。
+///
+/// 同一个设备密钥同时开两个端点时，信令服务器只认其中一个，另一个收不到对方的回应，
+/// 表现为“信令超时”；所以常驻程序必须只开一个。没人 `accept` 时，进来的连接握手不会完成，
+/// 对方按超时处理（主机没开时在线探测显示离线）。
+pub async fn bind_shared(store: &Store) -> Result<Endpoint> {
+    net::bind(store.secret_key()?, &[ALPN_STREAM, ALPN_PING, net::ALPN_PAIR]).await
 }
 
 /// 控制端的信令端点：只发起连接，不接受连接。
@@ -145,6 +169,15 @@ pub async fn accept(
                 continue;
             }
         };
+        if conn.alpn() == ALPN_PING {
+            conn.close(0u32.into(), b"pong");
+            continue;
+        }
+        // 共用端点时也可能收到配对之类的连接，主机这边不处理
+        if conn.alpn() != ALPN_STREAM {
+            conn.close(1u32.into(), b"not streaming");
+            continue;
+        }
         sink(Event::Punching);
         diag::log!("tunnel: 已配对设备 {}（{}）经信令连进来，开始打洞", device.name, device.id);
 
@@ -203,6 +236,7 @@ pub async fn connect(
         .ok()
         .context("联系不上对方：信令超时，确认对方的主机程序正在运行并且能上网")?
         .context("联系不上对方，确认对方的主机程序正在运行")?;
+    sink(Event::Exchanging);
     sink(Event::Punching);
     diag::log!("tunnel: 经信令联系上 {}（{}），开始打洞", device.name, device.id);
 
@@ -211,6 +245,7 @@ pub async fn connect(
     let mut round = 0u32;
     let established = loop {
         round += 1;
+        sink(Event::PunchRound { round, max: MAX_ROUNDS });
         diag::log!("tunnel: 第 {round} 轮打洞");
         let hints = peer_hints(store, &device);
         let attempt = async {

@@ -78,7 +78,7 @@ pub async fn run(store: &Store) -> Result<Report> {
 }
 
 /// 同 [`run`]，使用已有的端点。
-pub(crate) async fn run_with(endpoint: &iroh::Endpoint) -> Report {
+pub async fn run_with(endpoint: &iroh::Endpoint) -> Report {
     let signaling_online = tokio::time::timeout(Duration::from_secs(10), endpoint.online())
         .await
         .is_ok();

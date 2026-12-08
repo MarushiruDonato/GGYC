@@ -32,7 +32,17 @@ struct PairReply {
 /// 返回保存到设备列表里的对方名字。
 pub async fn listen(store: &Store, my_name: &str, sink: &Sink) -> Result<String> {
     let endpoint = net::bind(store.secret_key()?, &[ALPN_PAIR]).await?;
-    if !net::wait_online(&endpoint).await {
+    let saved = listen_with(&endpoint, store, my_name, sink).await;
+    endpoint.close().await;
+    saved
+}
+
+/// 同 [`listen`]，使用已有的端点（端点必须注册了 [`ALPN_PAIR`]）。
+///
+/// 同一个设备密钥同时只能有一个端点在线，所以常驻程序应当让配对、主机、连接共用一个端点；
+/// 这期间不能有别的地方也在 `accept` 这个端点。
+pub async fn listen_with(endpoint: &Endpoint, store: &Store, my_name: &str, sink: &Sink) -> Result<String> {
+    if !net::wait_online(endpoint).await {
         sink(Event::SignalingOffline);
     }
 
@@ -48,10 +58,14 @@ pub async fn listen(store: &Store, my_name: &str, sink: &Sink) -> Result<String>
             Ok(conn) => conn,
             Err(_) => continue,
         };
+        // 共用端点时可能收到串流或在线探测的连接，这时不在配对，直接拒掉
+        if conn.alpn() != ALPN_PAIR {
+            conn.close(1u32.into(), b"pairing");
+            continue;
+        }
         match answer(store, &conn, &secret, my_name).await {
             Ok(Some(saved)) => {
                 conn.closed().await;
-                endpoint.close().await;
                 return Ok(saved);
             }
             Ok(None) => {
@@ -62,7 +76,6 @@ pub async fn listen(store: &Store, my_name: &str, sink: &Sink) -> Result<String>
             Err(err) => sink(Event::PairError { error: format!("{err:#}") }),
         }
     }
-    endpoint.close().await;
     bail!("口令错误次数过多，已停止配对，请重新生成配对码")
 }
 
@@ -101,7 +114,7 @@ pub async fn join(store: &Store, code: &str, my_name: &str) -> Result<String> {
 }
 
 /// 同 [`join`]，使用已有的端点。
-pub(crate) async fn join_with(
+pub async fn join_with(
     endpoint: &Endpoint,
     store: &Store,
     code: &str,

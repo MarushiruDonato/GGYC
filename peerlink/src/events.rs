@@ -20,8 +20,12 @@ pub enum Event {
     // 建立连接
     /// 正在通过信令联系对方。
     Connecting { device: String },
+    /// 已连上对方信令，正在探测并交换候选地址。
+    Exchanging,
     /// 正在打洞。
     Punching,
+    /// 正在进行第 `round` 轮打洞（最多 `max` 轮）。
+    PunchRound { round: u32, max: u32 },
     /// 打洞失败，准备重试。
     Retrying { error: String },
     /// 直连通道已建立。`device` 是对方的设备名。

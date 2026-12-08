@@ -122,6 +122,32 @@ impl Store {
         Ok(target)
     }
 
+    /// 修改一台已配对设备的备注名，返回实际保存的名字（与其他设备重名时会加后缀）。
+    pub fn rename_device(&self, id: EndpointId, new_name: &str) -> Result<String> {
+        let base = new_name.trim();
+        if base.is_empty() {
+            bail!("设备名不能为空");
+        }
+        let _lock = self.lock()?;
+        let mut devices = self.devices()?;
+        let Some(pos) = devices.iter().position(|d| d.id == id) else {
+            bail!("设备列表里找不到这台设备");
+        };
+        let mut unique = base.to_string();
+        let mut n = 2;
+        while devices
+            .iter()
+            .enumerate()
+            .any(|(i, d)| i != pos && d.name.eq_ignore_ascii_case(&unique))
+        {
+            unique = format!("{base}-{n}");
+            n += 1;
+        }
+        devices[pos].name = unique.clone();
+        self.save_devices(&devices)?;
+        Ok(unique)
+    }
+
     /// 按名字（不区分大小写）或设备 ID 前缀查找。
     pub fn find(&self, query: &str) -> Result<Device> {
         let devices = self.devices()?;
@@ -234,5 +260,18 @@ mod tests {
         let left = store.devices().unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].id, a);
+    }
+
+    #[test]
+    fn rename_device_updates_and_deduplicates() {
+        let store = Store::at(scratch("rename")).unwrap();
+        let (a, b) = (SecretKey::generate().public(), SecretKey::generate().public());
+        store.add_device("desk", a).unwrap();
+        store.add_device("laptop", b).unwrap();
+        assert_eq!(store.rename_device(b, "书房主机").unwrap(), "书房主机");
+        assert_eq!(store.find_by_id(b).unwrap().unwrap().name, "书房主机");
+        // 和其他设备重名时自动加后缀
+        assert_eq!(store.rename_device(b, "desk").unwrap(), "desk-2");
+        assert!(store.rename_device(b, "   ").is_err());
     }
 }
