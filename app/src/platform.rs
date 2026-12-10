@@ -103,13 +103,339 @@ mod imp {
 
     pub fn open_directory(path: &Path) {
         let _ = std::fs::create_dir_all(path);
-        let _ = std::process::Command::new("explorer").arg(path).spawn();
+        shell_open(path);
+    }
+
+    /// 让资源管理器用默认方式打开文件或文件夹。
+    ///
+    /// 不能用 `Command::new("explorer")`：双击启动时程序把自带的命令行窗口释放了（见 `hide_own_console`），
+    /// 之后标准输入输出句柄都是无效的，起子进程要继承这些句柄会直接失败，按钮点了没反应。
+    ///
+    /// 另起一个线程做：`ShellExecute` 要求调用线程以单线程套间初始化 COM，界面主线程不一定满足，
+    /// 不满足时打开文件夹会悄悄什么都不做。
+    pub fn shell_open(path: &Path) {
+        use std::os::windows::ffi::OsStrExt;
+        let file: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let shown = path.display().to_string();
+        let _ = std::thread::Builder::new().name("ggyc-shell-open".into()).spawn(move || unsafe {
+            use windows_sys::Win32::{
+                System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
+                UI::Shell::ShellExecuteW,
+            };
+            let com = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+            let verb = wide("open");
+            let result = ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL);
+            // 返回值大于 32 表示成功
+            if (result as isize) <= 32 {
+                diag::warn!("platform: opening {shown} failed (ShellExecute returned {})", result as isize);
+            } else {
+                diag::log!("platform: opened {shown}");
+            }
+            if com >= 0 {
+                CoUninitialize();
+            }
+        });
     }
 
     // ─── Windows 系统托盘图标 ────────────────────────────────────────────────
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 31;
     const WM_TRAY_QUIT: u32 = WM_APP + 32;
+    /// 又启动了一个主程序时，新进程发这个消息给已在运行的托盘窗口，让它把主窗口叫出来。
+    const WM_TRAY_SHOW: u32 = WM_APP + 33;
+    const TRAY_CLASS: &str = "GgycTrayWindow";
+
+    /// 单实例的标识：同一个数据目录只能跑一个主程序（换了 GGYC_HOME 的测试副本互不影响）。
+    static INSTANCE_KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    fn tray_title() -> String {
+        format!("GGYC Tray {}", INSTANCE_KEY.get().map(String::as_str).unwrap_or(""))
+    }
+
+    /// 占住本数据目录的主程序名额。已经有一个在运行时，把它的主窗口叫到前台并返回 false。
+    pub fn claim_single_instance(data_dir: &Path) -> bool {
+        use windows_sys::Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+            System::Threading::CreateMutexW,
+        };
+        // 路径不区分大小写，做个小哈希当名字（互斥量名里不能有反斜杠）
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in data_dir.to_string_lossy().to_lowercase().bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+        let key = format!("{h:016x}");
+        let _ = INSTANCE_KEY.set(key.clone());
+        let name = wide(&format!("Local\\GGYC-Gui-{key}"));
+        // 句柄平时不关，进程退出时系统自动释放（转交给管理员权限的新进程前会先关掉，见 release_single_instance）
+        let mutex = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+        let err = unsafe { GetLastError() };
+        // 已在运行的那个是管理员权限时，普通权限的进程打不开它的互斥量（拒绝访问），同样说明已经有一个了
+        let exists = if mutex.is_null() {
+            err == windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED
+        } else {
+            err == ERROR_ALREADY_EXISTS
+        };
+        if !exists {
+            if !mutex.is_null() {
+                INSTANCE_MUTEX.store(mutex as usize, Ordering::Relaxed);
+            }
+            return true;
+        }
+        // 已有的那个可能刚启动、托盘还没建好，等一会儿
+        let cls = wide(TRAY_CLASS);
+        let title = wide(&tray_title());
+        for _ in 0..30 {
+            let tray = unsafe { FindWindowExW(HWND_MESSAGE, null_mut(), cls.as_ptr(), title.as_ptr()) };
+            if !tray.is_null() {
+                unsafe {
+                    // 新进程是用户刚点出来的，有前台权限；转给已有的进程，它才能把窗口顶到最前
+                    AllowSetForegroundWindow(ASFW_ANY);
+                    PostMessageW(tray, WM_TRAY_SHOW, 0, 0);
+                }
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
+    }
+
+    static INSTANCE_MUTEX: AtomicUsize = AtomicUsize::new(0);
+
+    /// 放掉名额之后又要接着运行时，把名额拿回来。返回 false 表示这期间已经有别的实例占上了。
+    fn reclaim_single_instance() -> bool {
+        use windows_sys::Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+            System::Threading::CreateMutexW,
+        };
+        let Some(key) = INSTANCE_KEY.get() else { return true };
+        let name = wide(&format!("Local\\GGYC-Gui-{key}"));
+        let mutex = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+        let err = unsafe { GetLastError() };
+        if mutex.is_null() {
+            return false;
+        }
+        if err == ERROR_ALREADY_EXISTS {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(mutex) };
+            return false;
+        }
+        INSTANCE_MUTEX.store(mutex as usize, Ordering::Relaxed);
+        true
+    }
+
+    /// 放掉单实例名额（马上要退出、把主程序交给另一个进程时用）。
+    pub fn release_single_instance() {
+        let h = INSTANCE_MUTEX.swap(0, Ordering::Relaxed);
+        if h != 0 {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(h as _) };
+        }
+    }
+
+    // ─── 以管理员权限运行（不弹 UAC） ──────────────────────────────────────────
+    //
+    // 普通权限的程序发出的模拟键鼠，到了管理员权限的窗口（任务管理器、注册表编辑器、以管理员身份运行的程序）
+    // 上会被系统悄悄丢掉（UIPI），远程那边就是“键鼠突然没反应了”。所以主程序要以管理员权限运行。
+    //
+    // 每次启动都弹 UAC 确认没法接受（开机自启、远程时没人点），所以安装包用计划任务登记一个
+    // “以最高权限运行”的启动项：安装时已经确认过一次管理员权限，之后运行这个计划任务不再弹窗。
+    // 程序被双击、从开始菜单或开机自启启动时，发现自己是普通权限、而这个账号能提权，
+    // 就运行计划任务启动管理员权限的自己，然后退出。
+
+    /// 本账号专用的计划任务名（每个账号一个，免得替别的账号启动程序）。
+    fn elevated_task_name() -> String {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        format!("\\GGYC\\Elevated-{user}")
+    }
+
+    /// 当前进程是“管理员账号的普通权限”（UAC 拆分令牌）：能提权但还没提权。
+    fn is_limited_admin() -> bool {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            Security::{GetTokenInformation, TOKEN_QUERY, TokenElevationType},
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
+        };
+        // TOKEN_ELEVATION_TYPE：1 默认（没开 UAC 或标准用户）、2 已提权、3 受限
+        const TOKEN_ELEVATION_TYPE_LIMITED: i32 = 3;
+        unsafe {
+            let mut token = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut kind: i32 = 0;
+            let mut len = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevationType,
+                (&raw mut kind).cast(),
+                size_of::<i32>() as u32,
+                &mut len,
+            );
+            CloseHandle(token);
+            ok != 0 && kind == TOKEN_ELEVATION_TYPE_LIMITED
+        }
+    }
+
+    fn run_hidden(program: &str, args: &[&str]) -> Option<i32> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // 双击启动时自带的命令行已经释放（hide_own_console），标准句柄无效，必须显式给空设备
+        std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .ok()
+            .and_then(|s| s.code())
+    }
+
+    fn schtasks() -> String {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        format!(r"{root}\System32\schtasks.exe")
+    }
+
+    /// 普通权限启动、而本账号能提权、安装包登记过计划任务时，用计划任务启动管理员权限的主程序。
+    /// 返回 true 表示已经交出去了（或者已经有一个在运行），调用方应直接退出。
+    ///
+    /// 计划任务里登记的是安装目录下的程序。双击的不是它（比如开发时编出来的新版、拷到别处的便携版）时
+    /// 不走这条路，否则会悄悄启动安装目录里的旧版、自己退出。
+    pub fn relaunch_elevated() -> bool {
+        // 测试用的独立数据目录不走这条路：计划任务启动的进程不带这个环境变量
+        if std::env::var_os("GGYC_HOME").is_some() || !is_limited_admin() {
+            return false;
+        }
+        let Some(task_exe) = elevated_task_exe() else {
+            // 没装安装包（没有计划任务）
+            return false;
+        };
+        if !same_file(&task_exe, &std::env::current_exe().unwrap_or_default()) {
+            diag::log!(
+                "platform: not relaunching elevated, the task starts {} but this is {}",
+                task_exe.display(),
+                std::env::current_exe().unwrap_or_default().display()
+            );
+            return false;
+        }
+        // 先放掉单实例名额，管理员权限的新进程才能占上
+        release_single_instance();
+        unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        if run_hidden(&schtasks(), &["/run", "/tn", &elevated_task_name()]) == Some(0) {
+            return true;
+        }
+        // 没启动成功：自己接着以普通权限运行，把名额拿回来。拿回来时发现已经有别的实例了，就让给它
+        diag::warn!("platform: starting the elevated task failed, running without elevation");
+        !reclaim_single_instance()
+    }
+
+    /// 计划任务里登记的程序路径；没有这个计划任务时为 None。
+    fn elevated_task_exe() -> Option<std::path::PathBuf> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new(schtasks())
+            .args(["/query", "/tn", &elevated_task_name(), "/xml"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let xml = decode_ansi(&out.stdout);
+        let start = xml.find("<Command>")? + "<Command>".len();
+        let end = start + xml[start..].find("</Command>")?;
+        let cmd = xml[start..end].trim().trim_matches('"').replace("&amp;", "&");
+        Some(std::path::PathBuf::from(cmd))
+    }
+
+    /// schtasks 的输出是系统代码页（中文系统是 GBK），不是 UTF-8。
+    fn decode_ansi(bytes: &[u8]) -> String {
+        use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return s.to_string();
+        }
+        let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+        let n = unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, null_mut(), 0) };
+        if n <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let mut wide = vec![0u16; n as usize];
+        unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n) };
+        String::from_utf16_lossy(&wide)
+    }
+
+    /// 两个路径是不是同一个文件（大小写、短文件名、相对路径都不影响）。
+    fn same_file(a: &Path, b: &Path) -> bool {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase(),
+            _ => false,
+        }
+    }
+
+    /// 登记（或删除）本账号的“以最高权限启动 GG远程”计划任务。安装包以管理员权限调用。
+    pub fn set_elevated_task(install: bool) -> Result<()> {
+        let name = elevated_task_name();
+        if !install {
+            let _ = run_hidden(&schtasks(), &["/delete", "/tn", &name, "/f"]);
+            return Ok(());
+        }
+        let exe = std::env::current_exe().context("获取当前程序路径失败")?;
+        let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+            (Ok(d), Ok(u)) if !d.is_empty() => format!("{d}\\{u}"),
+            (_, Ok(u)) => u,
+            _ => bail!("取不到当前账号名"),
+        };
+        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        // 优先级 4 是“正常”（计划任务默认 7 是“低于正常”，会拖慢采集编码）；不限运行时长；用电池也能启动
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>以管理员权限启动 GG远程，远程时才能操作任务管理器等管理员窗口</Description></RegistrationInfo>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>false</AllowHardTerminate>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>"{exe}"</Command>
+      <Arguments>gui</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+            user = esc(&user),
+            exe = esc(&exe.display().to_string()),
+        );
+        let path = std::env::temp_dir().join(format!("ggyc-task-{}.xml", std::process::id()));
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in xml.encode_utf16() {
+            bytes.extend(u.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).context("写临时文件失败")?;
+        let code = run_hidden(
+            &schtasks(),
+            &["/create", "/tn", &name, "/xml", &path.to_string_lossy(), "/f"],
+        );
+        let _ = std::fs::remove_file(&path);
+        match code {
+            Some(0) => Ok(()),
+            other => bail!("登记计划任务失败（schtasks 返回 {other:?}）"),
+        }
+    }
+
     const ID_TRAY_SHOW: usize = 1001;
     const ID_TRAY_QUIT: usize = 1002;
 
@@ -167,6 +493,12 @@ mod imp {
                 }
                 return 0;
             }
+            WM_TRAY_SHOW => {
+                if let Some(cb) = TRAY_CB.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                    cb(TrayEvent::ShowMain);
+                }
+                return 0;
+            }
             WM_TRAY_QUIT => {
                 unsafe { DestroyWindow(hwnd) };
                 return 0;
@@ -194,7 +526,8 @@ mod imp {
                 .name("ggyc-tray".into())
                 .spawn(move || unsafe {
                     let hinst = GetModuleHandleW(null());
-                    let cls = wide("GgycTrayWindow");
+                    let cls = wide(TRAY_CLASS);
+                    let title = wide(&tray_title());
                     let wc = WNDCLASSW {
                         lpfnWndProc: Some(tray_proc),
                         hInstance: hinst,
@@ -205,7 +538,7 @@ mod imp {
                     let w = CreateWindowExW(
                         0,
                         cls.as_ptr(),
-                        wide("GGYC Tray").as_ptr(),
+                        title.as_ptr(),
                         0,
                         0,
                         0,
@@ -220,6 +553,11 @@ mod imp {
                         return;
                     }
                     hwnd_c.store(w as usize, Ordering::Relaxed);
+                    // 主程序以管理员权限运行时，普通权限的进程（资源管理器的托盘回调、再次启动的本程序）
+                    // 发来的消息默认会被系统拦掉，这里显式放行
+                    for m in [WM_TRAY_CALLBACK, WM_TRAY_SHOW, RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())] {
+                        ChangeWindowMessageFilterEx(w, m, MSGFLT_ALLOW, null_mut());
+                    }
                     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
                     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
                     nid.hWnd = w;
@@ -289,6 +627,18 @@ mod imp {
         let _ = std::fs::create_dir_all(path);
         #[cfg(target_os = "macos")]
         let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+
+    pub fn claim_single_instance(_data_dir: &Path) -> bool {
+        true
+    }
+
+    pub fn relaunch_elevated() -> bool {
+        false
+    }
+
+    pub fn set_elevated_task(_install: bool) -> Result<()> {
+        Ok(())
     }
 
     pub enum TrayEvent {
@@ -377,4 +727,95 @@ pub fn set_prevent_sleep(enabled: bool) {
 
 pub fn open_directory(path: &Path) {
     imp::open_directory(path)
+}
+
+/// 同一个数据目录只允许一个主程序（比如按住 Shift 点任务栏图标会再启动一个）。
+/// 已经有一个在运行时，把它的主窗口叫到前台并返回 false，调用方应直接退出。
+pub fn claim_single_instance(data_dir: &Path) -> bool {
+    imp::claim_single_instance(data_dir)
+}
+
+/// Windows：普通权限启动时，经安装包登记的计划任务改以管理员权限启动（不弹 UAC），
+/// 这样远程时才能操作任务管理器等管理员窗口。返回 true 表示已交给新进程，调用方应直接退出。
+pub fn relaunch_elevated() -> bool {
+    imp::relaunch_elevated()
+}
+
+/// 登记或删除“以管理员权限启动”的计划任务（安装、卸载时调用）。
+pub fn set_elevated_task(install: bool) -> Result<()> {
+    imp::set_elevated_task(install)
+}
+
+/// 主窗口的句柄，启动时记下，藏到托盘和恢复时用。
+static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// 记下主窗口句柄。
+pub fn remember_main_window(window: &impl raw_window_handle::HasWindowHandle) {
+    #[cfg(target_os = "windows")]
+    if let Ok(handle) = window.window_handle() {
+        if let raw_window_handle::RawWindowHandle::Win32(h) = handle.as_raw() {
+            MAIN_HWND.store(h.hwnd.get(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
+}
+
+/// 把主窗口藏到托盘：窗口和任务栏按钮都消失，只留托盘图标。
+/// （界面库只有“最小化”，最小化后任务栏上还有按钮。）
+pub fn hide_to_tray(window: &impl raw_window_handle::HasWindowHandle) {
+    #[cfg(target_os = "windows")]
+    {
+        let Ok(handle) = window.window_handle() else { return };
+        if let raw_window_handle::RawWindowHandle::Win32(h) = handle.as_raw() {
+            let hwnd = h.hwnd.get();
+            MAIN_HWND.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    hwnd as _,
+                    windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
+}
+
+/// 把主窗口显示回来（藏在托盘、最小化或被别的窗口挡住都行）并放到前台。
+pub fn show_from_tray() {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        };
+        let hwnd = MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed);
+        if hwnd != 0 {
+            unsafe {
+                ShowWindow(hwnd as _, SW_SHOW);
+                if IsIconic(hwnd as _) != 0 {
+                    ShowWindow(hwnd as _, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd as _);
+            }
+        }
+    }
+}
+
+/// 用系统默认程序打开一个文件（比如用记事本打开第三方许可声明）。
+pub fn open_file(path: &Path) {
+    #[cfg(target_os = "windows")]
+    imp::shell_open(path);
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = path;
+}
+
+/// 第三方许可声明文件：安装后在程序旁边；开发时用仓库根目录那份。
+pub fn third_party_notices_path() -> Option<std::path::PathBuf> {
+    const NAME: &str = "THIRD-PARTY-NOTICES.txt";
+    let beside_exe = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join(NAME)));
+    let in_repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(NAME);
+    beside_exe.into_iter().chain(std::iter::once(in_repo)).find(|p| p.is_file())
 }

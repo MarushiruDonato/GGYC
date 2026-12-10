@@ -316,7 +316,7 @@ fn read_cursor(hcursor: HCURSOR) -> Option<(CursorShape, bool)> {
             (Some((w, h, color)), mask) => {
                 let mask_px = mask.map(|m| m.2).unwrap_or_default();
                 let has_alpha = color.chunks_exact(4).any(|p| p[3] != 0);
-                diag::log!("cursor: 彩色光标 {w}x{h}，{}", if has_alpha { "自带透明度" } else { "靠掩码透明" });
+                diag::log!("cursor: color cursor {w}x{h} {}", if has_alpha { "with alpha" } else { "with mask transparency" });
                 (w, h, compose_cursor(Some(&color), &mask_px, w, h))
             }
             (None, Some((w, h2, mask))) if h2 % 2 == 0 => {
@@ -332,7 +332,7 @@ fn read_cursor(hcursor: HCURSOR) -> Option<(CursorShape, bool)> {
                     }
                 }
                 diag::log!(
-                    "cursor: 单色光标 {w}x{h}，黑 {black} 白 {white} 反色 {inverted} 个像素，系统标准光标 {:?}",
+                    "cursor: mono cursor {w}x{h} black={black} white={white} inverted={inverted} system_cursor={:?}",
                     identify_system_cursor(hcursor)
                 );
                 (w, h, compose_cursor(None, &mask, w, h))

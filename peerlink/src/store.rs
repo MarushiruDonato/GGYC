@@ -17,22 +17,115 @@ pub struct Device {
     pub id: EndpointId,
 }
 
+/// 设备身份文件。搬数据目录时最后一个复制，它出现在新目录里就说明别的文件都搬完了。
+#[cfg(windows)]
+const SECRET_FILE: &str = "secret.key";
+
+/// 把旧数据目录整体搬到新位置。新位置已经有设备身份时什么都不做（已经搬过，或者新装后生成过）。
+/// 先尝试直接改名（同一个磁盘上瞬间完成）；不行就逐个复制，复制完把旧目录改名为 `ggyc.migrated` 留作备份。
+///
+/// 逐个复制时设备身份放到最后，每个文件都先复制成临时名再改名：中途失败的话新目录里没有身份文件，
+/// 下次启动会接着搬（已经完整复制过的文件跳过）。之前身份文件可能先复制过去、配对记录没复制成，
+/// 下次启动看到身份文件就当作搬完了，配对过的设备全没了。
+///
+/// 返回 false 表示旧目录里有数据、但这次没搬成：调用方这次应该继续用旧目录，
+/// 否则新目录里会生成一个新身份，以后再也不会搬了。
+#[cfg(windows)]
+fn migrate_legacy_dir(legacy: &Path, dir: &Path) -> bool {
+    if dir.join(SECRET_FILE).exists() || !legacy.join(SECRET_FILE).exists() {
+        return true;
+    }
+    if !dir.exists() && fs::rename(legacy, dir).is_ok() {
+        diag::log!("store: data dir moved from {} to {}", legacy.display(), dir.display());
+        return true;
+    }
+    let copied = (|| -> Result<()> {
+        copy_dir(legacy, dir, true)?;
+        copy_file_atomic(&legacy.join(SECRET_FILE), &dir.join(SECRET_FILE))?;
+        Ok(())
+    })();
+    match copied {
+        Ok(()) => {
+            // 留作备份；改名失败也算搬完了（新目录里什么都有了）
+            match fs::rename(legacy, legacy.with_file_name("ggyc.migrated")) {
+                Ok(()) => diag::log!(
+                    "store: data copied from {} to {}, old dir renamed to ggyc.migrated",
+                    legacy.display(),
+                    dir.display()
+                ),
+                Err(err) => diag::warn!("store: data copied to {}, renaming the old dir failed: {err}", dir.display()),
+            }
+            true
+        }
+        Err(err) => {
+            diag::warn!("store: migrating legacy data dir failed, using {} for now: {err:#}", legacy.display());
+            false
+        }
+    }
+}
+
+/// 复制目录。`skip_secret` 时跳过顶层的设备身份文件（由调用方最后复制）。
+/// 目标已经存在的文件不覆盖：那是上次中途失败前已经完整复制过的（每个文件都是复制完才改成正式名字）。
+#[cfg(windows)]
+fn copy_dir(from: &Path, to: &Path, skip_secret: bool) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        if skip_secret && entry.file_name() == SECRET_FILE {
+            continue;
+        }
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target, false)?;
+        } else if !target.exists() {
+            copy_file_atomic(&entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// 先复制成临时名再改名：目标要么不存在，要么是完整的文件。
+#[cfg(windows)]
+fn copy_file_atomic(from: &Path, to: &Path) -> Result<()> {
+    let mut tmp = to.as_os_str().to_owned();
+    tmp.push(".migrating");
+    let tmp = PathBuf::from(tmp);
+    fs::copy(from, &tmp).with_context(|| format!("复制 {} 失败", from.display()))?;
+    fs::rename(&tmp, to).with_context(|| format!("改名 {} 失败", tmp.display()))?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
 }
 
 impl Store {
-    /// 数据目录默认在系统配置目录下的 `ggyc`，可用环境变量 `GGYC_HOME` 覆盖
-    /// （方便在同一台机器上模拟两台设备）。
+    /// 数据目录，可用环境变量 `GGYC_HOME` 覆盖（方便在同一台机器上模拟两台设备）。
+    ///
+    /// - Windows：`%LOCALAPPDATA%\GGYC`。设备身份只属于这台电脑，不能放在会随账号漫游到别的电脑的
+    ///   `%APPDATA%`（Roaming）里，否则两台电脑会用同一个身份互相挤掉。0.1.0 及以前放在
+    ///   `%APPDATA%\ggyc`，第一次运行新版本时整体搬过来。
+    /// - 其他系统：系统配置目录下的 `ggyc`（macOS 是 `~/Library/Application Support/ggyc`）。
     pub fn open() -> Result<Self> {
-        let dir = match std::env::var_os("GGYC_HOME") {
-            Some(p) => PathBuf::from(p),
-            None => dirs::config_dir()
-                .context("找不到系统配置目录")?
-                .join("ggyc"),
-        };
-        Self::at(dir)
+        if let Some(p) = std::env::var_os("GGYC_HOME") {
+            return Self::at(PathBuf::from(p));
+        }
+        #[cfg(windows)]
+        {
+            let dir = dirs::data_local_dir().context("找不到 %LOCALAPPDATA%")?.join("GGYC");
+            if let Some(legacy) = dirs::config_dir().map(|d| d.join("ggyc"))
+                && !migrate_legacy_dir(&legacy, &dir)
+            {
+                // 这次没搬成：先接着用旧目录，下次启动再搬
+                return Self::at(legacy);
+            }
+            Self::at(dir)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::at(dirs::config_dir().context("找不到系统配置目录")?.join("ggyc"))
+        }
     }
 
     /// 使用指定的数据目录。
@@ -213,6 +306,32 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 上次搬到一半（配对记录搬了，身份文件没搬）：这次接着搬完，旧目录留作备份。
+    #[cfg(windows)]
+    #[test]
+    fn migration_resumes_after_a_partial_copy() {
+        let root = std::env::temp_dir().join(format!("peerlink-migrate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // 文件名不分大小写，旧目录和新目录得放在不同的父目录下
+        let (legacy, dir) = (root.join("Roaming").join("ggyc"), root.join("Local").join("GGYC"));
+        fs::create_dir_all(legacy.join("logs")).unwrap();
+        fs::write(legacy.join(SECRET_FILE), "key").unwrap();
+        fs::write(legacy.join("devices.json"), "devices").unwrap();
+        fs::write(legacy.join("logs").join("a.log"), "log").unwrap();
+        // 新目录已经存在（不能直接改名），里面只有上次复制完的配对记录
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("devices.json"), "devices").unwrap();
+
+        assert!(migrate_legacy_dir(&legacy, &dir));
+        assert_eq!(fs::read_to_string(dir.join(SECRET_FILE)).unwrap(), "key");
+        assert_eq!(fs::read_to_string(dir.join("logs").join("a.log")).unwrap(), "log");
+        assert!(!legacy.exists());
+        assert!(root.join("Roaming").join("ggyc.migrated").join(SECRET_FILE).exists());
+        // 搬完以后不再动
+        assert!(migrate_legacy_dir(&legacy, &dir));
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("peerlink-unit-{}-{name}", std::process::id()));

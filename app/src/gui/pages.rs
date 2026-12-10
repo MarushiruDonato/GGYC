@@ -1787,11 +1787,12 @@ impl GgycApp {
     // ─── 5. 系统设置页（glass_05_settings） ─────────────────────────────────
 
     pub(crate) fn render_settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tabs: [(SettingsTab, &'static str); 4] = [
+        let tabs: [(SettingsTab, &'static str); 5] = [
             (SettingsTab::General, "常规"),
             (SettingsTab::Media, "画面"),
             (SettingsTab::Keyboard, "键盘"),
             (SettingsTab::Security, "安全"),
+            (SettingsTab::About, "关于"),
         ];
 
         let tab_body: AnyElement = match self.settings_tab {
@@ -1799,6 +1800,7 @@ impl GgycApp {
             SettingsTab::Media => self.render_settings_media().into_any_element(),
             SettingsTab::Keyboard => self.render_settings_keyboard().into_any_element(),
             SettingsTab::Security => self.render_settings_security(cx).into_any_element(),
+            SettingsTab::About => self.render_settings_about(cx).into_any_element(),
         };
 
         div()
@@ -1852,6 +1854,107 @@ impl GgycApp {
             .child(tab_body)
     }
 
+    /// 关于：版本号和第三方开源软件的版权说明。
+    fn render_settings_about(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // 主要组件；完整清单（含 600 多个 Rust 库和全部许可全文）在 THIRD-PARTY-NOTICES.txt
+        let components: [(&str, &str); 9] = [
+            ("GStreamer 1.28.7", "LGPL-2.0-or-later"),
+            ("GLib", "LGPL-2.1-or-later"),
+            ("proxy-libintl", "LGPL-2.0-or-later"),
+            ("Opus", "BSD-3-Clause"),
+            ("libffi、ORC、PCRE2、zlib", "MIT、BSD、Zlib"),
+            ("GPUI、gpui-kit", "Apache-2.0"),
+            ("iroh、quinn、tokio", "MIT 或 Apache-2.0"),
+            ("AMD AMF SDK 头文件", "MIT"),
+            ("其余 Rust 开源库", "MIT、Apache-2.0、BSD 等"),
+        ];
+        let notices = platform::third_party_notices_path();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            // 名称和版本
+            .child(
+                tonal_block()
+                    .px(px(18.0))
+                    .py(px(16.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(img("logo/logo-square.png").size(px(40.0)).object_fit(ObjectFit::Contain))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c_ink())
+                                    .child("GG远程"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c_ink_muted())
+                                    .child(format!("版本 {}　·　低延迟远程桌面", env!("CARGO_PKG_VERSION"))),
+                            ),
+                    ),
+            )
+            // 第三方开源软件
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c_ink_muted())
+                            .child("第三方开源软件"),
+                    )
+                    .child(
+                        tonal_block()
+                            .p(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .children(components.into_iter().enumerate().map(|(i, (name, license))| {
+                                div()
+                                    .px(px(16.0))
+                                    .py(px(9.0))
+                                    .when(i > 0, |el| el.border_t_1().border_color(c_hairline()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(div().text_sm().text_color(c_ink()).child(name))
+                                    .child(div().text_xs().text_color(c_ink_muted()).child(license))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c_ink_muted())
+                            .child("这些软件的版权归各自的作者所有。按 LGPL 授权的运行库以独立 DLL 随程序分发，可以自行替换；源码获取方式和全部许可全文见完整的许可声明。"),
+                    )
+                    .child(div().flex().child(soft_btn(
+                        "about-open-notices",
+                        Some(IconName::FileText),
+                        "查看完整许可声明",
+                        cx.listener(move |this, _, _, cx| {
+                            match &notices {
+                                Some(path) => platform::open_file(path),
+                                None => this.show_toast("找不到许可声明文件 THIRD-PARTY-NOTICES.txt"),
+                            }
+                            cx.notify();
+                        }),
+                    ))),
+            )
+    }
+
     fn render_settings_general(&self) -> impl IntoElement {
         let s = &self.snap.ui_state.settings;
         let b1 = self.backend.clone();
@@ -1860,7 +1963,10 @@ impl GgycApp {
         let logs_dir = self.snap.logs_dir.clone();
         let logs_short = logs_dir
             .file_name()
-            .map(|f| format!(".../ggyc/{}", f.to_string_lossy()))
+            .map(|f| {
+                let parent = logs_dir.parent().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                format!(".../{parent}/{}", f.to_string_lossy())
+            })
             .unwrap_or_else(|| logs_dir.display().to_string());
 
         div()

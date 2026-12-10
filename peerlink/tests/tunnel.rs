@@ -203,7 +203,7 @@ async fn temporary_code_connects_without_pairing_after_approval() {
 #[test]
 fn failure_report_states_facts_without_advice() {
     let report = PunchReport {
-        stage: "打洞连接",
+        stage: "punch",
         error: Some("已向对方开门，但 15 秒内没有收到对方的连接".into()),
         i_open: Some(true),
         try_public: true,
@@ -213,12 +213,12 @@ fn failure_report_states_facts_without_advice() {
         ..Default::default()
     };
     let text = report.to_string();
-    assert!(text.contains("失败在「打洞连接」阶段"));
-    assert!(text.contains("本机开门，对方拨号"));
-    assert!(text.contains("STUN 探测 120 ms"));
-    assert!(text.contains("打洞连接 15000 ms"));
+    assert!(text.contains("failed at stage \"punch\""));
+    assert!(text.contains("local opens, peer dials"));
+    assert!(text.contains("STUN 120 ms"));
+    assert!(text.contains("punch 15000 ms"));
     // 需求：只给诊断信息，不给操作建议
-    for word in ["建议", "请", "可以"] {
+    for word in ["suggest", "please", "should", "建议", "请", "可以"] {
         assert!(!text.contains(word), "诊断信息里不应出现「{word}」: {text}");
     }
 }

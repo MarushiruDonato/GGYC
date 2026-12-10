@@ -162,17 +162,17 @@ pub struct PunchSide {
 impl fmt::Display for PunchSide {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let nat = match self.nat {
-            NatKind::Fixed => "映射固定",
-            NatKind::SymmetricPredictable => "对称型（端口有规律）",
-            NatKind::SymmetricRandom => "对称型（端口随机）",
+            NatKind::Fixed => "mapping fixed",
+            NatKind::SymmetricPredictable => "symmetric (predictable ports)",
+            NatKind::SymmetricRandom => "symmetric (random ports)",
         };
         let local: Vec<String> = self.local.iter().map(|a| a.to_string()).collect();
         write!(
             f,
-            "公网 {}，端口 {:?}，NAT {nat}；局域网候选 {}",
+            "public {}, ports {:?}, NAT {nat}; LAN candidates {}",
             self.public_ip,
             self.ports,
-            if local.is_empty() { "无".to_string() } else { local.join(", ") }
+            if local.is_empty() { "none".to_string() } else { local.join(", ") }
         )
     }
 }
@@ -213,52 +213,52 @@ pub struct PunchReport {
 
 impl fmt::Display for PunchReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ms = |v: Option<u64>| v.map_or("未进行".to_string(), |v| format!("{v} ms"));
+        let ms = |v: Option<u64>| v.map_or("not run".to_string(), |v| format!("{v} ms"));
         match &self.error {
-            Some(err) => writeln!(f, "打洞失败，失败在「{}」阶段：{err}", self.stage)?,
-            None => writeln!(f, "打洞成功")?,
+            Some(err) => writeln!(f, "punch failed at stage \"{}\": {err}", self.stage)?,
+            None => writeln!(f, "punch succeeded")?,
         }
         match &self.mine {
-            Some(side) => writeln!(f, "  本机      {side}")?,
-            None => writeln!(f, "  本机      未探测到公网地址")?,
+            Some(side) => writeln!(f, "  local     {side}")?,
+            None => writeln!(f, "  local     no public address detected")?,
         }
         match &self.peer {
-            Some(side) => writeln!(f, "  对方      {side}")?,
-            None => writeln!(f, "  对方      未收到对方的地址")?,
+            Some(side) => writeln!(f, "  peer      {side}")?,
+            None => writeln!(f, "  peer      no address received from peer")?,
         }
         let role = match self.i_open {
-            Some(true) => "本机开门，对方拨号",
-            Some(false) => "对方开门，本机拨号",
-            None => "未确定",
+            Some(true) => "local opens, peer dials",
+            Some(false) => "peer opens, local dials",
+            None => "undecided",
         };
         let path = match (self.try_lan, self.try_public) {
-            (true, true) => "局域网地址和公网地址同时尝试",
-            (true, false) => "只尝试局域网地址",
-            (false, true) => "只尝试公网地址",
-            (false, false) => "没有可尝试的地址",
+            (true, true) => "LAN and public addresses tried together",
+            (true, false) => "LAN addresses only",
+            (false, true) => "public addresses only",
+            (false, false) => "no addresses to try",
         };
-        writeln!(f, "  分工      {role}；{path}")?;
+        writeln!(f, "  roles     {role}; {path}")?;
         {
-            let show = |a: &Option<SocketAddrV6>| a.map_or("无".to_string(), |a| a.to_string());
-            let result = self.v6_result.as_deref().unwrap_or("没有尝试");
-            writeln!(f, "  IPv6      本机 {}，对方 {}；{result}", show(&self.v6_mine), show(&self.v6_peer))?;
+            let show = |a: &Option<SocketAddrV6>| a.map_or("none".to_string(), |a| a.to_string());
+            let result = self.v6_result.as_deref().unwrap_or("not tried");
+            writeln!(f, "  IPv6      local {}, peer {}; {result}", show(&self.v6_mine), show(&self.v6_peer))?;
         }
         match (self.probes_heard, self.probe_port) {
-            (Some(0), _) => writeln!(f, "  开门包    等了 {} 秒，一个都没收到", KNOCK_PHASE.as_secs())?,
-            (Some(n), Some(port)) => writeln!(f, "  开门包    收到 {n} 个，对方打到的本机端口是 {port}")?,
-            (Some(n), None) => writeln!(f, "  开门包    收到 {n} 个")?,
+            (Some(0), _) => writeln!(f, "  knock     waited {} s, none received", KNOCK_PHASE.as_secs())?,
+            (Some(n), Some(port)) => writeln!(f, "  knock     received {n}, peer hit local port {port}")?,
+            (Some(n), None) => writeln!(f, "  knock     received {n}")?,
             (None, _) => {}
         }
         if let Some(n) = self.incoming {
-            writeln!(f, "  来访连接  {n} 条到达本机")?;
+            writeln!(f, "  incoming  {n} connection attempts reached local")?;
         }
         if !self.alt_ips.is_empty() {
             let ips: Vec<String> = self.alt_ips.iter().map(|ip| ip.to_string()).collect();
-            writeln!(f, "  其他地址  同时向对方出现过的公网 IP 发包：{}", ips.join(", "))?;
+            writeln!(f, "  alt IPs   also sent to peer's previously seen public IPs: {}", ips.join(", "))?;
         }
         write!(
             f,
-            "  耗时      STUN 探测 {}，交换候选地址 {}，打洞连接 {}",
+            "  timing    STUN {}, candidate exchange {}, punch {}",
             ms(self.stun_ms),
             ms(self.signal_ms),
             ms(self.connect_ms)
@@ -321,7 +321,7 @@ where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
-    report.stage = "STUN 探测";
+    report.stage = "STUN";
     let started = Instant::now();
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
     // IPv6 套接字开不出来（系统没有 IPv6）就只走 IPv4
@@ -333,14 +333,14 @@ where
         }
     });
     let (ip, ports) = v4?;
-    diag::log!("punch: 本机 IPv6 地址 {my_v6:?}");
+    diag::log!("punch: local IPv6 {my_v6:?}");
     report.v6_mine = my_v6;
     report.stun_ms = Some(started.elapsed().as_millis() as u64);
     let fixed = ports.iter().all(|p| *p == ports[0]);
     let local_port = socket.local_addr()?.port();
     diag::log!(
-        "punch: 开始，本机是{}；本地端口 {local_port}，公网 {ip}，各服务器看到的端口 {ports:?}，局域网地址 {local_ips:?}",
-        if initiator { "发起方" } else { "被发起方" }
+        "punch: start as {}, local_port={local_port} public={ip} stun_ports={ports:?} lan={local_ips:?}",
+        if initiator { "initiator" } else { "responder" }
     );
 
     let cert = rcgen::generate_simple_self_signed(vec!["ggyc".to_string()])?;
@@ -363,7 +363,7 @@ where
         local: h.local.clone(),
     };
     report.mine = Some(side(&mine));
-    report.stage = "交换候选地址";
+    report.stage = "candidate exchange";
     let started = Instant::now();
     let peer: Hello = if initiator {
         write_frame(tx, &mine).await?;
@@ -375,7 +375,7 @@ where
     };
     report.signal_ms = Some(started.elapsed().as_millis() as u64);
     diag::log!(
-        "punch: 收到对方地址，公网 {}，端口 {:?}，映射固定={}，局域网候选 {:?}；上层记住的对方信息 {hints:?}",
+        "punch: got peer candidates public={} ports={:?} fixed={} lan={:?} hints={hints:?}",
         peer.ip, peer.ports, peer.fixed, peer.local
     );
     if !peer.ports.is_empty() {
@@ -399,7 +399,7 @@ where
     match (socket6, my_v6, peer.v6) {
         // GGYC_FORCE_V6：同一个局域网里也走 IPv6（本机自测这条路径用）
         (Some(socket6), Some(_), Some(peer_v6)) if !try_lan || std::env::var_os("GGYC_FORCE_V6").is_some() => {
-            report.stage = "IPv6 直连";
+            report.stage = "IPv6 direct";
             let started = Instant::now();
             let outcome = if initiator {
                 dial_v6(socket6.into_std()?, peer_v6, &peer.cert_fp, &token, transport.clone()).await
@@ -419,20 +419,20 @@ where
             match outcome {
                 Ok(tunnel) => {
                     let ms = started.elapsed().as_millis();
-                    diag::log!("punch: IPv6 直连成功，对方 {}，用了 {ms} ms", tunnel.peer_addr());
-                    report.v6_result = Some(format!("直连成功（{ms} ms）"));
+                    diag::log!("punch: IPv6 direct connected peer={} in {ms} ms", tunnel.peer_addr());
+                    report.v6_result = Some(format!("connected directly in {ms} ms"));
                     report.connect_ms = Some(ms as u64);
                     return Ok(tunnel);
                 }
                 Err(err) => {
-                    diag::log!("punch: IPv6 没有打通（{} ms）：{err:#}，改走 IPv4", started.elapsed().as_millis());
-                    report.v6_result = Some(format!("没有打通（{err:#}）"));
+                    diag::log!("punch: IPv6 failed after {} ms, falling back to IPv4: {err:#}", started.elapsed().as_millis());
+                    report.v6_result = Some(format!("failed ({err:#})"));
                 }
             }
         }
-        (_, None, _) => report.v6_result = Some("本机没有可用的 IPv6".to_string()),
-        (_, _, None) => report.v6_result = Some("对方没有可用的 IPv6".to_string()),
-        _ => report.v6_result = Some("双方在同一个局域网，不需要".to_string()),
+        (_, None, _) => report.v6_result = Some("no usable local IPv6".to_string()),
+        (_, _, None) => report.v6_result = Some("peer has no usable IPv6".to_string()),
+        _ => report.v6_result = Some("same LAN, not needed".to_string()),
     }
 
     // 走公网时由映射固定的一方开门，都固定时由被发起方开门；两边都不固定就走不了公网。
@@ -455,20 +455,20 @@ where
     };
 
     diag::log!(
-        "punch: 分工 本机{}；同一个 NAT={same_nat}，尝试局域网={try_lan}，尝试公网={}",
-        if i_open { "开门" } else { "拨号" },
+        "punch: role={} same_nat={same_nat} try_lan={try_lan} try_public={}",
+        if i_open { "opener" } else { "dialer" },
         public_opener.is_some()
     );
     report.i_open = Some(i_open);
     report.try_lan = try_lan;
     report.try_public = public_opener.is_some();
-    report.stage = "打洞连接";
+    report.stage = "punch";
     let started = Instant::now();
 
     let lan: Vec<SocketAddr> =
         if try_lan { peer.local.iter().map(|a| SocketAddr::V4(*a)).collect() } else { Vec::new() };
     let result = if i_open {
-        let mut tiers = vec![Tier { after: Duration::ZERO, label: "局域网地址", targets: lan }];
+        let mut tiers = vec![Tier { after: Duration::ZERO, label: "LAN addresses", targets: lan }];
         if public_opener.is_some() {
             report.alt_ips = hints.ips.iter().copied().filter(|ip| *ip != peer.ip).collect();
             match public_tiers(&peer, hints) {
@@ -487,11 +487,11 @@ where
         };
         match ready {
             Ok(Ok(Signal::Ready)) => {
-                diag::log!("punch: 对方通知可以开门（等了 {} ms）", started.elapsed().as_millis())
+                diag::log!("punch: peer ready, opening after {} ms", started.elapsed().as_millis())
             }
             Ok(Ok(Signal::Opened)) => bail!("打洞协商出错：开门方收到了开门通知"),
             Ok(Err(err)) => return Err(err),
-            Err(_) => diag::log!("punch: 没等到对方的通知，照常开门"),
+            Err(_) => diag::log!("punch: no ready signal from peer, opening anyway"),
         }
         open_and_accept(socket.into_std()?, tiers, cert_der, key_der, &token, tx, transport, report).await
     } else {
@@ -507,17 +507,17 @@ where
             Signal::Opened => {}
             Signal::Ready => bail!("打洞协商出错：拨号方收到了映射通知"),
         }
-        diag::log!("punch: 对方通知已开门（等了 {} ms）", started.elapsed().as_millis());
+        diag::log!("punch: peer opened after {} ms", started.elapsed().as_millis());
         dial(socket.into_std()?, servers, &peer.cert_fp, &token, transport, report).await
     };
     report.connect_ms = Some(started.elapsed().as_millis() as u64);
     match &result {
         Ok(tunnel) => diag::log!(
-            "punch: 成功，对方地址 {}，打洞连接用了 {} ms",
+            "punch: succeeded peer={} in {} ms",
             tunnel.peer_addr(),
             started.elapsed().as_millis()
         ),
-        Err(err) => diag::log!("punch: 失败（{} ms）：{err:#}", started.elapsed().as_millis()),
+        Err(err) => diag::log!("punch: failed after {} ms: {err:#}", started.elapsed().as_millis()),
     }
     result
 }
@@ -575,7 +575,7 @@ async fn accept_v6<R: AsyncRead + Unpin>(
         Arc::new(quinn::TokioRuntime),
     )?;
     let target = SocketAddr::V6(peer);
-    diag::log!("punch: IPv6 等对方连接，同时向 {target} 发包");
+    diag::log!("punch: IPv6 waiting for peer, spraying {target}");
     let keep_open = tokio::spawn(async move {
         loop {
             let _ = sprayer.send_to(&[0u8], target);
@@ -593,7 +593,7 @@ async fn accept_v6<R: AsyncRead + Unpin>(
             tokio::select! {
                 incoming = endpoint.accept() => {
                     let incoming = incoming.context("通道已关闭")?;
-                    diag::log!("punch: IPv6 有连接请求到达，来自 {}", incoming.remote_address());
+                    diag::log!("punch: IPv6 incoming connection from {}", incoming.remote_address());
                     candidates.spawn(check_candidate(incoming, token.to_string()));
                 }
                 Some(joined) = candidates.join_next() => {
@@ -639,7 +639,7 @@ async fn dial_v6(
         quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, Arc::new(quinn::TokioRuntime))?;
     endpoint.set_default_client_config(quic_client_config(cert_fp, transport)?);
     let target = SocketAddr::V6(peer);
-    diag::log!("punch: IPv6 向 {target} 发起连接");
+    diag::log!("punch: IPv6 dialing {target}");
     let mut attempts = tokio::task::JoinSet::new();
     let mut last_err = String::new();
     let first_ok = async {
@@ -704,7 +704,7 @@ async fn probe_v6_on(socket: &UdpSocket) -> Option<SocketAddrV6> {
         if let Some((server, tid)) = tids.iter().find(|(_, tid)| tid[..] == data[8..20])
             && let Some(mapped) = parse_mapped_address_v6(data, tid)
         {
-            diag::log!("stun: {server} 看到本机的 IPv6 是 {mapped}");
+            diag::log!("stun: {server} sees local IPv6 as {mapped}");
             return Some(mapped);
         }
     }
@@ -714,7 +714,7 @@ async fn probe_v6_on(socket: &UdpSocket) -> Option<SocketAddrV6> {
     match probe.local_addr().ok()?.ip() {
         // 2000::/3 是公网单播地址
         std::net::IpAddr::V6(ip) if ip.segments()[0] & 0xe000 == 0x2000 => {
-            diag::log!("stun: IPv6 的 STUN 没有回应，按本机出口地址 {ip} 估计");
+            diag::log!("stun: no IPv6 STUN response, assuming outbound address {ip}");
             Some(SocketAddrV6::new(ip, local_port, 0, 0))
         }
         _ => None,
@@ -802,7 +802,7 @@ fn public_tiers(peer: &Hello, hints: &PeerHints) -> Result<Vec<Tier>> {
     if peer.fixed {
         let mut targets = vec![SocketAddr::V4(SocketAddrV4::new(peer.ip, lo))];
         targets.extend(others.iter().map(|ip| SocketAddr::V4(SocketAddrV4::new(*ip, lo))));
-        return Ok(vec![Tier { after: Duration::ZERO, label: "对方的固定地址", targets }]);
+        return Ok(vec![Tier { after: Duration::ZERO, label: "peer fixed address", targets }]);
     }
     // 端口无法预测时在这里报错，不发任何包
     let full = spray_targets(peer)?;
@@ -828,10 +828,10 @@ fn public_tiers(peer: &Hello, hints: &PeerHints) -> Result<Vec<Tier>> {
         second.extend(on(*ip, &likely));
     }
     Ok(vec![
-        Tier { after: Duration::ZERO, label: "最可能的端口", targets: on(peer.ip, &likely) },
-        Tier { after: Duration::from_millis(500), label: "其他公网 IP 和各观测端口附近", targets: second },
-        Tier { after: Duration::from_millis(1000), label: "最小端口往后更长的一段", targets: on(peer.ip, &wider) },
-        Tier { after: Duration::from_millis(1500), label: "整段预测范围", targets: full },
+        Tier { after: Duration::ZERO, label: "likely ports", targets: on(peer.ip, &likely) },
+        Tier { after: Duration::from_millis(500), label: "other public IPs and near observed ports", targets: second },
+        Tier { after: Duration::from_millis(1000), label: "wider range above min port", targets: on(peer.ip, &wider) },
+        Tier { after: Duration::from_millis(1500), label: "full predicted range", targets: full },
     ])
 }
 
@@ -894,7 +894,7 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
             tier.targets.iter().map(|a| a.port()).max().unwrap_or(0),
         );
         diag::log!(
-            "punch: 开门目标「{}」{} 个，{} ms 后启用，IP {ips:?}，端口 {lo}..={hi}",
+            "punch: open tier \"{}\" targets={} after_ms={} ips={ips:?} ports={lo}..={hi}",
             tier.label,
             tier.targets.len(),
             tier.after.as_millis()
@@ -904,7 +904,7 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
     for tier in tiers.iter().filter(|t| t.after.is_zero()) {
         spray(&sprayer, &tier.targets).await;
     }
-    diag::log!("punch: 第一轮开门包发完（{} ms），通知对方", open_started.elapsed().as_millis());
+    diag::log!("punch: first open round sent in {} ms, notifying peer", open_started.elapsed().as_millis());
     write_frame(tx, &Signal::Opened).await?;
     let keep_open = tokio::spawn(async move {
         let mut active = tiers.iter().filter(|t| t.after.is_zero()).count();
@@ -916,7 +916,7 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
             if now_active > active {
                 for tier in tiers.iter().filter(|t| t.after <= elapsed).skip(active) {
                     diag::log!(
-                        "punch: {} ms 仍未连上，扩大到「{}」（{} 个）",
+                        "punch: not connected after {} ms, widening to \"{}\" targets={}",
                         elapsed.as_millis(),
                         tier.label,
                         tier.targets.len()
@@ -929,7 +929,7 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
             }
             rounds += 1;
             if rounds % 10 == 0 {
-                diag::log!("punch: 仍在开门，第 {rounds} 轮");
+                diag::log!("punch: still opening, round={rounds}");
             }
         }
     });
@@ -945,7 +945,7 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
                     let incoming = incoming.context("通道已关闭")?;
                     arrived.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     diag::log!(
-                        "punch: 有连接请求到达，来自 {}（开门后 {} ms）",
+                        "punch: incoming connection from {} at {} ms after open",
                         incoming.remote_address(),
                         open_started.elapsed().as_millis()
                     );
@@ -957,7 +957,7 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
                     if let Ok(Some(conn)) = joined {
                         return anyhow::Ok(conn);
                     }
-                    diag::log!("punch: 一条连接请求没有通过（握手失败、超时或口令不对）");
+                    diag::log!("punch: incoming connection rejected (handshake failed, timed out or bad token)");
                 }
             }
         }
@@ -1018,7 +1018,7 @@ async fn knock(socket: &UdpSocket, servers: &[SocketAddr]) -> (u32, Option<u16>)
     let mut buf = [0u8; 64];
     let (mut heard, mut port) = (0u32, None);
     let (mut strangers, mut errors) = (0u32, 0u32);
-    diag::log!("punch: 开始敲门，目标 {servers:?}");
+    diag::log!("punch: knocking targets={servers:?}");
     // 听到第一个之后再多听一小会儿，统计个数
     let mut until = deadline;
     loop {
@@ -1033,7 +1033,7 @@ async fn knock(socket: &UdpSocket, servers: &[SocketAddr]) -> (u32, Option<u16>)
                 Ok((len, from)) if servers.contains(&from) => {
                     if heard < 5 {
                         diag::log!(
-                            "punch: 收到开门包，来自 {from}，{len} 字节，敲门开始后 {} ms",
+                            "punch: open probe from {from} len={len} at {} ms after knock start",
                             (KNOCK_PHASE.saturating_sub(deadline.saturating_duration_since(tokio::time::Instant::now()))).as_millis()
                         );
                     }
@@ -1048,14 +1048,14 @@ async fn knock(socket: &UdpSocket, servers: &[SocketAddr]) -> (u32, Option<u16>)
                 Ok((len, from)) => {
                     strangers += 1;
                     if strangers <= 5 {
-                        diag::log!("punch: 敲门时收到别的地址发来的包，来自 {from}，{len} 字节");
+                        diag::log!("punch: knock got stray packet from {from} len={len}");
                     }
                 }
                 // Windows 上对方回"端口不可达"时这里会报错，不是致命问题
                 Err(err) => {
                     errors += 1;
                     if errors <= 3 {
-                        diag::log!("punch: 敲门时接收出错：{err}");
+                        diag::log!("punch: knock recv error: {err}");
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await
                 }
@@ -1063,7 +1063,7 @@ async fn knock(socket: &UdpSocket, servers: &[SocketAddr]) -> (u32, Option<u16>)
         }
     }
     diag::log!(
-        "punch: 敲门结束，收到开门包 {heard} 个，包里写的本机公网端口 {port:?}，其他地址的包 {strangers} 个，接收出错 {errors} 次"
+        "punch: knock done heard={heard} probed_port={port:?} strays={strangers} recv_errors={errors}"
     );
     (heard, port)
 }
@@ -1126,13 +1126,13 @@ async fn dial(
                 Some(joined) = attempts.join_next() => {
                     match joined {
                         Ok(Ok(conn)) => {
-                            diag::log!("punch: 第 {dials} 次发起连接之后握手成功，对方 {}", conn.remote_address());
+                            diag::log!("punch: handshake succeeded after dials={dials} peer={}", conn.remote_address());
                             return conn;
                         }
                         Ok(Err(err)) => {
                             failures += 1;
                             if failures <= 3 || failures % 10 == 0 {
-                                diag::log!("punch: 一次连接尝试失败（累计 {failures} 次）：{err}");
+                                diag::log!("punch: dial attempt failed (failures={failures}): {err}");
                             }
                             *last_err.lock().unwrap() = err.to_string();
                         }
@@ -1261,8 +1261,8 @@ async fn stun_probe(socket: &UdpSocket) -> Result<(Ipv4Addr, Vec<u16>)> {
 
     for ((server, _, _), answer) in pending.iter().zip(&answers) {
         match answer {
-            Some(mapped) => diag::log!("stun: {server} 看到本机是 {mapped}"),
-            None => diag::log!("stun: {server} 没有回应"),
+            Some(mapped) => diag::log!("stun: {server} sees local as {mapped}"),
+            None => diag::log!("stun: {server} no response"),
         }
     }
     let seen: Vec<SocketAddrV4> = answers.into_iter().flatten().collect();

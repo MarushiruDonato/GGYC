@@ -2,6 +2,7 @@
 //!
 //! 采集的是默认播放设备正在播放的声音（本机照常出声）。每个 Opus 帧 10 ms，
 //! 约 160 字节，一个 QUIC 数据报就能装下。
+//! 2026-12-09 试过 5 ms 一帧：整条声音链路只快约 5 ms，音质（频谱偏差）略差，包数翻倍，已改回。
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -89,9 +90,9 @@ impl Drop for WinAudioCapture {
 mod tests {
     use super::*;
 
-    /// 用测试音源走一遍同样的编码设置，确认每帧 10 ms 且能装进一个数据报。
+    /// 用测试音源走一遍同样的编码设置，确认帧长是 `AUDIO_FRAME_MS` 且能装进一个数据报。
     #[test]
-    fn opus_frames_are_small_and_ten_ms() {
+    fn opus_frames_are_small_and_frame_sized() {
         gst::init().unwrap();
         let desc = format!(
             "audiotestsrc num-buffers=50 samplesperbuffer=480 ! \
@@ -109,7 +110,8 @@ mod tests {
             frames += 1;
         }
         pipeline.set_state(gst::State::Null).unwrap();
-        // 输入 50 个 10 ms 的缓冲（共 0.5 秒）：每帧 10 ms 的话应得到 50 帧左右
-        assert!((48..=52).contains(&frames), "编码出 {frames} 帧");
+        // 输入 50 个 10 ms 的缓冲（共 0.5 秒），应得到 500 / AUDIO_FRAME_MS 帧左右
+        let want = (500 / AUDIO_FRAME_MS) as i32;
+        assert!((want - 2..=want + 2).contains(&frames), "编码出 {frames} 帧，应为 {want} 左右");
     }
 }

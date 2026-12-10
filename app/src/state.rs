@@ -252,6 +252,9 @@ pub struct UiState {
     /// 本机的临时连接码；还没生成过时为空。
     #[serde(default)]
     pub temp_code: Option<TempCodeState>,
+    /// 上次会话窗口关闭时的大小（宽、高，按 96 DPI 折算的逻辑像素）。下次连接时按这个大小居中打开。
+    #[serde(default)]
+    pub session_window_size: Option<(u32, u32)>,
 }
 
 impl UiState {

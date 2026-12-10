@@ -84,6 +84,11 @@ pub enum UiAction {
     SetControl(bool),
     /// 打开 / 关闭系统声音传输。
     SetAudio(bool),
+    /// 测试用：在本机模拟一条限速线路（kbps，None 为不限），超出的视频和声音包直接丢掉，
+    /// 用来看自动调码率的表现。
+    SetBandwidthLimit(Option<u32>),
+    /// 测试用：让主机换一个视频编码器（[`HudSnapshot::host_encoders`] 里的 id，None 为自动）。
+    SetEncoder(Option<String>),
     Quit,
 }
 
@@ -110,6 +115,18 @@ pub struct HudSnapshot {
     pub available_codecs: Vec<Codec>,
     pub elapsed_secs: u64,
     pub follow_host_resolution: bool,
+    /// 主机编码器当前的码率（自动调码率后的值）；主机还没报告时为 None
+    pub encoder_kbps: Option<u32>,
+    /// 测试用的模拟限速（见 [`UiAction::SetBandwidthLimit`]）
+    pub bandwidth_limit_kbps: Option<u32>,
+    /// 主机上可以选的编码器；空表示主机不支持选（旧版主机）
+    pub host_encoders: Vec<stream_proto::EncoderOption>,
+    /// 控制端选的编码器（None 为自动）
+    pub chosen_encoder: Option<String>,
+    /// 主机实际在用的编码器 id；主机还没报告时为 None
+    pub host_encoder: Option<String>,
+    /// 主机说线路带不动当前档位（见 `ControlMessage::HostStats::bandwidth_limited`）
+    pub bandwidth_limited: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

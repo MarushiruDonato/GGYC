@@ -181,7 +181,7 @@ pub async fn accept(
             continue;
         }
         sink(Event::Punching);
-        diag::log!("tunnel: 已配对设备 {}（{}）经信令连进来，开始打洞", device.name, device.id);
+        diag::log!("tunnel: paired device {} ({}) connected via signaling, punching", device.name, device.id);
 
         let local_ips = net::lan_ips(endpoint);
         let outcome = answer_rounds(
@@ -216,14 +216,14 @@ async fn answer_rounds(
     loop {
         let Ok((mut tx, mut rx)) = conn.accept_bi().await else { break };
         rounds += 1;
-        diag::log!("tunnel: 第 {rounds} 轮打洞");
+        diag::log!("tunnel: punch round={rounds}");
         let established =
             punch::establish_with(&mut tx, &mut rx, false, local_ips, transport.clone(), &hints()).await;
         remember(&established);
         match established {
             Ok(done) => return Ok(done),
             Err(err) => {
-                diag::log!("tunnel: 第 {rounds} 轮没有打通：{err:#}");
+                diag::log!("tunnel: punch round={rounds} failed: {err:#}");
                 last_err = Some(err);
             }
         }
@@ -246,7 +246,7 @@ pub async fn connect(
 ) -> Result<(Device, Tunnel, PunchReport)> {
     let device = store.find(device)?;
     sink(Event::Connecting { device: device.name.clone() });
-    diag::log!("tunnel: 正在经信令联系 {}（{}）", device.name, device.id);
+    diag::log!("tunnel: contacting {} ({}) via signaling", device.name, device.id);
 
     let conn = tokio::time::timeout(SIGNAL_TIMEOUT, endpoint.connect(device.id, ALPN_STREAM))
         .await
@@ -255,7 +255,7 @@ pub async fn connect(
         .context("联系不上对方，确认对方的主机程序正在运行")?;
     sink(Event::Exchanging);
     sink(Event::Punching);
-    diag::log!("tunnel: 经信令联系上 {}（{}），开始打洞", device.name, device.id);
+    diag::log!("tunnel: reached {} ({}) via signaling, punching", device.name, device.id);
 
     let local_ips = net::lan_ips(endpoint);
     let (tunnel, report) = initiate_rounds(
@@ -285,7 +285,7 @@ async fn initiate_rounds(
     let established = loop {
         round += 1;
         sink(Event::PunchRound { round, max: MAX_ROUNDS });
-        diag::log!("tunnel: 第 {round} 轮打洞");
+        diag::log!("tunnel: punch round={round}");
         let hints = hints();
         let attempt = async {
             let (mut tx, mut rx) = conn.open_bi().await?;
@@ -297,12 +297,12 @@ async fn initiate_rounds(
             Ok(done) => break Ok(done),
             Err(err) => err,
         };
-        diag::log!("tunnel: 第 {round} 轮没有打通：{err:#}");
+        diag::log!("tunnel: punch round={round} failed: {err:#}");
         // 只有"地址都交换好了、包没打通"这种情况值得换端口重试；
         // 探测不到公网地址、两边都是对称型之类的结果重试也不会变。
         let retryable = err
             .downcast_ref::<PunchReport>()
-            .is_some_and(|r| r.i_open.is_some() && matches!(r.stage, "打洞连接" | "IPv6 直连"));
+            .is_some_and(|r| r.i_open.is_some() && matches!(r.stage, "punch" | "IPv6 direct"));
         if !retryable
             || round >= MAX_ROUNDS
             || began.elapsed() >= ROUNDS_BUDGET
@@ -423,10 +423,10 @@ pub async fn accept_temp(
 
         let verdict = if hello.token != token {
             failures += 1;
-            diag::warn!("tunnel: 有人用错误的临时连接口令连进来（{failures}/{MAX_TEMP_FAILURES}）");
+            diag::warn!("tunnel: incoming connection with wrong temp code ({failures}/{MAX_TEMP_FAILURES})");
             TempVerdict { ok: false, reason: "临时连接码不对".into() }
         } else {
-            diag::log!("tunnel: {}（{}）用临时连接码连进来，等本机用户确认", peer.name, peer.id);
+            diag::log!("tunnel: {} ({}) connected with temp code, awaiting local approval", peer.name, peer.id);
             if approve(peer.name.clone()).await {
                 TempVerdict { ok: true, reason: String::new() }
             } else {
@@ -470,7 +470,7 @@ pub async fn connect_temp(
     let code = ShortCode::parse(code)?;
     let target = code.endpoint_id(CodeKind::Temp);
     sink(Event::Connecting { device: code.display() });
-    diag::log!("tunnel: 正在按临时连接码查找对方（临时身份 {target}）");
+    diag::log!("tunnel: looking up peer by temp code (temp id {target})");
 
     let conn = tokio::time::timeout(SIGNAL_TIMEOUT, endpoint.connect(target, ALPN_STREAM))
         .await
@@ -494,7 +494,7 @@ pub async fn connect_temp(
 
     sink(Event::Exchanging);
     sink(Event::Punching);
-    diag::log!("tunnel: 对方已允许临时连接，开始打洞");
+    diag::log!("tunnel: peer approved temp connection, punching");
     let local_ips = net::lan_ips(endpoint);
     let (tunnel, report) =
         initiate_rounds(&conn, &local_ips, &transport, sink, punch::PeerHints::default, |_| {}).await?;

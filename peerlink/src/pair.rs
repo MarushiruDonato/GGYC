@@ -57,13 +57,13 @@ pub async fn listen(store: &Store, my_name: &str, sink: &Sink) -> Result<String>
             sink(Event::SignalingOffline);
         }
         sink(Event::PairCode { code: code.display(), expires_in_secs: PAIR_CODE_TTL.as_secs() });
-        diag::log!("pair: 已生成配对码，临时身份 {}", endpoint.id());
+        diag::log!("pair: pairing code generated, temp id {}", endpoint.id());
 
         let outcome = tokio::time::timeout(PAIR_CODE_TTL, serve_code(&endpoint, store, &code, my_id, my_name, sink)).await;
         endpoint.close().await;
         match outcome {
             Ok(result) => return result,
-            Err(_) => diag::log!("pair: 配对码过期，换一个新的"),
+            Err(_) => diag::log!("pair: pairing code expired, generating a new one"),
         }
     }
 }
@@ -148,7 +148,7 @@ pub async fn join(store: &Store, code: &str, my_name: &str) -> Result<String> {
 pub async fn join_with(endpoint: &Endpoint, store: &Store, code: &str, my_name: &str) -> Result<String> {
     let code = ShortCode::parse(code)?;
     let target = code.endpoint_id(CodeKind::Pair);
-    diag::log!("pair: 正在按配对码查找对方（临时身份 {target}）");
+    diag::log!("pair: looking up peer by pairing code (temp id {target})");
     let conn = tokio::time::timeout(FIND_TIMEOUT, endpoint.connect(target, ALPN_PAIR))
         .await
         .ok()

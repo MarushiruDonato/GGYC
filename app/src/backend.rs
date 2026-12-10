@@ -170,7 +170,9 @@ impl Backend {
                 Ok(()) => match media_win::EncoderVendor::detect() {
                     Some(media_win::EncoderVendor::Amf) => "AMD AMF 硬件编码".to_string(),
                     Some(media_win::EncoderVendor::Nvidia) => "NVIDIA NVENC 硬件编码".to_string(),
-                    None => "未检测到可用硬件编码器（需要 AMD / NVIDIA 显卡）".to_string(),
+                    Some(media_win::EncoderVendor::Qsv) => "Intel Quick Sync 硬件编码".to_string(),
+                    Some(media_win::EncoderVendor::MediaFoundation) => "Media Foundation 硬件编码".to_string(),
+                    None => "未检测到可用硬件编码器（需要能硬件编码的显卡，核显也可以）".to_string(),
                 },
                 Err(err) => {
                     let _ = media_win::init_gstreamer_client();
@@ -269,7 +271,7 @@ impl Backend {
         let mut s = self.snap.lock().unwrap();
         f(&mut s.ui_state);
         if let Err(err) = s.ui_state.save(self.store.dir()) {
-            diag::warn!("gui: 保存界面状态失败: {err:#}");
+            diag::warn!("gui: saving UI state failed: {err:#}");
         }
         drop(s);
         self.bump();
@@ -407,7 +409,7 @@ impl Backend {
             let mut s = this.snap.lock().unwrap();
             match found {
                 Ok(found) => s.lan_found = found,
-                Err(err) => diag::warn!("gui: 局域网查找失败：{err:#}"),
+                Err(err) => diag::warn!("gui: LAN scan failed: {err:#}"),
             }
             s.lan_scanning = false;
             s.lan_scanned = true;
@@ -622,7 +624,7 @@ impl Backend {
                 drop(s);
                 tokio::spawn(async move {
                     if let Err(err) = stream_proto::discovery::serve(announce).await {
-                        diag::warn!("gui-host: 局域网自动发现不可用（仍可手动按 IP 连接）：{err:#}");
+                        diag::warn!("gui-host: LAN discovery unavailable (manual IP connect still works): {err:#}");
                     }
                 })
             };
@@ -633,7 +635,7 @@ impl Backend {
             let mut p2p = match signal_endpoint(&this.signal, &this.store).await {
                 Ok(ep) => Some(ep),
                 Err(err) => {
-                    diag::warn!("gui-host: P2P 信令端点启动失败（仅保留局域网直连）：{err:#}");
+                    diag::warn!("gui-host: P2P signaling endpoint failed to start (LAN direct only): {err:#}");
                     None
                 }
             };
@@ -673,7 +675,7 @@ impl Backend {
                     }
                     match peerlink::tunnel::bind_temp(&code).await {
                         Ok(ep) => temp = Some((ep, code)),
-                        Err(err) => diag::warn!("gui-host: 临时连接端点启动失败：{err:#}"),
+                        Err(err) => diag::warn!("gui-host: temp connection endpoint failed to start: {err:#}"),
                     }
                 }
 
@@ -710,12 +712,12 @@ impl Backend {
                         }
                         Err(err) => {
                             if err.is::<peerlink::tunnel::TempCodeExhausted>() {
-                                diag::warn!("gui-host: {err}，已自动换码");
+                                diag::warn!("gui-host: temp code rotated automatically: {err}");
                                 this.mutate_ui_state(|u| {
                                     u.rotate_temp_code();
                                 });
                             } else {
-                                diag::warn!("gui-host: 临时连接停止等待：{err:#}");
+                                diag::warn!("gui-host: stopped waiting for temp connections: {err:#}");
                                 temp = None;
                             }
                             continue;
@@ -732,7 +734,7 @@ impl Backend {
                             Some((tunnel.conn.clone(), peer, Some(tunnel), false))
                         }
                         Err(err) => {
-                            diag::warn!("gui-host: P2P 停止等待：{err:#}");
+                            diag::warn!("gui-host: P2P stopped waiting: {err:#}");
                             p2p = None;
                             continue;
                         }
@@ -768,7 +770,7 @@ impl Backend {
                             std::future::pending::<()>().await;
                         }
                     } => {
-                        diag::warn!("gui-host: 会话达到 {idle_mins} 分钟安全上限，自动断开");
+                        diag::warn!("gui-host: session hit {idle_mins} min safety limit, disconnecting");
                         conn.close(0u32.into(), &stream_proto::host_ended_reason("idle-timeout"));
                         let _ = session.await;
                     }
@@ -822,7 +824,7 @@ impl Backend {
         let (code, fresh) = s.ui_state.ensure_temp_code();
         if fresh {
             if let Err(err) = s.ui_state.save(self.store.dir()) {
-                diag::warn!("gui: 保存界面状态失败: {err:#}");
+                diag::warn!("gui: saving UI state failed: {err:#}");
             }
             drop(s);
             self.bump();
@@ -968,6 +970,7 @@ impl Backend {
         }
 
         let display_name = target.display_name();
+        let last_size = self.snap.lock().unwrap().ui_state.session_window_size;
         let mut handle = match WinSessionHandle::open(
             &display_name,
             control,
@@ -977,6 +980,7 @@ impl Backend {
                 round: None,
                 detail: "正在初始化直连通道…".into(),
             },
+            last_size,
         ) {
             Ok(h) => Arc::new(Mutex::new(h)),
             Err(err) => {
@@ -1224,8 +1228,14 @@ impl Backend {
             }
         }
 
-        if let Ok(mut h) = handle.lock() {
+        let closed_size = handle.lock().ok().and_then(|mut h| {
             h.close();
+            h.closed_size()
+        });
+        if let Some(size) = closed_size
+            && Some(size) != last_size
+        {
+            self.mutate_ui_state(|u| u.session_window_size = Some(size));
         }
         let _ = &mut handle;
     }

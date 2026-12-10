@@ -17,9 +17,11 @@ pub mod client;
 pub mod cursor;
 pub mod decoder;
 pub mod displays;
+pub mod gpus;
 pub mod input;
 mod layered;
 pub mod overlay;
+pub mod probe;
 
 pub use capture::{EncoderVendor, WinCapturePipeline, WinPipelineFactory};
 pub use client::{WinSessionHandle, WinVideoSink};
@@ -118,7 +120,7 @@ pub fn init_gstreamer(plugin_dir: &Path) -> Result<()> {
         match loaded {
             Ok(()) => {}
             Err(err) if required => return Err(err),
-            Err(err) => diag::log!("media-win: {plugin_name} 没有加载（没有 AMD 显卡时属正常）：{err:#}"),
+            Err(err) => diag::log!("media-win: {plugin_name} not loaded (expected without an AMD GPU): {err:#}"),
         }
     }
 
@@ -127,8 +129,10 @@ pub fn init_gstreamer(plugin_dir: &Path) -> Result<()> {
     let mut checks = vec![("lanscreencapsrc", "gstlanscreencap.dll")];
     match capture::EncoderVendor::detect() {
         Some(capture::EncoderVendor::Amf) => checks.push(("amfh264enc", "gstamfcodec.dll")),
-        Some(capture::EncoderVendor::Nvidia) => {}
-        None => bail!("这台机器上没有可用的硬件编码器：当主机需要 AMD 或 NVIDIA 显卡，并装好显卡驱动"),
+        Some(
+            capture::EncoderVendor::Nvidia | capture::EncoderVendor::Qsv | capture::EncoderVendor::MediaFoundation,
+        ) => {}
+        None => bail!("这台机器上没有可用的硬件编码器：当主机需要能硬件编码的显卡（含核显），并装好显卡驱动"),
     }
     for (factory_name, dll_name) in checks {
         let actual = plugin_filename_for_factory(factory_name)?;
@@ -151,6 +155,8 @@ pub fn verify_plugins_loaded() -> Result<(PathBuf, PathBuf)> {
     let screencap = plugin_filename_for_factory("lanscreencapsrc")?;
     let encoder = match capture::EncoderVendor::detect() {
         Some(capture::EncoderVendor::Nvidia) => plugin_filename_for_factory("nvd3d11h264enc")?,
+        Some(capture::EncoderVendor::Qsv) => plugin_filename_for_factory("qsvh264enc")?,
+        Some(capture::EncoderVendor::MediaFoundation) => plugin_filename_for_factory("mfh264enc")?,
         _ => plugin_filename_for_factory("amfh264enc")?,
     };
     Ok((screencap, encoder))

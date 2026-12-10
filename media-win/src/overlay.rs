@@ -6,7 +6,7 @@
 use std::{
     ptr::{null, null_mut},
     sync::atomic::Ordering,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use stream_client::{HudSnapshot, RouteKind, UiAction};
@@ -14,12 +14,12 @@ use stream_proto::{Codec, InputEvent, Quality, VideoProfile};
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT, RECT},
     Graphics::Gdi::{
-        BitBlt, CLEARTYPE_QUALITY, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
-        CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, GM_ADVANCED, MWT_IDENTITY, ModifyWorldTransform,
+        BitBlt, CLEARTYPE_QUALITY, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateRectRgn,
+        CreateFontW, CreatePen, CreateSolidBrush, GM_ADVANCED, MWT_IDENTITY, ModifyWorldTransform,
         SetGraphicsMode, SetWorldTransform, XFORM, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
         DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
         DeleteObject, DrawTextW, FillRect, HDC, LineTo, MoveToEx, PS_SOLID, RoundRect,
-        SRCCOPY, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, GetWindowRgnBox, TRANSPARENT,
+        SRCCOPY, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
     },
     System::{
         DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
@@ -99,6 +99,38 @@ pub enum ToolbarItemKind {
     Fullscreen,
     Pin,
     Disconnect,
+    /// 状态角标：详细 / 精简 / 隐藏
+    Stats,
+    /// 线路带不动时提示里的“降到 1080p”按钮
+    LowerResolution,
+}
+
+/// 状态角标显示成什么样。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsMode {
+    Hidden,
+    /// 一行：分辨率、帧率、编码、总延迟、丢包
+    Compact,
+    /// 七行加一条往返延迟走势
+    Detailed,
+}
+
+impl StatsMode {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Hidden => 0,
+            Self::Compact => 1,
+            Self::Detailed => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Hidden,
+            1 => Self::Compact,
+            _ => Self::Detailed,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -111,10 +143,14 @@ pub const TOOLBAR_HEIGHT: i32 = 44;
 /// 工具条最宽多少（逻辑像素）。
 pub const TOOLBAR_MAX_W: i32 = 860;
 pub const TOOLBAR_TOP_MARGIN: i32 = 12;
-pub const STATS_COMPACT_W: i32 = 256;
-pub const STATS_COMPACT_H: i32 = 54;
-pub const STATS_EXPANDED_W: i32 = 232;
-pub const STATS_EXPANDED_H: i32 = 100;
+/// 精简角标：一行。
+pub const STATS_COMPACT_W: i32 = 236;
+pub const STATS_COMPACT_H: i32 = 28;
+/// 状态角标：窄而高，7 行文字加一条走势线。
+pub const STATS_EXPANDED_W: i32 = 184;
+pub const STATS_EXPANDED_H: i32 = 156;
+/// 状态角标里文字的行数（走势线画在这些行下面）。
+const STATS_ROWS: i32 = 7;
 
 pub fn rgb(r: u8, g: u8, b: u8) -> u32 {
     u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
@@ -208,14 +244,6 @@ fn draw_text_in(hdc: HDC, text: &str, mut rc: RECT, color: u32, flags: u32) {
         SetTextColor(hdc, color);
         DrawTextW(hdc, w.as_ptr(), -1, &mut rc, flags);
     }
-}
-
-/// 带 45° 投影的文字：先往右下各错开 1 像素画一层深色字当影子，再画正文。
-/// 底板透明时，亮的画面上也能靠影子把字托出来。
-fn draw_text_outlined(hdc: HDC, text: &str, rc: RECT, color: u32, flags: u32) {
-    let shadow = RECT { left: rc.left + 1, top: rc.top + 1, right: rc.right + 1, bottom: rc.bottom + 1 };
-    draw_text_in(hdc, text, shadow, rgb(15, 23, 42), flags);
-    draw_text_in(hdc, text, rc, color, flags);
 }
 
 /// 直角像素状态块（呼应 GG 像素 Logo 风格）。
@@ -868,6 +896,8 @@ pub struct ToolbarDrawInfo<'a> {
     pub pinned: bool,
     pub hover: Option<ToolbarItemKind>,
     pub toast: Option<&'a str>,
+    /// 线路带不动当前档位时，建议降到的档位名（“1080p”）；工具条中间显示提示和按钮
+    pub suggest: Option<&'a str>,
 }
 
 /// 绘制顶部居中胶囊工具条，返回命中矩形。直接画在 `hdc` 上，坐标是 96 DPI 下的逻辑像素
@@ -888,10 +918,25 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
         // 左侧：线路圆点 + 设备名
         let route = info.hud.map_or(RouteKind::Lan, |h| h.route_kind);
         draw_dot(hdc, 20, h / 2, 5, route_color(route));
+        // 降档建议出来的那十秒里，左边的设备名和屏幕按钮让给它：窗口不宽时中间没有空地方
+        if let Some(label) = info.suggest {
+            SelectObject(hdc, f_item);
+            let text = format!("带宽不够 · 降到 {label}");
+            let bw = 158;
+            let brc = RECT { left: 32, top: 8, right: 32 + bw, bottom: h - 8 };
+            let hovered = info.hover == Some(ToolbarItemKind::LowerResolution);
+            let fill = if hovered { rgb(254, 243, 199) } else { rgb(255, 251, 235) };
+            fill_round_rect(hdc, brc, h - 16, fill, rgb(253, 230, 138));
+            draw_text_in(hdc, &text, brc, rgb(180, 83, 9), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            hits.push(HitRect { rect: brc, kind: ToolbarItemKind::LowerResolution });
+            paint_toolbar_right(hdc, w, h, brc.right + 8, info, &mut hits);
+            DeleteObject(f_name);
+            DeleteObject(f_item);
+            return hits;
+        }
         // 设备名只在放得下时显示：按钮优先（窗口模式下标题栏里已经有设备名）
         let monitors_w = info.hud.map_or(0, |h| h.monitors.len().min(4) as i32 * 58);
-        let buttons_w = 58 + 54 + 62 + 60 + 54 + 62 + 66 + 7 * 6 + 12;
-        let room = w - 32 - 22 - monitors_w - buttons_w - 8;
+        let room = w - 32 - 22 - monitors_w - TOOLBAR_RIGHT_W - 8;
         let name_w = (info.device_name.chars().count() as i32 * 10).clamp(64, 148).min(room);
         let mut lx = if name_w >= 56 {
             SelectObject(hdc, f_name);
@@ -953,92 +998,100 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
             draw_text_in(
                 hdc,
                 toast,
-                RECT { left: lx + 8, top: 0, right: (w - 490).max(lx + 100), bottom: h },
+                RECT { left: lx + 8, top: 0, right: (w - TOOLBAR_RIGHT_W).max(lx + 100), bottom: h },
                 rgb(180, 83, 9),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         }
 
-        // 右侧胶囊操作组（从右往左排）
-        let right_items: [(ToolbarItemKind, &str, i32, u8); 7] = [
-            (ToolbarItemKind::Disconnect, "断开", 58, 3),
-            (
-                ToolbarItemKind::Pin,
-                if info.pinned { "已固定" } else { "固定" },
-                54,
-                if info.pinned { 4 } else { 0 },
-            ),
-            (
-                ToolbarItemKind::Fullscreen,
-                if info.fullscreen { "退出全屏" } else { "全屏" },
-                62,
-                0,
-            ),
-            (ToolbarItemKind::SpecialKeys, "按键 ▾", 60, 0),
-            (
-                ToolbarItemKind::Audio,
-                if info.audio_enabled { "声音" } else { "静音" },
-                54,
-                if info.audio_enabled { 0 } else { 2 },
-            ),
-            (ToolbarItemKind::Quality, "画质 ▾", 62, 4),
-            (
-                ToolbarItemKind::Control,
-                if info.control { "控制中" } else { "仅观看" },
-                66,
-                if info.control { 1 } else { 2 },
-            ),
-        ];
-
-        let mut rx = w - 12;
-        for (kind, label, bw, style) in right_items {
-            if rx - bw < lx + 4 {
-                break;
-            }
-            let brc = RECT { left: rx - bw, top: 8, right: rx, bottom: h - 8 };
-            let hovered = info.hover == Some(kind);
-            let pill_r = h - 16;
-            let (fill, border, fg) = match style {
-                1 => (
-                    if hovered { rgb(29, 78, 216) } else { rgb(37, 99, 235) },
-                    rgb(37, 99, 235),
-                    rgb(255, 255, 255),
-                ),
-                2 => (
-                    if hovered { rgb(254, 243, 199) } else { rgb(255, 251, 235) },
-                    rgb(253, 230, 138),
-                    rgb(180, 83, 9),
-                ),
-                3 => (
-                    if hovered { rgb(190, 18, 60) } else { rgb(225, 29, 72) },
-                    rgb(225, 29, 72),
-                    rgb(255, 255, 255),
-                ),
-                4 => (
-                    if hovered { rgb(226, 232, 240) } else { rgb(241, 245, 249) },
-                    rgb(226, 232, 240),
-                    rgb(24, 24, 27),
-                ),
-                _ => (
-                    if hovered { rgb(241, 245, 249) } else { rgb(248, 250, 253) },
-                    if hovered { rgb(226, 232, 240) } else { rgb(248, 250, 253) },
-                    rgb(24, 24, 27),
-                ),
-            };
-            // 普通按钮平时透明，露出毛玻璃；悬停时才有底
-            if style != 0 || hovered {
-                fill_round_rect(hdc, brc, pill_r, fill, border);
-            }
-            draw_text_in(hdc, label, brc, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            hits.push(HitRect { rect: brc, kind });
-            rx -= bw + 6;
-        }
+        paint_toolbar_right(hdc, w, h, lx, info, &mut hits);
 
         DeleteObject(f_name);
         DeleteObject(f_item);
-
     }
     hits
+}
+
+/// 工具条右侧那组按钮占的宽度（逻辑像素）：8 个按钮、按钮间距和右边留白。
+const TOOLBAR_RIGHT_W: i32 = 58 + 54 + 62 + 60 + 54 + 60 + 62 + 66 + 8 * 6 + 12;
+
+/// 工具条右侧胶囊操作组（从右往左排），排到 `lx` 放不下就不排了（最左边的几个先省掉）。
+fn paint_toolbar_right(hdc: HDC, w: i32, h: i32, lx: i32, info: &ToolbarDrawInfo<'_>, hits: &mut Vec<HitRect<ToolbarItemKind>>) {
+    // 右侧胶囊操作组（从右往左排）
+    let right_items: [(ToolbarItemKind, &str, i32, u8); 8] = [
+        (ToolbarItemKind::Disconnect, "断开", 58, 3),
+        (
+            ToolbarItemKind::Pin,
+            if info.pinned { "已固定" } else { "固定" },
+            54,
+            if info.pinned { 4 } else { 0 },
+        ),
+        (
+            ToolbarItemKind::Fullscreen,
+            if info.fullscreen { "退出全屏" } else { "全屏" },
+            62,
+            0,
+        ),
+        (ToolbarItemKind::SpecialKeys, "按键 ▾", 60, 0),
+        (
+            ToolbarItemKind::Audio,
+            if info.audio_enabled { "声音" } else { "静音" },
+            54,
+            if info.audio_enabled { 0 } else { 2 },
+        ),
+        (ToolbarItemKind::Stats, "信息 ▾", 60, 0),
+        (ToolbarItemKind::Quality, "画质 ▾", 62, 4),
+        (
+            ToolbarItemKind::Control,
+            if info.control { "控制中" } else { "仅观看" },
+            66,
+            if info.control { 1 } else { 2 },
+        ),
+    ];
+
+    let mut rx = w - 12;
+    for (kind, label, bw, style) in right_items {
+        if rx - bw < lx + 4 {
+            break;
+        }
+        let brc = RECT { left: rx - bw, top: 8, right: rx, bottom: h - 8 };
+        let hovered = info.hover == Some(kind);
+        let pill_r = h - 16;
+        let (fill, border, fg) = match style {
+            1 => (
+                if hovered { rgb(29, 78, 216) } else { rgb(37, 99, 235) },
+                rgb(37, 99, 235),
+                rgb(255, 255, 255),
+            ),
+            2 => (
+                if hovered { rgb(254, 243, 199) } else { rgb(255, 251, 235) },
+                rgb(253, 230, 138),
+                rgb(180, 83, 9),
+            ),
+            3 => (
+                if hovered { rgb(190, 18, 60) } else { rgb(225, 29, 72) },
+                rgb(225, 29, 72),
+                rgb(255, 255, 255),
+            ),
+            4 => (
+                if hovered { rgb(226, 232, 240) } else { rgb(241, 245, 249) },
+                rgb(226, 232, 240),
+                rgb(24, 24, 27),
+            ),
+            _ => (
+                if hovered { rgb(241, 245, 249) } else { rgb(248, 250, 253) },
+                if hovered { rgb(226, 232, 240) } else { rgb(248, 250, 253) },
+                rgb(24, 24, 27),
+            ),
+        };
+        // 普通按钮平时透明，露出毛玻璃；悬停时才有底
+        if style != 0 || hovered {
+            fill_round_rect(hdc, brc, pill_r, fill, border);
+        }
+        draw_text_in(hdc, label, brc, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        hits.push(HitRect { rect: brc, kind });
+        rx -= bw + 6;
+    }
 }
 
 /// 绘制状态角标。和工具条一样直接画在 `hdc` 上，逻辑像素坐标。
@@ -1050,25 +1103,28 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
 /// 4. 码率和丢包（网络丢包 / 补发后仍丢）
 /// 5. 最近 30 秒往返延迟的走势
 ///
-/// `_expanded` 保留参数位置：角标现在不挡鼠标、不能点开收起，始终是这一种样子。
-pub fn paint_stats_badge(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>, _expanded: bool) {
+/// 这是“详细”的样子；`mode` 是精简时改画一行（见 [`paint_stats_compact`]），隐藏时角标窗口不显示、不会画。
+pub fn paint_stats_badge(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>, mode: StatsMode) {
+    if mode == StatsMode::Compact {
+        paint_stats_compact(hdc, rc, hud);
+        return;
+    }
     let w = (rc.right - rc.left).max(1);
     let h = (rc.bottom - rc.top).max(1);
 
     unsafe {
         SetBkMode(hdc, TRANSPARENT as i32);
-        // 底板几乎全透明（由 layered::present 画），字用白色加深色描边，任何画面上都看得清
+        // 底板是 80% 透明的黑色（由 layered::present 画），字直接用白色，不加影子
         let full = RECT { left: 0, top: 0, right: w, bottom: h };
         let f_head = make_font(12, 600);
         let f_line = make_font(11, 500);
         let fonts = [f_head, f_line];
         let white = rgb(255, 255, 255);
-        let soft = rgb(226, 232, 240);
         let one_line = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
 
         let Some(hud) = hud else {
             SelectObject(hdc, f_line);
-            draw_text_outlined(hdc, "等待统计数据…", full, soft, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            draw_text_in(hdc, "Waiting for stats…", full, white, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             for f in fonts {
                 DeleteObject(f);
             }
@@ -1077,53 +1133,48 @@ pub fn paint_stats_badge(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>, _expande
 
         let ms = |v: Option<f64>| v.map_or("—".to_string(), |m| format!("{m:.1}"));
         let pct = |v: Option<f64>| v.map_or("0.0%".to_string(), |p| format!("{p:.1}%"));
-        let (pad, line_h) = (12, 17);
+        let (pad, line_h) = (10, 17);
         let row = |i: i32| RECT { left: pad, top: 6 + i * line_h, right: w - pad, bottom: 6 + (i + 1) * line_h };
+        // 窄而高：一行一项，名字靠左、数值靠右
+        let kv = |i: i32, key: &str, value: &str| {
+            draw_text_in(hdc, key, row(i), white, DT_LEFT | one_line);
+            draw_text_in(hdc, value, row(i), white, DT_RIGHT | one_line);
+        };
 
-        // 1. 线路 · 档位，右边时长
+        // 1. 线路 · 档位
         draw_dot(hdc, pad + 3, 6 + line_h / 2, 3, route_color(hud.route_kind));
         SelectObject(hdc, f_head);
-        let head = format!(
-            "{} · {} {:.0}fps {}",
-            hud.route_kind.label(),
-            hud.active_profile.resolution_label(),
-            hud.fps,
-            hud.active_profile.codec.label(),
-        );
-        let first = row(0);
-        draw_text_outlined(hdc, &head, RECT { left: pad + 12, right: w - pad - 40, ..first }, white, DT_LEFT | one_line);
+        let route = match hud.route_kind {
+            RouteKind::Lan => "LAN",
+            RouteKind::WanDirect => "P2P",
+            RouteKind::Ipv6 => "IPv6",
+        };
+        let res = match hud.active_profile.height {
+            720 | 1080 | 1440 | 2160 => hud.active_profile.resolution_label().to_string(),
+            h => format!("{h}p"),
+        };
+        let head = format!("{route} · {res} {:.0}fps {}", hud.fps, hud.active_profile.codec.label());
+        draw_text_in(hdc, &head, RECT { left: pad + 12, ..row(0) }, white, DT_LEFT | one_line);
         SelectObject(hdc, f_line);
+
+        // 2..7. 每行一项
         let elapsed = format!("{:02}:{:02}", hud.elapsed_secs / 60, hud.elapsed_secs % 60);
-        draw_text_outlined(hdc, &elapsed, first, soft, DT_RIGHT | one_line);
+        kv(1, "Time", &elapsed);
+        kv(2, "Latency", &format!("{} ms", ms(hud.capture_to_decode_ms)));
+        kv(3, "RTT", &format!("{} ms", ms(hud.rtt_ms)));
+        kv(4, "Cap/Enc/Dec", &format!("{}/{}/{}", ms(hud.capture_ms), ms(hud.encode_ms), ms(hud.decode_ms)));
+        // 收到的速率 / 主机编码器当前的码率（自动调码率后的值）；开了模拟限速时标在名字后面
+        let enc = hud.encoder_kbps.map_or("—".to_string(), |k| format!("{:.1}", f64::from(k) / 1000.0));
+        let key = hud
+            .bandwidth_limit_kbps
+            .map_or("Bitrate".to_string(), |k| format!("Bitrate (limit {})", f64::from(k) / 1000.0));
+        kv(5, &key, &format!("{:.1} / {enc} Mbps", hud.rx_mbps));
+        // 斜杠后面是补发之后仍然丢掉的
+        kv(6, "Loss", &format!("{} / {}", pct(hud.net_loss_pct), pct(hud.final_loss_pct)));
 
-        // 2. 画面延迟 + 往返
-        draw_text_outlined(
-            hdc,
-            &format!("画面延迟 {} ms · 往返 {} ms", ms(hud.capture_to_decode_ms), ms(hud.rtt_ms)),
-            row(1),
-            white,
-            DT_LEFT | one_line,
-        );
-        // 3. 各环节
-        draw_text_outlined(
-            hdc,
-            &format!("采集 {} · 编码 {} · 解码 {} ms", ms(hud.capture_ms), ms(hud.encode_ms), ms(hud.decode_ms)),
-            row(2),
-            soft,
-            DT_LEFT | one_line,
-        );
-        // 4. 码率和丢包
-        draw_text_outlined(
-            hdc,
-            &format!("{:.1} Mbps · 丢包 {}（补发后 {}）", hud.rx_mbps, pct(hud.net_loss_pct), pct(hud.final_loss_pct)),
-            row(3),
-            soft,
-            DT_LEFT | one_line,
-        );
-
-        // 5. 往返延迟走势：一条细线，不画坐标和标题
+        // 8. 往返延迟走势：一条细线，不画坐标和标题
         let (g_left, g_right) = (pad, w - pad);
-        let (plot_top, plot_bottom) = (6 + 4 * line_h + 3, h - 6);
+        let (plot_top, plot_bottom) = (6 + STATS_ROWS * line_h + 3, h - 6);
         let peak = hud.rtt_history.iter().filter_map(|(_, r)| *r).fold(0.0f32, f32::max);
         let ceiling = (2.0f32).powf(peak.max(1.0).log2().ceil()).max(5.0);
         let line_pen = CreatePen(PS_SOLID as i32, 2, rgb(147, 197, 253));
@@ -1155,8 +1206,109 @@ pub fn paint_stats_badge(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>, _expande
     }
 }
 
-/// 弹出“画质”原生菜单并把用户选择转换为 `UiAction`。
-pub fn show_quality_menu(owner: HWND, screen_pt: POINT, hud: Option<&HudSnapshot>) -> Option<UiAction> {
+/// 精简角标：一行，线路圆点 + 分辨率 帧率 编码，右边是总延迟（采集到解码）和丢包。
+///
+/// 丢包是网络丢包；补发后仍有丢包（画面会受影响）时整行数字变成琥珀色，后面跟上补发后的值。
+fn paint_stats_compact(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>) {
+    let w = (rc.right - rc.left).max(1);
+    let h = (rc.bottom - rc.top).max(1);
+    unsafe {
+        SetBkMode(hdc, TRANSPARENT as i32);
+        let font = make_font(12, 600);
+        let old = SelectObject(hdc, font);
+        let white = rgb(255, 255, 255);
+        let one_line = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+        let full = RECT { left: 0, top: 0, right: w, bottom: h };
+        match hud {
+            None => draw_text_in(hdc, "Waiting for stats…", full, white, DT_CENTER | one_line),
+            Some(hud) => {
+                let pad = 10;
+                draw_dot(hdc, pad + 3, h / 2, 3, route_color(hud.route_kind));
+                let res = match hud.active_profile.height {
+                    720 | 1080 | 1440 | 2160 => hud.active_profile.resolution_label().to_string(),
+                    other => format!("{other}p"),
+                };
+                let head = format!("{res} {:.0}fps {}", hud.fps, hud.active_profile.codec.label());
+                draw_text_in(hdc, &head, RECT { left: pad + 12, top: 0, right: w - pad, bottom: h }, white, DT_LEFT | one_line);
+                let latency = hud.capture_to_decode_ms.map_or("—".to_string(), |m| format!("{m:.0} ms"));
+                let net = hud.net_loss_pct.unwrap_or(0.0);
+                let fin = hud.final_loss_pct.unwrap_or(0.0);
+                let (loss, color) = if fin >= 0.05 {
+                    (format!("{net:.1}%/{fin:.1}%"), rgb(252, 211, 77))
+                } else {
+                    (format!("{net:.1}%"), white)
+                };
+                // 两列右对齐：丢包在最右，延迟在它左边
+                let loss_w = if fin >= 0.05 { 78 } else { 44 };
+                draw_text_in(hdc, &loss, RECT { left: w - pad - loss_w, top: 0, right: w - pad, bottom: h }, color, DT_RIGHT | one_line);
+                draw_text_in(
+                    hdc,
+                    &latency,
+                    RECT { left: w - pad - loss_w - 62, top: 0, right: w - pad - loss_w - 8, bottom: h },
+                    white,
+                    DT_RIGHT | one_line,
+                );
+            }
+        }
+        SelectObject(hdc, old);
+        DeleteObject(font);
+    }
+}
+
+/// 弹出“信息”菜单（状态角标显示成什么样），返回选中的样子；没选时为 None。
+pub fn show_stats_menu(owner: HWND, screen_pt: POINT, current: StatsMode) -> Option<StatsMode> {
+    const ID_DETAILED: usize = 901;
+    const ID_COMPACT: usize = 902;
+    const ID_HIDDEN: usize = 903;
+    let cmd = unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        let add = |id: usize, text: &str, checked: bool| {
+            let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+            AppendMenuW(menu, flags, id, wide(text).as_ptr());
+        };
+        AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, wide("状态信息").as_ptr());
+        add(ID_DETAILED, "详细（延迟分项、码率、走势）", current == StatsMode::Detailed);
+        add(ID_COMPACT, "精简（分辨率、帧率、延迟、丢包）", current == StatsMode::Compact);
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        add(ID_HIDDEN, "不显示", current == StatsMode::Hidden);
+        let res = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+            screen_pt.x,
+            screen_pt.y,
+            0,
+            owner,
+            null(),
+        ) as usize;
+        DestroyMenu(menu);
+        res
+    };
+    match cmd {
+        ID_DETAILED => Some(StatsMode::Detailed),
+        ID_COMPACT => Some(StatsMode::Compact),
+        ID_HIDDEN => Some(StatsMode::Hidden),
+        _ => None,
+    }
+}
+
+/// “画质”菜单里选了什么。
+pub enum QualityChoice {
+    /// 交给会话处理
+    Action(UiAction),
+    /// 换本机解码用的显卡（`gpus::available_decoders` 里的 device，None 为默认）
+    Decoder(Option<u32>),
+}
+
+/// 弹出“画质”原生菜单并把用户选择转换为 [`QualityChoice`]。`decoder` 是现在选的解码显卡。
+pub fn show_quality_menu(
+    owner: HWND,
+    screen_pt: POINT,
+    hud: Option<&HudSnapshot>,
+    decoder: Option<u32>,
+) -> Option<QualityChoice> {
     let profile = hud.map_or_else(VideoProfile::default, |h| h.active_profile);
     let follow = hud.is_some_and(|h| h.follow_host_resolution);
     let codecs = hud.map_or_else(|| vec![Codec::H264, Codec::Hevc], |h| h.available_codecs.clone());
@@ -1173,6 +1325,17 @@ pub fn show_quality_menu(owner: HWND, screen_pt: POINT, hud: Option<&HudSnapshot
     const ID_Q_HIGH: usize = 302;
     const ID_C_H264: usize = 401;
     const ID_C_HEVC: usize = 402;
+    const ID_LIMIT_BASE: usize = 600;
+    let limit = hud.and_then(|h| h.bandwidth_limit_kbps);
+    let limit_idx = BANDWIDTH_LIMITS.iter().position(|&(k, _)| k == limit).unwrap_or(0);
+    // 主机的编码器：700 是自动，701.. 是列表里的第几个
+    const ID_ENC_AUTO: usize = 700;
+    let encoders = hud.map_or_else(Vec::new, |h| h.host_encoders.clone());
+    let chosen_encoder = hud.and_then(|h| h.chosen_encoder.clone());
+    let actual_encoder = hud.and_then(|h| h.host_encoder.clone());
+    // 本机解码显卡：800 是默认，801.. 是列表里的第几个
+    const ID_DEC_AUTO: usize = 800;
+    let decoders = crate::gpus::available_decoders();
 
     let cmd = unsafe {
         let menu = CreatePopupMenu();
@@ -1212,6 +1375,70 @@ pub fn show_quality_menu(owner: HWND, screen_pt: POINT, hud: Option<&HudSnapshot
             }
         }
 
+        // 测试用：在本机模拟限速线路，看自动调码率的表现
+        let sub = CreatePopupMenu();
+        if !sub.is_null() {
+            for (i, &(_, label)) in BANDWIDTH_LIMITS.iter().enumerate() {
+                let flags = MF_STRING | if i == limit_idx { MF_CHECKED } else { MF_UNCHECKED };
+                AppendMenuW(sub, flags, ID_LIMIT_BASE + i, wide(label).as_ptr());
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let title = if limit_idx == 0 { "限制带宽（测试）".to_string() } else {
+                format!("限制带宽（测试）：{}", BANDWIDTH_LIMITS[limit_idx].1)
+            };
+            AppendMenuW(menu, MF_STRING | MF_POPUP, sub as usize, wide(&title).as_ptr());
+        }
+
+        // 测试用：主机用哪块显卡、哪家接口编码（旧版主机没有这个列表就不显示）
+        if !encoders.is_empty() {
+            let sub = CreatePopupMenu();
+            if !sub.is_null() {
+                let flags = |checked: bool| MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+                let auto_label = match actual_encoder.as_ref().filter(|_| chosen_encoder.is_none()) {
+                    Some(id) => match encoders.iter().find(|e| &e.id == id) {
+                        Some(e) => format!("自动（{}）", e.label),
+                        None => "自动".to_string(),
+                    },
+                    None => "自动".to_string(),
+                };
+                AppendMenuW(sub, flags(chosen_encoder.is_none()), ID_ENC_AUTO, wide(&auto_label).as_ptr());
+                for (i, e) in encoders.iter().enumerate() {
+                    let codecs = e.codecs.iter().map(|c| c.label()).collect::<Vec<_>>().join("/");
+                    let text = format!("{}（{codecs}）", e.label);
+                    let checked = chosen_encoder.as_ref() == Some(&e.id);
+                    AppendMenuW(sub, flags(checked), ID_ENC_AUTO + 1 + i, wide(&text).as_ptr());
+                }
+                // 选了但主机没用上（起不来、退回自动了）
+                let title = match &chosen_encoder {
+                    Some(id) if actual_encoder.as_ref().is_some_and(|a| a != id) => "编码器（测试）：没用上，已退回自动".to_string(),
+                    Some(id) => match encoders.iter().find(|e| &e.id == id) {
+                        Some(e) => format!("编码器（测试）：{}", e.label),
+                        None => "编码器（测试）".to_string(),
+                    },
+                    None => "编码器（测试）".to_string(),
+                };
+                AppendMenuW(menu, MF_STRING | MF_POPUP, sub as usize, wide(&title).as_ptr());
+            }
+        }
+
+        // 测试用：本机用哪块显卡解码
+        if decoders.len() > 1 {
+            let sub = CreatePopupMenu();
+            if !sub.is_null() {
+                let flags = |checked: bool| MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+                let default_label = format!("默认（{}）", decoders[0].adapter);
+                AppendMenuW(sub, flags(decoder.is_none()), ID_DEC_AUTO, wide(&default_label).as_ptr());
+                for (i, d) in decoders.iter().enumerate() {
+                    AppendMenuW(sub, flags(decoder == Some(d.device)), ID_DEC_AUTO + 1 + i, wide(&d.adapter).as_ptr());
+                }
+                let title = match decoders.iter().find(|d| Some(d.device) == decoder) {
+                    Some(d) => format!("解码显卡（测试）：{}", d.adapter),
+                    None => "解码显卡（测试）".to_string(),
+                };
+                AppendMenuW(menu, MF_STRING | MF_POPUP, sub as usize, wide(&title).as_ptr());
+            }
+        }
+
         let res = TrackPopupMenu(
             menu,
             TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
@@ -1225,7 +1452,19 @@ pub fn show_quality_menu(owner: HWND, screen_pt: POINT, hud: Option<&HudSnapshot
         res
     };
 
-    match cmd {
+    if cmd == ID_ENC_AUTO {
+        return Some(QualityChoice::Action(UiAction::SetEncoder(None)));
+    }
+    if let Some(e) = cmd.checked_sub(ID_ENC_AUTO + 1).and_then(|i| encoders.get(i)).filter(|_| cmd < ID_DEC_AUTO) {
+        return Some(QualityChoice::Action(UiAction::SetEncoder(Some(e.id.clone()))));
+    }
+    if cmd == ID_DEC_AUTO {
+        return Some(QualityChoice::Decoder(None));
+    }
+    if let Some(d) = cmd.checked_sub(ID_DEC_AUTO + 1).and_then(|i| decoders.get(i)).filter(|_| cmd < ID_DEC_AUTO + 100) {
+        return Some(QualityChoice::Decoder(Some(d.device)));
+    }
+    let action = match cmd {
         ID_FOLLOW => Some(UiAction::SetFollowHostResolution(true)),
         ID_H_720 => Some(UiAction::SetProfile(VideoProfile { height: 720, ..profile })),
         ID_H_1080 => Some(UiAction::SetProfile(VideoProfile { height: 1080, ..profile })),
@@ -1238,9 +1477,25 @@ pub fn show_quality_menu(owner: HWND, screen_pt: POINT, hud: Option<&HudSnapshot
         ID_Q_HIGH => Some(UiAction::SetProfile(VideoProfile { quality: Quality::High, ..profile })),
         ID_C_H264 => Some(UiAction::SetCodec(Codec::H264)),
         ID_C_HEVC => Some(UiAction::SetCodec(Codec::Hevc)),
+        id if (ID_LIMIT_BASE..ID_LIMIT_BASE + BANDWIDTH_LIMITS.len()).contains(&id) => {
+            Some(UiAction::SetBandwidthLimit(BANDWIDTH_LIMITS[id - ID_LIMIT_BASE].0))
+        }
         _ => None,
-    }
+    };
+    action.map(QualityChoice::Action)
 }
+
+/// “限制带宽（测试）”子菜单的选项：(kbps, 显示文字)，第一项是不限。
+const BANDWIDTH_LIMITS: [(Option<u32>, &str); 8] = [
+    (None, "不限制"),
+    (Some(50_000), "50 Mbps"),
+    (Some(30_000), "30 Mbps"),
+    (Some(20_000), "20 Mbps"),
+    (Some(10_000), "10 Mbps"),
+    (Some(5_000), "5 Mbps"),
+    (Some(3_000), "3 Mbps"),
+    (Some(1_000), "1 Mbps"),
+];
 
 /// 弹出“特殊按键”原生菜单，返回要依次发送给主机的输入事件。
 pub fn show_special_keys_menu(owner: HWND, screen_pt: POINT) -> Vec<InputEvent> {
@@ -1305,15 +1560,16 @@ pub fn show_special_keys_menu(owner: HWND, screen_pt: POINT) -> Vec<InputEvent> 
 /// 将叠加窗口摆好：工具条在标题栏下方居中，状态角标在视频画面右下角、对方任务栏上方。
 ///
 /// 尺寸按窗口 DPI 放大。`top_inset` 是自绘标题栏的高度；`video` 是视频画面在主窗口客户区里的位置，
-/// 没有时按整个客户区算。只负责位置和大小，内容由调用方随后重画。
+/// 没有时按整个客户区算。`toolbar_shown` 是工具条滑出来的程度（0 收起，1 完全出来，见 [`place_toolbar`]）。
+/// 只负责位置和大小，内容由调用方随后重画。
 #[allow(clippy::too_many_arguments)]
 pub fn sync_overlay_positions(
     main_hwnd: HWND,
     toolbar_hwnd: HWND,
     stats_hwnd: HWND,
     streaming: bool,
-    toolbar_visible: bool,
-    stats_expanded: bool,
+    toolbar_shown: f32,
+    stats_mode: StatsMode,
     top_inset: i32,
     video: Option<RECT>,
 ) {
@@ -1338,35 +1594,11 @@ pub fn sync_overlay_positions(
         let mut tl = POINT { x: 0, y: 0 };
         ClientToScreen(main_hwnd, &mut tl);
 
-        if !toolbar_hwnd.is_null() {
-            if toolbar_visible {
-                let tb_w = (cw - px(32)).min(px(TOOLBAR_MAX_W)).max(px(460).min(cw - px(16)).max(px(240)));
-                let tb_h = px(TOOLBAR_HEIGHT);
-                SetWindowPos(
-                    toolbar_hwnd,
-                    HWND_TOP,
-                    tl.x + (cw - tb_w) / 2,
-                    tl.y + top_inset + px(TOOLBAR_TOP_MARGIN),
-                    tb_w,
-                    tb_h,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-                // 系统模糊铺满整个窗口矩形，按胶囊形状裁掉圆角外面（内容自己的圆角边缘是抗锯齿的）。
-                // 只在尺寸变了时重设，免得每次挪窗口都重设区域、让分层窗口重绘
-                let mut rgn_box: RECT = std::mem::zeroed();
-                let current = GetWindowRgnBox(toolbar_hwnd, &mut rgn_box);
-                if current == 0 || rgn_box.right - rgn_box.left != tb_w || rgn_box.bottom - rgn_box.top != tb_h {
-                    let rgn = CreateRoundRectRgn(0, 0, tb_w + 1, tb_h + 1, tb_h, tb_h);
-                    if !rgn.is_null() {
-                        SetWindowRgn(toolbar_hwnd, rgn, 0);
-                    }
-                }
-            } else {
-                ShowWindow(toolbar_hwnd, SW_HIDE);
-            }
-        }
-        if !stats_hwnd.is_null() {
-            let (sw, sh) = if stats_expanded {
+        place_toolbar(main_hwnd, toolbar_hwnd, toolbar_shown, top_inset);
+        if !stats_hwnd.is_null() && stats_mode == StatsMode::Hidden {
+            ShowWindow(stats_hwnd, SW_HIDE);
+        } else if !stats_hwnd.is_null() {
+            let (sw, sh) = if stats_mode == StatsMode::Detailed {
                 (px(STATS_EXPANDED_W), px(STATS_EXPANDED_H))
             } else {
                 (px(STATS_COMPACT_W), px(STATS_COMPACT_H))
@@ -1378,12 +1610,87 @@ pub fn sync_overlay_positions(
             let min_y = top_inset + px(TOOLBAR_TOP_MARGIN + TOOLBAR_HEIGHT + 8);
             let sx = tl.x + (v.right - sw - px(12)).max(v.left + px(8));
             let sy = tl.y + (v.bottom - taskbar - sh - px(8)).max(min_y);
-            SetWindowPos(stats_hwnd, HWND_TOP, sx, sy, sw, sh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SetWindowPos(
+                stats_hwnd,
+                null_mut(),
+                sx,
+                sy,
+                sw,
+                sh,
+                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
         }
     }
 }
 
+/// 工具条的宽度（物理像素）：窗口宽减两边留白，最宽 [`TOOLBAR_MAX_W`]。
+fn toolbar_width(cw: i32, scale: f32) -> i32 {
+    let px = |v: i32| (v as f32 * scale).round() as i32;
+    (cw - px(32)).min(px(TOOLBAR_MAX_W)).max(px(460).min(cw - px(16)).max(px(240)))
+}
+
+/// 摆工具条：`shown` 是滑出来的程度，0 收起（隐藏窗口），1 完全出来。
+///
+/// 像 macOS 程序坞那样从顶边滑进来：窗口往上错开 `(1 - shown)` 个自身高度，
+/// 露出到标题栏（全屏时是屏幕顶边）上面的部分用窗口区域裁掉，看起来是从边上钻出来的；
+/// 同时整体透明度从 35% 渐到 100%。缓动由调用方算好（见 client 里的 `ToolbarAnim`）。
+pub fn place_toolbar(main_hwnd: HWND, toolbar_hwnd: HWND, shown: f32, top_inset: i32) {
+    unsafe {
+        if toolbar_hwnd.is_null() {
+            return;
+        }
+        if main_hwnd.is_null() || shown <= 0.0 {
+            ShowWindow(toolbar_hwnd, SW_HIDE);
+            return;
+        }
+        let mut crc: RECT = std::mem::zeroed();
+        if GetClientRect(main_hwnd, &mut crc) == 0 {
+            return;
+        }
+        let scale = window_scale(main_hwnd);
+        let px = |v: i32| (v as f32 * scale).round() as i32;
+        let cw = (crc.right - crc.left).max(1);
+        let mut tl = POINT { x: 0, y: 0 };
+        ClientToScreen(main_hwnd, &mut tl);
+        let tb_w = toolbar_width(cw, scale);
+        let tb_h = px(TOOLBAR_HEIGHT);
+        let shown = shown.min(1.0);
+        let travel = px(TOOLBAR_TOP_MARGIN + TOOLBAR_HEIGHT);
+        let offset = ((1.0 - shown) * travel as f32).round() as i32;
+        let y = tl.y + top_inset + px(TOOLBAR_TOP_MARGIN) - offset;
+        // 只改位置和大小，不动 Z 序：叠加窗口归会话窗口所有，本来就一直在它上面。
+        // 用 HWND_TOP 会把整组窗口（连同会话窗口）提到最前面。状态角标每秒刷新一次都会走到这里，
+        // 程序以管理员权限运行时系统不拦，会话窗口就不断弹到别的窗口前面。
+        SetWindowPos(
+            toolbar_hwnd,
+            null_mut(),
+            tl.x + (cw - tb_w) / 2,
+            y,
+            tb_w,
+            tb_h,
+            SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        // 完全出来时不设窗口区域：区域裁出来的圆角没有抗锯齿；圆角外面的像素本来就是全透明的。
+        // 滑动中只在顶上横着裁一刀（直边，不涉及圆角）
+        let hidden_rows = (tl.y + top_inset - y).clamp(0, tb_h);
+        if hidden_rows > 0 {
+            SetWindowRgn(toolbar_hwnd, CreateRectRgn(0, hidden_rows, tb_w, tb_h), 0);
+        } else {
+            SetWindowRgn(toolbar_hwnd, null_mut(), 0);
+        }
+        crate::layered::set_opacity(toolbar_hwnd, toolbar_opacity(shown));
+    }
+}
+
+/// 工具条滑出来 `shown` 时整体的不透明度：从 35% 渐到 100%。
+pub fn toolbar_opacity(shown: f32) -> u8 {
+    (255.0 * (0.35 + 0.65 * shown.clamp(0.0, 1.0))).round() as u8
+}
+
 /// 检查鼠标当前是否在会话窗口顶边触发带内。
+///
+/// 工具条收着时只认顶边中间三分之一：鼠标沿着顶边划过去（比如去点别的窗口、拖标题栏）不会弹出来。
+/// 出来之后整条工具条（左右再放宽一点）都算，方便点两头的按钮。
 pub fn cursor_in_top_trigger(main_hwnd: HWND, currently_visible: bool) -> bool {
     unsafe {
         if main_hwnd.is_null() || IsIconic(main_hwnd) != 0 {
@@ -1406,9 +1713,19 @@ pub fn cursor_in_top_trigger(main_hwnd: HWND, currently_visible: bool) -> bool {
         let zone_h = (if currently_visible { TOOLBAR_TOP_MARGIN + TOOLBAR_HEIGHT + 18 } else { 18 } as f32
             * scale)
             .round() as i32;
-        rx >= 0 && rx <= (crc.right - crc.left) && ry >= 0 && ry <= zone_h
+        let cw = crc.right - crc.left;
+        let (x0, x1) = if currently_visible {
+            let half = toolbar_width(cw, scale) / 2 + (16.0 * scale).round() as i32;
+            (cw / 2 - half, cw / 2 + half)
+        } else {
+            (cw / 3, cw * 2 / 3)
+        };
+        rx >= x0.max(0) && rx <= x1.min(cw) && ry >= 0 && ry <= zone_h
     }
 }
+
+/// 鼠标在触发带里停这么久工具条才出来：一扫而过不弹。
+const TOOLBAR_DWELL: Duration = Duration::from_millis(150);
 
 /// 保持工具条可见状态更新逻辑清晰。
 pub fn update_toolbar_auto_visibility(
@@ -1417,6 +1734,7 @@ pub fn update_toolbar_auto_visibility(
     menu_open: bool,
     peek_until: &mut Option<Instant>,
     leave_since: &mut Option<Instant>,
+    enter_since: &mut Option<Instant>,
     currently_visible: bool,
 ) -> bool {
     if pinned || menu_open {
@@ -1431,12 +1749,18 @@ pub fn update_toolbar_auto_visibility(
     }
     if cursor_in_top_trigger(main_hwnd, currently_visible) {
         *leave_since = None;
-        true
+        if currently_visible {
+            return true;
+        }
+        let since = enter_since.get_or_insert_with(Instant::now);
+        since.elapsed() >= TOOLBAR_DWELL
     } else if currently_visible {
+        *enter_since = None;
         let since = leave_since.get_or_insert_with(Instant::now);
         since.elapsed().as_millis() < 450
     } else {
         *leave_since = None;
+        *enter_since = None;
         false
     }
 }

@@ -5,6 +5,7 @@ use bytes::Bytes;
 use stream_proto::{CursorShape, InputEvent, MonitorInfo, VideoProfile};
 use tokio::sync::mpsc;
 
+pub mod rate;
 pub mod session;
 
 pub use session::{HostSessionConfig, HostSessionSummary, run_host_session};
@@ -40,6 +41,8 @@ pub struct CaptureConfig {
     pub keyframe_interval_secs: u32,
     /// 是否把光标画进视频。控制端在本地绘制光标时为 false。
     pub cursor_embedded: bool,
+    /// 用哪个编码器（[`VideoPipelineFactory::encoders`] 里的 id），`None` 表示自动选。
+    pub encoder_id: Option<String>,
 }
 
 impl Default for CaptureConfig {
@@ -54,6 +57,7 @@ impl Default for CaptureConfig {
             max_qp_override: None,
             keyframe_interval_secs: 0,
             cursor_embedded: true,
+            encoder_id: None,
         }
     }
 }
@@ -96,7 +100,15 @@ pub trait VideoPipeline: Send + Sync {
 
     fn force_keyframe(&self) -> Result<()>;
 
+    /// 只改编码码率（自动调码率用），不改分辨率帧率，也不强制关键帧。
+    fn set_bitrate_kbps(&self, kbps: u32) -> Result<()>;
+
     fn current_bitrate_kbps(&self) -> u32;
+
+    /// 实际在用的编码器 id（[`VideoPipelineFactory::encoders`] 里的），不知道时为 `None`。
+    fn encoder_id(&self) -> Option<String> {
+        None
+    }
 
     /// 运行中切换是否把光标画进视频。
     fn set_cursor_embedded(&self, _embedded: bool) -> Result<()> {
@@ -114,6 +126,11 @@ pub trait VideoPipelineFactory: Send + Sync {
     }
 
     fn display_layout_fingerprint(&self) -> Vec<(isize, i32, i32, i32, i32)>;
+
+    /// 可以让控制端选的视频编码器；空表示不能选（只用自动选的那个）。
+    fn encoders(&self) -> Vec<stream_proto::EncoderOption> {
+        Vec::new()
+    }
 
     fn create(
         &self,

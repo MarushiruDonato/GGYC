@@ -1242,6 +1242,8 @@ gst_amf_encoder_handle_frame (GstVideoEncoder * encoder,
     GST_ERROR_OBJECT (self, "Failed to reconfigure encoder");
     goto error;
   }
+  if (klass->apply_dynamic_props)
+    klass->apply_dynamic_props (self, priv->comp);
 
   result = priv->context->AllocBuffer (AMF_MEMORY_HOST,
       sizeof (guint32), &user_data);

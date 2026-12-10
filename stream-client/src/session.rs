@@ -44,6 +44,12 @@ pub struct ClientOptions {
     pub audio: bool,
     /// 是否让分辨率跟随主机当前显示器的实际高度（不放大超过主机屏幕）
     pub follow_host_resolution: bool,
+    /// 测试用：在本机模拟一条这么快的限速线路（kbps），超出的视频和声音包直接丢掉。
+    /// 会话中也可以用 [`UiAction::SetBandwidthLimit`] 改。
+    pub bandwidth_limit_kbps: Option<u32>,
+    /// 测试用：开流前让主机换成这个编码器（主机 `Capabilities::encoders` 里的 id）。
+    /// 会话中也可以用 [`UiAction::SetEncoder`] 改。
+    pub encoder: Option<String>,
 }
 
 impl Default for ClientOptions {
@@ -60,6 +66,8 @@ impl Default for ClientOptions {
             show_present_row: false,
             audio: false,
             follow_host_resolution: false,
+            bandwidth_limit_kbps: None,
+            encoder: None,
         }
     }
 }
@@ -163,6 +171,49 @@ async fn recv_input(rx: &mut Option<mpsc::UnboundedReceiver<InputEvent>>) -> Opt
     }
 }
 
+/// 接收报告的周期：每隔这么久告诉主机一次收到多少、丢了多少，主机据此调码率。
+const RECEIVER_REPORT_INTERVAL: Duration = Duration::from_millis(500);
+
+/// 发出切换编码器请求后，这么久之内收到的主机统计不用来更新菜单（可能是切换前发的）。
+const ENCODER_SWITCH_SETTLE: Duration = Duration::from_secs(3);
+
+/// 测试用的模拟限速线路：令牌桶，桶里的字节不够就把包丢掉（和运营商的限速一样，不排队、只丢包）。
+struct BandwidthLimiter {
+    kbps: u32,
+    bytes_per_sec: f64,
+    burst: f64,
+    tokens: f64,
+    last: Instant,
+    dropped: u64,
+}
+
+impl BandwidthLimiter {
+    fn new(kbps: u32) -> Self {
+        let bytes_per_sec = f64::from(kbps.max(100)) * 1000.0 / 8.0;
+        // 桶深约 20 ms 的量，至少 16 KB
+        let burst = (bytes_per_sec * 0.02).max(16.0 * 1024.0);
+        Self { kbps, bytes_per_sec, burst, tokens: burst, last: Instant::now(), dropped: 0 }
+    }
+
+    fn admit(&mut self, len: usize, now: Instant) -> bool {
+        let dt = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + dt * self.bytes_per_sec).min(self.burst);
+        if self.tokens >= len as f64 {
+            self.tokens -= len as f64;
+            true
+        } else {
+            self.dropped += 1;
+            false
+        }
+    }
+}
+
+/// 过一遍模拟限速；没开限速时总是放行。
+fn limiter_admits(limiter: &mut Option<BandwidthLimiter>, len: usize, now: Instant) -> bool {
+    limiter.as_mut().is_none_or(|l| l.admit(len, now))
+}
+
 struct SplitMix64(u64);
 
 impl SplitMix64 {
@@ -232,16 +283,27 @@ pub async fn run_client_session(
     if let Some(wanted) = opts.preferred_codec
         && wanted != codec
     {
-        diag::warn!("client: 对方或本机不支持 {wanted}，改用 {codec}");
+        diag::warn!("client: {wanted} not supported by both sides, using {codec}");
     }
-    diag::warn!(
-        "client: 视频编码 {codec}（{}，主机支持 {}，本机支持 {}）",
-        route_kind.label(),
+    diag::log!(
+        "client: video codec={codec} route={:?} host_codecs={} local_codecs={}",
+        route_kind,
         codec_list(&host_caps.codecs),
         codec_list(&client_caps.codecs),
     );
     active_profile.codec = codec;
 
+    // 开流前就换好编码器，免得先用默认的建一次管线
+    let initial_encoder = opts.encoder.clone().filter(|id| {
+        let known = host_caps.encoders.iter().any(|e| &e.id == id);
+        if !known {
+            diag::warn!("client: host has no encoder {id}, available: {:?}", host_caps.encoders.iter().map(|e| &e.id).collect::<Vec<_>>());
+        }
+        known
+    });
+    if let Some(id) = &initial_encoder {
+        write_control(&mut ctrl_tx, &ControlMessage::SetEncoder { id: Some(id.clone()) }).await?;
+    }
     write_control(
         &mut ctrl_tx,
         &ControlMessage::StartStream {
@@ -301,6 +363,25 @@ pub async fn run_client_session(
     };
     let mut reassembler = FrameReassembler::new(Duration::from_millis(initial_jitter));
     let mut prng = SplitMix64(0x2026_1204_cafe_babe);
+    let mut limiter = opts.bandwidth_limit_kbps.map(BandwidthLimiter::new);
+    if let Some(l) = &limiter {
+        diag::log!("client: simulated bandwidth limit {} kbps", l.kbps);
+    }
+    // 接收报告：主机支持自动调码率时才发（旧版主机不认识这条消息，收到会断开）
+    let send_reports = host_caps.rate_control;
+    let mut report_base = (0u64, 0u64);
+    let mut report_bytes = 0u64;
+    // 报告周期从收到第一个视频包算起：否则第一份报告把开流前的空等也算进去，
+    // 收到的速率被摊薄（实测 30 Mbps 的线路第一份报告只有 4 Mbps），主机就降得太狠、爬得很慢
+    let mut report_at: Option<Instant> = None;
+    let mut tick_report = tokio::time::interval(RECEIVER_REPORT_INTERVAL);
+    let mut encoder_kbps: Option<u32> = None;
+    // 主机实际在用的编码器，和控制端选的那个（None 为自动）
+    let mut host_encoder: Option<String> = None;
+    let mut bandwidth_limited = false;
+    let mut chosen_encoder: Option<String> = initial_encoder;
+    // 最近一次发出切换编码器请求的时刻
+    let mut encoder_switch_at: Option<Instant> = chosen_encoder.as_ref().map(|_| Instant::now());
 
     let mut hb_seq = 1u64;
     let mut tick_10ms = tokio::time::interval(Duration::from_millis(10));
@@ -309,7 +390,7 @@ pub async fn run_client_session(
     // 每秒写一行日志用的计数
     let mut stat_frames = 0u64;
     let mut stat_at = Instant::now();
-    diag::log!("client: 会话开始，主机 {}，档位 {}", conn.remote_address(), active_profile.display_label());
+    diag::log!("client: session start host={} profile=\"{}\"", conn.remote_address(), active_profile.log_label());
 
     let mut capture_samples: Vec<f64> = Vec::new();
     let mut encode_samples: Vec<f64> = Vec::new();
@@ -350,7 +431,23 @@ pub async fn run_client_session(
         tokio::select! {
             ctrl_msg = ctrl_in_rx.recv() => {
                 match ctrl_msg {
-                    Some(Ok(ControlMessage::HostStats { capture_us, encode_us, profile, .. })) => {
+                    Some(Ok(ControlMessage::HostStats { capture_us, encode_us, bitrate_kbps, profile, encoder, selected_encoder, bandwidth_limited: limited })) => {
+                        host_encoder = encoder;
+                        if limited != bandwidth_limited {
+                            diag::log!("client: host says the link {} carry this profile", if limited { "cannot" } else { "can" });
+                        }
+                        bandwidth_limited = limited;
+                        // 主机说现在选的是哪个（选的那个起不来时它会退回自动），菜单跟着它走。
+                        // 刚发出切换请求的一小会儿里，收到的可能还是切换前的统计，不跟
+                        if !host_caps.encoders.is_empty()
+                            && encoder_switch_at.is_none_or(|t| t.elapsed() >= ENCODER_SWITCH_SETTLE)
+                        {
+                            if selected_encoder != chosen_encoder {
+                                diag::log!("client: host reports encoder selection {}", selected_encoder.as_deref().unwrap_or("auto"));
+                            }
+                            chosen_encoder = selected_encoder;
+                        }
+                        encoder_kbps = Some(bitrate_kbps);
                         let cap_ms = f64::from(capture_us) / 1000.0;
                         let enc_ms = f64::from(encode_us) / 1000.0;
                         latest_capture_ms = Some(cap_ms);
@@ -376,7 +473,7 @@ pub async fn run_client_session(
                                 sink.set_remote_cursor(&shape, source_width_px(&monitors_list, active_monitor));
                                 remote_cursor = Some(shape);
                             }
-                            Err(err) => diag::warn!("client: 忽略无效的光标形状: {err:#}"),
+                            Err(err) => diag::warn!("client: ignoring invalid cursor shape: {err:#}"),
                         }
                     }
                     Some(Ok(ControlMessage::CursorVisible { visible })) => {
@@ -408,7 +505,7 @@ pub async fn run_client_session(
                     if tx.write_all(&buf).await.is_ok() {
                         input_events_sent += batch.len() as u64;
                     } else {
-                        diag::warn!("client: 键鼠输入流已断开，停止发送键鼠");
+                        diag::warn!("client: input stream closed, stopped sending input");
                         input_tx = None;
                         input_rx = None;
                     }
@@ -428,11 +525,13 @@ pub async fn run_client_session(
                         }
                     }
                     Datagram::VideoShard(shard) => {
-                        if prng.should_drop(opts.simulated_loss) {
+                        if prng.should_drop(opts.simulated_loss) || !limiter_admits(&mut limiter, bytes.len(), now) {
                             continue;
                         }
                         let pkt_len = bytes.len();
                         total_rx_bytes += pkt_len as u64;
+                        report_at.get_or_insert(now);
+                        report_bytes += pkt_len as u64;
                         bytes_window.push_back((now, pkt_len));
                         let (frames, nacks) = reassembler.push_shard(shard, now);
                         for nack in nacks {
@@ -443,11 +542,13 @@ pub async fn run_client_session(
                         }
                     }
                     Datagram::VideoFec(fec) => {
-                        if prng.should_drop(opts.simulated_loss) {
+                        if prng.should_drop(opts.simulated_loss) || !limiter_admits(&mut limiter, bytes.len(), now) {
                             continue;
                         }
                         let pkt_len = bytes.len();
                         total_rx_bytes += pkt_len as u64;
+                        report_at.get_or_insert(now);
+                        report_bytes += pkt_len as u64;
                         bytes_window.push_back((now, pkt_len));
                         let (frames, nacks) = reassembler.push_fec(fec, now);
                         for nack in nacks {
@@ -458,6 +559,9 @@ pub async fn run_client_session(
                         }
                     }
                     Datagram::Audio(pkt) => {
+                        if !limiter_admits(&mut limiter, bytes.len(), now) {
+                            continue;
+                        }
                         // 只统计向前的跳号；乱序晚到的包照样交给后端，由它决定播不播
                         if let Some(expected) = audio_next_seq {
                             let gap = pkt.seq.wrapping_sub(expected);
@@ -557,7 +661,7 @@ pub async fn run_client_session(
                         kf_recovered = false;
                         last_keyframe_sent_at = Some(now);
                         keyframe_requests_sent += 1;
-                        diag::log!("client: 请求关键帧（第 {keyframe_requests_sent} 次），已解码 {frames_decoded} 帧");
+                        diag::log!("client: requesting keyframe kf_req={keyframe_requests_sent} decoded={frames_decoded}");
                         let _ = write_control(&mut ctrl_tx, &ControlMessage::RequestKeyframe).await;
                     }
                 }
@@ -637,6 +741,20 @@ pub async fn run_client_session(
                             // 控制时本地绘制光标（没有视频延迟），仅观看时让主机把光标画进视频
                             let _ = write_control(&mut ctrl_tx, &ControlMessage::SetCursorMode { embedded: !on }).await;
                         }
+                        UiAction::SetEncoder(id) => {
+                            if !host_caps.encoders.is_empty() && id != chosen_encoder {
+                                diag::log!("client: asking host for encoder {}", id.as_deref().unwrap_or("auto"));
+                                chosen_encoder = id.clone();
+                                // 等主机报告新管线用的是哪个
+                                host_encoder = None;
+                                encoder_switch_at = Some(Instant::now());
+                                let _ = write_control(&mut ctrl_tx, &ControlMessage::SetEncoder { id }).await;
+                            }
+                        }
+                        UiAction::SetBandwidthLimit(kbps) => {
+                            diag::log!("client: simulated bandwidth limit {}", kbps.map_or("off".to_string(), |k| format!("{k} kbps")));
+                            limiter = kbps.map(BandwidthLimiter::new);
+                        }
                         UiAction::SetAudio(enabled) => {
                             if audio_enabled != enabled {
                                 audio_enabled = enabled;
@@ -676,6 +794,28 @@ pub async fn run_client_session(
                 {
                     break;
                 }
+            }
+
+            _ = tick_report.tick(), if send_reports => {
+                let now = Instant::now();
+                let st = reassembler.stats(now);
+                let received = st.packets_received.saturating_sub(report_base.0);
+                // 迟到的包会把之前算的丢包扣回去，所以累计值可能变小
+                let lost = st.packets_lost_raw.saturating_sub(report_base.1);
+                report_base = (st.packets_received, st.packets_lost_raw);
+                let Some(since) = report_at else {
+                    continue;
+                };
+                let ms = now.saturating_duration_since(since).as_millis().max(1) as u64;
+                let rx_kbps = report_bytes * 8 / ms;
+                report_bytes = 0;
+                report_at = Some(now);
+                let report = ControlMessage::ReceiverReport {
+                    received: received.min(u64::from(u32::MAX)) as u32,
+                    lost: lost.min(u64::from(u32::MAX)) as u32,
+                    rx_kbps: rx_kbps.min(u64::from(u32::MAX)) as u32,
+                };
+                let _ = write_control(&mut ctrl_tx, &report).await;
             }
 
             _ = tick_500ms.tick() => {
@@ -732,6 +872,12 @@ pub async fn run_client_session(
                     available_codecs: available_codecs.clone(),
                     elapsed_secs: session_start.elapsed().as_secs(),
                     follow_host_resolution: follow_host,
+                    encoder_kbps,
+                    bandwidth_limit_kbps: limiter.as_ref().map(|l| l.kbps),
+                    host_encoders: host_caps.encoders.clone(),
+                    chosen_encoder: chosen_encoder.clone(),
+                    host_encoder: host_encoder.clone(),
+                    bandwidth_limited,
                 };
                 sink.update_hud(&hud);
                 if diag::enabled() && stat_at.elapsed() >= Duration::from_secs(1) {
@@ -739,21 +885,26 @@ pub async fn run_client_session(
                     let ms = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.1}"));
                     let path = conn.stats().path;
                     diag::log!(
-                        "client: 统计 解码 {:.0} 帧/秒，采集到解码 {} ms，解码 {} ms，主机采集 {} ms 编码 {} ms，往返 {} ms，收 {rx_mbps:.2} Mbps，网络丢包 {}% 恢复后 {}%，白要的补发 {} 包，累计关键帧请求 {keyframe_requests_sent}，超过 100 ms 的卡顿 {freeze_over_100ms} 次，声音 收 {} 丢 {}；链路 往返 {:.1} ms，累计丢包 {}/{}",
+                        "client: stats decode_fps={:.0} cap_to_dec_ms={} decode_ms={} host_cap_ms={} enc_ms={} rtt_ms={} rx_mbps={rx_mbps:.2} enc_kbps={} net_loss={}% final_loss={}% wasted_rtx={} kf_req={keyframe_requests_sent} stalls_100ms={freeze_over_100ms} self_stalls={} audio_rx={} audio_lost={} link_rtt_ms={:.1} link_lost={}/{}{}",
                         (frames_decoded - stat_frames) as f64 / secs,
                         ms(hud.capture_to_decode_ms),
                         ms(hud.decode_ms),
                         ms(hud.capture_ms),
                         ms(hud.encode_ms),
                         ms(hud.rtt_ms),
+                        encoder_kbps.map_or("-".to_string(), |k| k.to_string()),
                         ms(hud.net_loss_pct),
                         ms(hud.final_loss_pct),
                         loss.packets_rtx_unneeded,
+                        loss.self_stalls,
                         audio_stats.0,
                         audio_stats.1,
                         path.rtt.as_secs_f64() * 1000.0,
                         path.lost_packets,
                         path.sent_packets,
+                        limiter
+                            .as_ref()
+                            .map_or(String::new(), |l| format!(" sim_limit_kbps={} sim_dropped={}", l.kbps, l.dropped)),
                     );
                     stat_frames = frames_decoded;
                     stat_at = Instant::now();
@@ -819,7 +970,7 @@ pub async fn run_client_session(
     if let Some(quinn::ConnectionError::ApplicationClosed(close)) = conn.close_reason()
         && stream_proto::host_ended_on_purpose(&close.reason)
     {
-        diag::log!("client: 主机主动结束了会话（{}）", String::from_utf8_lossy(&close.reason));
+        diag::log!("client: host ended the session ({})", String::from_utf8_lossy(&close.reason));
         summary.host_ended = true;
     }
     Ok(summary)

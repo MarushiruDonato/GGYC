@@ -81,10 +81,22 @@ impl From<QualityArg> for Quality {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum TaskAction {
+    Install,
+    Remove,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// 启动桌面图形界面（不带子命令直接运行程序时默认进入）。
     Gui,
+    /// 安装包用：登记或删除“以管理员权限启动”的计划任务（需要管理员权限）。
+    #[command(hide = true)]
+    ElevationTask {
+        #[arg(value_enum)]
+        action: TaskAction,
+    },
     /// 设备配对。不带参数：显示配对码并等待对方；带配对码：向显示配对码的设备发起配对。
     /// 配对期间本机的主机程序不能同时运行。
     Pair {
@@ -100,6 +112,13 @@ enum Command {
     Unpair { device: String },
     /// 网络诊断：信令是否在线、局域网地址、公网地址与 NAT 类型。
     Doctor,
+    /// 编码器诊断：列出本机每个硬件编码器的属性和取值范围，并把每个编码器各试跑几秒，
+    /// 结果写进日志（跑完自动用记事本打开）。
+    ProbeEncoders {
+        /// 每个编码器每种格式跑几秒
+        #[arg(long, default_value_t = 8)]
+        seconds: u64,
+    },
     /// 启动 Windows 主机端：等待局域网直连，以及已配对设备经打洞建立的直连。
     Host {
         #[arg(long, default_value = "0.0.0.0:50680")]
@@ -167,6 +186,14 @@ enum Command {
         /// 不传输主机的系统声音
         #[arg(long)]
         no_audio: bool,
+        /// 测试用：在本机模拟一条这么快的限速线路（Mbps），超出的包直接丢掉，用来看自动调码率的表现。
+        /// 会话窗口的“画质”菜单里也能改。
+        #[arg(long)]
+        bandwidth_limit_mbps: Option<f64>,
+        /// 测试用：让主机用这个编码器，比如 amf:0、mf:1、qsv:0（主机日志里 `gpus: encoders` 那行有全部 id）。
+        /// 会话窗口的“画质”菜单里也能改。
+        #[arg(long)]
+        encoder: Option<String>,
         #[arg(long)]
         frames: Option<u64>,
         #[arg(long)]
@@ -242,23 +269,23 @@ impl VideoSink for NullVideoSink {
 /// 命令行里把 peerlink 的事件打印到 stderr。
 fn cli_sink() -> Sink {
     Arc::new(|event| match event {
-        Event::SignalingOffline => diag::warn!("没连上信令服务器，对方可能找不到本机"),
+        Event::SignalingOffline => diag::warn!("app: signaling server unreachable, peers may not find this device"),
         Event::PairCode { code, expires_in_secs } => {
-            diag::warn!("配对码：{code}（{} 分钟内有效，过期自动换新的）", expires_in_secs / 60);
-            diag::warn!("在另一台设备上执行：ggyc pair {code}");
-            diag::warn!("等待对方输入配对码……（Ctrl+C 取消）");
+            diag::warn!("pair: pairing code {code} (valid for {} min, renewed automatically)", expires_in_secs / 60);
+            diag::warn!("pair: on the other device run: ggyc pair {code}");
+            diag::warn!("pair: waiting for peer to enter the code (Ctrl+C to cancel)");
         }
-        Event::AwaitingApproval => diag::warn!("已找到对方，等对方点“允许”……"),
+        Event::AwaitingApproval => diag::warn!("pair: peer found, waiting for peer to click \"Allow\""),
         Event::PairRejected { failures, max } => {
-            diag::warn!("收到一次口令错误的配对请求（{failures}/{max}）")
+            diag::warn!("pair: rejected a pairing request with wrong code ({failures}/{max})")
         }
-        Event::PairError { error } => diag::warn!("一次配对请求出错：{error}"),
-        Event::Connecting { device } => diag::warn!("正在联系 {device}……"),
-        Event::Punching => diag::warn!("正在打洞……"),
-        Event::Retrying { error } => diag::warn!("{error}"),
-        Event::Connected { device, addr } => diag::warn!("已和 {device} 建立直连：{addr}"),
-        Event::Unpaired { id } => diag::warn!("拒绝了一台未配对的设备：{id}"),
-        Event::TunnelFailed { device, error } => diag::warn!("{device} 的连接请求失败：\n{error}"),
+        Event::PairError { error } => diag::warn!("pair: pairing request error: {error}"),
+        Event::Connecting { device } => diag::warn!("tunnel: contacting {device}"),
+        Event::Punching => diag::warn!("tunnel: punching"),
+        Event::Retrying { error } => diag::warn!("tunnel: retrying: {error}"),
+        Event::Connected { device, addr } => diag::warn!("tunnel: direct connection to {device} established: {addr}"),
+        Event::Unpaired { id } => diag::warn!("tunnel: rejected unpaired device {id}"),
+        Event::TunnelFailed { device, error } => diag::warn!("tunnel: connection request from {device} failed:\n{error}"),
         _ => {}
     })
 }
@@ -345,7 +372,7 @@ impl Link {
                 .await;
                 match connected {
                     Ok((_device, tunnel, report)) => {
-                        diag::warn!("{report}");
+                        diag::warn!("tunnel: {report}");
                         Ok(Self { conn: tunnel.conn.clone(), lan: None, p2p: Some((tunnel, endpoint)) })
                     }
                     Err(err) => {
@@ -420,7 +447,7 @@ fn resolve_plugin_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 fn print_summary(summary: &ClientSessionSummary, json: bool) -> Result<()> {
-    diag::log!("app: 会话摘要 {}", serde_json::to_string(summary).unwrap_or_default());
+    diag::log!("app: session summary {}", serde_json::to_string(summary).unwrap_or_default());
     if json {
         println!("{}", serde_json::to_string_pretty(summary)?);
         return Ok(());
@@ -497,10 +524,10 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             // --json 时 stdout 只输出 JSON 行，人类可读的提示改走 stderr
             let info = |msg: String| {
                 if json {
-                    diag::warn!("{msg}");
+                    diag::warn!("host: {msg}");
                 } else {
                     println!("{msg}");
-                    diag::log!("{msg}");
+                    diag::log!("host: {msg}");
                 }
             };
             let emit = |value: serde_json::Value| {
@@ -513,21 +540,21 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             // init_gstreamer 内部已校验两个元素都来自自建插件，不一致会直接报错
             init_gstreamer(&pdir)?;
             let (sc_path, amf_path) = verify_plugins_loaded()?;
-            info(format!("已加载插件:\n  采集: {}\n  编码: {}", sc_path.display(), amf_path.display()));
+            info(format!("plugins loaded\n  capture: {}\n  encoder: {}", sc_path.display(), amf_path.display()));
 
             let profile = build_profile(height, fps, quality)?;
             let bind_addr = parse_target_addr(&bind, 50680)?;
             let factory = Arc::new(WinPipelineFactory);
             let monitors = stream_host::VideoPipelineFactory::enumerate_monitors(factory.as_ref());
-            info("检测到显示器:".into());
+            info(format!("monitors found: {}", monitors.len()));
             for m in &monitors {
                 info(format!(
-                    "  [{}] {} ({}x{}){}",
+                    "  monitor [{}] {} {}x{}{}",
                     m.index,
                     m.name,
                     m.width,
                     m.height,
-                    if m.is_primary { " [主屏]" } else { "" }
+                    if m.is_primary { " primary" } else { "" }
                 ));
             }
 
@@ -563,7 +590,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                         let fallback = SocketAddr::new(bind_addr.ip(), 0);
                         let server = LanServer::bind(fallback).with_context(|| format!("{err:#}；换端口也失败"))?;
                         diag::warn!(
-                            "端口 {} 用不了（{err:#}），改用 {}。局域网按 IP 直连时要写这个新端口。",
+                            "host: port {} unavailable ({err:#}), using {} instead; LAN direct-by-IP must use the new port",
                             bind_addr.port(),
                             server.local_addr().port()
                         );
@@ -571,10 +598,10 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                     }
                     Err(err) => return Err(err),
                 };
-                info(format!("GGYC 主机已就绪，监听 {}（按 Ctrl+C 停止）", server.local_addr()));
+                info(format!("host ready, listening on {} (Ctrl+C to stop)", server.local_addr()));
                 if !media_win::input::is_elevated() {
                     info(
-                        "提示：主机不是以管理员身份运行。远程键鼠对管理员窗口无效，以管理员权限运行的软件（如部分输入法的语音热键）也收不到按键；需要时请在“以管理员身份运行”的终端里启动主机。"
+                        "note: host is not elevated; remote input cannot reach admin windows or apps running as admin. Start the host from an elevated terminal if needed"
                             .to_string(),
                     );
                 }
@@ -593,13 +620,13 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                         Ok((store, endpoint)) => {
                             let paired = store.devices().map(|d| d.len()).unwrap_or(0);
                             info(format!(
-                                "已上线等待已配对设备（共 {paired} 台）。本机设备 ID：{}",
+                                "online for paired devices paired={paired} device_id={}",
                                 endpoint.id()
                             ));
                             Some((store, endpoint))
                         }
                         Err(err) => {
-                            diag::warn!("无法上线等待已配对设备，只接受局域网 IP 直连：{err:#}");
+                            diag::warn!("host: cannot go online for paired devices, accepting LAN IP connections only: {err:#}");
                             None
                         }
                     }
@@ -622,7 +649,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                                     Some((conn, peer, None))
                                 }
                                 Err(err) => {
-                                    diag::warn!("握手失败: {err:#}");
+                                    diag::warn!("host: handshake failed: {err:#}");
                                     continue 'accept;
                                 }
                             }
@@ -637,11 +664,11 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                         } => match res {
                             Ok((device, tunnel, report)) => {
                                 info(format!("{report}"));
-                                let peer = format!("{}（{}）", device.name, tunnel.peer_addr());
+                                let peer = format!("{} ({})", device.name, tunnel.peer_addr());
                                 Some((tunnel.conn.clone(), peer, Some(tunnel)))
                             }
                             Err(err) => {
-                                diag::warn!("已停止等待已配对设备：{err:#}");
+                                diag::warn!("host: stopped waiting for paired devices: {err:#}");
                                 None
                             }
                         },
@@ -650,7 +677,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                         p2p = None;
                         continue;
                     };
-                    info(format!("控制端已连接: {peer}"));
+                    info(format!("controller connected peer={peer}"));
                     emit(serde_json::json!({ "event": "connected", "peer": peer }));
                     // 会话放到独立任务里：Ctrl+C 时先关闭连接，让会话正常拆除管线后再退出
                     let mut session = tokio::spawn(run_host_session(conn.clone(), factory.clone(), cfg.clone()));
@@ -663,15 +690,15 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                     };
                     match res {
                         Ok(Ok(summary)) => {
-                            info(format!("会话结束: {summary:?}"));
+                            info(format!("session end {summary:?}"));
                             emit(serde_json::json!({ "event": "session_end", "peer": peer, "ok": true, "summary": summary }));
                         }
                         Ok(Err(err)) => {
-                            diag::warn!("会话异常结束: {err:#}");
+                            diag::warn!("host: session ended with error: {err:#}");
                             emit(serde_json::json!({ "event": "session_end", "peer": peer, "ok": false, "error": format!("{err:#}") }));
                         }
                         Err(err) => {
-                            diag::warn!("会话任务崩溃: {err}");
+                            diag::warn!("host: session task panicked: {err}");
                             emit(serde_json::json!({ "event": "session_end", "peer": peer, "ok": false, "error": err.to_string() }));
                         }
                     }
@@ -682,7 +709,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                         break;
                     }
                 }
-                info("收到退出信号，关闭主机...".into());
+                info("exit signal received, shutting down host".into());
                 if let Some((_, endpoint)) = p2p {
                     endpoint.close().await;
                 }
@@ -705,6 +732,8 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             display_sync: _,
             view_only,
             no_audio,
+            bandwidth_limit_mbps,
+            encoder,
             frames,
             json,
             plugin_dir: _,
@@ -712,6 +741,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             if !(0.0..=0.2).contains(&loss) {
                 bail!("--loss 必须在 0.0..=0.2 之间");
             }
+            let bandwidth_limit_kbps = bandwidth_limit_mbps.map(|m| (m * 1000.0).max(100.0) as u32);
             let target = parse_target(&target);
             let profile = build_profile(height, fps, quality)?;
             let sink: Box<dyn VideoSink> = if no_display {
@@ -732,6 +762,8 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                 // 所以没指定编码时在 Windows 上优先用 HEVC；主机不支持时协商会退回 H.264。
                 preferred_codec: Option::<Codec>::from(codec).or(Some(Codec::Hevc)),
                 audio: !no_display && !no_audio,
+                bandwidth_limit_kbps,
+                encoder,
                 ..Default::default()
             };
             let summary = rt.block_on(async move {
@@ -743,6 +775,16 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             print_summary(&summary, json)
         }
 
+        Command::ProbeEncoders { seconds } => {
+            init_gstreamer(&resolve_plugin_dir(None)?)?;
+            eprintln!("正在检测编码器，大约要一两分钟……");
+            media_win::probe::probe_encoders(seconds);
+            if let Some(path) = diag::current_path() {
+                eprintln!("报告：{}", path.display());
+                let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
+            }
+            Ok(())
+        }
         Command::Bench {
             frames,
             source,
@@ -829,7 +871,12 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             })?;
             print_summary(&summary, json)
         }
-        Command::Gui | Command::Pair { .. } | Command::Devices | Command::Unpair { .. } | Command::Doctor => {
+        Command::Gui
+        | Command::ElevationTask { .. }
+        | Command::Pair { .. }
+        | Command::Devices
+        | Command::Unpair { .. }
+        | Command::Doctor => {
             unreachable!("GUI 与配对类命令在 main 里已经处理")
         }
     }
@@ -851,6 +898,8 @@ fn run_macos_command(cmd: Command) -> Result<()> {
             display_sync,
             view_only,
             no_audio,
+            bandwidth_limit_mbps,
+            encoder,
             frames,
             json,
             plugin_dir: _,
@@ -858,6 +907,7 @@ fn run_macos_command(cmd: Command) -> Result<()> {
             if !(0.0..=0.2).contains(&loss) {
                 bail!("--loss 必须在 0.0..=0.2 之间");
             }
+            let bandwidth_limit_kbps = bandwidth_limit_mbps.map(|m| (m * 1000.0).max(100.0) as u32);
             let target = parse_target(&target);
             let profile = build_profile(height, fps, quality)?;
             let opts = ClientOptions {
@@ -869,6 +919,8 @@ fn run_macos_command(cmd: Command) -> Result<()> {
                 preferred_codec: codec.into(),
                 show_present_row: !no_display,
                 audio: !no_display && !no_audio,
+                bandwidth_limit_kbps,
+                encoder,
                 ..Default::default()
             };
             let summary = media_mac::run_with_appkit(move || {
@@ -889,10 +941,15 @@ fn run_macos_command(cmd: Command) -> Result<()> {
             })?;
             print_summary(&summary, json)
         }
-        Command::Host { .. } | Command::Bench { .. } => {
+        Command::Host { .. } | Command::Bench { .. } | Command::ProbeEncoders { .. } => {
             bail!("目前只有 Windows 支持 host 与 bench，Mac 端请使用 `ggyc connect <设备名或 IP>`")
         }
-        Command::Gui | Command::Pair { .. } | Command::Devices | Command::Unpair { .. } | Command::Doctor => {
+        Command::Gui
+        | Command::ElevationTask { .. }
+        | Command::Pair { .. }
+        | Command::Devices
+        | Command::Unpair { .. }
+        | Command::Doctor => {
             unreachable!("GUI 与配对类命令在 main 里已经处理")
         }
     }
@@ -908,14 +965,29 @@ fn main() -> Result<()> {
     // SAFETY: 此时还没有创建任何其他线程。
     unsafe { peerlink::ignore_system_proxy() };
     let cli = Cli::parse();
+    // 不带参数启动（双击、开始菜单、开机自启）；终端里明确写 `ggyc gui` 的不换成管理员进程
+    let plain_launch = cli.cmd.is_none();
     let cmd = cli.cmd.unwrap_or(Command::Gui);
+    if let Command::ElevationTask { action } = &cmd {
+        return platform::set_elevated_task(matches!(action, TaskAction::Install));
+    }
     if matches!(cmd, Command::Gui) {
         platform::hide_own_console();
+        // 主程序只允许一个：已经在运行就把它叫出来，自己退出
+        if let Ok(store) = Store::open() {
+            if !platform::claim_single_instance(store.dir()) {
+                return Ok(());
+            }
+        }
+        // 换成管理员权限的主程序，远程时才能操作管理员窗口
+        if plain_launch && platform::relaunch_elevated() {
+            return Ok(());
+        }
         start_log(&cmd);
         let result = gui::run_gui();
         match &result {
-            Ok(()) => diag::log!("app: GUI 正常退出"),
-            Err(err) => diag::log!("app: GUI 出错退出：{err:#}"),
+            Ok(()) => diag::log!("app: GUI exited normally"),
+            Err(err) => diag::log!("app: GUI exited with error: {err:#}"),
         }
         return result;
     }
@@ -928,8 +1000,8 @@ fn main() -> Result<()> {
     start_log(&cmd);
     let result = run_platform_command(cmd);
     match &result {
-        Ok(()) => diag::log!("app: 正常退出"),
-        Err(err) => diag::log!("app: 出错退出：{err:#}"),
+        Ok(()) => diag::log!("app: exited normally"),
+        Err(err) => diag::log!("app: exited with error: {err:#}"),
     }
     result
 }
@@ -941,15 +1013,16 @@ fn start_log(cmd: &Command) {
         Command::Gui => "gui",
         Command::Host { .. } => "host",
         Command::Connect { .. } => "client",
+        Command::ProbeEncoders { .. } => "probe",
         _ => return,
     };
     let Ok(store) = Store::open() else { return };
     match diag::init(&store.dir().join("logs"), role) {
         Ok(path) => {
-            eprintln!("诊断日志：{}", path.display());
+            eprintln!("log file: {}", path.display());
             let args: Vec<String> = std::env::args().skip(1).collect();
             diag::log!(
-                "app: GGYC {}，系统 {}，参数 {args:?}",
+                "app: GGYC {} os={} args={args:?}",
                 env!("CARGO_PKG_VERSION"),
                 std::env::consts::OS
             );

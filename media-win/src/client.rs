@@ -10,7 +10,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -21,7 +21,7 @@ use gstreamer::{self as gst, prelude::*};
 use gstreamer_app as gst_app;
 use gstreamer_video::prelude::*;
 use stream_client::{DecodeSample, HudSnapshot, UiAction, VideoSink};
-use stream_proto::{
+use stream_proto::{VideoProfile, 
     Codec, CompletedFrame, CursorShape, InputEvent, MouseButton, input::hid_to_win_scancode,
 };
 use tokio::sync::mpsc;
@@ -43,24 +43,125 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::layered::{Backdrop, Content, enable_system_blur, present, render_content};
+use crate::layered::{Backdrop, Content, present, render_content};
 use crate::overlay::{
     CaptionButton, caption_buttons, caption_height, paint_caption, window_scale,
     ConnectStep, HitRect, MainButtonKind, STATS_COMPACT_H, STATS_COMPACT_W, SessionStage,
     SessionWindowEvent, TOOLBAR_HEIGHT, ToolbarDrawInfo, ToolbarItemKind, copy_text_to_clipboard,
-    paint_stage_screen, paint_stats_badge, paint_toolbar, pt_in_rect, show_quality_menu,
-    show_special_keys_menu, sync_overlay_positions, update_toolbar_auto_visibility, wide,
+    paint_stage_screen, paint_stats_badge, paint_toolbar, pt_in_rect, show_quality_menu, show_stats_menu, QualityChoice,
+    StatsMode,
+    show_special_keys_menu, sync_overlay_positions, update_toolbar_auto_visibility, wide, place_toolbar,
+    toolbar_opacity,
 };
 
 /// 鼠标离开窗口（`TrackMouseEvent` 请求的通知）。windows-sys 没有把它放在已启用的模块里。
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// 状态角标的样子，本次运行里记住（下一次连接沿用）。默认详细。
+static LAST_STATS_MODE: AtomicU8 = AtomicU8::new(2);
+
+/// 新会话窗口的角标样子：本次运行里上次选的；还没选过时看测试用的环境变量
+/// `GGYC_STATS_MODE`（detailed / compact / hidden），默认详细。
+fn initial_stats_mode() -> StatsMode {
+    static FROM_ENV: std::sync::Once = std::sync::Once::new();
+    FROM_ENV.call_once(|| {
+        let mode = match std::env::var("GGYC_STATS_MODE").unwrap_or_default().to_ascii_lowercase().as_str() {
+            "compact" => StatsMode::Compact,
+            "hidden" => StatsMode::Hidden,
+            _ => StatsMode::Detailed,
+        };
+        LAST_STATS_MODE.store(mode.to_u8(), Ordering::Relaxed);
+    });
+    StatsMode::from_u8(LAST_STATS_MODE.load(Ordering::Relaxed))
+}
+
 const WM_APP_QUIT: u32 = WM_APP + 1;
 const WM_APP_CURSOR: u32 = WM_APP + 2;
 const WM_APP_TITLE: u32 = WM_APP + 3;
 const WM_APP_REFRESH_OVERLAYS: u32 = WM_APP + 4;
+/// 键盘钩子线程识别到快捷键后，交给界面线程去做（wparam 是 HOTKEY_*）。
+const WM_APP_HOTKEY: u32 = WM_APP + 5;
+const HOTKEY_CONTROL: usize = 1;
+const HOTKEY_FULLSCREEN: usize = 2;
+const HOTKEY_QUIT: usize = 3;
 
 const CHILD_TIMER: usize = 1;
 const OVERLAY_TIMER: usize = 2;
+/// 工具条滑入滑出动画的逐帧定时器，只在动画进行中开着。
+const ANIM_TIMER: usize = 3;
+
+/// 工具条滑出来、收回去各用多久。
+const TOOLBAR_SHOW_MS: f32 = 220.0;
+const TOOLBAR_HIDE_MS: f32 = 180.0;
+
+/// 工具条滑入滑出的动画状态（像 macOS 程序坞自动隐藏那样）。
+///
+/// 内部按时间线性走（0 收起、1 出来），中途反向时从当前位置接着走，不跳；
+/// 摆位置时套一条缓出曲线：滑出来是先快后慢，收回去正好反过来先慢后快。
+struct ToolbarAnim {
+    from: f32,
+    target: bool,
+    at: Instant,
+}
+
+impl ToolbarAnim {
+    fn new() -> Self {
+        Self { from: 0.0, target: false, at: Instant::now() }
+    }
+
+    fn linear(&self, now: Instant) -> f32 {
+        let ms = now.saturating_duration_since(self.at).as_secs_f32() * 1000.0;
+        if self.target {
+            (self.from + ms / TOOLBAR_SHOW_MS).min(1.0)
+        } else {
+            (self.from - ms / TOOLBAR_HIDE_MS).max(0.0)
+        }
+    }
+
+    /// 现在该滑出来多少（已套缓动）。
+    fn shown(&self, now: Instant) -> f32 {
+        let p = self.linear(now);
+        1.0 - (1.0 - p).powi(3)
+    }
+
+    fn settled(&self, now: Instant) -> bool {
+        let p = self.linear(now);
+        if self.target { p >= 1.0 } else { p <= 0.0 }
+    }
+
+    fn retarget(&mut self, target: bool, now: Instant) {
+        if target != self.target {
+            self.from = self.linear(now);
+            self.target = target;
+            self.at = now;
+        }
+    }
+
+    /// 不要动画，直接到位（比如画面断了）。
+    fn jump(&mut self, target: bool) {
+        self.from = if target { 1.0 } else { 0.0 };
+        self.target = target;
+        self.at = Instant::now();
+    }
+}
+
+/// 线路带不动当前档位时建议降到哪一档：先降分辨率，已经是 720p 就降到 30 帧。
+fn lower_profile(p: VideoProfile) -> Option<(VideoProfile, String)> {
+    let height = match p.height {
+        h if h > 1440 => Some(1440),
+        h if h > 1080 => Some(1080),
+        h if h > 720 => Some(720),
+        _ => None,
+    };
+    if let Some(height) = height {
+        let lower = VideoProfile { height, ..p };
+        return Some((lower, lower.resolution_label().to_string()));
+    }
+    (p.fps > 30).then(|| (VideoProfile { fps: 30, ..p }, "30 帧".to_string()))
+}
+
+/// 降档提示在工具条上留多久；提示过一次之后这么久里不再提示（用户没理会就别一直打扰）。
+const SUGGEST_SHOW: Duration = Duration::from_secs(10);
+const SUGGEST_QUIET: Duration = Duration::from_secs(300);
 
 const HID_Z: u16 = 0x1D;
 const HID_F: u16 = 0x09;
@@ -85,9 +186,22 @@ struct Shared {
     hud: Mutex<Option<HudSnapshot>>,
     control: AtomicBool,
     audio_enabled: AtomicBool,
+    /// 测试用：解码用的显卡（`gpus::available_decoders` 里的 device），None 为默认
+    decoder_device: Mutex<Option<u32>>,
     toolbar_pinned: AtomicBool,
     toolbar_visible: AtomicBool,
-    stats_expanded: AtomicBool,
+    /// 工具条滑入滑出的动画；`toolbar_visible` 是它要去的方向
+    toolbar_anim: Mutex<ToolbarAnim>,
+    /// [`ANIM_TIMER`] 开着没有
+    anim_timer: AtomicBool,
+    /// 线路带不动时的降档建议：(建议的档位, 按钮上的名字, 显示到什么时候)
+    suggest: Mutex<Option<(VideoProfile, String, Instant)>>,
+    /// 这之前不再提示降档
+    suggest_quiet_until: Mutex<Option<Instant>>,
+    /// 上一次 HUD 里主机是否说线路带不动（只在变成“带不动”的那一下提示）
+    was_limited: AtomicBool,
+    /// 状态角标的样子（[`StatsMode`]），用户在“信息”菜单里选
+    stats_mode: AtomicU8,
     menu_open: AtomicBool,
     video_w: AtomicU32,
     video_h: AtomicU32,
@@ -115,6 +229,10 @@ struct Shared {
     copied_until: Mutex<Option<Instant>>,
     peek_until: Mutex<Option<Instant>>,
     leave_since: Mutex<Option<Instant>>,
+    /// 鼠标从什么时候开始停在工具条触发带里（停够一会儿才弹出来）
+    enter_since: Mutex<Option<Instant>>,
+    /// 窗口关闭时的普通（非最大化、非全屏）大小，按 96 DPI 折算的逻辑像素。
+    closed_size: Mutex<Option<(u32, u32)>>,
 }
 
 /// 窗口过程和键盘钩子是全局回调，只能从这里拿到状态。同一时间只有一个活跃会话窗口。
@@ -131,6 +249,20 @@ impl Shared {
 
     fn toolbar_hwnd(&self) -> HWND {
         self.toolbar_hwnd.load(Ordering::Relaxed) as HWND
+    }
+
+    fn stats_mode(&self) -> StatsMode {
+        StatsMode::from_u8(self.stats_mode.load(Ordering::Relaxed))
+    }
+
+    /// 换角标的样子：记下来（本次运行里之后的会话也用这个），摆好位置并马上重画。
+    fn set_stats_mode(&self, mode: StatsMode) {
+        self.stats_mode.store(mode.to_u8(), Ordering::Relaxed);
+        LAST_STATS_MODE.store(mode.to_u8(), Ordering::Relaxed);
+        // 让下一次重画不被“一秒内不重画”挡住
+        self.stats_key.lock().unwrap().1 = None;
+        self.sync_overlays();
+        self.request_overlay_refresh();
     }
 
     fn stats_hwnd(&self) -> HWND {
@@ -198,6 +330,14 @@ impl Shared {
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
             let cap = caption_height(hwnd);
+            // 最小化时客户区是 0×0：保持原来的大小不动。缩成 1×1 的话 d3d12videosink 调整交换链失败，
+            // 报“Output window was closed”，整个会话就断了。
+            let vis = if streaming { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+            if IsIconic(hwnd) != 0 || rc.right - rc.left <= 1 || rc.bottom - rc.top - cap <= 1 {
+                // 只切换显示与否（比如最小化着连接成功了），不改大小
+                SetWindowPos(host, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | vis);
+                return;
+            }
             SetWindowPos(
                 host,
                 null_mut(),
@@ -205,7 +345,7 @@ impl Shared {
                 cap,
                 (rc.right - rc.left).max(1),
                 (rc.bottom - rc.top - cap).max(1),
-                SWP_NOZORDER | SWP_NOACTIVATE | if streaming { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW },
+                SWP_NOZORDER | SWP_NOACTIVATE | vis,
             );
         }
     }
@@ -239,7 +379,7 @@ impl Shared {
     }
 
     fn set_control(&self, on: bool) {
-        diag::log!("win-client: 控制 {}", if on { "开" } else { "关" });
+        diag::log!("win-client: control {}", if on { "on" } else { "off" });
         self.control.store(on, Ordering::Relaxed);
         if !on {
             self.release_all();
@@ -311,10 +451,60 @@ impl Shared {
         }
     }
 
+    /// 工具条要出来还是收回去：从当前位置开始动画。窗口线程以外调用时定时器开不了，
+    /// 由随后的 [`Self::sync_overlays`]（在窗口线程上）补开。
+    fn set_toolbar_target(&self, visible: bool) {
+        self.toolbar_visible.store(visible, Ordering::Relaxed);
+        self.toolbar_anim.lock().unwrap().retarget(visible, Instant::now());
+        self.ensure_anim_timer();
+    }
+
+    fn toolbar_shown(&self) -> f32 {
+        self.toolbar_anim.lock().unwrap().shown(Instant::now())
+    }
+
+    /// 动画没走完就开逐帧定时器（10 ms 一帧，实际受系统定时器精度限制）。
+    fn ensure_anim_timer(&self) {
+        let hwnd = self.hwnd();
+        if hwnd.is_null() || self.anim_timer.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.toolbar_anim.lock().unwrap().settled(Instant::now()) {
+            return;
+        }
+        if unsafe { SetTimer(hwnd, ANIM_TIMER, 10, None) } != 0 {
+            self.anim_timer.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// 主机说线路带不动当前档位：工具条滑出来提示一下，带一个“降到 1080p”的按钮。
+    /// 只在刚变成“带不动”时提示，提示过 5 分钟内不再提示。
+    fn suggest_lower_profile(&self, hud: &HudSnapshot) {
+        let was = self.was_limited.swap(hud.bandwidth_limited, Ordering::Relaxed);
+        if !hud.bandwidth_limited || was {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut quiet = self.suggest_quiet_until.lock().unwrap();
+            if quiet.is_some_and(|t| now < t) {
+                return;
+            }
+            *quiet = Some(now + SUGGEST_QUIET);
+        }
+        let Some((profile, label)) = lower_profile(hud.active_profile) else {
+            return;
+        };
+        diag::log!("win-client: link cannot carry {}, suggesting {label}", hud.active_profile.display_label());
+        *self.suggest.lock().unwrap() = Some((profile, label, now + SUGGEST_SHOW));
+        // 工具条的显隐由窗口线程的定时器根据 peek_until 决定
+        *self.peek_until.lock().unwrap() = Some(now + SUGGEST_SHOW);
+    }
+
     fn sync_overlays(&self) {
         let streaming = self.is_streaming();
-        let vis = self.toolbar_visible.load(Ordering::Relaxed);
-        let exp = self.stats_expanded.load(Ordering::Relaxed);
+        let shown = self.toolbar_shown();
+        let mode = self.stats_mode();
         self.layout_video_host(streaming);
         let video = self.video_rect().map(|(x, y, w, h)| RECT {
             left: x.round() as i32,
@@ -327,8 +517,8 @@ impl Shared {
             self.toolbar_hwnd(),
             self.stats_hwnd(),
             streaming,
-            vis,
-            exp,
+            shown,
+            mode,
             caption_height(self.hwnd()),
             video,
         );
@@ -338,9 +528,10 @@ impl Shared {
             }
         }
         self.invalidate_caption();
-        if streaming && vis {
+        if streaming && shown > 0.0 {
             self.render_toolbar();
         }
+        self.ensure_anim_timer();
         if streaming {
             self.render_stats();
         }
@@ -383,6 +574,13 @@ impl Shared {
                 None => None,
             }
         };
+        let suggest = {
+            let mut sg = self.suggest.lock().unwrap();
+            if sg.as_ref().is_some_and(|(_, _, until)| Instant::now() >= *until) {
+                *sg = None;
+            }
+            sg.as_ref().map(|(_, label, _)| label.clone())
+        };
         let info = ToolbarDrawInfo {
             device_name: &self.device_name,
             hud: hud.as_ref(),
@@ -392,12 +590,13 @@ impl Shared {
             pinned: self.toolbar_pinned.load(Ordering::Relaxed),
             hover,
             toast: toast.as_deref(),
+            suggest: suggest.as_deref(),
         };
         let scale = overlay_scale(self);
         // 工具条上显示的东西没变（只是窗口挪了、统计数字变了）就不重画：
         // 重画在窗口线程上做，太频繁会让视频子窗口跟着卡
         let key = format!(
-            "{}x{}@{scale}|{}{}{}{}|{:?}|{:?}|{}",
+            "{}x{}@{scale}|{}{}{}{}|{:?}|{:?}|{:?}|{}",
             rc.right,
             rc.bottom,
             info.control,
@@ -406,6 +605,7 @@ impl Shared {
             info.pinned,
             info.hover,
             info.toast,
+            info.suggest,
             hud.as_ref().map_or(String::new(), |h| format!(
                 "{}/{}/{}",
                 h.route_kind.label(),
@@ -430,7 +630,7 @@ impl Shared {
         self.refresh_toolbar_glass();
         let ms = began.elapsed().as_secs_f64() * 1000.0;
         if ms > 15.0 {
-            diag::log!("win-client: 工具条重画用了 {ms:.1} ms（{}x{}）", rc.right, rc.bottom);
+            diag::log!("win-client: toolbar repaint took {ms:.1} ms ({}x{})", rc.right, rc.bottom);
         }
     }
 
@@ -444,8 +644,11 @@ impl Shared {
                 content,
                 overlay_scale(self),
                 (TOOLBAR_HEIGHT / 2) as f32,
-                Backdrop::Tint { rgb: (248, 250, 253), alpha: 0.55 },
-                Some(((255, 255, 255), 0.7)),
+                // 几乎不透明的浅色底，不描边：圆角边缘只靠逐像素透明度抗锯齿，深色画面上不再有白边
+                Backdrop::Tint { rgb: (248, 250, 253), alpha: 0.94 },
+                None,
+                // 正在滑入滑出时按动画当时的透明度贴，不然重画的那一帧会闪一下
+                toolbar_opacity(self.toolbar_shown()),
             );
         }
     }
@@ -459,11 +662,14 @@ impl Shared {
         let mut rc: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(st, &mut rc) };
         let hud = self.hud.lock().unwrap().clone();
-        let expanded = self.stats_expanded.load(Ordering::Relaxed);
+        let mode = self.stats_mode();
+        if mode == StatsMode::Hidden {
+            return;
+        }
         let scale = overlay_scale(self);
         // 数字每秒更新一次就够了；尺寸没变时，窗口挪动、统计数据到来都不在一秒内重画。
         // 重画在窗口线程上做，太频繁会让视频子窗口跟着卡。
-        let key = format!("{}x{}@{scale}|{expanded}|{}", rc.right, rc.bottom, hud.is_some());
+        let key = format!("{}x{}@{scale}|{mode:?}|{}", rc.right, rc.bottom, hud.is_some());
         {
             let mut last = self.stats_key.lock().unwrap();
             if last.0 == key && last.1.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
@@ -473,20 +679,22 @@ impl Shared {
         }
         let began = Instant::now();
         if let Some((content, ())) =
-            render_content(rc.right, rc.bottom, scale, |hdc, logical| paint_stats_badge(hdc, logical, hud.as_ref(), expanded))
+            render_content(rc.right, rc.bottom, scale, |hdc, logical| paint_stats_badge(hdc, logical, hud.as_ref(), mode))
         {
             present(
                 st,
                 &content,
                 scale,
                 12.0,
-                Backdrop::Tint { rgb: (15, 23, 42), alpha: 0.1 },
-                Some(((255, 255, 255), 0.18)),
+                // 80% 透明的黑底，不画边框
+                Backdrop::Tint { rgb: (0, 0, 0), alpha: 0.2 },
+                None,
+                255,
             );
         }
         let ms = began.elapsed().as_secs_f64() * 1000.0;
         if ms > 15.0 {
-            diag::log!("win-client: 状态角标重画用了 {ms:.1} ms（{}x{}）", rc.right, rc.bottom);
+            diag::log!("win-client: status badge repaint took {ms:.1} ms ({}x{})", rc.right, rc.bottom);
         }
     }
 
@@ -724,10 +932,26 @@ unsafe extern "system" fn toolbar_proc(
                         unsafe { ClientToScreen(hwnd, &mut pt) };
                         shared.menu_open.store(true, Ordering::Relaxed);
                         let hud = shared.hud.lock().unwrap().clone();
-                        let action = show_quality_menu(shared.hwnd(), pt, hud.as_ref());
+                        let decoder = *shared.decoder_device.lock().unwrap();
+                        let choice = show_quality_menu(shared.hwnd(), pt, hud.as_ref(), decoder);
                         shared.menu_open.store(false, Ordering::Relaxed);
-                        if let Some(act) = action {
-                            shared.push_action(act);
+                        match choice {
+                            Some(QualityChoice::Action(act)) => shared.push_action(act),
+                            // 解码管线在下一帧到来时按新显卡重建（等关键帧）
+                            Some(QualityChoice::Decoder(device)) => *shared.decoder_device.lock().unwrap() = device,
+                            None => {}
+                        }
+                    }
+                    ToolbarItemKind::Stats => {
+                        let k = overlay_scale(&shared);
+                        let mut pt = POINT { x: (hit.rect.left as f32 * k) as i32, y: (hit.rect.bottom as f32 * k) as i32 };
+                        unsafe { ClientToScreen(hwnd, &mut pt) };
+                        shared.menu_open.store(true, Ordering::Relaxed);
+                        let choice = show_stats_menu(shared.hwnd(), pt, shared.stats_mode());
+                        shared.menu_open.store(false, Ordering::Relaxed);
+                        if let Some(mode) = choice {
+                            diag::log!("win-client: stats badge {mode:?}");
+                            shared.set_stats_mode(mode);
                         }
                     }
                     ToolbarItemKind::SpecialKeys => {
@@ -756,6 +980,15 @@ unsafe extern "system" fn toolbar_proc(
                         shared.toolbar_pinned.store(next, Ordering::Relaxed);
                         shared.render_toolbar();
                     }
+                    ToolbarItemKind::LowerResolution => {
+                        let picked = shared.suggest.lock().unwrap().take();
+                        if let Some((profile, label, _)) = picked {
+                            diag::log!("win-client: lowering to {label} as suggested");
+                            shared.push_action(UiAction::SetProfile(profile));
+                        }
+                        *shared.peek_until.lock().unwrap() = None;
+                        shared.render_toolbar();
+                    }
                     ToolbarItemKind::Disconnect => {
                         shared.push_action(UiAction::Quit);
                         shared.push_window_event(SessionWindowEvent::CancelOrClose);
@@ -781,9 +1014,12 @@ unsafe extern "system" fn stats_proc(
     };
     match msg {
         WM_LBUTTONUP => {
-            let next = !shared.stats_expanded.load(Ordering::Relaxed);
-            shared.stats_expanded.store(next, Ordering::Relaxed);
-            shared.sync_overlays();
+            // 角标一般不接鼠标；能点到时在详细和精简之间切换
+            let next = match shared.stats_mode() {
+                StatsMode::Detailed => StatsMode::Compact,
+                _ => StatsMode::Detailed,
+            };
+            shared.set_stats_mode(next);
             return 0;
         }
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
@@ -919,6 +1155,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return 0;
         }
         WM_APP_QUIT => {
+            *shared.closed_size.lock().unwrap() = unsafe { normal_logical_size(hwnd, &shared) };
             let tb = shared.toolbar_hwnd.swap(0, Ordering::Relaxed) as HWND;
             let st = shared.stats_hwnd.swap(0, Ordering::Relaxed) as HWND;
             unsafe {
@@ -977,6 +1214,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             return 0;
         }
+        WM_TIMER if wparam == ANIM_TIMER => {
+            let now = Instant::now();
+            let (shown, settled) = {
+                let anim = shared.toolbar_anim.lock().unwrap();
+                (anim.shown(now), anim.settled(now))
+            };
+            if streaming {
+                place_toolbar(hwnd, shared.toolbar_hwnd(), shown, caption_height(hwnd));
+            }
+            if settled {
+                unsafe { KillTimer(hwnd, ANIM_TIMER) };
+                shared.anim_timer.store(false, Ordering::Relaxed);
+            }
+            return 0;
+        }
         WM_TIMER if wparam == OVERLAY_TIMER => {
             if streaming {
                 let pinned = shared.toolbar_pinned.load(Ordering::Relaxed);
@@ -984,15 +1236,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let cur_vis = shared.toolbar_visible.load(Ordering::Relaxed);
                 let mut peek = shared.peek_until.lock().unwrap();
                 let mut leave = shared.leave_since.lock().unwrap();
+                let mut enter = shared.enter_since.lock().unwrap();
                 let next_vis = update_toolbar_auto_visibility(
-                    hwnd, pinned, menu_open, &mut peek, &mut leave, cur_vis,
+                    hwnd, pinned, menu_open, &mut peek, &mut leave, &mut enter, cur_vis,
                 );
                 drop(peek);
                 drop(leave);
+                drop(enter);
                 if next_vis != cur_vis {
-                    shared.toolbar_visible.store(next_vis, Ordering::Relaxed);
-                    // 工具条每次出现都重画一次，别指望隐藏前贴上去的图还在
-                    shared.toolbar_key.lock().unwrap().clear();
+                    shared.set_toolbar_target(next_vis);
+                    if next_vis {
+                        // 工具条每次出现都重画一次，别指望隐藏前贴上去的图还在
+                        shared.toolbar_key.lock().unwrap().clear();
+                    }
                     shared.sync_overlays();
                 }
             } else {
@@ -1017,6 +1273,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if msg == WM_SIZE {
                 unsafe { PostMessageW(hwnd, WM_APP_CURSOR, 0, 0) };
             }
+        }
+        WM_APP_HOTKEY => {
+            match wparam {
+                HOTKEY_CONTROL => shared.set_control(!shared.control.load(Ordering::Relaxed)),
+                HOTKEY_FULLSCREEN => shared.toggle_fullscreen(),
+                HOTKEY_QUIT => {
+                    shared.push_action(UiAction::Quit);
+                    shared.push_window_event(SessionWindowEvent::CancelOrClose);
+                }
+                _ => {}
+            }
+            return 0;
         }
         WM_APP_REFRESH_OVERLAYS => {
             shared.sync_overlays();
@@ -1201,14 +1469,13 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     let is_modifier = (0xE0..=0xE7).contains(&hid);
     if chord && matches!(hid, HID_Z | HID_F | HID_Q) {
         if down {
-            match hid {
-                HID_Z => shared.set_control(!shared.control.load(Ordering::Relaxed)),
-                HID_F => shared.toggle_fullscreen(),
-                _ => {
-                    shared.push_action(UiAction::Quit);
-                    shared.push_window_event(SessionWindowEvent::CancelOrClose);
-                }
-            }
+            // 钩子在单独的线程里，动窗口的事交给界面线程做，钩子本身不能等
+            let which = match hid {
+                HID_Z => HOTKEY_CONTROL,
+                HID_F => HOTKEY_FULLSCREEN,
+                _ => HOTKEY_QUIT,
+            };
+            unsafe { PostMessageW(shared.hwnd(), WM_APP_HOTKEY, which, 0) };
         }
         return 1;
     }
@@ -1228,7 +1495,97 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     1
 }
 
-fn ui_thread(shared: Arc<Shared>, title: String, ready: std::sync::mpsc::Sender<Result<(), String>>) {
+/// 在单独的线程上装低级键盘钩子，这个线程除了跑钩子什么都不做。
+///
+/// 系统规定钩子必须在约 1 秒内返回，超时就会悄悄把钩子摘掉，而且不通知。以前钩子装在界面线程上，
+/// 界面线程偶尔卡一下（比如摆放视频子窗口时等解码线程），键盘就再也转发不过去了，只能重连。
+/// 返回钩子线程的 ID（结束时给它发 `WM_QUIT`）和线程句柄。
+fn spawn_keyboard_hook() -> Option<(u32, std::thread::JoinHandle<()>)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread = std::thread::Builder::new()
+        .name("ggyc-keyboard-hook".into())
+        .spawn(move || unsafe {
+            let hinstance = GetModuleHandleW(null());
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), hinstance, 0);
+            if hook.is_null() {
+                diag::warn!("win-client: keyboard hook install failed, keys will not be forwarded to host");
+                let _ = tx.send(None);
+                return;
+            }
+            let _ = tx.send(Some(windows_sys::Win32::System::Threading::GetCurrentThreadId()));
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            UnhookWindowsHookEx(hook);
+        })
+        .ok()?;
+    match rx.recv() {
+        Ok(Some(tid)) => Some((tid, thread)),
+        _ => {
+            let _ = thread.join();
+            None
+        }
+    }
+}
+
+/// 窗口的普通大小（最大化、全屏时取还原后的大小），按 96 DPI 折算成逻辑像素。
+unsafe fn normal_logical_size(hwnd: HWND, shared: &Shared) -> Option<(u32, u32)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
+    unsafe {
+        let rc = if let Some((_, rc)) = *shared.windowed.lock().unwrap() {
+            rc
+        } else {
+            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+            wp.length = size_of::<WINDOWPLACEMENT>() as u32;
+            if GetWindowPlacement(hwnd, &mut wp) == 0 {
+                return None;
+            }
+            wp.rcNormalPosition
+        };
+        let scale = window_scale(hwnd);
+        let w = ((rc.right - rc.left) as f32 / scale).round();
+        let h = ((rc.bottom - rc.top) as f32 / scale).round();
+        (w >= 200.0 && h >= 150.0).then_some((w as u32, h as u32))
+    }
+}
+
+/// 按上次的大小把窗口摆到鼠标所在屏幕的可用区域（不含任务栏）正中间。
+/// 大小是逻辑像素，按那块屏幕的 DPI 放大；比可用区域宽或高时收到可用区域的宽或高。
+unsafe fn place_centered(hwnd: HWND, logical: (u32, u32)) {
+    use windows_sys::Win32::Graphics::Gdi::MonitorFromPoint;
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let mut pt: POINT = std::mem::zeroed();
+        GetCursorPos(&mut pt);
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon, &mut mi) == 0 {
+            return;
+        }
+        let (mut dx, mut dy) = (96u32, 96u32);
+        if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) != 0 || dx == 0 {
+            dx = 96;
+        }
+        let scale = dx as f32 / 96.0;
+        let work = mi.rcWork;
+        let (ww, wh) = (work.right - work.left, work.bottom - work.top);
+        let w = ((logical.0 as f32 * scale).round() as i32).min(ww);
+        let h = ((logical.1 as f32 * scale).round() as i32).min(wh);
+        let x = work.left + (ww - w) / 2;
+        let y = work.top + (wh - h) / 2;
+        SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+fn ui_thread(
+    shared: Arc<Shared>,
+    title: String,
+    initial_size: Option<(u32, u32)>,
+    ready: std::sync::mpsc::Sender<Result<(), String>>,
+) {
     unsafe {
         let hinstance = GetModuleHandleW(null());
         let main_cls = wide("GgycClientWindow");
@@ -1314,8 +1671,15 @@ fn ui_thread(shared: Arc<Shared>, title: String, ready: std::sync::mpsc::Sender<
         shared.hwnd.store(hwnd as usize, Ordering::Relaxed);
         // 让 WM_NCCALCSIZE 立即生效：系统标题栏换成自绘的
         SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        if let Some(size) = initial_size {
+            place_centered(hwnd, size);
+        }
 
-        // 放视频的子窗口：禁用状态，鼠标消息直接落到主窗口（主窗口负责转发给远端）
+        // 放视频的子窗口：禁用状态，鼠标消息直接落到主窗口（主窗口负责转发给远端）。
+        // 一开始就按主窗口客户区的大小建：窗口以最小化状态打开时，摆放会被跳过（见 layout_video_host），
+        // 1×1 的子窗口会让 d3d12videosink 报“Output window was closed”。
+        let mut crc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut crc);
         let video_host = CreateWindowExW(
             0,
             vh_cls.as_ptr(),
@@ -1323,8 +1687,8 @@ fn ui_thread(shared: Arc<Shared>, title: String, ready: std::sync::mpsc::Sender<
             WS_CHILD | WS_DISABLED | WS_CLIPCHILDREN,
             0,
             0,
-            1,
-            1,
+            (crc.right - crc.left).max(640),
+            (crc.bottom - crc.top).max(360),
             hwnd,
             null_mut(),
             hinstance,
@@ -1347,8 +1711,7 @@ fn ui_thread(shared: Arc<Shared>, title: String, ready: std::sync::mpsc::Sender<
             null(),
         );
         if !tb_hwnd.is_null() {
-            // 毛玻璃：系统合成器模糊工具条后面的画面
-            enable_system_blur(tb_hwnd);
+            // 不开系统模糊：模糊只能按窗口区域（没有抗锯齿的圆角）裁，胶囊边上会出现锯齿毛边
             shared.toolbar_hwnd.store(tb_hwnd as usize, Ordering::Relaxed);
         }
 
@@ -1372,7 +1735,7 @@ fn ui_thread(shared: Arc<Shared>, title: String, ready: std::sync::mpsc::Sender<
         }
 
         *shared.render_tx.lock().unwrap() = Some(spawn_overlay_renderer(shared.clone()));
-        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), hinstance, 0);
+        let hook = spawn_keyboard_hook();
         SetTimer(hwnd, CHILD_TIMER, 300, None);
         SetTimer(hwnd, OVERLAY_TIMER, 60, None);
         ShowWindow(hwnd, SW_SHOW);
@@ -1385,8 +1748,9 @@ fn ui_thread(shared: Arc<Shared>, title: String, ready: std::sync::mpsc::Sender<
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if !hook.is_null() {
-            UnhookWindowsHookEx(hook);
+        if let Some((tid, thread)) = hook {
+            PostThreadMessageW(tid, WM_QUIT, 0, 0);
+            let _ = thread.join();
         }
         // 关掉发送端，后台绘制线程收不到请求就退出
         *shared.render_tx.lock().unwrap() = None;
@@ -1406,7 +1770,15 @@ pub struct WinSessionHandle {
 }
 
 impl WinSessionHandle {
-    pub fn open(device_name: &str, control: bool, audio_enabled: bool, initial_stage: SessionStage) -> Result<Self> {
+    /// `initial_size`：上次关闭时的窗口大小（逻辑像素，来自 [`Self::closed_size`]）。
+    /// 有就按这个大小在鼠标所在屏幕居中打开；没有就用默认大小和系统默认位置。
+    pub fn open(
+        device_name: &str,
+        control: bool,
+        audio_enabled: bool,
+        initial_stage: SessionStage,
+        initial_size: Option<(u32, u32)>,
+    ) -> Result<Self> {
         let mut scan_to_hid = HashMap::new();
         for hid in 0x04u16..=0xE7 {
             if let Some(key) = hid_to_win_scancode(hid) {
@@ -1429,10 +1801,17 @@ impl WinSessionHandle {
             hud: Mutex::new(None),
             control: AtomicBool::new(control),
             audio_enabled: AtomicBool::new(audio_enabled),
+            // 测试用：环境变量 GGYC_DECODER_DEVICE 指定一开始用第几块显卡解码（菜单里也能换）
+            decoder_device: Mutex::new(std::env::var("GGYC_DECODER_DEVICE").ok().and_then(|v| v.trim().parse().ok())),
             toolbar_pinned: AtomicBool::new(false),
             toolbar_visible: AtomicBool::new(false),
+            toolbar_anim: Mutex::new(ToolbarAnim::new()),
+            anim_timer: AtomicBool::new(false),
+            suggest: Mutex::new(None),
+            suggest_quiet_until: Mutex::new(None),
+            was_limited: AtomicBool::new(false),
             // 状态角标默认展开，显示全部统计
-            stats_expanded: AtomicBool::new(true),
+            stats_mode: AtomicU8::new(initial_stats_mode().to_u8()),
             menu_open: AtomicBool::new(false),
             video_w: AtomicU32::new(0),
             video_h: AtomicU32::new(0),
@@ -1456,6 +1835,8 @@ impl WinSessionHandle {
             copied_until: Mutex::new(None),
             peek_until: Mutex::new(None),
             leave_since: Mutex::new(None),
+            enter_since: Mutex::new(None),
+            closed_size: Mutex::new(None),
         });
         *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(shared.clone());
 
@@ -1463,7 +1844,7 @@ impl WinSessionHandle {
         let (thread_shared, thread_title) = (shared.clone(), title);
         let ui = std::thread::Builder::new()
             .name("ggyc-win-ui".into())
-            .spawn(move || ui_thread(thread_shared, thread_title, ready_tx))
+            .spawn(move || ui_thread(thread_shared, thread_title, initial_size, ready_tx))
             .context("创建会话窗口线程失败")?;
         match ready_rx.recv() {
             Ok(Ok(())) => {}
@@ -1479,10 +1860,11 @@ impl WinSessionHandle {
         if becoming_streaming {
             // 刚出画面时把顶部工具条轻展 2.5 秒提示位置，随后自动收起
             *self.shared.peek_until.lock().unwrap() = Some(Instant::now() + Duration::from_millis(2500));
-            self.shared.toolbar_visible.store(true, Ordering::Relaxed);
+            self.shared.set_toolbar_target(true);
         } else {
             self.shared.release_all();
             self.shared.toolbar_visible.store(false, Ordering::Relaxed);
+            self.shared.toolbar_anim.lock().unwrap().jump(false);
         }
         self.shared.request_overlay_refresh();
     }
@@ -1528,13 +1910,14 @@ impl WinSessionHandle {
             decoded_samples: Arc::new(Mutex::new(VecDeque::new())),
             keyframe_needed: false,
             backlog_resets: 0,
+            chosen_decoder_reset_at: None,
             input_rx: Some(input_rx),
             audio: None,
             audio_failed: false,
             title_at: None,
             finished: false,
         };
-        sink.chain = Some(sink.build_chain(Codec::H264)?);
+        sink.chain = Some(sink.build_chain(Codec::H264, None)?);
         Ok(sink)
     }
 
@@ -1556,6 +1939,11 @@ impl WinSessionHandle {
         }
         *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
+
+    /// 窗口关闭（[`Self::close`]）后它最后的普通大小，逻辑像素；还没关或取不到时为 `None`。
+    pub fn closed_size(&self) -> Option<(u32, u32)> {
+        *self.shared.closed_size.lock().unwrap()
+    }
 }
 
 impl Drop for WinSessionHandle {
@@ -1571,7 +1959,14 @@ fn sink_tail() -> &'static str {
     static D3D12: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     static D3D11: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if !want_d3d11 && has("d3d12videosink") && has("d3d11download") {
-        D3D12.get_or_init(|| format!("d3d11download ! video/x-raw ! {QUEUE} ! d3d12videosink name=vsink sync=false"))
+        // 解码和拷出之间隔一个小队列，两步各占一个线程、可以重叠：同一个线程里先等这一帧解完、再拷出来，
+        // 核显上每帧合计超过 11 ms，跟不上 90 帧（2026-12-09 实测 2K 90 帧只能解 77 帧，积压后反复清空、画面闪）
+        D3D12.get_or_init(|| {
+            format!(
+                "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! d3d11download ! video/x-raw ! {QUEUE} ! \
+                 d3d12videosink name=vsink sync=false"
+            )
+        })
     } else {
         D3D11.get_or_init(|| {
             format!("{QUEUE} ! d3d11videosink name=vsink sync=false enable-navigation-events=false")
@@ -1592,6 +1987,8 @@ fn decode_elements(codec: Codec) -> Option<(&'static str, &'static str, &'static
 
 struct Chain {
     codec: Codec,
+    /// 解码用的显卡（None 为默认那块）
+    decoder_device: Option<u32>,
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
 }
@@ -1602,17 +1999,88 @@ impl Drop for Chain {
     }
 }
 
+/// 控制端的声音播放：一个会自己调深浅的小抖动缓冲，Opus 解码后交给 WASAPI。
+///
+/// 每个包按序号打时间戳（不是按到达时间）：定好起点后，第 n 个包在“起点 + n 帧”播放，
+/// 起点比定起点那一刻晚 `target`，用来吸收网络抖动。播放按声卡自己的时钟走。
+/// - 序号跳了说明真丢了包，时间戳里留出空当，由解码器的丢包补偿（PLC）补上。
+/// - 包来得太晚（抖动超过缓冲，或者对方时钟比声卡慢）：以这个包重新定起点，断一下，缓冲加深一档。
+/// - 积压比目标多（对方时钟比声卡快，或者缓冲刚变浅）：丢掉一个包，后面的时间戳整体前移一帧，不留空当。
+/// - 一段时间没有来晚的包，缓冲变浅一档。网络稳的时候保持在最浅。
+///
+/// 管线延迟设成 0：声卡输出本身的延迟不计入同步，否则 GStreamer 会在缓冲之外再推迟约 20 ms。
+///
+/// 2026-12-09 之前是按到达时间打时间戳（`do-timestamp`）且不同步播放：网络一抖，解码器就以为丢了包，
+/// 插进补偿出来的声音，晚到的包又照样播放，听起来有“锯齿感、机械感”。实测 10 ms 的随机抖动下
+/// 约 7%–39% 的 10 ms 片段不干净；改成现在这样后只剩开头结尾各一段。
 struct AudioPlayback {
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
+    target: Duration,
+    /// (起点序号, 起点时间戳)
+    base: Option<(u32, gst::ClockTime)>,
+    /// 最后推进去（或主动丢掉）的包相对起点的帧序号
+    last_index: Option<i64>,
+    discont: bool,
+    /// 最近一次来晚的时刻；隔够 [`AUDIO_TARGET_DECAY_AFTER`] 才让缓冲变浅
+    last_late: Instant,
+    stats: AudioJitterStats,
+}
+
+/// 抖动缓冲的调整次数。
+#[derive(Debug, Default, Clone, Copy)]
+struct AudioJitterStats {
+    pushed: u64,
+    rebased_late: u64,
+    dropped_backlog: u64,
+    dropped_old: u64,
+    max_target_ms: u64,
+}
+
+/// 缓冲最浅（也是一开始）的深度。
+const AUDIO_TARGET_MIN: Duration = Duration::from_millis(20);
+/// 缓冲最深的深度。
+const AUDIO_TARGET_MAX: Duration = Duration::from_millis(100);
+/// 每次来晚加深这么多。
+const AUDIO_TARGET_STEP_UP: Duration = Duration::from_millis(10);
+/// 每次变浅这么多。
+const AUDIO_TARGET_STEP_DOWN: Duration = Duration::from_millis(5);
+/// 这么久没有来晚的包，缓冲变浅一档。
+const AUDIO_TARGET_DECAY_AFTER: Duration = Duration::from_secs(15);
+/// 包离播放时刻不足这么多就当作来晚了：声卡按 10 ms 一块提前取数据，再晚就赶不上，
+/// 会被截掉一截（实测 8 ms 时 10 ms 抖动下就有约 1 成片段不干净）。
+const AUDIO_MIN_LEAD: Duration = Duration::from_millis(15);
+/// 积压超过“目标 × 2 + 这么多”就丢包追上。上限跟着目标放宽：抖动大时，
+/// 早到的包本来就会比目标多出将近一个目标的量，不该当成积压去丢。
+const AUDIO_MAX_EXTRA: Duration = Duration::from_millis(10);
+
+fn ct(d: Duration) -> gst::ClockTime {
+    gst::ClockTime::from_nseconds(d.as_nanos() as u64)
+}
+
+/// 从 Opus 包的 TOC 字节算出这一包的时长（RFC 6716 第 3.1 节）。
+fn opus_packet_duration(packet: &[u8]) -> Option<Duration> {
+    let toc = *packet.first()?;
+    let config = toc >> 3;
+    let frame_us: u64 = match config {
+        0..=11 => [10_000, 20_000, 40_000, 60_000][(config & 3) as usize],
+        12..=15 => [10_000, 20_000][(config & 1) as usize],
+        _ => [2_500, 5_000, 10_000, 20_000][(config & 3) as usize],
+    };
+    let frames: u64 = match toc & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => u64::from(*packet.get(1)? & 0x3F),
+    };
+    (frames > 0).then(|| Duration::from_micros(frame_us * frames))
 }
 
 impl AudioPlayback {
     fn new() -> Result<Self> {
-        let desc = "appsrc name=src is-live=true format=time do-timestamp=true max-buffers=4 leaky-type=downstream \
+        let desc = "appsrc name=src is-live=true format=time do-timestamp=false max-buffers=0 max-bytes=0 max-time=0 \
                     caps=\"audio/x-opus,rate=48000,channels=2,channel-mapping-family=0\" ! \
                     opusdec plc=true ! audioconvert ! audioresample ! \
-                    wasapi2sink low-latency=true sync=false buffer-time=40000 latency-time=10000";
+                    wasapi2sink low-latency=true sync=true buffer-time=20000 latency-time=10000";
         let pipeline = gst::parse::launch(desc)
             .context("创建声音播放管线失败")?
             .downcast::<gst::Pipeline>()
@@ -1622,19 +2090,84 @@ impl AudioPlayback {
             .context("找不到音频 appsrc")?
             .downcast::<gst_app::AppSrc>()
             .map_err(|_| anyhow::anyhow!("src 不是 AppSrc"))?;
+        pipeline.set_latency(Some(gst::ClockTime::ZERO));
         pipeline.set_state(gst::State::Playing).context("启动声音播放失败")?;
-        Ok(Self { pipeline, appsrc })
+        Ok(Self {
+            pipeline,
+            appsrc,
+            target: AUDIO_TARGET_MIN,
+            base: None,
+            last_index: None,
+            discont: true,
+            last_late: Instant::now(),
+            stats: AudioJitterStats { max_target_ms: AUDIO_TARGET_MIN.as_millis() as u64, ..Default::default() },
+        })
     }
 
-    fn push(&self, payload: &[u8]) -> Result<()> {
+    fn rebase(&mut self, seq: u32, now: gst::ClockTime) {
+        self.base = Some((seq, now + ct(self.target)));
+        self.last_index = None;
+        self.discont = true;
+    }
+
+    fn push(&mut self, seq: u32, payload: &[u8]) -> Result<()> {
         if let Some(bus) = self.pipeline.bus()
             && let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
             && let gst::MessageView::Error(e) = msg.view()
         {
             bail!("声音播放出错: {}", e.error());
         }
+        let dur = ct(opus_packet_duration(payload).unwrap_or(Duration::from_millis(10)));
+        let now = self.pipeline.current_running_time().unwrap_or(gst::ClockTime::ZERO);
+
+        // 一段时间没有来晚的包：缓冲变浅一档（多出来的积压由下面的“丢包追上”消化）
+        if self.target > AUDIO_TARGET_MIN && self.last_late.elapsed() >= AUDIO_TARGET_DECAY_AFTER {
+            self.target = self.target.saturating_sub(AUDIO_TARGET_STEP_DOWN).max(AUDIO_TARGET_MIN);
+            self.last_late = Instant::now();
+        }
+
+        if self.base.is_none() {
+            self.rebase(seq, now);
+        }
+        let (base_seq, base_pts) = self.base.unwrap();
+        // 序号差按有符号算：比起点还早的（乱序晚到）是负数
+        let index = i64::from(seq.wrapping_sub(base_seq) as i32);
+        if index < 0 || self.last_index.is_some_and(|last| index <= last) {
+            self.stats.dropped_old += 1;
+            return Ok(());
+        }
+        let mut pts = base_pts + dur * index as u64;
+        if pts < now + ct(AUDIO_MIN_LEAD) {
+            // 来晚了：缓冲加深一档，按这个包重新定起点
+            self.stats.rebased_late += 1;
+            self.target = (self.target + AUDIO_TARGET_STEP_UP).min(AUDIO_TARGET_MAX);
+            self.stats.max_target_ms = self.stats.max_target_ms.max(self.target.as_millis() as u64);
+            self.last_late = Instant::now();
+            self.rebase(seq, now);
+            pts = now + ct(self.target);
+        } else if pts > now + ct(self.target * 2 + AUDIO_MAX_EXTRA) {
+            // 积压太多：丢掉这一包，起点前移一帧，后面的包接上不留空当
+            self.stats.dropped_backlog += 1;
+            self.base = Some((base_seq, base_pts.saturating_sub(dur)));
+            self.last_index = Some(index);
+            return Ok(());
+        }
+        let index = i64::from(seq.wrapping_sub(self.base.unwrap().0) as i32);
+        self.last_index = Some(index);
+
+        let mut buffer = gst::Buffer::from_slice(payload.to_vec());
+        {
+            let b = buffer.get_mut().unwrap();
+            b.set_pts(pts);
+            b.set_duration(dur);
+            if self.discont {
+                b.set_flags(gst::BufferFlags::DISCONT);
+            }
+        }
+        self.discont = false;
+        self.stats.pushed += 1;
         self.appsrc
-            .push_buffer(gst::Buffer::from_slice(payload.to_vec()))
+            .push_buffer(buffer)
             .map_err(|e| anyhow::anyhow!("音频 push_buffer 失败: {e:?}"))?;
         Ok(())
     }
@@ -1642,6 +2175,16 @@ impl AudioPlayback {
 
 impl Drop for AudioPlayback {
     fn drop(&mut self) {
+        let s = self.stats;
+        diag::log!(
+            "win-client: audio jitter buffer pushed={} late_rebase={} backlog_drop={} old_drop={} max_target_ms={} final_target_ms={}",
+            s.pushed,
+            s.rebased_late,
+            s.dropped_backlog,
+            s.dropped_old,
+            s.max_target_ms,
+            self.target.as_millis()
+        );
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
@@ -1657,6 +2200,8 @@ pub struct WinVideoSink {
     decoded_samples: Arc<Mutex<VecDeque<DecodeSample>>>,
     keyframe_needed: bool,
     backlog_resets: u32,
+    /// 选了别的解码显卡后发生积压清空的时刻；短时间内两次就退回默认显卡
+    chosen_decoder_reset_at: Option<(u32, Instant)>,
     input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
     audio: Option<AudioPlayback>,
     audio_failed: bool,
@@ -1667,15 +2212,22 @@ pub struct WinVideoSink {
 impl WinVideoSink {
     /// CLI 模式入口：直接以串流态打开窗口并挂载解码管线。
     pub fn new(title: &str, control: bool) -> Result<Self> {
-        let handle = WinSessionHandle::open(title, control, true, SessionStage::Streaming)?;
+        let handle = WinSessionHandle::open(title, control, true, SessionStage::Streaming, None)?;
         let mut sink = handle.attach_sink()?;
         sink.owned_window = Some(handle);
         Ok(sink)
     }
 
-    fn build_chain(&self, codec: Codec) -> Result<Chain> {
-        let (media, parser, dec, dec_props) =
+    fn build_chain(&self, codec: Codec, decoder_device: Option<u32>) -> Result<Chain> {
+        let (media, parser, default_dec, dec_props) =
             decode_elements(codec).with_context(|| format!("Windows 端不支持解码 {codec}"))?;
+        // 选了别的显卡、而且那块显卡能解这个格式时用它，否则用默认的
+        let dec = decoder_device
+            .and_then(|device| {
+                crate::gpus::available_decoders().iter().find(|d| d.device == device)?.element(codec)
+            })
+            .filter(|name| gst::ElementFactory::find(name).is_some())
+            .unwrap_or_else(|| default_dec.to_string());
         let tail = sink_tail();
         let desc = format!(
             "appsrc name=src is-live=true format=time \
@@ -1736,7 +2288,7 @@ impl WinVideoSink {
                             && let Some(s) = caps.caps().structure(0)
                             && let (Ok(w), Ok(h)) = (s.get::<i32>("width"), s.get::<i32>("height"))
                         {
-                            diag::log!("win-client: 解码器输出尺寸 {w}x{h}");
+                            diag::log!("win-client: decoder output size {w}x{h}");
                             shared.video_w.store(w.max(0) as u32, Ordering::Relaxed);
                             shared.video_h.store(h.max(0) as u32, Ordering::Relaxed);
                             unsafe { PostMessageW(shared.hwnd(), WM_APP_CURSOR, 0, 0) };
@@ -1749,8 +2301,8 @@ impl WinVideoSink {
         );
 
         pipeline.set_state(gst::State::Playing).context("启动 Windows 播放管线失败")?;
-        diag::log!("win-client: 播放管线已启动：{desc}");
-        Ok(Chain { codec, pipeline, appsrc })
+        diag::log!("win-client: playback pipeline started: {desc}");
+        Ok(Chain { codec, decoder_device, pipeline, appsrc })
     }
 }
 
@@ -1770,13 +2322,14 @@ impl VideoSink for WinVideoSink {
         if self.finished {
             return Ok(());
         }
-        if self.chain.as_ref().is_none_or(|c| c.codec != frame.codec) {
+        let decoder_device = *self.shared.decoder_device.lock().unwrap();
+        if self.chain.as_ref().is_none_or(|c| c.codec != frame.codec || c.decoder_device != decoder_device) {
             if !frame.is_keyframe {
                 self.keyframe_needed = true;
                 return Ok(());
             }
             self.chain = None;
-            self.chain = Some(self.build_chain(frame.codec)?);
+            self.chain = Some(self.build_chain(frame.codec, decoder_device)?);
         }
         let (backlog, oldest_wait) = {
             let map = self.pending_push.lock().unwrap();
@@ -1786,9 +2339,19 @@ impl VideoSink for WinVideoSink {
         if backlog > MAX_DECODE_BACKLOG && oldest_wait > MAX_DECODE_WAIT {
             self.backlog_resets += 1;
             diag::warn!(
-                "client: 解码积压了 {backlog} 帧，清空后等关键帧重新开始（第 {} 次）",
+                "client: decode backlog of {backlog} frames, flushing and waiting for keyframe (resets={})",
                 self.backlog_resets
             );
+            // 用的是手动选的解码显卡、而且 30 秒内第二次清空：这块显卡跟不上，退回默认的，免得一直闪
+            if let Some(device) = decoder_device {
+                if self.chosen_decoder_reset_at.is_some_and(|(d, t)| d == device && t.elapsed() < Duration::from_secs(30)) {
+                    diag::warn!("client: decoder device {device} cannot keep up, switching back to the default GPU");
+                    *self.shared.decoder_device.lock().unwrap() = None;
+                    self.chosen_decoder_reset_at = None;
+                } else {
+                    self.chosen_decoder_reset_at = Some((device, Instant::now()));
+                }
+            }
             self.pending_push.lock().unwrap().clear();
             self.chain = None;
             self.keyframe_needed = true;
@@ -1827,6 +2390,7 @@ impl VideoSink for WinVideoSink {
     fn update_hud(&mut self, hud: &HudSnapshot) {
         self.shared.audio_enabled.store(hud.audio_enabled, Ordering::Relaxed);
         *self.shared.hud.lock().unwrap() = Some(hud.clone());
+        self.shared.suggest_lower_profile(hud);
         self.shared.request_overlay_refresh();
 
         if self.title_at.is_some_and(|t| t.elapsed().as_millis() < 500) {
@@ -1854,27 +2418,27 @@ impl VideoSink for WinVideoSink {
         self.input_rx.take()
     }
 
-    fn push_audio(&mut self, _seq: u32, payload: &[u8]) {
+    fn push_audio(&mut self, seq: u32, payload: &[u8]) {
         if self.audio_failed || self.finished || !self.shared.audio_enabled.load(Ordering::Relaxed) {
             return;
         }
         if self.audio.is_none() {
             match AudioPlayback::new() {
                 Ok(playback) => {
-                    diag::log!("win-client: 声音播放已启动");
+                    diag::log!("win-client: audio playback started");
                     self.audio = Some(playback)
                 }
                 Err(err) => {
-                    diag::warn!("client: {err:#}，本次会话没有声音");
+                    diag::warn!("client: audio unavailable for this session: {err:#}");
                     self.audio_failed = true;
                     return;
                 }
             }
         }
-        if let Some(playback) = &self.audio
-            && let Err(err) = playback.push(payload)
+        if let Some(playback) = &mut self.audio
+            && let Err(err) = playback.push(seq, payload)
         {
-            diag::warn!("client: {err:#}，停止播放声音");
+            diag::warn!("client: audio playback stopped: {err:#}");
             self.audio = None;
             self.audio_failed = true;
         }
@@ -1911,5 +2475,25 @@ impl VideoSink for WinVideoSink {
 impl Drop for WinVideoSink {
     fn drop(&mut self) {
         let _ = self.finish();
+    }
+}
+
+
+#[cfg(test)]
+mod opus_toc_tests {
+    use super::opus_packet_duration;
+    use std::time::Duration;
+
+    #[test]
+    fn reads_frame_length_from_toc() {
+        // CELT 全频带 10 ms（config 30），单帧
+        assert_eq!(opus_packet_duration(&[0xF0, 0]), Some(Duration::from_millis(10)));
+        // CELT 全频带 5 ms（config 29）
+        assert_eq!(opus_packet_duration(&[0xE8, 0]), Some(Duration::from_millis(5)));
+        // SILK 窄带 20 ms（config 1），两帧
+        assert_eq!(opus_packet_duration(&[0x09, 0]), Some(Duration::from_millis(40)));
+        // 任意帧数（code 3），3 帧 × 10 ms
+        assert_eq!(opus_packet_duration(&[0xF3, 0x03]), Some(Duration::from_millis(30)));
+        assert_eq!(opus_packet_duration(&[]), None);
     }
 }

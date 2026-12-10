@@ -69,6 +69,7 @@ pub enum SettingsTab {
     Media,
     Keyboard,
     Security,
+    About,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +241,7 @@ impl GgycApp {
             *tray_cb_slot.lock().unwrap() = Some(ev);
         })));
 
+        crate::platform::remember_main_window(&*window);
         let backend_poll = backend.clone();
         let tray_poll = tray_action.clone();
         let win_handle = window.window_handle();
@@ -257,6 +259,7 @@ impl GgycApp {
                         if let Some(ev) = pending_tray {
                             match ev {
                                 TrayEvent::ShowMain => {
+                                    crate::platform::show_from_tray();
                                     cx.activate(true);
                                     bring_to_front = true;
                                     changed = true;
@@ -1201,7 +1204,8 @@ pub fn run_gui() -> Result<()> {
                     if b_should_close.snapshot().ui_state.settings.minimize_to_tray
                         && cfg!(target_os = "windows")
                     {
-                        window.minimize_window();
+                        // 藏到托盘：窗口和任务栏按钮都消失，点托盘图标再出来
+                        crate::platform::hide_to_tray(&*window);
                         return false;
                     }
                     b_should_close.stop_host();

@@ -254,6 +254,7 @@ dependencies = [
  "media-win",
  "peerlink",
  "quinn",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "stream-client",

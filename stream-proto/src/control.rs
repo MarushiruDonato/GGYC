@@ -43,6 +43,17 @@ pub enum ControlMessage {
         encode_us: u32,
         bitrate_kbps: u32,
         profile: VideoProfile,
+        /// 正在用的编码器（`Capabilities::encoders` 里的 id，自动选的也报实际那个）；旧版主机不带
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoder: Option<String>,
+        /// 现在选中的编码器（`None` 是自动）。控制端选的那个起不来、主机退回自动后，这里就变回 `None`，
+        /// 控制端据此更新菜单。只有 `Capabilities::encoders` 不空的主机才有意义
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_encoder: Option<String>,
+        /// 线路带不动当前档位：自动调码率反复因为塞满往下降，或者码率长时间不到档位的 60%。
+        /// 控制端据此提示降分辨率。旧版主机不带
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bandwidth_limited: bool,
     },
     Heartbeat {
         seq: u64,
@@ -75,6 +86,21 @@ pub enum ControlMessage {
     /// 主机 → 控制端：光标被应用隐藏 / 重新显示。
     CursorVisible {
         visible: bool,
+    },
+    /// 控制端 → 主机：上一个报告周期（约 500 ms）里视频包的接收情况，主机据此自动调码率。
+    /// 只在主机的 `Capabilities::rate_control` 为 true 时发送（旧版主机不认识这条消息）。
+    ReceiverReport {
+        /// 收到的视频包数（不含重传）
+        received: u32,
+        /// 按序号算出的丢包数
+        lost: u32,
+        /// 这段时间实际收到的视频数据速率（含冗余包、重传）
+        rx_kbps: u32,
+    },
+    /// 控制端 → 主机：换一个视频编码器（`Capabilities::encoders` 里的 id，`None` 表示自动选）。
+    /// 只在主机的 `encoders` 不空时发送。主机会重建编码管线；选的编码器起不来时退回自动。
+    SetEncoder {
+        id: Option<String>,
     },
 }
 

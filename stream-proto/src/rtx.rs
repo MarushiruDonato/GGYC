@@ -116,6 +116,8 @@ pub struct CompletedFrame {
 pub struct LossStats {
     pub net_loss_pct: Option<f64>,
     pub final_loss_pct: Option<f64>,
+    /// 控制端自己卡住过的次数（两次推进状态机隔了 [`SELF_STALL`] 以上），累计值
+    pub self_stalls: u64,
     pub packets_received: u64,
     pub packets_lost_raw: u64,
     pub packets_recovered_fec: u64,
@@ -347,7 +349,18 @@ pub struct FrameReassembler {
     frames_dropped: u64,
     frames_skipped: u64,
     window: VecDeque<(Instant, u64, i64, u64)>, // (ts, recv, raw_lost(迟到包为 -1), unrecovered)
+    /// 上一次推进状态机的时刻，用来发现控制端自己卡住过（见 [`SELF_STALL`]）
+    last_tick_at: Option<Instant>,
+    self_stalls: u64,
 }
+
+/// 两次推进状态机隔了这么久，说明控制端自己卡住过（线程被占住、系统调度），没在收包。
+/// 这时没收到的包可能还躺在接收缓冲里，这一轮先不按“很久没收到新包”放弃帧，等把缓冲里的包读完。
+///
+/// 2026-12-10 公网实测：网络丢包 0，补发后丢包却有 2.3%，还请求了关键帧，也没有任何补发。
+/// 是控制端卡了 30 ms 以上，恢复后先跑了超时检查，把后半截还在缓冲里的帧当成超时丢掉了。
+/// 正常每 10 ms 检查一次（Windows 定时器精度约 16 ms），超过 25 ms 就是卡过。
+const SELF_STALL: Duration = Duration::from_millis(25);
 
 impl FrameReassembler {
     pub fn new(jitter_timeout: Duration) -> Self {
@@ -368,6 +381,8 @@ impl FrameReassembler {
             frames_dropped: 0,
             frames_skipped: 0,
             window: VecDeque::new(),
+            last_tick_at: None,
+            self_stalls: 0,
         }
     }
 
@@ -566,6 +581,13 @@ impl FrameReassembler {
     pub fn tick(&mut self, now: Instant) -> (Vec<CompletedFrame>, Vec<VideoNack>) {
         let mut delivered = Vec::new();
         let mut nacks = Vec::new();
+        let self_stalled = self
+            .last_tick_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= SELF_STALL);
+        self.last_tick_at = Some(now);
+        if self_stalled {
+            self.self_stalls += 1;
+        }
 
         // 若更新的关键帧已收齐，直接跳过它之前未完成的旧帧
         let newest_complete_keyframe = self
@@ -636,7 +658,9 @@ impl FrameReassembler {
             let patient = head.is_keyframe && self.awaiting_keyframe_since.is_some();
             // 还在陆续收到这一帧的包就继续等；很久没有新包到才算丢
             let idle = now.saturating_duration_since(head.last_progress);
-            let give_up = if patient {
+            let give_up = if self_stalled {
+                false
+            } else if patient {
                 head_age >= KEYFRAME_PATIENCE
             } else {
                 head_age >= MAX_INCOMPLETE_AGE
@@ -705,6 +729,7 @@ impl FrameReassembler {
         LossStats {
             net_loss_pct,
             final_loss_pct,
+            self_stalls: self.self_stalls,
             packets_received: self.packets_received,
             packets_lost_raw: self.packets_lost_raw,
             packets_recovered_fec: self.packets_recovered_fec,
@@ -800,6 +825,50 @@ mod tests {
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].payload, payload);
         assert!(reassembler.stats(t1).packets_recovered_rtx >= 1);
+    }
+
+    /// 控制端自己卡了 60 ms：这期间帧的后半截还在接收缓冲里，恢复后不能先把它判成超时丢掉。
+    #[test]
+    fn does_not_drop_a_frame_while_we_ourselves_were_stalled() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut r = FrameReassembler::new(ms(30));
+        let mut seq = 1u32;
+        let (shards, _) = packetize_frame(1, 0, Codec::H264, true, &[1u8; 5000], 1000, &mut seq);
+        assert!(shards.len() >= 3);
+        r.push_shard(shards[0].clone(), t0);
+        r.tick(t0 + ms(10));
+        // 卡住 60 ms 后先跑了一次定时检查
+        let (done, _) = r.tick(t0 + ms(70));
+        assert!(done.is_empty());
+        assert_eq!(r.stats(t0 + ms(70)).frames_dropped, 0);
+        // 再把缓冲里的包读进来：帧照样收齐
+        let mut done = Vec::new();
+        for s in &shards[1..] {
+            done.extend(r.push_shard(s.clone(), t0 + ms(71)).0);
+        }
+        assert_eq!(done.len(), 1);
+        assert_eq!(r.stats(t0 + ms(72)).frames_dropped, 0);
+    }
+
+    /// 正常每 10 ms 检查一次时，真的缺包、很久没有新包到，照样按原来的时间放弃。
+    #[test]
+    fn still_gives_up_on_a_stuck_frame_when_running_normally() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut r = FrameReassembler::new(ms(30));
+        let mut seq = 1u32;
+        // 先收齐一个关键帧（会话开头等关键帧时对关键帧本来就多等）
+        let (key, _) = packetize_frame(1, 0, Codec::H264, true, &[1u8; 2000], 1000, &mut seq);
+        for s in key {
+            r.push_shard(s, t0);
+        }
+        let (shards, _) = packetize_frame(2, 0, Codec::H264, false, &[2u8; 5000], 1000, &mut seq);
+        r.push_shard(shards[0].clone(), t0);
+        for i in 1..=5 {
+            r.tick(t0 + ms(10 * i));
+        }
+        assert_eq!(r.stats(t0 + ms(50)).frames_dropped, 1);
     }
 
     #[test]

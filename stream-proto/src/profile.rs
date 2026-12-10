@@ -149,6 +149,15 @@ impl VideoProfile {
         }
     }
 
+    /// 写日志用的英文描述，如 `2160p60 high HEVC`。
+    pub fn log_label(self) -> String {
+        let quality = match self.quality {
+            Quality::Standard => "standard",
+            Quality::High => "high",
+        };
+        format!("{}p{} {quality} {}", self.height, self.fps, self.codec.label())
+    }
+
     pub fn display_label(self) -> String {
         format!(
             "{} {} fps · {} · {}",
@@ -184,6 +193,25 @@ pub struct Capabilities {
     pub codecs: Vec<Codec>,
     pub max_height: u16,
     pub max_fps: u8,
+    /// 主机会按控制端的接收报告（`ControlMessage::ReceiverReport`）自动调码率。
+    /// 旧版主机不带这个字段（也不认识那条消息），控制端就不发。
+    #[serde(default)]
+    pub rate_control: bool,
+    /// 主机上可以选的视频编码器（比如独显、核显各一个）。空表示不能选（旧版主机也是空），
+    /// 不空时控制端可以发 `ControlMessage::SetEncoder` 切换。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encoders: Vec<EncoderOption>,
+}
+
+/// 主机上一个可选的视频编码器。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncoderOption {
+    /// 主机内部用的标识，切换时原样发回
+    pub id: String,
+    /// 给人看的名字，比如“AMD Radeon(TM) Graphics · Media Foundation”
+    pub label: String,
+    /// 这个编码器能编的格式
+    pub codecs: Vec<Codec>,
 }
 
 impl Default for Capabilities {
@@ -192,6 +220,8 @@ impl Default for Capabilities {
             codecs: vec![Codec::H264],
             max_height: 2160,
             max_fps: 90,
+            rate_control: false,
+            encoders: Vec::new(),
         }
     }
 }
@@ -260,16 +290,19 @@ mod tests {
             codecs: vec![Codec::H264, Codec::Hevc, Codec::Av1],
             max_height: 2160,
             max_fps: 90,
+            ..Capabilities::default()
         };
         let m1_pro = Capabilities {
             codecs: vec![Codec::H264, Codec::Hevc],
             max_height: 2160,
             max_fps: 90,
+            ..Capabilities::default()
         };
         let modern = Capabilities {
             codecs: vec![Codec::H264, Codec::Hevc, Codec::Av1],
             max_height: 2160,
             max_fps: 90,
+            ..Capabilities::default()
         };
 
         assert_eq!(negotiate_codec(&host, &m1_pro, true), Some(Codec::H264));

@@ -105,6 +105,12 @@ struct _GstAmfEncoderClass
                                        gboolean * sync_point);
 
   gboolean    (*check_reconfigure)    (GstAmfEncoder * encoder);
+
+  /* GGYC: apply properties that the running encoder can take without being
+   * reopened (target bitrate). Reopening resets the encoder and makes it emit
+   * an IDR frame, which is exactly what automatic bitrate control must avoid. */
+  void        (*apply_dynamic_props)  (GstAmfEncoder * encoder,
+                                       gpointer component);
 };
 
 GType gst_amf_encoder_get_type (void);

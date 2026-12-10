@@ -324,6 +324,10 @@ typedef struct _GstAmfH265Enc
 
   GMutex prop_lock;
   gboolean property_updated;
+  /* GGYC: bitrate changed while running; applied without reopening */
+  gboolean bitrate_updated;
+  /* rate control method the open encoder actually uses */
+  gint active_rc_mode;
 
   gint usage;
   gint rate_control;
@@ -373,6 +377,8 @@ static gboolean gst_amf_h265_enc_set_surface_prop (GstAmfEncoder * encoder,
 static GstBuffer *gst_amf_h265_enc_create_output_buffer (GstAmfEncoder *
     encoder, gpointer data, gboolean * sync_point);
 static gboolean gst_amf_h265_enc_check_reconfigure (GstAmfEncoder * encoder);
+static void gst_amf_h265_enc_apply_dynamic_props (GstAmfEncoder * encoder,
+    gpointer component);
 
 static void
 gst_amf_h265_enc_class_init (GstAmfH265EncClass * klass, gpointer data)
@@ -747,6 +753,8 @@ gst_amf_h265_enc_class_init (GstAmfH265EncClass * klass, gpointer data)
       GST_DEBUG_FUNCPTR (gst_amf_h265_enc_create_output_buffer);
   amf_class->check_reconfigure =
       GST_DEBUG_FUNCPTR (gst_amf_h265_enc_check_reconfigure);
+  amf_class->apply_dynamic_props =
+      GST_DEBUG_FUNCPTR (gst_amf_h265_enc_apply_dynamic_props);
 
   klass->dev_caps = cdata->dev_caps;
   klass->adapter_luid = cdata->adapter_luid;
@@ -886,8 +894,15 @@ gst_amf_h265_enc_set_property (GObject * object, guint prop_id,
       update_enum (self, &self->preset, value);
       break;
     case PROP_BITRATE:
-      update_uint (self, &self->bitrate, value);
+    {
+      /* GGYC: live change, see apply_dynamic_props */
+      guint val = g_value_get_uint (value);
+      if (self->bitrate != val) {
+        self->bitrate = val;
+        self->bitrate_updated = TRUE;
+      }
       break;
+    }
     case PROP_MAX_BITRATE:
       update_uint (self, &self->max_bitrate, value);
       break;
@@ -1477,6 +1492,9 @@ gst_amf_h265_enc_set_format (GstAmfEncoder * encoder,
   }
 
   rc_mode = (AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_ENUM) int64_val;
+  self->active_rc_mode = (gint) rc_mode;
+  /* the bitrate set below is current; nothing left to apply live */
+  self->bitrate_updated = FALSE;
   if (self->min_qp_i >= 0) {
     comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_MIN_QP_I,
         (amf_int64) self->min_qp_i);
@@ -1672,6 +1690,32 @@ gst_amf_h265_enc_check_reconfigure (GstAmfEncoder * encoder)
   g_mutex_unlock (&self->prop_lock);
 
   return ret;
+}
+
+static void
+gst_amf_h265_enc_apply_dynamic_props (GstAmfEncoder * encoder,
+    gpointer component)
+{
+  GstAmfH265Enc *self = (GstAmfH265Enc *) encoder;
+  AMFComponent *comp = (AMFComponent *) component;
+  AMF_RESULT result;
+
+  g_mutex_lock (&self->prop_lock);
+  if (comp && self->bitrate_updated && self->bitrate > 0) {
+    result = comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE,
+        (amf_int64) self->bitrate * 1000);
+    if (result != AMF_OK) {
+      GST_WARNING_OBJECT (self, "Failed to set target bitrate live, result %"
+          GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
+    }
+    /* CBR keeps peak == target, same as when the encoder was opened */
+    if (self->active_rc_mode == (gint) AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR)
+      comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE,
+          (amf_int64) self->bitrate * 1000);
+    GST_INFO_OBJECT (self, "Bitrate changed live to %u kbps", self->bitrate);
+  }
+  self->bitrate_updated = FALSE;
+  g_mutex_unlock (&self->prop_lock);
 }
 
 static GstAmfH265EncClassData *

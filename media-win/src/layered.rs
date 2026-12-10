@@ -4,7 +4,6 @@
 //! 1. [`render_content`]：把文字、按钮这些“内容”按 3 倍大小分别画在黑底和白底上，缩小后由两次结果
 //!    算出每个像素的颜色和不透明度。这样内容本身（字、按钮）是实的，只有底板按需要透明。
 //! 2. [`present`]：把内容叠到半透明底板上，按圆角轮廓抗锯齿，用 `UpdateLayeredWindow` 贴到分层窗口上。
-//!    需要毛玻璃时再对窗口打开系统模糊（[`enable_system_blur`]），模糊由系统合成器实时做。
 //!
 //! 内容按窗口 DPI 放大，高分屏上不会显得很小；圆角边缘平滑（以前用 `SetWindowRgn` 裁圆角有锯齿）。
 
@@ -176,7 +175,7 @@ fn downsample(src: &[u8], w: i32, h: i32) -> Vec<[f32; 3]> {
 }
 
 /// 把内容叠到底板上，按圆角轮廓（`radius` 逻辑像素）抗锯齿后贴到分层窗口。
-/// `border` 是轮廓内侧 1 像素描边的颜色和不透明度。
+/// `border` 是轮廓内侧 1 像素描边的颜色和不透明度；`opacity` 是整个窗口再乘的不透明度（动画用，255 为不变）。
 pub fn present(
     hwnd: HWND,
     content: &Content,
@@ -184,6 +183,7 @@ pub fn present(
     radius: f32,
     backdrop: Backdrop,
     border: Option<((u8, u8, u8), f32)>,
+    opacity: u8,
 ) {
     let (w, h) = (content.w, content.h);
     if hwnd.is_null() || w <= 0 || h <= 0 {
@@ -242,7 +242,7 @@ pub fn present(
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: opacity,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             UpdateLayeredWindow(hwnd, screen, null(), &size, out.dc, &origin, 0, &blend, ULW_ALPHA);
@@ -295,41 +295,19 @@ mod tests {
     }
 }
 
-/// 打开系统的“模糊窗口后面的内容”效果（毛玻璃）。由系统合成器实时完成，跟着下面的画面变，
-/// 也不影响截屏。模糊范围是整个窗口矩形，圆角外面要再用窗口区域裁掉。
-pub fn enable_system_blur(hwnd: HWND) {
-    #[repr(C)]
-    struct AccentPolicy {
-        state: u32,
-        flags: u32,
-        gradient: u32,
-        animation: u32,
+/// 只改分层窗口整体的不透明度，内容不动（工具条滑入滑出的动画每帧调一次，不重画）。
+/// 窗口还没贴过内容时什么也不做。
+pub fn set_opacity(hwnd: HWND, opacity: u8) {
+    if hwnd.is_null() {
+        return;
     }
-    #[repr(C)]
-    struct CompositionData {
-        attrib: u32,
-        data: *mut core::ffi::c_void,
-        size: usize,
-    }
-    type SetAttr = unsafe extern "system" fn(HWND, *mut CompositionData) -> i32;
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: opacity,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
     unsafe {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-        let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
-        let module = GetModuleHandleW(user32.as_ptr());
-        if module.is_null() {
-            return;
-        }
-        let Some(proc) = GetProcAddress(module, c"SetWindowCompositionAttribute".as_ptr().cast()) else {
-            return;
-        };
-        let set: SetAttr = std::mem::transmute(proc);
-        // 3 = ACCENT_ENABLE_BLURBEHIND：普通模糊，分层窗口上也能用
-        let mut policy = AccentPolicy { state: 3, flags: 0, gradient: 0, animation: 0 };
-        let mut data = CompositionData {
-            attrib: 19, // WCA_ACCENT_POLICY
-            data: (&raw mut policy).cast(),
-            size: size_of::<AccentPolicy>(),
-        };
-        set(hwnd, &mut data);
+        UpdateLayeredWindow(hwnd, null_mut(), null(), null(), null_mut(), null(), 0, &blend, ULW_ALPHA);
     }
 }

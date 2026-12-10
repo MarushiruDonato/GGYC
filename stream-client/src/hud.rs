@@ -190,6 +190,12 @@ mod tests {
             available_codecs: vec![stream_proto::Codec::H264, stream_proto::Codec::Hevc],
             elapsed_secs: 42,
             follow_host_resolution: true,
+            encoder_kbps: Some(12_000),
+            bandwidth_limit_kbps: None,
+            host_encoders: Vec::new(),
+            chosen_encoder: None,
+            host_encoder: None,
+            bandwidth_limited: false,
         };
         let rows = build_hud_rows(&hud);
         assert_eq!(rows.len(), 9);

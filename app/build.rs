@@ -62,8 +62,40 @@ fn embed_windows_icon() {
         .to_string_lossy()
         .trim_start_matches(r"\\?\")
         .replace('\\', "/");
-    // 资源 ID 1：GPUI（gpui-pre-windows）与 Windows 资源管理器/任务栏默认加载该 ID
-    let rc_content = format!("1 ICON \"{ico_escaped}\"\r\n");
+    // 资源 ID 1：GPUI（gpui-pre-windows）与 Windows 资源管理器/任务栏默认加载该 ID。
+    // 版本信息：资源管理器“属性 → 详细信息”里显示，安装包也从这里读版本号
+    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    let mut parts: Vec<u16> = version.split(['.', '-']).filter_map(|p| p.parse().ok()).collect();
+    parts.resize(4, 0);
+    let (a, b, c, d) = (parts[0], parts[1], parts[2], parts[3]);
+    let rc_content = format!(
+        "#pragma code_page(65001)\r\n\
+         1 ICON \"{ico_escaped}\"\r\n\
+         1 VERSIONINFO\r\n\
+         FILEVERSION {a},{b},{c},{d}\r\n\
+         PRODUCTVERSION {a},{b},{c},{d}\r\n\
+         FILEOS 0x40004\r\n\
+         FILETYPE 0x1\r\n\
+         BEGIN\r\n\
+           BLOCK \"StringFileInfo\"\r\n\
+           BEGIN\r\n\
+             BLOCK \"080404b0\"\r\n\
+             BEGIN\r\n\
+               VALUE \"FileDescription\", \"GG远程\"\r\n\
+               VALUE \"ProductName\", \"GG远程\"\r\n\
+               VALUE \"FileVersion\", \"{version}\"\r\n\
+               VALUE \"ProductVersion\", \"{version}\"\r\n\
+               VALUE \"OriginalFilename\", \"ggyc.exe\"\r\n\
+               VALUE \"InternalName\", \"ggyc\"\r\n\
+               VALUE \"LegalCopyright\", \"Copyright (C) 2026 GGYC\"\r\n\
+             END\r\n\
+           END\r\n\
+           BLOCK \"VarFileInfo\"\r\n\
+           BEGIN\r\n\
+             VALUE \"Translation\", 0x804, 1200\r\n\
+           END\r\n\
+         END\r\n"
+    );
     fs::write(&rc_file, rc_content).expect("写入 ggyc_icon.rc 失败");
 
     let status = Command::new(&rc_exe)

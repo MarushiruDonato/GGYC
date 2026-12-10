@@ -19,6 +19,7 @@ const KEEP_FILES: usize = 30;
 struct Log {
     file: Mutex<File>,
     started: Instant,
+    path: PathBuf,
 }
 
 static LOG: OnceLock<Log> = OnceLock::new();
@@ -47,12 +48,17 @@ pub fn init(dir: &Path, role: &str) -> io::Result<PathBuf> {
     let (y, mo, d, h, mi, s, _) = utc_now();
     let path = dir.join(format!("{role}-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}Z.log"));
     let file = File::create(&path)?;
-    if LOG.set(Log { file: Mutex::new(file), started: Instant::now() }).is_err() {
+    if LOG.set(Log { file: Mutex::new(file), started: Instant::now(), path: path.clone() }).is_err() {
         let _ = std::fs::remove_file(&path);
-        return Err(io::Error::other("日志已经初始化过"));
+        return Err(io::Error::other("log already initialized"));
     }
     prune(dir);
     Ok(path)
+}
+
+/// 当前日志文件的路径；还没开始写日志时为 None。
+pub fn current_path() -> Option<PathBuf> {
+    LOG.get().map(|l| l.path.clone())
 }
 
 fn prune(dir: &Path) {
@@ -77,39 +83,125 @@ pub fn enabled() -> bool {
     LOG.get().is_some()
 }
 
-/// 写一行。一般用 [`log!`] 宏。
-pub fn write(args: fmt::Arguments<'_>) {
+/// 日志级别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warn,
+}
+
+impl Level {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+        }
+    }
+}
+
+/// 模块名这一栏的宽度。
+const TAG_WIDTH: usize = 14;
+
+/// 消息开头的 `模块: ` 拆出来单独成一栏；不是这种开头的，模块栏写 `-`。
+fn split_tag(msg: &str) -> (&str, &str) {
+    if let Some((tag, rest)) = msg.split_once(": ")
+        && !tag.is_empty()
+        && tag.len() <= 24
+        && tag.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return (tag, rest);
+    }
+    ("-", msg)
+}
+
+/// 排一行：`2026-12-09T01:21:08.342Z   +12.345s INFO  tunnel         message`。
+/// 消息有多行时，后面的行缩进到消息那一栏，方便对齐阅读。
+fn format_line(date: (i64, u32, u32, u32, u32, u32, u32), elapsed: f64, level: Level, msg: &str) -> String {
+    let (y, mo, d, h, mi, s, ms) = date;
+    let (tag, body) = split_tag(msg);
+    let prefix = format!(
+        "{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}Z {elapsed:>10.3}s {:<5} {tag:<TAG_WIDTH$} ",
+        level.as_str()
+    );
+    let indent = " ".repeat(prefix.chars().count());
+    let mut out = String::with_capacity(prefix.len() + body.len() + 1);
+    for (i, line) in body.lines().enumerate() {
+        out.push_str(if i == 0 { &prefix } else { &indent });
+        out.push_str(line.trim_start_matches([' ']).trim_end());
+        out.push('\n');
+    }
+    if body.is_empty() {
+        out.push_str(prefix.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+/// 写一条（可以是多行）。一般用 [`log!`] / [`warn!`] 宏。
+pub fn write_at(level: Level, args: fmt::Arguments<'_>) {
     let Some(log) = LOG.get() else { return };
-    let (_, _, _, h, mi, s, ms) = utc_now();
     let elapsed = log.started.elapsed().as_secs_f64();
-    let line = format!("{h:02}:{mi:02}:{s:02}.{ms:03}Z +{elapsed:9.3}s  {args}\n");
+    let line = format_line(utc_now(), elapsed, level, &args.to_string());
     if let Ok(mut file) = log.file.lock() {
         let _ = file.write_all(line.as_bytes());
     }
 }
 
-/// 只写进日志文件。
+/// 按普通级别写一条。
+pub fn write(args: fmt::Arguments<'_>) {
+    write_at(Level::Info, args);
+}
+
+/// 只写进日志文件（INFO）。
 #[macro_export]
 macro_rules! log {
     ($($arg:tt)*) => {
         if $crate::enabled() {
-            $crate::write(format_args!($($arg)*));
+            $crate::write_at($crate::Level::Info, format_args!($($arg)*));
         }
     };
 }
 
-/// 打印到标准错误，同时写进日志文件。
+/// 打印到标准错误，同时写进日志文件（WARN）。
 #[macro_export]
 macro_rules! warn {
     ($($arg:tt)*) => {{
         eprintln!($($arg)*);
-        $crate::log!($($arg)*);
+        if $crate::enabled() {
+            $crate::write_at($crate::Level::Warn, format_args!($($arg)*));
+        }
     }};
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
+    const AT: (i64, u32, u32, u32, u32, u32, u32) = (2026, 12, 9, 1, 21, 8, 342);
+
+    #[test]
+    fn line_has_timestamp_level_and_tag_columns() {
+        let line = format_line(AT, 12.3456, Level::Warn, "tunnel: round 1 failed");
+        assert_eq!(line, "2026-12-09T01:21:08.342Z     12.346s WARN  tunnel         round 1 failed\n");
+    }
+
+    #[test]
+    fn untagged_message_gets_dash_and_continuation_lines_align() {
+        let line = format_line(AT, 0.0, Level::Info, "first\n  second");
+        let mut lines = line.lines();
+        let first = lines.next().unwrap();
+        let second = lines.next().unwrap();
+        assert!(first.ends_with(" -              first"), "{first:?}");
+        let col = first.len() - "first".len();
+        assert_eq!(second, format!("{}second", " ".repeat(col)));
+    }
+
+    #[test]
+    fn non_ascii_or_long_prefix_is_not_a_tag() {
+        assert_eq!(split_tag("Error: x").0, "-");
+        assert_eq!(split_tag("win-client: x"), ("win-client", "x"));
+        assert_eq!(split_tag("a: b: c"), ("a", "b: c"));
+    }
 
     #[test]
     fn date_conversion_matches_known_values() {
