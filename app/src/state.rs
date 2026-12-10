@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use stream_client::RouteKind;
-use stream_proto::{Codec, Quality, VideoProfile};
+use stream_proto::{Codec, LatencyMode, Quality, VideoProfile};
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +29,15 @@ pub struct ConnectionPreset {
     pub codec: Option<Codec>,
     #[serde(default = "default_true")]
     pub audio: bool,
+    /// 延迟模式：低延迟、均衡、流畅（用延迟换画面匀）
+    #[serde(default)]
+    pub latency_mode: LatencyMode,
+    /// 声音相对画面的偏移（毫秒，正数声音更晚、负数声音更早），5 ms 一档
+    #[serde(default)]
+    pub audio_offset_ms: i32,
+    /// 会话窗口右下角信息角标的样子（hidden / compact / detailed）；None 为跟上次一样
+    #[serde(default)]
+    pub stats_mode: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -62,6 +71,9 @@ impl Default for ConnectionPreset {
             quality: Quality::Standard,
             codec: None,
             audio: true,
+            latency_mode: LatencyMode::LowLatency,
+            audio_offset_ms: 0,
+            stats_mode: None,
         }
     }
 }
@@ -89,13 +101,21 @@ impl ConnectionPreset {
     }
 
     pub fn summary_label(&self) -> String {
-        format!(
+        let mut label = format!(
             "{} · {} fps · {} · {}",
             self.resolution_label(),
             self.fps,
             self.quality.label(),
             self.codec_label()
-        )
+        );
+        if self.latency_mode != LatencyMode::LowLatency {
+            label.push_str(" · ");
+            label.push_str(self.latency_mode.label());
+        }
+        if self.audio && self.audio_offset_ms != 0 {
+            label.push_str(&format!(" · 声音 {:+} ms", self.audio_offset_ms));
+        }
+        label
     }
 
     pub fn to_video_profile(&self) -> VideoProfile {
@@ -105,7 +125,7 @@ impl ConnectionPreset {
                 _ => 1080,
             },
             fps: match self.fps {
-                30 | 60 | 90 => self.fps,
+                30 | 60 | 90 | 120 | 144 => self.fps,
                 _ => 60,
             },
             quality: self.quality,

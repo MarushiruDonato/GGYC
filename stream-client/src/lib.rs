@@ -1,13 +1,17 @@
 //! GGYC 控制端角色核心调度、HUD 渲染与平台隔离接口。
 
-use std::{net::IpAddr, time::Instant};
+use std::{
+    net::IpAddr,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use stream_proto::{Codec, CompletedFrame, CursorShape, InputEvent, MonitorInfo, VideoProfile};
+use stream_proto::{Codec, CompletedFrame, CursorShape, InputEvent, LatencyMode, MonitorInfo, VideoProfile};
 use tokio::sync::mpsc;
 
 pub mod hud;
+pub mod playout;
 pub mod session;
 
 pub use hud::render_hud_bgra;
@@ -89,7 +93,43 @@ pub enum UiAction {
     SetBandwidthLimit(Option<u32>),
     /// 测试用：让主机换一个视频编码器（[`HudSnapshot::host_encoders`] 里的 id，None 为自动）。
     SetEncoder(Option<String>),
+    /// 换延迟模式（见 [`LatencyMode`]），立即生效。
+    SetLatencyMode(LatencyMode),
+    /// 声音相对画面的偏移（毫秒，正数声音更晚、负数声音更早），立即生效。
+    SetAudioOffset(i32),
     Quit,
+}
+
+/// 用户在会话窗口里改的、要按设备记住的设置（分辨率、帧率、画质、声音偏移）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserSettings {
+    pub follow_host_resolution: bool,
+    pub height: u16,
+    pub fps: u8,
+    pub quality: stream_proto::Quality,
+    pub audio_offset_ms: i32,
+}
+
+/// 用户在会话里改了 [`UserSettings`] 时调用（每改一次调一次，带完整的当前值）。
+#[derive(Clone)]
+pub struct UserSettingsCallback(pub std::sync::Arc<dyn Fn(UserSettings) + Send + Sync>);
+
+impl std::fmt::Debug for UserSettingsCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UserSettingsCallback")
+    }
+}
+
+/// 声音偏移每档多少毫秒。
+pub const AUDIO_OFFSET_STEP_MS: i32 = 5;
+/// 声音偏移的范围（毫秒）。
+pub const AUDIO_OFFSET_MIN_MS: i32 = -200;
+pub const AUDIO_OFFSET_MAX_MS: i32 = 300;
+
+/// 夹到允许范围内，并对齐到 [`AUDIO_OFFSET_STEP_MS`]。
+pub fn clamp_audio_offset(ms: i32) -> i32 {
+    let ms = ms.clamp(AUDIO_OFFSET_MIN_MS, AUDIO_OFFSET_MAX_MS);
+    (ms as f64 / f64::from(AUDIO_OFFSET_STEP_MS)).round() as i32 * AUDIO_OFFSET_STEP_MS
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +167,12 @@ pub struct HudSnapshot {
     pub host_encoder: Option<String>,
     /// 主机说线路带不动当前档位（见 `ControlMessage::HostStats::bandwidth_limited`）
     pub bandwidth_limited: bool,
+    /// 当前的延迟模式
+    pub latency_mode: LatencyMode,
+    /// 播放缓冲现在攒着多少毫秒；低延迟模式为 None
+    pub playout_ms: Option<f64>,
+    /// 声音偏移（毫秒，正数声音更晚）
+    pub audio_offset_ms: i32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,6 +184,21 @@ pub struct HudRow {
 /// 控制端视频解码与展示后端接口。
 pub trait VideoSink: Send {
     fn push_encoded(&mut self, frame: &CompletedFrame) -> Result<()>;
+
+    /// 同 [`Self::push_encoded`]，但要在 `due` 这个时刻才送去解码（均衡、流畅模式的播放缓冲，
+    /// 见 [`playout`]）。`None` 是马上送。帧按调用顺序解码显示。
+    /// 不支持准点送的后端用默认实现：马上送。
+    fn push_encoded_at(&mut self, frame: &CompletedFrame, due: Option<Instant>) -> Result<()> {
+        let _ = due;
+        self.push_encoded(frame)
+    }
+
+    /// 播放缓冲变了（None 是不缓冲）：声音也要攒同样多，不然声音比画面早。
+    fn set_playout_delay(&mut self, _delay: Option<Duration>) {}
+
+    /// 声音相对画面的偏移（毫秒）。正数让声音晚这么多；负数让声音早这么多——声音已经在尽快播，
+    /// 实现上是把画面推迟这么多。
+    fn set_audio_offset(&mut self, _ms: i32) {}
 
     /// 本机能解码的格式，连接时告诉主机用于协商。
     fn supported_codecs(&self) -> Vec<stream_proto::Codec> {

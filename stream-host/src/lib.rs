@@ -43,6 +43,8 @@ pub struct CaptureConfig {
     pub cursor_embedded: bool,
     /// 用哪个编码器（[`VideoPipelineFactory::encoders`] 里的 id），`None` 表示自动选。
     pub encoder_id: Option<String>,
+    /// 控制端选的延迟模式。流畅模式下编码器换成画质更稳的预设（见 media-win 的 `configure_encoder`）。
+    pub latency_mode: stream_proto::LatencyMode,
 }
 
 impl Default for CaptureConfig {
@@ -58,6 +60,7 @@ impl Default for CaptureConfig {
             keyframe_interval_secs: 0,
             cursor_embedded: true,
             encoder_id: None,
+            latency_mode: stream_proto::LatencyMode::LowLatency,
         }
     }
 }
@@ -131,6 +134,9 @@ pub trait VideoPipelineFactory: Send + Sync {
     fn encoders(&self) -> Vec<stream_proto::EncoderOption> {
         Vec::new()
     }
+
+    /// 这个编码器连续几次启动都没出帧、被放弃了（平台可以借机清理缓存之类的）。
+    fn encoder_gave_up(&self, _id: &str) {}
 
     fn create(
         &self,

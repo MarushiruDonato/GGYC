@@ -39,7 +39,7 @@ impl EncoderVendor {
         }
     }
 
-    fn id_prefix(self) -> &'static str {
+    pub(crate) fn id_prefix(self) -> &'static str {
         match self {
             Self::Amf => "amf",
             Self::Nvidia => "nvenc",

@@ -10,7 +10,7 @@ use std::{
 };
 
 use stream_client::{HudSnapshot, RouteKind, UiAction};
-use stream_proto::{Codec, InputEvent, Quality, VideoProfile};
+use stream_proto::{Codec, InputEvent, LatencyMode, Quality, VideoProfile};
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT, RECT},
     Graphics::Gdi::{
@@ -129,6 +129,24 @@ impl StatsMode {
             0 => Self::Hidden,
             1 => Self::Compact,
             _ => Self::Detailed,
+        }
+    }
+
+    /// 存设置用的名字。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Hidden => "hidden",
+            Self::Compact => "compact",
+            Self::Detailed => "detailed",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "hidden" => Some(Self::Hidden),
+            "compact" => Some(Self::Compact),
+            "detailed" => Some(Self::Detailed),
+            _ => None,
         }
     }
 }
@@ -1160,7 +1178,9 @@ pub fn paint_stats_badge(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>, mode: St
         // 2..7. 每行一项
         let elapsed = format!("{:02}:{:02}", hud.elapsed_secs / 60, hud.elapsed_secs % 60);
         kv(1, "Time", &elapsed);
-        kv(2, "Latency", &format!("{} ms", ms(hud.capture_to_decode_ms)));
+        // 均衡、流畅模式下总延迟里含着播放缓冲，标在名字后面
+        let latency_key = hud.playout_ms.map_or("Latency".to_string(), |b| format!("Latency (buffer {b:.0})"));
+        kv(2, &latency_key, &format!("{} ms", ms(hud.capture_to_decode_ms)));
         kv(3, "RTT", &format!("{} ms", ms(hud.rtt_ms)));
         kv(4, "Cap/Enc/Dec", &format!("{}/{}/{}", ms(hud.capture_ms), ms(hud.encode_ms), ms(hud.decode_ms)));
         // 收到的速率 / 主机编码器当前的码率（自动调码率后的值）；开了模拟限速时标在名字后面
@@ -1321,10 +1341,19 @@ pub fn show_quality_menu(
     const ID_FPS_30: usize = 201;
     const ID_FPS_60: usize = 202;
     const ID_FPS_90: usize = 203;
+    const ID_FPS_120: usize = 204;
+    const ID_FPS_144: usize = 205;
     const ID_Q_STD: usize = 301;
     const ID_Q_HIGH: usize = 302;
     const ID_C_H264: usize = 401;
     const ID_C_HEVC: usize = 402;
+    const ID_LAT_BASE: usize = 500;
+    // 声音偏移：提前、延后一档，归零
+    const ID_AUDIO_EARLIER: usize = 901;
+    const ID_AUDIO_LATER: usize = 902;
+    const ID_AUDIO_RESET: usize = 903;
+    let audio_offset = hud.map_or(0, |h| h.audio_offset_ms);
+    let latency = hud.map_or(LatencyMode::LowLatency, |h| h.latency_mode);
     const ID_LIMIT_BASE: usize = 600;
     let limit = hud.and_then(|h| h.bandwidth_limit_kbps);
     let limit_idx = BANDWIDTH_LIMITS.iter().position(|&(k, _)| k == limit).unwrap_or(0);
@@ -1358,6 +1387,8 @@ pub fn show_quality_menu(
         add(ID_FPS_30, "30 fps", profile.fps == 30);
         add(ID_FPS_60, "60 fps", profile.fps == 60);
         add(ID_FPS_90, "90 fps", profile.fps == 90);
+        add(ID_FPS_120, "120 fps", profile.fps == 120);
+        add(ID_FPS_144, "144 fps", profile.fps == 144);
 
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, wide("画质").as_ptr());
@@ -1374,6 +1405,24 @@ pub fn show_quality_menu(
                 add(ID_C_H264, "H.264", profile.codec == Codec::H264);
             }
         }
+
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, wide("延迟模式").as_ptr());
+        for (i, mode) in LatencyMode::ALL.into_iter().enumerate() {
+            add(ID_LAT_BASE + i, latency_menu_label(mode), latency == mode);
+        }
+
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let head = match audio_offset {
+            0 => "声音偏移：0 ms".to_string(),
+            ms if ms > 0 => format!("声音偏移：晚 {ms} ms"),
+            ms => format!("声音偏移：早 {} ms（画面推迟）", -ms),
+        };
+        AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, wide(&head).as_ptr());
+        let step = stream_client::AUDIO_OFFSET_STEP_MS;
+        add(ID_AUDIO_EARLIER, &format!("声音提前 {step} ms"), false);
+        add(ID_AUDIO_LATER, &format!("声音延后 {step} ms"), false);
+        add(ID_AUDIO_RESET, "声音偏移归零", false);
 
         // 测试用：在本机模拟限速线路，看自动调码率的表现
         let sub = CreatePopupMenu();
@@ -1473,16 +1522,33 @@ pub fn show_quality_menu(
         ID_FPS_30 => Some(UiAction::SetProfile(VideoProfile { fps: 30, ..profile })),
         ID_FPS_60 => Some(UiAction::SetProfile(VideoProfile { fps: 60, ..profile })),
         ID_FPS_90 => Some(UiAction::SetProfile(VideoProfile { fps: 90, ..profile })),
+        ID_FPS_120 => Some(UiAction::SetProfile(VideoProfile { fps: 120, ..profile })),
+        ID_FPS_144 => Some(UiAction::SetProfile(VideoProfile { fps: 144, ..profile })),
         ID_Q_STD => Some(UiAction::SetProfile(VideoProfile { quality: Quality::Standard, ..profile })),
         ID_Q_HIGH => Some(UiAction::SetProfile(VideoProfile { quality: Quality::High, ..profile })),
         ID_C_H264 => Some(UiAction::SetCodec(Codec::H264)),
         ID_C_HEVC => Some(UiAction::SetCodec(Codec::Hevc)),
+        ID_AUDIO_EARLIER => Some(UiAction::SetAudioOffset(audio_offset - stream_client::AUDIO_OFFSET_STEP_MS)),
+        ID_AUDIO_LATER => Some(UiAction::SetAudioOffset(audio_offset + stream_client::AUDIO_OFFSET_STEP_MS)),
+        ID_AUDIO_RESET => Some(UiAction::SetAudioOffset(0)),
+        id if (ID_LAT_BASE..ID_LAT_BASE + LatencyMode::ALL.len()).contains(&id) => {
+            Some(UiAction::SetLatencyMode(LatencyMode::ALL[id - ID_LAT_BASE]))
+        }
         id if (ID_LIMIT_BASE..ID_LIMIT_BASE + BANDWIDTH_LIMITS.len()).contains(&id) => {
             Some(UiAction::SetBandwidthLimit(BANDWIDTH_LIMITS[id - ID_LIMIT_BASE].0))
         }
         _ => None,
     };
     action.map(QualityChoice::Action)
+}
+
+/// 画质菜单里延迟模式的说明文字。
+fn latency_menu_label(mode: LatencyMode) -> &'static str {
+    match mode {
+        LatencyMode::LowLatency => "低延迟（局域网、打游戏）",
+        LatencyMode::Balanced => "均衡（多 20–50 ms，吸收一般的抖动）",
+        LatencyMode::Smooth => "流畅（多 50–150 ms，抖动大的公网、看视频）",
+    }
 }
 
 /// “限制带宽（测试）”子菜单的选项：(kbps, 显示文字)，第一项是不限。

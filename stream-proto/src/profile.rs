@@ -5,7 +5,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub const SUPPORTED_HEIGHTS: [u16; 4] = [720, 1080, 1440, 2160];
-pub const SUPPORTED_FPS: [u8; 3] = [30, 60, 90];
+pub const SUPPORTED_FPS: [u8; 5] = [30, 60, 90, 120, 144];
+/// 0.1.0 早期的主机只认到 90 帧（它们报的 `max_fps` 就是 90）。
+pub const LEGACY_MAX_FPS: u8 = 90;
 pub const MAX_H264_BITRATE_KBPS: u32 = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -123,7 +125,7 @@ impl VideoProfile {
             2160 => 48_000,
             _ => 12_000,
         };
-        let base = override_kbps.map_or_else(|| base_60 * u64::from(p.fps) / 60, u64::from);
+        let base = override_kbps.map_or_else(|| scale_by_fps(base_60, p.fps), u64::from);
         let scaled = base * (2 + p.quality as u64) / 2;
         scaled.min(u64::from(MAX_H264_BITRATE_KBPS)) as u32
     }
@@ -169,6 +171,22 @@ impl VideoProfile {
     }
 }
 
+/// 60 帧的码率换算到 `fps`：90 帧以内按帧数线性；再往上每帧之间变化更小，按平方根增长
+/// （2K 标准档：90 帧 36、120 帧约 41.6、144 帧约 45.5 Mbps），不然 144 帧要 57.6 Mbps，公网吃不消。
+fn scale_by_fps(base_60: u64, fps: u8) -> u64 {
+    let fps = u64::from(fps);
+    if fps <= 90 {
+        return base_60 * fps / 60;
+    }
+    let at_90 = (base_60 * 90 / 60) as f64;
+    (at_90 * (fps as f64 / 90.0).sqrt()).round() as u64
+}
+
+/// 不超过 `fps` 也不超过 `max` 的最高可选帧率（对方只支持到 `max` 时用）。
+pub fn fps_within(fps: u8, max: u8) -> u8 {
+    SUPPORTED_FPS.iter().copied().filter(|&f| f <= fps.min(max)).max().unwrap_or(SUPPORTED_FPS[0])
+}
+
 pub fn width_for_height(height: u16) -> Option<u16> {
     match height {
         720 => Some(1280),
@@ -201,6 +219,50 @@ pub struct Capabilities {
     /// 不空时控制端可以发 `ControlMessage::SetEncoder` 切换。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub encoders: Vec<EncoderOption>,
+    /// 主机认识 `ControlMessage::SetLatencyMode`，会按延迟模式调发送节奏和编码器。
+    /// 旧版主机没有，控制端就不发（控制端自己的播放缓冲照样起作用）。
+    #[serde(default)]
+    pub latency_modes: bool,
+}
+
+/// 延迟模式：用多少延迟换画面流畅。
+///
+/// - 低延迟：收齐一帧就解码显示，补发只等很短时间。局域网、打游戏用。
+/// - 均衡：多攒约 20–50 ms，吸收一般的网络抖动，补发能多等一轮。
+/// - 流畅：多攒 50–150 ms（按线路抖动自动调），补发能等两三轮；主机也把关键帧摊得更开、
+///   编码器换成画质更稳的低延迟预设。看视频、抖动大的公网用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LatencyMode {
+    #[default]
+    LowLatency,
+    Balanced,
+    Smooth,
+}
+
+impl LatencyMode {
+    pub const ALL: [LatencyMode; 3] = [LatencyMode::LowLatency, LatencyMode::Balanced, LatencyMode::Smooth];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LowLatency => "低延迟",
+            Self::Balanced => "均衡",
+            Self::Smooth => "流畅",
+        }
+    }
+
+    /// 命令行和日志用的英文名。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::LowLatency => "low",
+            Self::Balanced => "balanced",
+            Self::Smooth => "smooth",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.key() == key.trim().to_ascii_lowercase())
+    }
 }
 
 /// 主机上一个可选的视频编码器。
@@ -219,9 +281,10 @@ impl Default for Capabilities {
         Self {
             codecs: vec![Codec::H264],
             max_height: 2160,
-            max_fps: 90,
+            max_fps: 144,
             rate_control: false,
             encoders: Vec::new(),
+            latency_modes: false,
         }
     }
 }
@@ -274,6 +337,20 @@ mod tests {
         // 4K90 高清按 100 Mbps 上限截断
         assert_eq!(p(2160, 90, Quality::High).target_bitrate_kbps(None), 100_000);
         assert_eq!(p(1080, 30, Quality::Standard).target_bitrate_kbps(None), 6_000);
+        // 90 帧以上按平方根增长
+        assert_eq!(p(1440, 90, Quality::Standard).target_bitrate_kbps(None), 36_000);
+        assert_eq!(p(1440, 120, Quality::Standard).target_bitrate_kbps(None), 41_569);
+        assert_eq!(p(1440, 144, Quality::Standard).target_bitrate_kbps(None), 45_537);
+        assert!(p(1080, 144, Quality::Standard).is_valid());
+    }
+
+    #[test]
+    fn fps_clamped_to_peer_limit() {
+        assert_eq!(fps_within(144, 90), 90);
+        assert_eq!(fps_within(120, 144), 120);
+        assert_eq!(fps_within(144, 144), 144);
+        assert_eq!(fps_within(60, 90), 60);
+        assert_eq!(fps_within(144, 0), 30);
     }
 
     #[test]

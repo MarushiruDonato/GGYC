@@ -1,4 +1,4 @@
-"""收集 Windows 安装包要装的文件：ggyc.exe、它用到的 GStreamer 运行库、需要的几个官方插件、
+"""收集 Windows 安装包要装的文件：ggyc.exe（窗口程序）和 ggyc-cli.exe（命令行程序）、它们用到的 GStreamer 运行库、需要的几个官方插件、
 主机用的两个自建插件、VC 运行库，以及第三方许可声明 THIRD-PARTY-NOTICES.txt。
 
 同一套文件既能当控制端也能当主机。当主机要求那台机器是 AMD 或 NVIDIA 显卡
@@ -22,8 +22,11 @@ GST = os.environ.get("GSTREAMER_1_0_ROOT_MSVC_X86_64", r"D:\gstreamer\1.0\msvc_x
 GST_BIN = os.path.join(GST, "bin")
 GST_PLUGINS = os.path.join(GST, "lib", "gstreamer-1.0")
 OBJDUMP = shutil.which("objdump") or r"C:\msys64\mingw64\bin\objdump.exe"
-# 默认打包 target\release\app.exe；那个程序正在运行、没法重新编译时，可以编译到别的目录再用这个变量指过去
-EXE = os.environ.get("GGYC_BUNDLE_EXE") or os.path.join(ROOT, "target", "release", "app.exe")
+# 默认打包 target\release 下的 ggyc.exe 和 ggyc-cli.exe（两个是同一份代码，只是 Windows 程序类型不同）；
+# 那里的程序正在运行、没法重新编译时，可以编译到别的目录再用这个变量指过去
+EXE_DIR = os.environ.get("GGYC_BUNDLE_DIR") or os.path.join(ROOT, "target", "release")
+EXE = os.path.join(EXE_DIR, "ggyc.exe")
+CLI_EXE = os.path.join(EXE_DIR, "ggyc-cli.exe")
 OUT = os.path.join(ROOT, "target", "ggyc-stage")
 NOTICES = os.path.join(ROOT, "THIRD-PARTY-NOTICES.txt")
 
@@ -64,7 +67,7 @@ def main():
     available = {f.lower(): f for f in os.listdir(GST_BIN) if f.lower().endswith(".dll")}
     plugins = [os.path.join(GST_PLUGINS, p) for p in PLUGINS]
     custom = [os.path.join(CUSTOM_DIR, p) for p in CUSTOM_PLUGINS]
-    missing = [p for p in plugins + custom if not os.path.isfile(p)]
+    missing = [p for p in [EXE, CLI_EXE] + plugins + custom if not os.path.isfile(p)]
     if missing:
         sys.exit(f"找不到插件: {missing}")
 
@@ -84,6 +87,7 @@ def main():
     for plugin in custom:
         shutil.copy2(plugin, os.path.join(OUT, "plugins"))
     shutil.copy2(EXE, os.path.join(OUT, "ggyc.exe"))
+    shutil.copy2(CLI_EXE, os.path.join(OUT, "ggyc-cli.exe"))
     shutil.copy2(NOTICES, OUT)
     for name in sorted(seen):
         shutil.copy2(os.path.join(GST_BIN, available[name]), OUT)

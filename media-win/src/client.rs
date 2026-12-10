@@ -202,6 +202,8 @@ struct Shared {
     was_limited: AtomicBool,
     /// 状态角标的样子（[`StatsMode`]），用户在“信息”菜单里选
     stats_mode: AtomicU8,
+    /// 用户换了角标样子时通知（图形界面用来按设备记住）
+    on_stats_mode: Mutex<Option<Box<dyn Fn(StatsMode) + Send + Sync>>>,
     menu_open: AtomicBool,
     video_w: AtomicU32,
     video_h: AtomicU32,
@@ -259,6 +261,9 @@ impl Shared {
     fn set_stats_mode(&self, mode: StatsMode) {
         self.stats_mode.store(mode.to_u8(), Ordering::Relaxed);
         LAST_STATS_MODE.store(mode.to_u8(), Ordering::Relaxed);
+        if let Some(cb) = self.on_stats_mode.lock().unwrap().as_ref() {
+            cb(mode);
+        }
         // 让下一次重画不被“一秒内不重画”挡住
         self.stats_key.lock().unwrap().1 = None;
         self.sync_overlays();
@@ -1812,6 +1817,7 @@ impl WinSessionHandle {
             was_limited: AtomicBool::new(false),
             // 状态角标默认展开，显示全部统计
             stats_mode: AtomicU8::new(initial_stats_mode().to_u8()),
+            on_stats_mode: Mutex::new(None),
             menu_open: AtomicBool::new(false),
             video_w: AtomicU32::new(0),
             video_h: AtomicU32::new(0),
@@ -1916,6 +1922,10 @@ impl WinSessionHandle {
             audio_failed: false,
             title_at: None,
             finished: false,
+            pacer: None,
+            pacer_inflight: Arc::new(AtomicUsize::new(0)),
+            playout_delay: None,
+            audio_offset_ms: 0,
         };
         sink.chain = Some(sink.build_chain(Codec::H264, None)?);
         Ok(sink)
@@ -1938,6 +1948,18 @@ impl WinSessionHandle {
             unsafe { DestroyIcon(old as HICON) };
         }
         *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// 这台设备记住的角标样子（会话开始前调用，不触发通知）。
+    pub fn set_initial_stats_mode(&self, mode: StatsMode) {
+        self.shared.stats_mode.store(mode.to_u8(), Ordering::Relaxed);
+        self.shared.sync_overlays();
+        self.shared.request_overlay_refresh();
+    }
+
+    /// 用户在会话里换角标样子时调用 `f`。
+    pub fn on_stats_mode_changed(&self, f: impl Fn(StatsMode) + Send + Sync + 'static) {
+        *self.shared.on_stats_mode.lock().unwrap() = Some(Box::new(f));
     }
 
     /// 窗口关闭（[`Self::close`]）后它最后的普通大小，逻辑像素；还没关或取不到时为 `None`。
@@ -2017,6 +2039,13 @@ struct AudioPlayback {
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
     target: Duration,
+    /// 缓冲最浅到多少：画面有播放缓冲时（均衡、流畅模式）声音攒同样多，不然声音比画面早；
+    /// 再加上用户设的声音延后量
+    floor: Duration,
+    /// 画面的播放缓冲（均衡、流畅模式）
+    video_delay: Option<Duration>,
+    /// 用户设的声音延后量（声音偏移为正时）
+    extra: Duration,
     /// (起点序号, 起点时间戳)
     base: Option<(u32, gst::ClockTime)>,
     /// 最后推进去（或主动丢掉）的包相对起点的帧序号
@@ -2041,6 +2070,8 @@ struct AudioJitterStats {
 const AUDIO_TARGET_MIN: Duration = Duration::from_millis(20);
 /// 缓冲最深的深度。
 const AUDIO_TARGET_MAX: Duration = Duration::from_millis(100);
+/// 跟着画面的播放缓冲，声音缓冲最多攒这么深。
+const AUDIO_FLOOR_MAX: Duration = Duration::from_millis(160);
 /// 每次来晚加深这么多。
 const AUDIO_TARGET_STEP_UP: Duration = Duration::from_millis(10);
 /// 每次变浅这么多。
@@ -2053,6 +2084,11 @@ const AUDIO_MIN_LEAD: Duration = Duration::from_millis(15);
 /// 积压超过“目标 × 2 + 这么多”就丢包追上。上限跟着目标放宽：抖动大时，
 /// 早到的包本来就会比目标多出将近一个目标的量，不该当成积压去丢。
 const AUDIO_MAX_EXTRA: Duration = Duration::from_millis(10);
+
+/// 声音偏移为正时声音缓冲要多攒的量。
+fn audio_extra(offset_ms: i32) -> Duration {
+    Duration::from_millis(offset_ms.max(0) as u64)
+}
 
 fn ct(d: Duration) -> gst::ClockTime {
     gst::ClockTime::from_nseconds(d.as_nanos() as u64)
@@ -2096,12 +2132,45 @@ impl AudioPlayback {
             pipeline,
             appsrc,
             target: AUDIO_TARGET_MIN,
+            floor: AUDIO_TARGET_MIN,
+            video_delay: None,
+            extra: Duration::ZERO,
             base: None,
             last_index: None,
             discont: true,
             last_late: Instant::now(),
             stats: AudioJitterStats { max_target_ms: AUDIO_TARGET_MIN.as_millis() as u64, ..Default::default() },
         })
+    }
+
+    /// 画面的播放缓冲变了。变深了马上按新深度重新定起点（断一下）；
+    /// 变浅了只放低下限，多出来的积压由“丢包追上”慢慢消化，不断音。
+    fn set_floor(&mut self, video_delay: Option<Duration>) {
+        self.video_delay = video_delay;
+        let floor = self.floor_now();
+        if floor > self.target {
+            self.target = floor;
+            self.base = None;
+            self.stats.max_target_ms = self.stats.max_target_ms.max(floor.as_millis() as u64);
+        }
+        self.floor = floor;
+    }
+
+    fn floor_now(&self) -> Duration {
+        self.video_delay.unwrap_or(Duration::ZERO).clamp(AUDIO_TARGET_MIN, AUDIO_FLOOR_MAX) + self.extra
+    }
+
+    /// 用户把声音延后量改了：马上按新深度重新定起点（断一下），调的时候立刻听得出差别。
+    fn set_extra(&mut self, extra: Duration) {
+        if extra == self.extra {
+            return;
+        }
+        self.extra = extra;
+        self.floor = self.floor_now();
+        self.target = self.floor;
+        self.base = None;
+        diag::log!("win-client: audio buffer now {} ms (user delay {} ms)", self.target.as_millis(), extra.as_millis());
+        self.stats.max_target_ms = self.stats.max_target_ms.max(self.target.as_millis() as u64);
     }
 
     fn rebase(&mut self, seq: u32, now: gst::ClockTime) {
@@ -2121,8 +2190,8 @@ impl AudioPlayback {
         let now = self.pipeline.current_running_time().unwrap_or(gst::ClockTime::ZERO);
 
         // 一段时间没有来晚的包：缓冲变浅一档（多出来的积压由下面的“丢包追上”消化）
-        if self.target > AUDIO_TARGET_MIN && self.last_late.elapsed() >= AUDIO_TARGET_DECAY_AFTER {
-            self.target = self.target.saturating_sub(AUDIO_TARGET_STEP_DOWN).max(AUDIO_TARGET_MIN);
+        if self.target > self.floor && self.last_late.elapsed() >= AUDIO_TARGET_DECAY_AFTER {
+            self.target = self.target.saturating_sub(AUDIO_TARGET_STEP_DOWN).max(self.floor);
             self.last_late = Instant::now();
         }
 
@@ -2140,7 +2209,7 @@ impl AudioPlayback {
         if pts < now + ct(AUDIO_MIN_LEAD) {
             // 来晚了：缓冲加深一档，按这个包重新定起点
             self.stats.rebased_late += 1;
-            self.target = (self.target + AUDIO_TARGET_STEP_UP).min(AUDIO_TARGET_MAX);
+            self.target = (self.target + AUDIO_TARGET_STEP_UP).min(AUDIO_TARGET_MAX.max(self.floor + AUDIO_TARGET_STEP_UP * 4));
             self.stats.max_target_ms = self.stats.max_target_ms.max(self.target.as_millis() as u64);
             self.last_late = Instant::now();
             self.rebase(seq, now);
@@ -2191,6 +2260,58 @@ impl Drop for AudioPlayback {
 
 type Pending = Arc<Mutex<HashMap<u64, (u32, u64, Instant)>>>;
 
+/// 等着准点送去解码的一帧（均衡、流畅模式，见 `stream_client::playout`）。
+struct PacedFrame {
+    appsrc: gst_app::AppSrc,
+    buf: gst::Buffer,
+    pts_ns: u64,
+    frame_id: u32,
+    capture_ts_us: u64,
+    due: Option<Instant>,
+}
+
+/// 把一帧交给解码管线，并记下送进去的时刻（算解码耗时用）。
+fn push_paced(pending: &Pending, job: PacedFrame) {
+    pending.lock().unwrap().insert(job.pts_ns, (job.frame_id, job.capture_ts_us, Instant::now()));
+    // 管线已经换掉（换编码、清积压）时会推不进去，这一帧本来也不要了
+    let _ = job.appsrc.push_buffer(job.buf);
+}
+
+/// 准点送帧的线程：按到期时刻睡到点再送。
+///
+/// 不放在会话循环里做：那边 10 ms 才转一圈，Windows 上 tokio 的定时器精度还只有约 16 ms，
+/// 准点送就没意义了。`std::thread::sleep` 在 Windows 上用高精度定时器（误差约 1 ms）。
+/// 线程在发送端（`WinVideoSink`）丢掉时退出，退出前把准点情况写进日志。
+fn spawn_video_pacer(pending: Pending, inflight: Arc<AtomicUsize>) -> std::sync::mpsc::Sender<PacedFrame> {
+    let (tx, rx) = std::sync::mpsc::channel::<PacedFrame>();
+    let _ = std::thread::Builder::new().name("ggyc-video-pacer".into()).spawn(move || {
+        let (mut sent, mut late, mut max_late_ms) = (0u64, 0u64, 0.0f64);
+        let mut last_log = Instant::now();
+        for job in rx {
+            if let Some(due) = job.due {
+                let now = Instant::now();
+                if due > now {
+                    std::thread::sleep(due - now);
+                }
+                let late_ms = Instant::now().saturating_duration_since(due).as_secs_f64() * 1000.0;
+                if late_ms > 2.0 {
+                    late += 1;
+                }
+                max_late_ms = max_late_ms.max(late_ms);
+            }
+            push_paced(&pending, job);
+            sent += 1;
+            inflight.fetch_sub(1, Ordering::Relaxed);
+            if last_log.elapsed() >= Duration::from_secs(10) {
+                last_log = Instant::now();
+                diag::log!("win-client: video pacer sent={sent} late_over_2ms={late} max_late_ms={max_late_ms:.1}");
+            }
+        }
+        diag::log!("win-client: video pacer sent={sent} late_over_2ms={late} max_late_ms={max_late_ms:.1}");
+    });
+    tx
+}
+
 pub struct WinVideoSink {
     shared: Arc<Shared>,
     /// 由 `WinVideoSink::new`（CLI 路径）自建窗口时持有；由 `WinSessionHandle::attach_sink` 挂载时为 `None`。
@@ -2207,6 +2328,13 @@ pub struct WinVideoSink {
     audio_failed: bool,
     title_at: Option<Instant>,
     finished: bool,
+    /// 准点送帧的线程（第一次要准点送时才开）和还在它手里的帧数
+    pacer: Option<std::sync::mpsc::Sender<PacedFrame>>,
+    pacer_inflight: Arc<AtomicUsize>,
+    /// 画面的播放缓冲（声音跟着攒）
+    playout_delay: Option<Duration>,
+    /// 声音偏移（毫秒，正数声音更晚；负数时把画面推迟这么多）
+    audio_offset_ms: i32,
 }
 
 impl WinVideoSink {
@@ -2319,9 +2447,32 @@ impl VideoSink for WinVideoSink {
     }
 
     fn push_encoded(&mut self, frame: &CompletedFrame) -> Result<()> {
+        self.push_encoded_at(frame, None)
+    }
+
+    fn set_playout_delay(&mut self, delay: Option<Duration>) {
+        self.playout_delay = delay;
+        if let Some(audio) = &mut self.audio {
+            audio.set_floor(delay);
+        }
+    }
+
+    fn set_audio_offset(&mut self, ms: i32) {
+        self.audio_offset_ms = ms;
+        if let Some(audio) = &mut self.audio {
+            audio.set_extra(audio_extra(ms));
+        }
+    }
+
+    fn push_encoded_at(&mut self, frame: &CompletedFrame, due: Option<Instant>) -> Result<()> {
         if self.finished {
             return Ok(());
         }
+        // 声音偏移为负（要声音更早）：声音已经在尽快播，只能把画面推迟同样多
+        let due = match self.audio_offset_ms {
+            ms if ms < 0 => Some(due.unwrap_or_else(Instant::now) + Duration::from_millis(ms.unsigned_abs().into())),
+            _ => due,
+        };
         let decoder_device = *self.shared.decoder_device.lock().unwrap();
         if self.chain.as_ref().is_none_or(|c| c.codec != frame.codec || c.decoder_device != decoder_device) {
             if !frame.is_keyframe {
@@ -2366,20 +2517,33 @@ impl VideoSink for WinVideoSink {
             bail!("Windows 播放管线出错 [{src}]: {}", e.error());
         }
         let pts_ns = u64::from(frame.frame_id) * 1_000_000;
-        {
-            let mut map = self.pending_push.lock().unwrap();
-            map.insert(pts_ns, (frame.frame_id, frame.capture_ts_us, Instant::now()));
-        }
         let mut buf = gst::Buffer::from_mut_slice(frame.payload.to_vec());
         {
             let buf_ref = buf.get_mut().unwrap();
             buf_ref.set_pts(gst::ClockTime::from_nseconds(pts_ns));
             buf_ref.set_flags(gst::BufferFlags::MARKER);
         }
-        chain
-            .appsrc
-            .push_buffer(buf)
-            .map_err(|e| anyhow::anyhow!("appsrc push_buffer failed: {e:?}"))?;
+        let job = PacedFrame {
+            appsrc: chain.appsrc.clone(),
+            buf,
+            pts_ns,
+            frame_id: frame.frame_id,
+            capture_ts_us: frame.capture_ts_us,
+            due,
+        };
+        // 要准点送，或者准点线程手里还有帧（刚切回低延迟）：都交给它，保证按顺序
+        if due.is_some() || self.pacer_inflight.load(Ordering::Relaxed) > 0 {
+            let (pending, inflight) = (self.pending_push.clone(), self.pacer_inflight.clone());
+            let tx = self.pacer.get_or_insert_with(|| spawn_video_pacer(pending, inflight));
+            self.pacer_inflight.fetch_add(1, Ordering::Relaxed);
+            if let Err(err) = tx.send(job) {
+                self.pacer_inflight.fetch_sub(1, Ordering::Relaxed);
+                self.pacer = None;
+                push_paced(&self.pending_push, err.0);
+            }
+        } else {
+            push_paced(&self.pending_push, job);
+        }
         Ok(())
     }
 
@@ -2424,8 +2588,10 @@ impl VideoSink for WinVideoSink {
         }
         if self.audio.is_none() {
             match AudioPlayback::new() {
-                Ok(playback) => {
+                Ok(mut playback) => {
                     diag::log!("win-client: audio playback started");
+                    playback.set_floor(self.playout_delay);
+                    playback.set_extra(audio_extra(self.audio_offset_ms));
                     self.audio = Some(playback)
                 }
                 Err(err) => {
@@ -2463,6 +2629,8 @@ impl VideoSink for WinVideoSink {
         }
         self.finished = true;
         self.audio = None;
+        // 准点线程收完手里的帧就退出
+        self.pacer = None;
         self.chain = None;
         *self.shared.input_tx.lock().unwrap() = None;
         if let Some(mut win) = self.owned_window.take() {

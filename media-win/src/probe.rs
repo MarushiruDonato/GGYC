@@ -52,7 +52,7 @@ fn bare_encode(element: &str, d3d11_input: bool, settings: Option<EncoderVendor>
         Err(err) => return format!("cannot build: {err}"),
     };
     if let (Some(vendor), Some(enc)) = (settings, pipeline.by_name("enc")) {
-        configure_encoder(vendor, &enc, 8000, 51, 1_000_000, 60);
+        configure_encoder(vendor, &enc, 8000, 51, 1_000_000, 60, false);
     }
     let started = Instant::now();
     if let Err(err) = pipeline.set_state(gst::State::Playing) {

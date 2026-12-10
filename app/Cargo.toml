@@ -2,6 +2,8 @@
 name = "app"
 version.workspace = true
 edition.workspace = true
+# 编出 ggyc（窗口程序）和 ggyc-cli（命令行程序）两个，见 src/lib.rs 开头；`cargo run -p app` 默认跑命令行版
+default-run = "ggyc-cli"
 
 [dependencies]
 diag = { path = "../diag" }

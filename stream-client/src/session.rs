@@ -9,8 +9,8 @@ use std::{
 use anyhow::{Context, Result};
 use serde::Serialize;
 use stream_proto::{
-    Capabilities, ClockSync, Codec, ControlMessage, CursorShape, Datagram, FrameReassembler,
-    InputEvent,
+    Capabilities, ClockSync, Codec, CompletedFrame, ControlMessage, CursorShape, Datagram, FrameReassembler,
+    InputEvent, LatencyMode,
     MonitorInfo, VideoProfile, choose_codec,
     clock::MonotonicClock,
     control::{PROTOCOL_VERSION, read_control, write_control},
@@ -19,7 +19,7 @@ use stream_proto::{
 };
 use tokio::sync::mpsc;
 
-use crate::{HudSnapshot, RouteKind, UiAction, VideoSink};
+use crate::{HudSnapshot, RouteKind, UiAction, VideoSink, playout::PlayoutClock};
 
 /// 心跳与对时探测共用这个节拍（需求：两者都是每 500ms 一次）
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
@@ -50,6 +50,14 @@ pub struct ClientOptions {
     /// 测试用：开流前让主机换成这个编码器（主机 `Capabilities::encoders` 里的 id）。
     /// 会话中也可以用 [`UiAction::SetEncoder`] 改。
     pub encoder: Option<String>,
+    /// 延迟模式（见 [`LatencyMode`]）。会话中也可以用 [`UiAction::SetLatencyMode`] 改。
+    pub latency_mode: LatencyMode,
+    /// 测试用：每个收到的数据报随机多等 0 到这么多毫秒再处理（不打乱顺序），模拟网络抖动。0 为不模拟。
+    pub simulated_jitter_ms: u32,
+    /// 声音相对画面的偏移（毫秒，正数声音更晚）。会话中也可以用 [`UiAction::SetAudioOffset`] 改。
+    pub audio_offset_ms: i32,
+    /// 用户在会话里改了分辨率、帧率、画质、声音偏移时通知（图形界面用来按设备记住）。
+    pub on_user_settings: Option<crate::UserSettingsCallback>,
 }
 
 impl Default for ClientOptions {
@@ -68,6 +76,10 @@ impl Default for ClientOptions {
             follow_host_resolution: false,
             bandwidth_limit_kbps: None,
             encoder: None,
+            latency_mode: LatencyMode::LowLatency,
+            simulated_jitter_ms: 0,
+            audio_offset_ms: 0,
+            on_user_settings: None,
         }
     }
 }
@@ -161,6 +173,76 @@ fn is_lan_addr(ip: IpAddr) -> bool {
 
 fn codec_list(codecs: &[Codec]) -> String {
     codecs.iter().map(|c| c.label()).collect::<Vec<_>>().join(" / ")
+}
+
+/// 把收齐的帧交给后端：均衡、流畅模式下按播放缓冲算出的时刻准点送（见 [`PlayoutClock`]）。
+/// 告诉界面用户改了要记住的设置。
+fn notify_user_settings(opts: &ClientOptions, follow_host: bool, profile: VideoProfile, audio_offset_ms: i32) {
+    if let Some(cb) = &opts.on_user_settings {
+        (cb.0)(crate::UserSettings {
+            follow_host_resolution: follow_host,
+            height: profile.height,
+            fps: profile.fps,
+            quality: profile.quality,
+            audio_offset_ms,
+        });
+    }
+}
+
+fn deliver(
+    sink: &mut dyn VideoSink,
+    playout: &mut PlayoutClock,
+    clock_sync: &ClockSync,
+    clock: &MonotonicClock,
+    frames: Vec<CompletedFrame>,
+) -> Result<()> {
+    for f in frames {
+        let transit = clock_sync.elapsed_since_host_capture_ms(f.capture_ts_us, clock.now_us());
+        let due = playout.schedule(Instant::now(), transit);
+        sink.push_encoded_at(&f, due)?;
+    }
+    Ok(())
+}
+
+/// 补发最多等多久：低延迟模式就是 `base_ms`；有播放缓冲时再加上缓冲，
+/// 缺了包的帧多等一会儿补发，赶在它该显示之前补齐就行。
+fn jitter_timeout(base_ms: u64, playout: &PlayoutClock) -> Duration {
+    Duration::from_millis(base_ms) + playout.delay().unwrap_or_default()
+}
+
+/// 测试用的模拟抖动：一个任务收数据报、记下到达时刻，另一个任务按“到达 + 随机 0..max 毫秒”
+/// 放行（不早于上一个，所以不乱序，相当于一条忽长忽短的排队）。
+fn spawn_jitter_sim(conn: quinn::Connection, max_ms: u32) -> mpsc::UnboundedReceiver<bytes::Bytes> {
+    let (arrive_tx, mut arrive_rx) = mpsc::unbounded_channel::<(Instant, bytes::Bytes)>();
+    let (out_tx, out_rx) = mpsc::unbounded_channel::<bytes::Bytes>();
+    tokio::spawn(async move {
+        while let Ok(dg) = conn.read_datagram().await {
+            if arrive_tx.send((Instant::now(), dg)).is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let mut prng = SplitMix64(0x5eed_0f_7177e5);
+        let mut last = Instant::now();
+        while let Some((at, dg)) = arrive_rx.recv().await {
+            let release = (at + Duration::from_secs_f64(prng.next_f64() * f64::from(max_ms) / 1000.0)).max(last);
+            last = release;
+            tokio::time::sleep_until(release.into()).await;
+            if out_tx.send(dg).is_err() {
+                break;
+            }
+        }
+    });
+    out_rx
+}
+
+/// 收下一个数据报：开了模拟抖动时从模拟器里取。
+async fn next_datagram(conn: &quinn::Connection, sim: &mut Option<mpsc::UnboundedReceiver<bytes::Bytes>>) -> Option<bytes::Bytes> {
+    match sim {
+        Some(rx) => rx.recv().await,
+        None => conn.read_datagram().await.ok(),
+    }
 }
 
 /// 没有键鼠来源时永远挂起，让 select! 的这个分支不触发。
@@ -262,6 +344,13 @@ pub async fn run_client_session(
     if opts.desired_profile.is_valid() {
         active_profile = opts.desired_profile;
     }
+    // 旧版主机只支持到 90 帧（它报的 max_fps 就是 90），要的帧率比它高时降到它支持的最高一档
+    let host_max_fps = if host_caps.max_fps == 0 { stream_proto::profile::LEGACY_MAX_FPS } else { host_caps.max_fps };
+    if active_profile.fps > host_max_fps {
+        let fps = stream_proto::fps_within(active_profile.fps, host_max_fps);
+        diag::log!("client: host supports up to {host_max_fps} fps, asking for {fps} instead of {}", active_profile.fps);
+        active_profile.fps = fps;
+    }
     if opts.desired_monitor != -1 {
         active_monitor = opts.desired_monitor;
     }
@@ -304,6 +393,18 @@ pub async fn run_client_session(
     if let Some(id) = &initial_encoder {
         write_control(&mut ctrl_tx, &ControlMessage::SetEncoder { id: Some(id.clone()) }).await?;
     }
+    // 延迟模式也在开流前告诉主机（流畅模式的编码器预设不一样，免得建两次管线）
+    let mut playout = PlayoutClock::new(opts.latency_mode);
+    if host_caps.latency_modes && opts.latency_mode != LatencyMode::LowLatency {
+        write_control(&mut ctrl_tx, &ControlMessage::SetLatencyMode { mode: opts.latency_mode }).await?;
+    }
+    sink.set_playout_delay(playout.delay());
+    diag::log!("client: latency mode {}", opts.latency_mode.key());
+    let mut audio_offset_ms = crate::clamp_audio_offset(opts.audio_offset_ms);
+    if audio_offset_ms != 0 {
+        diag::log!("client: audio offset {audio_offset_ms:+} ms");
+    }
+    sink.set_audio_offset(audio_offset_ms);
     write_control(
         &mut ctrl_tx,
         &ControlMessage::StartStream {
@@ -361,9 +462,18 @@ pub async fn run_client_session(
     } else {
         opts.jitter_ms
     };
-    let mut reassembler = FrameReassembler::new(Duration::from_millis(initial_jitter));
+    let mut jitter_base_ms = initial_jitter;
+    let mut reassembler = FrameReassembler::new(jitter_timeout(jitter_base_ms, &playout));
+    // 上次告诉后端和重组器的缓冲（毫秒），变化够大才再告诉
+    let mut applied_playout_ms = playout.delay().map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+    // 每秒日志里的显示间隔（毫秒）：看画面匀不匀
+    let mut gap_samples: Vec<f64> = Vec::new();
     let mut prng = SplitMix64(0x2026_1204_cafe_babe);
     let mut limiter = opts.bandwidth_limit_kbps.map(BandwidthLimiter::new);
+    let mut jitter_sim = (opts.simulated_jitter_ms > 0).then(|| {
+        diag::log!("client: simulated network jitter 0..{} ms", opts.simulated_jitter_ms);
+        spawn_jitter_sim(conn.clone(), opts.simulated_jitter_ms)
+    });
     if let Some(l) = &limiter {
         diag::log!("client: simulated bandwidth limit {} kbps", l.kbps);
     }
@@ -455,8 +565,8 @@ pub async fn run_client_session(
                         capture_samples.push(cap_ms);
                         encode_samples.push(enc_ms);
                         active_profile = profile;
-                        let j = if profile.height >= 2160 { opts.jitter_ms.max(45) } else { opts.jitter_ms };
-                        reassembler.set_jitter_timeout(Duration::from_millis(j));
+                        jitter_base_ms = if profile.height >= 2160 { opts.jitter_ms.max(45) } else { opts.jitter_ms };
+                        reassembler.set_jitter_timeout(jitter_timeout(jitter_base_ms, &playout));
                     }
                     // 主机在显示器插拔后推送最新列表，刷新菜单
                     Some(Ok(ControlMessage::HostState { monitors, active_monitor: am, .. })) => {
@@ -512,8 +622,8 @@ pub async fn run_client_session(
                 }
             }
 
-            dg = conn.read_datagram() => {
-                let Ok(bytes) = dg else { break };
+            dg = next_datagram(&conn, &mut jitter_sim) => {
+                let Some(bytes) = dg else { break };
                 let now = Instant::now();
                 let Ok(msg) = Datagram::decode(&bytes) else { continue };
                 match msg {
@@ -537,9 +647,7 @@ pub async fn run_client_session(
                         for nack in nacks {
                             let _ = conn.send_datagram(nack.encode());
                         }
-                        for f in frames {
-                            sink.push_encoded(&f)?;
-                        }
+                        deliver(sink.as_mut(), &mut playout, &clock_sync, &clock, frames)?;
                     }
                     Datagram::VideoFec(fec) => {
                         if prng.should_drop(opts.simulated_loss) || !limiter_admits(&mut limiter, bytes.len(), now) {
@@ -554,9 +662,7 @@ pub async fn run_client_session(
                         for nack in nacks {
                             let _ = conn.send_datagram(nack.encode());
                         }
-                        for f in frames {
-                            sink.push_encoded(&f)?;
-                        }
+                        deliver(sink.as_mut(), &mut playout, &clock_sync, &clock, frames)?;
                     }
                     Datagram::Audio(pkt) => {
                         if !limiter_admits(&mut limiter, bytes.len(), now) {
@@ -583,9 +689,7 @@ pub async fn run_client_session(
                 for nack in nacks {
                     let _ = conn.send_datagram(nack.encode());
                 }
-                for f in frames {
-                    sink.push_encoded(&f)?;
-                }
+                deliver(sink.as_mut(), &mut playout, &clock_sync, &clock, frames)?;
 
                 // 拉取已完成解码的样本
                 let now = Instant::now();
@@ -593,6 +697,10 @@ pub async fn run_client_session(
                 for ds in sink.drain_decode_samples() {
                     if let Some(prev) = last_decoded_at {
                         let gap = ds.decoded_at.saturating_duration_since(prev);
+                        // 只在写日志时攒（每秒清一次），不写日志时不攒
+                        if diag::enabled() {
+                            gap_samples.push(gap.as_secs_f64() * 1000.0);
+                        }
                         if gap > longest_decoded_gap {
                             longest_decoded_gap = gap;
                         }
@@ -626,6 +734,13 @@ pub async fn run_client_session(
 
                 if sink.take_keyframe_request() {
                     reassembler.force_resync(now);
+                }
+                // 播放缓冲跟着线路抖动变了：补发等待和声音缓冲跟着变
+                let playout_ms = playout.delay().map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+                if (playout_ms - applied_playout_ms).abs() >= 10.0 {
+                    applied_playout_ms = playout_ms;
+                    reassembler.set_jitter_timeout(jitter_timeout(jitter_base_ms, &playout));
+                    sink.set_playout_delay(playout.delay());
                 }
                 // 丢帧触发关键帧请求；等关键帧（或请求后仍无新解码帧）超过 150ms 则重发。
                 // 冷却只在这里做一次：冷却期内不取标记，标记留到冷却结束再发。
@@ -688,9 +803,11 @@ pub async fn run_client_session(
                             if profile.height != active_profile.height {
                                 follow_host = false;
                             }
+                            profile.fps = stream_proto::fps_within(profile.fps, host_max_fps);
                             if profile != active_profile && profile.is_valid() {
                                 active_profile = profile;
                                 let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile }).await;
+                                notify_user_settings(&opts, follow_host, active_profile, audio_offset_ms);
                             }
                         }
                         UiAction::SetCodec(codec) => {
@@ -705,6 +822,7 @@ pub async fn run_client_session(
                         }
                         UiAction::SetFollowHostResolution(enable) => {
                             follow_host = enable;
+                            notify_user_settings(&opts, follow_host, active_profile, audio_offset_ms);
                             if follow_host {
                                 let target_h = follow_host_height(&monitors_list, active_monitor);
                                 if active_profile.height != target_h {
@@ -740,6 +858,27 @@ pub async fn run_client_session(
                         UiAction::SetControl(on) => {
                             // 控制时本地绘制光标（没有视频延迟），仅观看时让主机把光标画进视频
                             let _ = write_control(&mut ctrl_tx, &ControlMessage::SetCursorMode { embedded: !on }).await;
+                        }
+                        UiAction::SetLatencyMode(mode) => {
+                            if mode != playout.mode() {
+                                diag::log!("client: latency mode {}", mode.key());
+                                playout.set_mode(mode);
+                                applied_playout_ms = playout.delay().map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+                                reassembler.set_jitter_timeout(jitter_timeout(jitter_base_ms, &playout));
+                                sink.set_playout_delay(playout.delay());
+                                if host_caps.latency_modes {
+                                    let _ = write_control(&mut ctrl_tx, &ControlMessage::SetLatencyMode { mode }).await;
+                                }
+                            }
+                        }
+                        UiAction::SetAudioOffset(ms) => {
+                            let ms = crate::clamp_audio_offset(ms);
+                            if ms != audio_offset_ms {
+                                diag::log!("client: audio offset {ms:+} ms");
+                                audio_offset_ms = ms;
+                                sink.set_audio_offset(ms);
+                                notify_user_settings(&opts, follow_host, active_profile, audio_offset_ms);
+                            }
                         }
                         UiAction::SetEncoder(id) => {
                             if !host_caps.encoders.is_empty() && id != chosen_encoder {
@@ -878,14 +1017,24 @@ pub async fn run_client_session(
                     chosen_encoder: chosen_encoder.clone(),
                     host_encoder: host_encoder.clone(),
                     bandwidth_limited,
+                    latency_mode: playout.mode(),
+                    playout_ms: playout.delay().map(|d| d.as_secs_f64() * 1000.0),
+                    audio_offset_ms,
                 };
                 sink.update_hud(&hud);
                 if diag::enabled() && stat_at.elapsed() >= Duration::from_secs(1) {
                     let secs = stat_at.elapsed().as_secs_f64();
                     let ms = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.1}"));
                     let path = conn.stats().path;
+                    // 显示间隔的波动，和比 1.5 帧还长的间隔个数：画面匀不匀
+                    let period_ms = 1000.0 / f64::from(active_profile.fps.max(1));
+                    let n = gap_samples.len().max(1) as f64;
+                    let mean = gap_samples.iter().sum::<f64>() / n;
+                    let gap_sd = (gap_samples.iter().map(|g| (g - mean).powi(2)).sum::<f64>() / n).sqrt();
+                    let uneven = gap_samples.iter().filter(|&&g| g > period_ms * 1.5).count();
+                    gap_samples.clear();
                     diag::log!(
-                        "client: stats decode_fps={:.0} cap_to_dec_ms={} decode_ms={} host_cap_ms={} enc_ms={} rtt_ms={} rx_mbps={rx_mbps:.2} enc_kbps={} net_loss={}% final_loss={}% wasted_rtx={} kf_req={keyframe_requests_sent} stalls_100ms={freeze_over_100ms} self_stalls={} audio_rx={} audio_lost={} link_rtt_ms={:.1} link_lost={}/{}{}",
+                        "client: stats decode_fps={:.0} cap_to_dec_ms={} decode_ms={} host_cap_ms={} enc_ms={} rtt_ms={} rx_mbps={rx_mbps:.2} enc_kbps={} net_loss={}% final_loss={}% wasted_rtx={} kf_req={keyframe_requests_sent} stalls_100ms={freeze_over_100ms} self_stalls={} audio_rx={} audio_lost={} link_rtt_ms={:.1} link_lost={}/{} mode={} buffer_ms={} gap_sd_ms={:.1} uneven={}{}",
                         (frames_decoded - stat_frames) as f64 / secs,
                         ms(hud.capture_to_decode_ms),
                         ms(hud.decode_ms),
@@ -902,6 +1051,10 @@ pub async fn run_client_session(
                         path.rtt.as_secs_f64() * 1000.0,
                         path.lost_packets,
                         path.sent_packets,
+                        playout.mode().key(),
+                        hud.playout_ms.map_or("-".to_string(), |v| format!("{v:.0}")),
+                        gap_sd,
+                        uneven,
                         limiter
                             .as_ref()
                             .map_or(String::new(), |l| format!(" sim_limit_kbps={} sim_dropped={}", l.kbps, l.dropped)),

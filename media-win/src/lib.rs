@@ -25,7 +25,7 @@ pub mod probe;
 
 pub use capture::{EncoderVendor, WinCapturePipeline, WinPipelineFactory};
 pub use client::{WinSessionHandle, WinVideoSink};
-pub use overlay::{ConnectStep, SessionStage, SessionWindowEvent};
+pub use overlay::{ConnectStep, SessionStage, SessionWindowEvent, StatsMode};
 pub use decoder::WinVideoDecoder;
 pub use displays::{display_layout_fingerprint, enumerate_monitors};
 pub use input::WinInputInjector;
@@ -63,12 +63,138 @@ fn use_bundled_plugins() {
         let bundled = dir.join("gst-plugins");
         if bundled.is_dir() {
             // 注册表缓存放到临时目录，不和系统安装的 GStreamer 混用
+            let registry = registry_cache_path(&std::env::temp_dir(), &adapter_fingerprint());
             unsafe {
                 std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", &bundled);
                 std::env::remove_var("GST_PLUGIN_PATH_1_0");
                 std::env::remove_var("GST_PLUGIN_PATH");
-                std::env::set_var("GST_REGISTRY_1_0", std::env::temp_dir().join("ggyc-gst-registry.bin"));
+                std::env::set_var("GST_REGISTRY_1_0", &registry);
             }
+            remove_stale_registry_caches(&std::env::temp_dir(), &registry);
+            if !registry.exists() && std::env::var_os(SCAN_CHILD_ENV).is_none() {
+                scan_plugins_in_child();
+            }
+        }
+    }
+}
+
+/// 子进程里设了这个环境变量，就不再起子进程（不然会一直套下去）。
+const SCAN_CHILD_ENV: &str = "GGYC_GST_SCAN_CHILD";
+
+/// 在一个单独的进程里扫描插件、写好注册表缓存，本进程初始化时直接读缓存。
+///
+/// 实测在图形界面进程里扫描，NVIDIA 编码插件会登记出坏的数据（之后 NVENC 一直
+/// `NV_ENC_ERR_INVALID_VERSION` + `CUDA_ERROR_NO_DEVICE`，删掉缓存、在命令行进程里重新扫就好了），
+/// 原因还没查清。扫描放到干净的子进程里做，不受图形界面进程状态的影响。
+fn scan_plugins_in_child() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(exe) = std::env::current_exe() else { return };
+    let started = std::time::Instant::now();
+    let child = std::process::Command::new(&exe)
+        .arg("scan-gst-plugins")
+        .env(SCAN_CHILD_ENV, "1")
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(err) => {
+            diag::warn!("media-win: cannot start plugin scan process, scanning in this process: {err}");
+            return;
+        }
+    };
+    // 正常一两秒；卡住的话最多等 60 秒，之后由本进程自己扫
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                diag::log!("media-win: plugin scan process finished in {} ms ({status})", started.elapsed().as_millis());
+                return;
+            }
+            Ok(None) if started.elapsed() < std::time::Duration::from_secs(60) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                diag::warn!("media-win: plugin scan process did not finish, scanning in this process");
+                return;
+            }
+        }
+    }
+}
+
+/// `scan-gst-plugins` 子命令：只初始化 GStreamer（扫描插件并写注册表缓存）就退出。
+pub fn scan_gst_plugins() -> Result<()> {
+    use_bundled_plugins();
+    gstreamer::init().context("GStreamer 初始化失败")
+}
+
+/// 删掉当前用的插件注册表缓存，下次启动时重新扫描（NVENC 起不来时调用，见 `scan_plugins_in_child`）。
+pub fn invalidate_registry_cache() {
+    if let Some(path) = std::env::var_os("GST_REGISTRY_1_0") {
+        match std::fs::remove_file(&path) {
+            Ok(()) => diag::warn!("media-win: removed plugin cache {}, it will be rebuilt on next start", std::path::Path::new(&path).display()),
+            Err(err) => diag::log!("media-win: could not remove plugin cache: {err}"),
+        }
+    }
+}
+
+/// 插件注册表缓存的文件名带上显卡列表的指纹。
+///
+/// NVIDIA 编码插件在扫描时把每个编码器绑到显卡的 LUID 上，这些信息会存进缓存。LUID 在重启、
+/// 驱动重新加载、新装虚拟显示器（比如 UU 远程的）之后会变，而缓存不会自己失效：之后 NVENC
+/// 在错的显卡上开会话，报 `NV_ENC_ERR_INVALID_VERSION`、`CUDA_ERROR_NO_DEVICE`，一直黑屏。
+/// 显卡一变就换一个缓存文件，GStreamer 重新扫描一次（一两秒）。
+fn registry_cache_path(dir: &Path, fingerprint: &str) -> std::path::PathBuf {
+    dir.join(format!("ggyc-gst-registry-{fingerprint}.bin"))
+}
+
+/// 当前所有显卡（LUID、厂商、型号）的指纹；枚举失败时为 "unknown"。
+fn adapter_fingerprint() -> String {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    let mut ids: Vec<(i32, u32, u32, u32)> = Vec::new();
+    // SAFETY: 只调用 DXGI 的枚举和查询接口，返回的 COM 对象离开作用域时自动释放
+    unsafe {
+        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+            let mut i = 0;
+            while let Ok(adapter) = factory.EnumAdapters1(i) {
+                if let Ok(desc) = adapter.GetDesc1() {
+                    ids.push((desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart, desc.VendorId, desc.DeviceId));
+                }
+                i += 1;
+            }
+        }
+    }
+    if ids.is_empty() {
+        return "unknown".into();
+    }
+    fingerprint_of(&ids)
+}
+
+/// FNV-1a，结果在不同版本的程序之间也一样。
+fn fingerprint_of(ids: &[(i32, u32, u32, u32)]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for (high, low, vendor, device) in ids {
+        for v in [*high as u32, *low, *vendor, *device] {
+            for b in v.to_le_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    format!("{hash:016x}")
+}
+
+/// 删掉不再用的旧缓存（包括以前不带指纹的 `ggyc-gst-registry.bin`）。别的 GGYC 进程正在用的删不掉，忽略。
+fn remove_stale_registry_caches(dir: &Path, current: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_ours = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("ggyc-gst-registry") && n.ends_with(".bin"));
+        if is_ours && path != current {
+            let _ = std::fs::remove_file(&path);
         }
     }
 }
@@ -172,4 +298,40 @@ fn plugin_filename_for_factory(factory_name: &str) -> Result<PathBuf> {
         .filename()
         .with_context(|| format!("插件 {} 没有文件路径", plugin.name()))?;
     Ok(filename)
+}
+
+#[cfg(test)]
+mod registry_cache_tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_changes_when_adapter_luid_changes() {
+        let before = fingerprint_of(&[(0, 0x1234, 0x10de, 0x2560), (0, 0x5678, 0x8086, 0x9a49)]);
+        let after = fingerprint_of(&[(0, 0x9999, 0x10de, 0x2560), (0, 0x5678, 0x8086, 0x9a49)]);
+        assert_ne!(before, after);
+        assert_eq!(before, fingerprint_of(&[(0, 0x1234, 0x10de, 0x2560), (0, 0x5678, 0x8086, 0x9a49)]));
+        assert_eq!(before.len(), 16);
+    }
+
+    #[test]
+    fn stale_caches_are_removed_but_current_and_others_kept() {
+        let dir = std::env::temp_dir().join(format!("ggyc-registry-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let current = registry_cache_path(&dir, "aaaa");
+        for name in ["ggyc-gst-registry.bin", "ggyc-gst-registry-bbbb.bin", "other.bin"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::write(&current, b"x").unwrap();
+        remove_stale_registry_caches(&dir, &current);
+        let mut left: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["ggyc-gst-registry-aaaa.bin", "other.bin"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn this_machine_has_a_fingerprint() {
+        assert_ne!(adapter_fingerprint(), "unknown");
+    }
 }

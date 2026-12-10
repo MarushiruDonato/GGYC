@@ -196,6 +196,9 @@ mod tests {
             chosen_encoder: None,
             host_encoder: None,
             bandwidth_limited: false,
+            latency_mode: stream_proto::LatencyMode::LowLatency,
+            playout_ms: None,
+            audio_offset_ms: 0,
         };
         let rows = build_hud_rows(&hud);
         assert_eq!(rows.len(), 9);

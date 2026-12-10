@@ -102,6 +102,11 @@ pub enum ControlMessage {
     SetEncoder {
         id: Option<String>,
     },
+    /// 控制端 → 主机：换延迟模式。只在主机的 `Capabilities::latency_modes` 为 true 时发送。
+    /// 主机按模式调发送节奏；编码器预设不同时会重建编码管线（出一个关键帧）。
+    SetLatencyMode {
+        mode: crate::LatencyMode,
+    },
 }
 
 fn default_cursor_scale() -> u16 {

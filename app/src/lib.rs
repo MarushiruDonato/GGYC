@@ -1,4 +1,8 @@
-//! GGYC 入口：不带参数或 `gui` 启动桌面图形界面；子命令支持主机（host）、控制端（connect）、设备配对（pair / devices）与本地回环基准（bench）。
+//! GGYC 主体：不带参数或 `gui` 启动桌面图形界面；子命令支持主机（host）、控制端（connect）、设备配对（pair / devices）与本地回环基准（bench）。
+//!
+//! 编出两个程序，代码完全一样，只是 Windows 上的程序类型不同（`src/bin/`）：
+//! - `ggyc.exe`：窗口程序。双击、开始菜单、开机自启、计划任务都启动它，系统不会给它开黑色命令行窗口。
+//! - `ggyc-cli.exe`：命令行程序。在终端里跑子命令用，输出直接打在终端里。
 
 mod backend;
 mod gui;
@@ -28,6 +32,9 @@ use stream_proto::{
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Command>,
+    /// 开机自启用：不弹主窗口，只放托盘图标。已经在运行时什么都不做。
+    #[arg(long, hide = true, global = true)]
+    tray: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -66,6 +73,24 @@ impl From<CodecArg> for Option<Codec> {
     }
 }
 
+/// 延迟模式（见 `stream_proto::LatencyMode`）。
+#[derive(Clone, Copy, ValueEnum)]
+enum LatencyArg {
+    Low,
+    Balanced,
+    Smooth,
+}
+
+impl From<LatencyArg> for stream_proto::LatencyMode {
+    fn from(value: LatencyArg) -> Self {
+        match value {
+            LatencyArg::Low => Self::LowLatency,
+            LatencyArg::Balanced => Self::Balanced,
+            LatencyArg::Smooth => Self::Smooth,
+        }
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum QualityArg {
     Standard,
@@ -91,6 +116,9 @@ enum TaskAction {
 enum Command {
     /// 启动桌面图形界面（不带子命令直接运行程序时默认进入）。
     Gui,
+    /// 内部用：在单独的进程里扫描 GStreamer 插件、写好缓存就退出（图形界面进程里扫会扫坏 NVENC）。
+    #[command(hide = true)]
+    ScanGstPlugins,
     /// 安装包用：登记或删除“以管理员权限启动”的计划任务（需要管理员权限）。
     #[command(hide = true)]
     ElevationTask {
@@ -194,6 +222,17 @@ enum Command {
         /// 会话窗口的“画质”菜单里也能改。
         #[arg(long)]
         encoder: Option<String>,
+        /// 延迟模式：low 收齐就显示；balanced 多攒 20–50 ms 吸收抖动；
+        /// smooth 多攒 50–150 ms（按线路抖动自动调），补发能多等几轮。会话窗口的“画质”菜单里也能改
+        #[arg(long, value_enum, default_value = "low")]
+        latency_mode: LatencyArg,
+        /// 声音相对画面的偏移（毫秒，5 ms 一档）：正数声音更晚，负数声音更早（把画面推迟实现）。
+        /// 会话窗口的“画质”菜单里也能调
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+        audio_offset_ms: i32,
+        /// 测试用：在本机模拟网络抖动，每个收到的包随机多等 0 到这么多毫秒（不乱序）
+        #[arg(long, default_value_t = 0)]
+        sim_jitter_ms: u32,
         #[arg(long)]
         frames: Option<u64>,
         #[arg(long)]
@@ -414,7 +453,7 @@ fn build_profile(height: u16, fps: u8, quality: QualityArg) -> Result<VideoProfi
         codec: Codec::H264,
     };
     if !profile.is_valid() {
-        bail!("不支持的档位参数: height={height}（可选 720/1080/1440/2160）, fps={fps}（可选 30/60/90）");
+        bail!("不支持的档位参数: height={height}（可选 720/1080/1440/2160）, fps={fps}（可选 30/60/90/120/144）");
     }
     Ok(profile)
 }
@@ -734,6 +773,9 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             no_audio,
             bandwidth_limit_mbps,
             encoder,
+            latency_mode,
+            audio_offset_ms,
+            sim_jitter_ms,
             frames,
             json,
             plugin_dir: _,
@@ -764,6 +806,9 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                 audio: !no_display && !no_audio,
                 bandwidth_limit_kbps,
                 encoder,
+                latency_mode: latency_mode.into(),
+                audio_offset_ms,
+                simulated_jitter_ms: sim_jitter_ms,
                 ..Default::default()
             };
             let summary = rt.block_on(async move {
@@ -872,6 +917,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             print_summary(&summary, json)
         }
         Command::Gui
+        | Command::ScanGstPlugins
         | Command::ElevationTask { .. }
         | Command::Pair { .. }
         | Command::Devices
@@ -900,6 +946,9 @@ fn run_macos_command(cmd: Command) -> Result<()> {
             no_audio,
             bandwidth_limit_mbps,
             encoder,
+            latency_mode,
+            audio_offset_ms,
+            sim_jitter_ms,
             frames,
             json,
             plugin_dir: _,
@@ -921,6 +970,9 @@ fn run_macos_command(cmd: Command) -> Result<()> {
                 audio: !no_display && !no_audio,
                 bandwidth_limit_kbps,
                 encoder,
+                latency_mode: latency_mode.into(),
+                audio_offset_ms,
+                simulated_jitter_ms: sim_jitter_ms,
                 ..Default::default()
             };
             let summary = media_mac::run_with_appkit(move || {
@@ -945,6 +997,7 @@ fn run_macos_command(cmd: Command) -> Result<()> {
             bail!("目前只有 Windows 支持 host 与 bench，Mac 端请使用 `ggyc connect <设备名或 IP>`")
         }
         Command::Gui
+        | Command::ScanGstPlugins
         | Command::ElevationTask { .. }
         | Command::Pair { .. }
         | Command::Devices
@@ -960,31 +1013,55 @@ fn run_other_command(_cmd: Command) -> Result<()> {
     bail!("当前仅支持 Windows 和 macOS")
 }
 
-fn main() -> Result<()> {
+/// 两个入口（`src/bin/ggyc.rs`、`src/bin/ggyc-cli.rs`）共用的主函数。
+pub fn run() -> Result<()> {
     // 打洞用的 UDP 不经过 HTTP 代理，而信令请求走系统代理时常常失败。
     // SAFETY: 此时还没有创建任何其他线程。
     unsafe { peerlink::ignore_system_proxy() };
     let cli = Cli::parse();
+    let mut to_tray = cli.tray;
     // 不带参数启动（双击、开始菜单、开机自启）；终端里明确写 `ggyc gui` 的不换成管理员进程
     let plain_launch = cli.cmd.is_none();
     let cmd = cli.cmd.unwrap_or(Command::Gui);
+    if matches!(cmd, Command::ScanGstPlugins) {
+        #[cfg(target_os = "windows")]
+        return media_win::scan_gst_plugins();
+        #[cfg(not(target_os = "windows"))]
+        return Ok(());
+    }
     if let Command::ElevationTask { action } = &cmd {
         return platform::set_elevated_task(matches!(action, TaskAction::Install));
     }
     if matches!(cmd, Command::Gui) {
         platform::hide_own_console();
-        // 主程序只允许一个：已经在运行就把它叫出来，自己退出
-        if let Ok(store) = Store::open() {
-            if !platform::claim_single_instance(store.dir()) {
+        let store = Store::open().ok();
+        // 主程序只允许一个：已经在运行就把它叫出来（开机自启的除外），自己退出
+        if let Some(store) = &store {
+            if !platform::claim_single_instance(store.dir(), !to_tray) {
                 return Ok(());
             }
+            // 由开机自启的普通权限进程经计划任务拉起来的：计划任务带不了参数，靠标记文件知道要进托盘
+            to_tray |= platform::take_tray_marker(store.dir());
         }
         // 换成管理员权限的主程序，远程时才能操作管理员窗口
-        if plain_launch && platform::relaunch_elevated() {
-            return Ok(());
+        if plain_launch {
+            if to_tray && let Some(store) = &store {
+                platform::put_tray_marker(store.dir());
+            }
+            if platform::relaunch_elevated() {
+                return Ok(());
+            }
+            // 没换成：自己接着运行，标记留着会让下次手动打开也进托盘
+            if let Some(store) = &store {
+                platform::take_tray_marker(store.dir());
+            }
         }
         start_log(&cmd);
-        let result = gui::run_gui();
+        if to_tray {
+            diag::log!("app: started in tray (autostart)");
+        }
+        platform::upgrade_auto_start();
+        let result = gui::run_gui(to_tray);
         match &result {
             Ok(()) => diag::log!("app: GUI exited normally"),
             Err(err) => diag::log!("app: GUI exited with error: {err:#}"),

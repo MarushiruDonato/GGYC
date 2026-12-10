@@ -53,6 +53,14 @@ impl VideoPipelineFactory for WinPipelineFactory {
         enumerate_monitors()
     }
 
+    fn encoder_gave_up(&self, id: &str) {
+        // NVENC 打不开会话多半是插件缓存里登记的数据坏了（见 `crate::scan_plugins_in_child`），
+        // 删掉缓存，下次启动重新扫；这次运行已经换到别的编码器了
+        if id.starts_with(EncoderVendor::Nvidia.id_prefix()) {
+            crate::invalidate_registry_cache();
+        }
+    }
+
     fn supported_codecs(&self) -> Vec<Codec> {
         // 按自动选的那个编码器报；控制端换成不支持当前格式的编码器时，主机会退回自动
         EncoderChoice::auto().map_or_else(|| vec![Codec::H264], |c| c.codecs)
@@ -104,12 +112,34 @@ pub use crate::gpus::EncoderVendor;
 use crate::gpus::{EncoderChoice, available_encoders};
 
 /// 按编码接口设低延迟参数（AMF 的参数写在管线描述里，这里不用设）。
-pub(crate) fn configure_encoder(vendor: EncoderVendor, encoder: &gst::Element, bitrate_kbps: u32, max_qp: i32, gop_size: i32, fps: u8) {
+///
+/// `smooth` 是控制端选了流畅模式：控制端攒着几十毫秒，编码器不必每帧都抢最快，
+/// 换成同样不排队、但画质更稳的预设（NVIDIA 用 p3 + 低延迟调校，Intel 用均衡档，MF 速度画质各半）。
+pub(crate) fn configure_encoder(
+    vendor: EncoderVendor,
+    encoder: &gst::Element,
+    bitrate_kbps: u32,
+    max_qp: i32,
+    gop_size: i32,
+    fps: u8,
+    smooth: bool,
+) {
     match vendor {
         EncoderVendor::Nvidia => configure_nvidia(encoder, bitrate_kbps, max_qp, gop_size, fps),
         EncoderVendor::Qsv => configure_qsv(encoder, bitrate_kbps, max_qp, gop_size),
         EncoderVendor::MediaFoundation => configure_mf(encoder, bitrate_kbps, max_qp, gop_size, fps),
         EncoderVendor::Amf => {}
+    }
+    if smooth {
+        let presets: &[(&str, &str)] = match vendor {
+            EncoderVendor::Nvidia => &[("preset", "p3"), ("tune", "low-latency")],
+            EncoderVendor::Qsv => &[("target-usage", "4")],
+            EncoderVendor::MediaFoundation => &[("quality-vs-speed", "50")],
+            EncoderVendor::Amf => &[],
+        };
+        for (name, value) in presets {
+            set_encoder_option(encoder, name, value);
+        }
     }
 }
 
@@ -441,7 +471,10 @@ impl WinCapturePipeline {
             Codec::H264 => ("video/x-h264", "h264parse"),
             _ => ("video/x-h265", "h265parse"),
         };
-        // 两种编码都不用 B 帧（AMF 的 HEVC 编码器本来就没有），保证每进一帧就出一帧
+        // 两种编码都不用 B 帧（AMF 的 HEVC 编码器本来就没有），保证每进一帧就出一帧。
+        // 流畅模式下 AMF 用“低延迟”而不是“超低延迟”：同样不排队，画质更稳
+        let smooth = config.latency_mode == stream_proto::LatencyMode::Smooth;
+        let amf_usage = if smooth { "low-latency" } else { "ultra-low-latency" };
         let encode_desc = match (vendor, codec) {
             // 除 AMF 外，属性都在管线建好之后逐个设（见 configure_nvidia / configure_qsv / configure_mf）
             (_, Codec::H264) if vendor != EncoderVendor::Amf => format!(
@@ -453,13 +486,13 @@ impl WinCapturePipeline {
                  {parser} name=parse config-interval=-1"
             ),
             (EncoderVendor::Amf, Codec::H264) => format!(
-                "{enc_element} name=encoder usage=ultra-low-latency b-frames=0 gop-size={gop_size} bitrate={bitrate_kbps} max-qp={max_qp} ! \
+                "{enc_element} name=encoder usage={amf_usage} b-frames=0 gop-size={gop_size} bitrate={bitrate_kbps} max-qp={max_qp} ! \
                  video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au ! \
                  h264parse name=parse config-interval=-1"
             ),
             // profile=main 同时把输入限定为 8 位 NV12（编码器也接受 10 位 P010）
             (EncoderVendor::Amf, _) => format!(
-                "{enc_element} name=encoder usage=ultra-low-latency gop-size={gop_size} bitrate={bitrate_kbps} max-qp-i={max_qp} max-qp-p={max_qp} ! \
+                "{enc_element} name=encoder usage={amf_usage} gop-size={gop_size} bitrate={bitrate_kbps} max-qp-i={max_qp} max-qp-p={max_qp} ! \
                  video/x-h265,profile=main,stream-format=byte-stream,alignment=au ! \
                  h265parse name=parse config-interval=-1"
             ),
@@ -497,7 +530,7 @@ impl WinCapturePipeline {
         let encoder = pipeline
             .by_name("encoder")
             .context("找不到 encoder 元素")?;
-        configure_encoder(vendor, &encoder, bitrate_kbps, max_qp, gop_size, fps);
+        configure_encoder(vendor, &encoder, bitrate_kbps, max_qp, gop_size, fps, smooth);
         diag::log!(
             "capture: encoder {} ({enc_element}) codec={codec} bitrate_kbps={bitrate_kbps}",
             choice.label()
@@ -592,6 +625,7 @@ impl WinCapturePipeline {
             .name("ggyc-win-capture".into())
             .spawn(move || {
                 let bus = pipe_clone.bus();
+                let mut pulled = 0u64;
                 while !stop_clone.load(Ordering::Relaxed) {
                     if let Some(ref b) = bus {
                         while let Some(msg) = b.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Eos]) {
@@ -603,7 +637,7 @@ impl WinCapturePipeline {
                                         .unwrap_or_else(|| "capture".into());
                                     send_event(&tx, &stop_clone, PipelineEvent::Error {
                                         source: src,
-                                        message: e.error().to_string(),
+                                        message: error_text(e),
                                     });
                                     return;
                                 }
@@ -619,12 +653,27 @@ impl WinCapturePipeline {
                     let sample = sink.try_pull_sample(gst::ClockTime::from_mseconds(25));
                     let Some(sample) = sample else {
                         if sink.is_eos() {
-                            send_event(&tx, &stop_clone, PipelineEvent::Eos);
+                            if stop_clone.load(Ordering::Relaxed) {
+                                // 是我们自己在停管线
+                                return;
+                            }
+                            // appsink 没起来或被停掉时 is_eos 也是真（比如编码器在启动阶段失败、管线退回 READY），
+                            // 这时真正的原因在总线的错误消息里，可能比这里晚到一点，等一下再取
+                            let (_, state, pending) = pipe_clone.state(gst::ClockTime::ZERO);
+                            if let Some((source, message)) = drain_bus_error(&pipe_clone) {
+                                send_event(&tx, &stop_clone, PipelineEvent::Error { source, message });
+                            } else {
+                                diag::warn!(
+                                    "capture: appsink reports EOS without an error (pipeline state={state:?} pending={pending:?}, pulled={pulled})"
+                                );
+                                send_event(&tx, &stop_clone, PipelineEvent::Eos);
+                            }
                             return;
                         }
                         continue;
                     };
 
+                    pulled += 1;
                     let Some(buf) = sample.buffer() else {
                         continue;
                     };
@@ -833,10 +882,18 @@ fn drain_bus_error(pipeline: &gst::Pipeline) -> Option<(String, String)> {
                 .src()
                 .map(|s| s.name().to_string())
                 .unwrap_or_else(|| "pipeline".into());
-            return Some((src, e.error().to_string()));
+            return Some((src, error_text(e)));
         }
     }
     None
+}
+
+/// 错误消息加上 GStreamer 的调试信息（哪个文件哪一行、驱动返回了什么），光看错误本身常常看不出原因。
+fn error_text(e: &gst::message::Error) -> String {
+    match e.debug() {
+        Some(debug) => format!("{} ({debug})", e.error()),
+        None => e.error().to_string(),
+    }
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ pub use datagram::{
 };
 pub use fec::{packetize_frame, recover_group_shard};
 pub use input::{InputEvent, MouseButton};
-pub use profile::{Capabilities, Codec, EncoderOption, MonitorInfo, Quality, VideoProfile, choose_codec, negotiate_codec};
+pub use profile::{Capabilities, Codec, EncoderOption, LatencyMode, MonitorInfo, Quality, VideoProfile, choose_codec, fps_within, negotiate_codec};
 pub use quic::{LanServer, STREAM_ALPN, connect_lan, stream_transport_config};
 
 /// 主机主动结束会话（被控端点了断开、关了“允许远程控制”、超时自动断开）时，关闭连接用的理由前缀。

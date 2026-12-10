@@ -60,8 +60,7 @@ mod imp {
             bail!("打开注册表自启项失败（错误码 {status}）");
         }
         let res = if enabled {
-            let exe = std::env::current_exe().context("获取当前程序路径失败")?;
-            let cmd = format!("\"{}\"", exe.display());
+            let cmd = auto_start_command()?;
             let data = wide(&cmd);
             let bytes = (data.len() * 2) as u32;
             let st = unsafe {
@@ -90,6 +89,67 @@ mod imp {
         };
         unsafe { RegCloseKey(hkey) };
         res
+    }
+
+    /// 开机自启项里写的命令：本程序加 `--tray`，开机时只放托盘图标、不弹主窗口。
+    fn auto_start_command() -> Result<String> {
+        let exe = std::env::current_exe().context("获取当前程序路径失败")?;
+        Ok(format!("\"{}\" --tray", exe.display()))
+    }
+
+    /// 读开机自启项现在的内容；没有这一项时为 None。
+    fn read_auto_start() -> Option<String> {
+        use windows_sys::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
+        let subkey = wide(RUN_KEY);
+        let value_name = wide(VALUE_NAME);
+        let mut buf = vec![0u16; 1024];
+        let mut bytes = (buf.len() * 2) as u32;
+        let st = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value_name.as_ptr(),
+                RRF_RT_REG_SZ,
+                null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if st != 0 {
+            return None;
+        }
+        let len = (bytes as usize / 2).saturating_sub(1);
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+
+    /// 旧版本写的自启项不带 `--tray`（开机会弹主窗口）：是本程序的就补上参数。
+    /// 指向别的程序（比如开发时编的另一份）的不动。
+    pub fn upgrade_auto_start() {
+        let Some(old) = read_auto_start() else { return };
+        let Ok(exe) = std::env::current_exe() else { return };
+        if old == format!("\"{}\"", exe.display()) {
+            match set_auto_start(true) {
+                Ok(()) => diag::log!("platform: autostart entry now starts in the tray"),
+                Err(err) => diag::warn!("platform: updating autostart entry failed: {err:#}"),
+            }
+        }
+    }
+
+    /// 开机自启的普通权限进程要经计划任务换成管理员进程，而计划任务带不了参数。
+    /// 交出去之前在数据目录里放这个标记，新进程看到（1 分钟内的）就知道这次要进托盘。
+    const TRAY_MARKER: &str = "start-in-tray";
+
+    pub fn put_tray_marker(data_dir: &Path) {
+        let _ = std::fs::write(data_dir.join(TRAY_MARKER), b"");
+    }
+
+    pub fn take_tray_marker(data_dir: &Path) -> bool {
+        let path = data_dir.join(TRAY_MARKER);
+        let fresh = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < std::time::Duration::from_secs(60)));
+        let existed = std::fs::remove_file(&path).is_ok();
+        existed && fresh
     }
 
     pub fn set_prevent_sleep(enabled: bool) {
@@ -152,8 +212,8 @@ mod imp {
         format!("GGYC Tray {}", INSTANCE_KEY.get().map(String::as_str).unwrap_or(""))
     }
 
-    /// 占住本数据目录的主程序名额。已经有一个在运行时，把它的主窗口叫到前台并返回 false。
-    pub fn claim_single_instance(data_dir: &Path) -> bool {
+    /// 占住本数据目录的主程序名额。已经有一个在运行时返回 false；`activate` 时顺便把它的主窗口叫到前台。
+    pub fn claim_single_instance(data_dir: &Path, activate: bool) -> bool {
         use windows_sys::Win32::{
             Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
             System::Threading::CreateMutexW,
@@ -180,6 +240,9 @@ mod imp {
                 INSTANCE_MUTEX.store(mutex as usize, Ordering::Relaxed);
             }
             return true;
+        }
+        if !activate {
+            return false;
         }
         // 已有的那个可能刚启动、托盘还没建好，等一会儿
         let cls = wide(TRAY_CLASS);
@@ -629,8 +692,16 @@ mod imp {
         let _ = std::process::Command::new("open").arg(path).spawn();
     }
 
-    pub fn claim_single_instance(_data_dir: &Path) -> bool {
+    pub fn claim_single_instance(_data_dir: &Path, _activate: bool) -> bool {
         true
+    }
+
+    pub fn upgrade_auto_start() {}
+
+    pub fn put_tray_marker(_data_dir: &Path) {}
+
+    pub fn take_tray_marker(_data_dir: &Path) -> bool {
+        false
     }
 
     pub fn relaunch_elevated() -> bool {
@@ -730,9 +801,25 @@ pub fn open_directory(path: &Path) {
 }
 
 /// 同一个数据目录只允许一个主程序（比如按住 Shift 点任务栏图标会再启动一个）。
-/// 已经有一个在运行时，把它的主窗口叫到前台并返回 false，调用方应直接退出。
-pub fn claim_single_instance(data_dir: &Path) -> bool {
-    imp::claim_single_instance(data_dir)
+/// 已经有一个在运行时返回 false，调用方应直接退出；`activate` 时顺便把它的主窗口叫到前台
+/// （开机自启时不叫，免得弹窗）。
+pub fn claim_single_instance(data_dir: &Path, activate: bool) -> bool {
+    imp::claim_single_instance(data_dir, activate)
+}
+
+/// 旧版本写的开机自启项不带 `--tray`，启动时补上（只改指向本程序的那一项）。
+pub fn upgrade_auto_start() {
+    imp::upgrade_auto_start()
+}
+
+/// 开机自启的进程经计划任务换成管理员进程前留标记，让新进程也只进托盘。
+pub fn put_tray_marker(data_dir: &Path) {
+    imp::put_tray_marker(data_dir)
+}
+
+/// 取走（并删掉）进托盘的标记；有且是 1 分钟内放的才返回 true。
+pub fn take_tray_marker(data_dir: &Path) -> bool {
+    imp::take_tray_marker(data_dir)
 }
 
 /// Windows：普通权限启动时，经安装包登记的计划任务改以管理员权限启动（不弹 UAC），

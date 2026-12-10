@@ -44,7 +44,7 @@ impl AssetSource for AppAssets {
         Ok(items)
     }
 }
-use stream_proto::{Codec, Quality};
+use stream_proto::{Codec, LatencyMode, Quality};
 
 use crate::{
     backend::{Backend, BackendSnapshot, DeviceOnline, HostStatus},
@@ -835,6 +835,10 @@ impl GgycApp {
         let cb_c = on_change.clone();
         let p_a = preset.clone();
         let cb_a = on_change.clone();
+        let p_l = preset.clone();
+        let cb_l = on_change.clone();
+        let p_ao = preset.clone();
+        let cb_ao = on_change.clone();
 
         div()
             .p(px(16.0))
@@ -866,7 +870,7 @@ impl GgycApp {
             // 帧率
             .child(preset_row(
                 "帧率",
-                seg_track().children([30u8, 60, 90].into_iter().map(move |fps| {
+                seg_track().children(stream_proto::profile::SUPPORTED_FPS.into_iter().map(move |fps| {
                     let active = p_fps.fps == fps;
                     let mut next = p_fps.clone();
                     next.fps = fps;
@@ -919,6 +923,36 @@ impl GgycApp {
                     }),
                 ),
             ))
+            // 延迟模式：用延迟换画面匀
+            .child(preset_row(
+                "延迟",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(seg_track().children(LatencyMode::ALL.into_iter().map(move |mode| {
+                        let active = p_l.latency_mode == mode;
+                        let mut next = p_l.clone();
+                        next.latency_mode = mode;
+                        let cb = cb_l.clone();
+                        seg_item(
+                            format!("{id_prefix}-lat-{}", mode.key()),
+                            mode.label(),
+                            active,
+                            move || cb(next.clone()),
+                        )
+                    })))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c_ink_muted())
+                            .child(match preset.latency_mode {
+                                LatencyMode::LowLatency => "收齐就显示，局域网、打游戏用",
+                                LatencyMode::Balanced => "多攒 20–50 ms，吸收一般的网络抖动",
+                                LatencyMode::Smooth => "多攒 50–150 ms，抖动大的公网、看视频用",
+                            }),
+                    ),
+            ))
             // 声音
             .child(preset_row(
                 "声音",
@@ -930,6 +964,43 @@ impl GgycApp {
                         next.audio = *checked;
                         cb_a(next);
                     }),
+            ))
+            // 声音偏移：声音和画面对不上时手动校准
+            .child(preset_row(
+                "声音偏移",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(seg_track().children(
+                        [
+                            ("early", "提前 5", -stream_client::AUDIO_OFFSET_STEP_MS),
+                            ("reset", "归零", 0),
+                            ("late", "延后 5", stream_client::AUDIO_OFFSET_STEP_MS),
+                        ]
+                        .into_iter()
+                        .map(move |(key, label, step)| {
+                            let mut next = p_ao.clone();
+                            next.audio_offset_ms = if step == 0 {
+                                0
+                            } else {
+                                stream_client::clamp_audio_offset(p_ao.audio_offset_ms + step)
+                            };
+                            let cb = cb_ao.clone();
+                            seg_item(format!("{id_prefix}-aoff-{key}"), label, false, move || cb(next.clone()))
+                        }),
+                    ))
+                    .child(div().text_sm().child(match preset.audio_offset_ms {
+                        0 => "0 ms".to_string(),
+                        ms if ms > 0 => format!("声音晚 {ms} ms"),
+                        ms => format!("声音早 {} ms", -ms),
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c_ink_muted())
+                            .child("声音比画面慢就点“提前”；提前是靠把画面推迟实现的"),
+                    ),
             ))
     }
 }
@@ -1170,7 +1241,9 @@ fn win_caption_btn(
 }
 
 /// 启动 GG远程 桌面图形界面主窗口。
-pub fn run_gui() -> Result<()> {
+/// `start_in_tray`：开机自启时只放托盘图标，主窗口建好但不显示，点托盘图标再出来（只在 Windows 上有托盘）。
+pub fn run_gui(start_in_tray: bool) -> Result<()> {
+    let start_hidden = start_in_tray && cfg!(target_os = "windows");
     let backend = Backend::new()?;
     let backend_for_app = backend.clone();
 
@@ -1194,6 +1267,8 @@ pub fn run_gui() -> Result<()> {
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(12.0), px(12.0))),
                 }),
+                show: !start_hidden,
+                focus: !start_hidden,
                 ..Default::default()
             };
 

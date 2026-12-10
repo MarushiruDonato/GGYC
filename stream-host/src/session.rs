@@ -17,6 +17,7 @@ use stream_proto::{
     datagram::{ClockPong, VIDEO_HEADER_LEN},
     fec::packetize_frame,
     input::{INPUT_EVENT_LEN, STREAM_TAG_INPUT},
+    LatencyMode,
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 
@@ -79,13 +80,59 @@ fn pace_rate_for(bitrate_kbps: u32) -> u64 {
 /// 无论如何不低于新画面交给发送队列的速率（`input_bytes_per_sec`，含冗余包、不含重传）的 1.15 倍：
 /// 编码器满画面变化时会比目标码率多出两成左右，节奏卡在码率的 1.1 倍时队列越排越长、包过期被丢，
 /// 丢包又让码率继续往下降（本机测试里从 35 Mbps 一路降到 9 Mbps）。
-fn pace_rate_limited(bitrate_kbps: u32, rate: &RateController, input_bytes_per_sec: f64) -> u64 {
-    let base = pace_rate_for(bitrate_kbps);
+fn pace_rate_limited(bitrate_kbps: u32, rate: &RateController, input_bytes_per_sec: f64, mode: LatencyMode) -> u64 {
+    let base = match mode {
+        // 流畅模式：控制端攒着几十毫秒，关键帧晚到一点也赶得上，所以摊得更开（码率 2 倍，至少 20 Mbps），
+        // 瞬时速率低一些，线路窄时关键帧不容易被成片丢掉
+        LatencyMode::Smooth => {
+            let bytes_per_sec = u64::from(bitrate_kbps) * 1000 / 8;
+            (bytes_per_sec * 2).clamp(2_500_000, 7_500_000).max(bytes_per_sec * 3 / 2)
+        }
+        _ => pace_rate_for(bitrate_kbps),
+    };
     let capped = match rate.pace_cap_kbps() {
         Some(cap) => base.min(u64::from(cap) * 1000 / 8),
         None => base,
     };
     capped.max((input_bytes_per_sec * 1.15) as u64).max(PACE_MIN_RATE)
+}
+
+/// 这个进程里放弃过的编码器。GUI 常驻，下次连接直接跳过，不用再黑屏试三次（重启程序后重新试）。
+static GIVEN_UP_ENCODERS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// 支持当前格式、还没放弃过的第一个编码器。
+fn next_encoder(given_up: &[String], encoders: &[stream_proto::EncoderOption], codec: Codec) -> Option<String> {
+    encoders.iter().find(|e| e.codecs.contains(&codec) && !given_up.contains(&e.id)).map(|e| e.id.clone())
+}
+
+/// 同一个编码器连续这么多次启动后一帧都没出，就换下一个。
+const DEAD_START_LIMIT: u32 = 3;
+
+/// 记一次“管线起来了但一帧没出就结束”。够次数时返回该换上的编码器（同样支持当前格式、还没放弃过的下一个）。
+fn note_dead_start(
+    dead_starts: &mut u32,
+    running: &Option<String>,
+    given_up: &mut Vec<String>,
+    encoders: &[stream_proto::EncoderOption],
+    codec: Codec,
+) -> Option<String> {
+    *dead_starts += 1;
+    if *dead_starts < DEAD_START_LIMIT {
+        return None;
+    }
+    let current = running.as_ref()?;
+    if !given_up.contains(current) {
+        given_up.push(current.clone());
+    }
+    let next = next_encoder(given_up, encoders, codec)?;
+    *dead_starts = 0;
+    if let Ok(mut all) = GIVEN_UP_ENCODERS.lock()
+        && !all.contains(current)
+    {
+        all.push(current.clone());
+    }
+    diag::warn!("host: encoder {current} produced no frames after {DEAD_START_LIMIT} starts, switching to {next}");
+    Some(next)
 }
 
 /// 把视频数据报匀速发出去。
@@ -378,12 +425,15 @@ pub async fn run_host_session(
     let host_caps = Capabilities {
         codecs: factory.supported_codecs(),
         max_height: 2160,
-        max_fps: 90,
+        max_fps: 144,
         rate_control: true,
         encoders: factory.encoders(),
+        latency_modes: true,
     };
     // 控制端选的编码器；None 是自动选
     let mut active_encoder: Option<String> = None;
+    // 控制端选的延迟模式
+    let mut latency_mode = LatencyMode::LowLatency;
     // 只用双方都支持的编码；控制端要了别的就退回 H.264（所有设备必选）
     let usable_codecs: Vec<Codec> =
         host_caps.codecs.iter().copied().filter(|c| client_caps.codecs.contains(c)).collect();
@@ -547,6 +597,12 @@ pub async fn run_host_session(
         other => other,
     };
     let mut capture_confirmed = false;
+    // 当前编码器连续几次启动后一帧都没出（比如笔记本上 NVENC 管线一起来就结束）；到 DEAD_START_LIMIT 次就换下一个编码器
+    let mut dead_starts: u32 = 0;
+    let mut running_encoder: Option<String> = None;
+    let mut given_up_encoders: Vec<String> = GIVEN_UP_ENCODERS.lock().map(|g| g.clone()).unwrap_or_default();
+    // 当前这条管线启动后出过帧没有
+    let mut frame_since_start = false;
 
     let mut slot = PipelineSlot::new();
     let mut rebuild_at: Option<Instant> = None;
@@ -593,6 +649,7 @@ pub async fn run_host_session(
                 keyframe_interval_secs: config.keyframe_interval_secs,
                 cursor_embedded,
                 encoder_id: active_encoder.clone(),
+                latency_mode,
             };
             let (ev_tx, ev_rx) = mpsc::channel(16);
             let f = factory.clone();
@@ -605,6 +662,8 @@ pub async fn run_host_session(
                     if rate.current_kbps() < p.current_bitrate_kbps() {
                         let _ = p.set_bitrate_kbps(rate.current_kbps());
                     }
+                    running_encoder = p.encoder_id();
+                    frame_since_start = false;
                     slot.install(p, ev_rx);
                     rebuild_at = None;
                     started_at = Instant::now();
@@ -613,6 +672,17 @@ pub async fn run_host_session(
                     last_keyframe_at = Instant::now();
                     keyframe_pending = false;
                     timing_samples.clear();
+                    // 自动选到的是这个进程里已经放弃过的编码器：直接换，不再黑屏试三次
+                    if active_encoder.is_none()
+                        && let Some(current) = running_encoder.as_ref()
+                        && given_up_encoders.contains(current)
+                        && let Some(next) = next_encoder(&given_up_encoders, &host_caps.encoders, active_profile.codec)
+                    {
+                        diag::warn!("host: encoder {current} failed earlier in this run, using {next}");
+                        active_encoder = Some(next);
+                        slot.stop();
+                        rebuild_at = Some(Instant::now());
+                    }
                 }
                 Err(err) => {
                     if let Some(id) = active_encoder.take() {
@@ -716,6 +786,25 @@ pub async fn run_host_session(
                             }
                         }
                     }
+                    Some(Ok(ControlMessage::SetLatencyMode { mode })) => {
+                        if mode != latency_mode {
+                            diag::log!("host: client switched latency mode to {}", mode.key());
+                            // 只有流畅模式用不同的编码器预设；在低延迟和均衡之间切换不用重建
+                            let preset_changed = (mode == LatencyMode::Smooth) != (latency_mode == LatencyMode::Smooth);
+                            latency_mode = mode;
+                            if let Some(p) = slot.pipeline.as_ref() {
+                                pace_rate.store(
+                                    pace_rate_limited(p.current_bitrate_kbps(), &rate, input_rate, latency_mode),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            if streaming && preset_changed {
+                                slot.stop();
+                                rebuild_at = Some(Instant::now());
+                                summary.rebuild_count += 1;
+                            }
+                        }
+                    }
                     Some(Ok(ControlMessage::SetMonitor { monitor_index })) => {
                         let monitor_index = resolve_monitor(factory.as_ref(), monitor_index);
                         if monitor_index != active_monitor {
@@ -801,7 +890,7 @@ pub async fn run_host_session(
                                 {
                                     diag::warn!("host: changing encoder bitrate failed: {err:#}");
                                 }
-                                pace_rate.store(pace_rate_limited(kbps, &rate, input_rate), Ordering::Relaxed);
+                                pace_rate.store(pace_rate_limited(kbps, &rate, input_rate, latency_mode), Ordering::Relaxed);
                             }
                         }
                     }
@@ -824,6 +913,8 @@ pub async fn run_host_session(
                 match ev {
                     Some(PipelineEvent::Frame(frame)) => {
                         capture_confirmed = true;
+                        dead_starts = 0;
+                        frame_since_start = true;
                         let now = Instant::now();
                         last_frame_at = now;
                         if failures > 0 && now.saturating_duration_since(started_at) >= Duration::from_secs(5) {
@@ -865,9 +956,23 @@ pub async fn run_host_session(
                     }
                     Some(PipelineEvent::Error { source, message }) => {
                         diag::warn!("host: pipeline error [{source}]: {message}");
+                        let mut switched = false;
+                        if !frame_since_start
+                            && let Some(next) = note_dead_start(&mut dead_starts, &running_encoder, &mut given_up_encoders, &host_caps.encoders, active_profile.codec)
+                        {
+                            if let Some(dead) = running_encoder.as_deref() {
+                                factory.encoder_gave_up(dead);
+                            }
+                            active_encoder = Some(next);
+                            switched = true;
+                        }
                         slot.stop();
                         summary.rebuild_count += 1;
-                        if config.capture_api == CaptureApi::Auto
+                        if switched {
+                            // 换了编码器就马上重建，不按上一个编码器的失败次数退避
+                            failures = 0;
+                            rebuild_at = Some(Instant::now());
+                        } else if config.capture_api == CaptureApi::Auto
                             && config.source == CaptureSource::Desktop
                             && active_api == CaptureApi::Wgc
                             && !capture_confirmed
@@ -884,6 +989,14 @@ pub async fn run_host_session(
                     }
                     Some(PipelineEvent::Eos) => {
                         diag::warn!("host: capture pipeline ended (EOS), rebuilding");
+                        if !frame_since_start
+                            && let Some(next) = note_dead_start(&mut dead_starts, &running_encoder, &mut given_up_encoders, &host_caps.encoders, active_profile.codec)
+                        {
+                            if let Some(dead) = running_encoder.as_deref() {
+                                factory.encoder_gave_up(dead);
+                            }
+                            active_encoder = Some(next);
+                        }
                         slot.stop();
                         if config.max_frames.is_some() {
                             break;
@@ -1028,7 +1141,7 @@ pub async fn run_host_session(
                     let sample = queued.saturating_sub(mark_bytes) as f64 / secs;
                     input_rate = if input_rate == 0.0 { sample } else { input_rate * 0.7 + sample * 0.3 };
                     input_mark = (Instant::now(), queued);
-                    pace_rate.store(pace_rate_limited(p.current_bitrate_kbps(), &rate, input_rate), Ordering::Relaxed);
+                    pace_rate.store(pace_rate_limited(p.current_bitrate_kbps(), &rate, input_rate, latency_mode), Ordering::Relaxed);
                     let msg = ControlMessage::HostStats {
                         capture_us,
                         encode_us,
@@ -1057,6 +1170,22 @@ pub async fn run_host_session(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dead_encoder_is_replaced_after_three_starts() {
+        let enc = |id: &str, codecs: Vec<Codec>| stream_proto::EncoderOption { id: id.into(), label: id.into(), codecs };
+        let encoders = vec![enc("nvenc:0", vec![Codec::H264, Codec::Hevc]), enc("qsv:0", vec![Codec::H264, Codec::Hevc])];
+        let (mut dead, mut given_up) = (0, Vec::new());
+        let running = Some("nvenc:0".to_string());
+        assert_eq!(super::note_dead_start(&mut dead, &running, &mut given_up, &encoders, Codec::Hevc), None);
+        assert_eq!(super::note_dead_start(&mut dead, &running, &mut given_up, &encoders, Codec::Hevc), None);
+        assert_eq!(super::note_dead_start(&mut dead, &running, &mut given_up, &encoders, Codec::Hevc).as_deref(), Some("qsv:0"));
+        // 换上的也起不来：没有别的可换了，就一直重试
+        let running = Some("qsv:0".to_string());
+        for _ in 0..3 {
+            assert_eq!(super::note_dead_start(&mut dead, &running, &mut given_up, &encoders, Codec::Hevc), None);
+        }
+    }
+
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use bytes::Bytes;
@@ -1074,9 +1203,14 @@ mod tests {
         bitrate: Arc<std::sync::atomic::AtomicU32>,
         keyframes: Arc<AtomicUsize>,
         cursor_embedded: Arc<Mutex<Vec<bool>>>,
+        encoder_id: Option<String>,
     }
 
     impl VideoPipeline for MockPipeline {
+        fn encoder_id(&self) -> Option<String> {
+            self.encoder_id.clone()
+        }
+
         fn update_profile(
             &self,
             profile: VideoProfile,
@@ -1137,6 +1271,11 @@ mod tests {
         layout_version: Arc<AtomicUsize>,
         emit_frames: Arc<AtomicBool>,
         keyframes: Arc<AtomicUsize>,
+        /// 可选的编码器；第一个是自动选的
+        encoder_list: Vec<stream_proto::EncoderOption>,
+        /// 这个编码器的管线起来后不出帧、马上报错（模拟 NVENC 打不开会话）
+        dead_encoder: Option<String>,
+        created_encoders: Arc<Mutex<Vec<String>>>,
     }
 
     impl VideoPipelineFactory for MockFactory {
@@ -1167,6 +1306,10 @@ mod tests {
             vec![(self.layout_version.load(Ordering::Relaxed) as isize, 0, 0, 1920, 1080)]
         }
 
+        fn encoders(&self) -> Vec<stream_proto::EncoderOption> {
+            self.encoder_list.clone()
+        }
+
         fn create(
             &self,
             config: &CaptureConfig,
@@ -1179,6 +1322,29 @@ mod tests {
             self.created_cursor_embedded.lock().unwrap().push(config.cursor_embedded);
             if self.fail_wgc && config.capture_api == CaptureApi::Wgc {
                 anyhow::bail!("WGC init failed");
+            }
+            let encoder_id = config.encoder_id.clone().or_else(|| self.encoder_list.first().map(|e| e.id.clone()));
+            if let Some(id) = &encoder_id {
+                self.created_encoders.lock().unwrap().push(id.clone());
+            }
+            let pipeline = |encoder_id| {
+                Box::new(MockPipeline {
+                    bitrate: Arc::new(std::sync::atomic::AtomicU32::new(
+                        config.profile.target_bitrate_kbps(config.bitrate_override_kbps),
+                    )),
+                    keyframes: self.keyframes.clone(),
+                    cursor_embedded: self.cursor_embedded.clone(),
+                    encoder_id,
+                })
+            };
+            if encoder_id.is_some() && encoder_id == self.dead_encoder {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = tx
+                        .send(PipelineEvent::Error { source: "encoder".into(), message: "Failed to open session".into() })
+                        .await;
+                });
+                return Ok(pipeline(encoder_id));
             }
             let emit = self.emit_frames.clone();
             tokio::spawn(async move {
@@ -1201,13 +1367,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(15)).await;
                 }
             });
-            Ok(Box::new(MockPipeline {
-                bitrate: Arc::new(std::sync::atomic::AtomicU32::new(
-                    config.profile.target_bitrate_kbps(config.bitrate_override_kbps),
-                )),
-                keyframes: self.keyframes.clone(),
-                cursor_embedded: self.cursor_embedded.clone(),
-            }))
+            Ok(pipeline(encoder_id))
         }
 
         fn create_input_injector(&self) -> Option<Box<dyn InputInjector>> {
@@ -1318,6 +1478,39 @@ mod tests {
 
     async fn drain_datagrams(conn: &quinn::Connection) {
         while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(50), conn.read_datagram()).await {}
+    }
+
+    #[tokio::test]
+    async fn dead_encoder_falls_back_and_is_skipped_next_session() {
+        let enc = |id: &str| stream_proto::EncoderOption { id: id.into(), label: id.into(), codecs: vec![Codec::H264] };
+        // id 只在这个测试里用，进程里放弃过的编码器名单是全局的
+        let factory = Arc::new(MockFactory {
+            emit_frames: Arc::new(AtomicBool::new(true)),
+            encoder_list: vec![enc("deadtest:0"), enc("oktest:0")],
+            dead_encoder: Some("deadtest:0".into()),
+            ..Default::default()
+        });
+        let created = factory.created_encoders.clone();
+
+        for round in 0..2 {
+            let (mut c, host_task) = start(factory.clone(), HostSessionConfig::default()).await;
+            write_control(
+                &mut c.tx,
+                &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 },
+            )
+            .await
+            .unwrap();
+            // 三次失败分别等 0.5、1 秒，换编码器后立刻重建：3 秒内应该出画面
+            assert!(sees_video(&c.conn, Duration::from_secs(3)).await, "round {round}: no video after fallback");
+            c.conn.close(0u32.into(), b"done");
+            let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+        }
+        let created = created.lock().unwrap().clone();
+        let dead = |list: &[String]| list.iter().filter(|e| *e == "deadtest:0").count();
+        let first_ok = created.iter().position(|e| e == "oktest:0").expect("never switched");
+        assert_eq!(dead(&created[..first_ok]), 3, "first session tries the dead encoder 3 times: {created:?}");
+        // 第二次连接：自动选到它时直接换，最多再建一次
+        assert!(dead(&created[first_ok..]) <= 1, "second session skips the dead encoder: {created:?}");
     }
 
     #[tokio::test]

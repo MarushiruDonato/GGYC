@@ -316,6 +316,18 @@ impl Backend {
         self.mutate_ui_state(|u| u.set_device_preset(device_id, preset));
     }
 
+    /// 会话里改的设置记进这台设备的预设（设备还没有自己的预设时，从默认预设复制一份再改）。
+    fn remember_for_device(&self, device_id: &str, f: impl FnOnce(&mut ConnectionPreset)) {
+        self.mutate_ui_state(|u| {
+            let mut preset = u.preset_for_device(device_id);
+            let before = preset.clone();
+            f(&mut preset);
+            if preset != before {
+                u.set_device_preset(device_id, preset);
+            }
+        });
+    }
+
     pub fn refresh_devices(&self) {
         let devices = self.store.devices().unwrap_or_default();
         self.snap.lock().unwrap().devices = devices;
@@ -988,9 +1000,48 @@ impl Backend {
                 return;
             }
         };
+        // 已配对设备：会话里改的角标样子、分辨率、帧率、画质、声音偏移按设备记住
+        let device_id = match &target {
+            ConnectTarget::Device { id_str, .. } => Some(id_str.clone()),
+            _ => None,
+        };
+        if let Some(id) = &device_id {
+            let h = handle.lock().unwrap();
+            if let Some(mode) = preset.stats_mode.as_deref().and_then(media_win::StatsMode::from_key) {
+                h.set_initial_stats_mode(mode);
+            }
+            let this = self.clone();
+            let id = id.clone();
+            h.on_stats_mode_changed(move |mode| {
+                this.remember_for_device(&id, |p| p.stats_mode = Some(mode.key().to_string()));
+            });
+        }
+        let on_user_settings = device_id.clone().map(|id| {
+            let this = self.clone();
+            stream_client::UserSettingsCallback(Arc::new(move |s: stream_client::UserSettings| {
+                diag::log!(
+                    "gui: remembering for device: follow={} {}p{} {:?} audio_offset={}",
+                    s.follow_host_resolution, s.height, s.fps, s.quality, s.audio_offset_ms
+                );
+                this.remember_for_device(&id, |p| {
+                    p.follow_host_resolution = s.follow_host_resolution;
+                    if !s.follow_host_resolution {
+                        p.height = s.height;
+                    }
+                    p.fps = s.fps;
+                    p.quality = s.quality;
+                    p.audio_offset_ms = s.audio_offset_ms;
+                });
+            }))
+        });
 
         let mut preconnected: Option<GuiLink> = None;
         'session_loop: loop {
+            // 重连时用这台设备最新记住的设置（会话里可能刚改过）
+            let preset = match &device_id {
+                Some(id) => self.snap.lock().unwrap().ui_state.preset_for_device(id),
+                None => preset.clone(),
+            };
             let started_at = now_unix_secs();
             let began = Instant::now();
             let punch_rounds = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -1079,6 +1130,9 @@ impl Backend {
                         preferred_codec: preset.codec.or(Some(Codec::Hevc)),
                         audio: preset.audio,
                         follow_host_resolution: preset.follow_host_resolution,
+                        latency_mode: preset.latency_mode,
+                        audio_offset_ms: preset.audio_offset_ms,
+                        on_user_settings: on_user_settings.clone(),
                         ..Default::default()
                     };
 
