@@ -143,6 +143,39 @@ fn adapter_luid(factory_name: &str) -> Option<i64> {
     element.property_value("adapter-luid").get::<i64>().ok()
 }
 
+/// 驱动这块显示器（HMONITOR）的显卡的 LUID，编码方式和元素的 `adapter-luid` 属性一样。
+fn monitor_adapter_luid(hmonitor: u64) -> Option<i64> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    // SAFETY: 只调用 DXGI 的枚举和查询接口，返回的 COM 对象离开作用域时自动释放
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        let mut i = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            let mut j = 0;
+            while let Ok(output) = adapter.EnumOutputs(j) {
+                j += 1;
+                if let Ok(desc) = output.GetDesc()
+                    && desc.Monitor.0 as usize as u64 == hmonitor
+                {
+                    let luid = adapter.GetDesc1().ok()?.AdapterLuid;
+                    return Some((i64::from(luid.HighPart) << 32) | i64::from(luid.LowPart));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 驱动这块显示器的那块显卡上、能编 `codec` 的编码器（按 [`available_encoders`] 的顺序取第一个）。
+pub fn encoder_on_monitor(hmonitor: u64, codec: Codec) -> Option<EncoderChoice> {
+    let luid = monitor_adapter_luid(hmonitor)?;
+    available_encoders()
+        .iter()
+        .find(|e| e.codecs.contains(&codec) && e.element(Codec::H264).and_then(|n| adapter_luid(&n)) == Some(luid))
+        .cloned()
+}
+
 /// Media Foundation 里也有纯软件的编码器（微软自带的），只要硬件的。
 fn is_hardware_encoder(factory_name: &str) -> bool {
     gst::ElementFactory::find(factory_name).is_some_and(|f| {

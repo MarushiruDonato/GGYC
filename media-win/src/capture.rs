@@ -103,8 +103,77 @@ impl VideoPipelineFactory for WinPipelineFactory {
         config: &CaptureConfig,
         tx: mpsc::Sender<PipelineEvent>,
     ) -> Result<Box<dyn VideoPipeline>> {
-        let pipe = WinCapturePipeline::start(config, tx)?;
-        Ok(Box::new(pipe))
+        // 之前已经证明自动选的编码器采不了这块屏：直接用同显卡的
+        let remembered = same_adapter_fallback(config, false);
+        if let Some(id) = remembered.clone() {
+            let cfg = CaptureConfig { encoder_id: Some(id), ..config.clone() };
+            if let Ok(pipe) = WinCapturePipeline::start(&cfg, tx.clone()) {
+                return Ok(Box::new(pipe));
+            }
+        }
+        match WinCapturePipeline::start(config, tx.clone()) {
+            Ok(pipe) => Ok(Box::new(pipe)),
+            Err(err) => {
+                // 会话已经因为 WGC 用不了（系统服务里以 SYSTEM 运行时就可能不行）换成 DXGI 采集，
+                // 自动选的编码器还是起不来：多半是显示器和编码器不在同一块显卡上、这台机器的驱动
+                // 又不支持跨显卡交接（比如笔记本自带屏接在核显、编码用独显）。换驱动这块屏的显卡上的编码器再试一次
+                let Some(id) = same_adapter_fallback(config, true).filter(|id| Some(id) != remembered.as_ref()) else {
+                    return Err(err);
+                };
+                diag::warn!("capture: start failed with the auto encoder ({err:#}); retrying with {id} on the monitor's own GPU");
+                let cfg = CaptureConfig { encoder_id: Some(id.clone()), ..config.clone() };
+                match WinCapturePipeline::start(&cfg, tx) {
+                    Ok(pipe) => {
+                        remember_fallback(config.monitor_index, Some(id));
+                        Ok(Box::new(pipe))
+                    }
+                    Err(retry_err) => {
+                        remember_fallback(config.monitor_index, None);
+                        Err(err.context(format!("换用同显卡的编码器 {id} 也失败: {retry_err:#}")))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 自动选编码器时，各显示器（按 HMONITOR）改用的同显卡编码器 id。
+fn fallback_table() -> &'static std::sync::Mutex<std::collections::HashMap<u64, String>> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, String>>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(Default::default)
+}
+
+fn target_monitor(monitor_index: i32) -> Option<u64> {
+    // -1 是系统主屏，主屏排在序号 0
+    monitor_handle(monitor_index.max(0))
+}
+
+/// 只对“自动选编码器、DXGI 桌面采集”有效：WGC 失败时会话先换 DXGI 采集、编码器不变（优先保住
+/// 自动选的编码器，比如 NVENC），DXGI 也起不来才到这里换显卡。`probe` 为假时只查之前记下的；
+/// 为真时找驱动目标显示器的显卡上的编码器（和自动选的是同一个时返回 None，换了也没用）。
+fn same_adapter_fallback(config: &CaptureConfig, probe: bool) -> Option<String> {
+    if config.encoder_id.is_some() || config.source != CaptureSource::Desktop || config.capture_api != CaptureApi::Dxgi {
+        return None;
+    }
+    let hmonitor = target_monitor(config.monitor_index)?;
+    if !probe {
+        return fallback_table().lock().unwrap().get(&hmonitor).cloned();
+    }
+    let alt = crate::gpus::encoder_on_monitor(hmonitor, config.profile.codec)?.id();
+    (EncoderChoice::auto().map(|a| a.id()) != Some(alt.clone())).then_some(alt)
+}
+
+fn remember_fallback(monitor_index: i32, id: Option<String>) {
+    let Some(hmonitor) = target_monitor(monitor_index) else { return };
+    let mut table = fallback_table().lock().unwrap();
+    match id {
+        Some(id) => {
+            table.insert(hmonitor, id);
+        }
+        None => {
+            table.remove(&hmonitor);
+        }
     }
 }
 

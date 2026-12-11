@@ -681,6 +681,8 @@ pub async fn run_host_session(
         }
         other => other,
     };
+    // 换显示器时回到最初的采集方式重新判断（那块屏可能 WGC 也能采，DXGI 全屏场景要慢约 20 ms）
+    let initial_api = active_api;
     let mut capture_confirmed = false;
     // 当前编码器连续几次启动后一帧都没出（比如笔记本上 NVENC 管线一起来就结束）；到 DEAD_START_LIMIT 次就换下一个编码器
     let mut dead_starts: u32 = 0;
@@ -910,6 +912,12 @@ pub async fn run_host_session(
                         let monitor_index = resolve_monitor(factory.as_ref(), monitor_index);
                         if monitor_index != active_monitor {
                             active_monitor = monitor_index;
+                            // 新的屏可能接在另一块显卡上（双显卡笔记本的自带屏常在核显上），上一块屏上 WGC
+                            // 能用不代表这块也能：重新允许“WGC 起不来就换 DXGI”。以前出过画面就不再回退，
+                            // 系统服务里切到核显那块屏会一直重试、画面停在上一块屏（2026-12-11 GUOSHUCHENG）
+                            active_api = initial_api;
+                            capture_confirmed = false;
+                            failures = 0;
                             if streaming {
                                 slot.stop();
                                 rebuild_at = Some(Instant::now());
@@ -1193,6 +1201,9 @@ pub async fn run_host_session(
                             },
                         )
                         .await;
+                        // 显示器插拔、换主屏后同样重新判断采集方式（见 SetMonitor）
+                        active_api = initial_api;
+                        capture_confirmed = false;
                         if streaming {
                             slot.stop();
                             failures = 0;
@@ -1488,6 +1499,8 @@ mod tests {
         dead_encoder: Option<String>,
         /// 用这个编码器时 WGC 采集起不来（模拟双显卡笔记本上以系统服务身份用核显做 WGC 采集）
         wgc_fails_with_encoder: Option<String>,
+        /// 这块屏 WGC 采集起不来（模拟系统服务里切到核显驱动的那块屏）
+        wgc_fails_on_monitor: Option<i32>,
         created_encoders: Arc<Mutex<Vec<String>>>,
         /// 每次建管线用的（采集方式, 编码器）
         #[allow(clippy::type_complexity)] // 仅此一处用到，不值得单独起类型别名
@@ -1541,6 +1554,9 @@ mod tests {
             }
             let encoder_id = config.encoder_id.clone().or_else(|| self.encoder_list.first().map(|e| e.id.clone()));
             self.created_pairs.lock().unwrap().push((config.capture_api, encoder_id.clone()));
+            if config.capture_api == CaptureApi::Wgc && self.wgc_fails_on_monitor == Some(config.monitor_index) {
+                anyhow::bail!("启动采集管线失败: StateChangeError (capture: Could not create item)");
+            }
             if config.capture_api == CaptureApi::Wgc && encoder_id.is_some() && encoder_id == self.wgc_fails_with_encoder {
                 anyhow::bail!("启动采集管线失败: StateChangeError (capture: Failed to prepare capture object with given configuration)");
             }
@@ -1761,6 +1777,39 @@ mod tests {
         );
         // 3 次 NVENC + 1 次 WGC/Quick Sync + DXGI/Quick Sync，再多就是在来回切
         assert!(pairs.len() <= 6, "encoders ping-ponged: {pairs:?}");
+    }
+
+    /// 2026-12-11 GUOSHUCHENG（系统服务）：主屏 WGC 出过画面后切到核显那块屏，WGC 起不来；
+    /// 以前出过画面就不再换 DXGI，一直重试、画面停在上一块屏。现在切屏后应该换 DXGI 出画面
+    #[tokio::test]
+    async fn switching_to_monitor_where_wgc_fails_falls_back_to_dxgi() {
+        let factory = Arc::new(MockFactory {
+            emit_frames: Arc::new(AtomicBool::new(true)),
+            wgc_fails_on_monitor: Some(1),
+            ..Default::default()
+        });
+        let created = factory.created.clone();
+        let (mut c, host_task) = start(factory.clone(), HostSessionConfig::default()).await;
+        write_control(&mut c.tx, &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: 0 })
+            .await
+            .unwrap();
+        assert!(sees_video(&c.conn, Duration::from_secs(2)).await);
+        write_control(&mut c.tx, &ControlMessage::SetMonitor { monitor_index: 1 }).await.unwrap();
+        write_control(&mut c.tx, &ControlMessage::Heartbeat { seq: 1 }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let list = created.lock().unwrap().clone();
+        assert!(
+            list.iter().any(|(api, monitor, _)| *api == CaptureApi::Dxgi && *monitor == 1),
+            "should fall back to DXGI on monitor 1: {list:?}"
+        );
+        // 切回主屏时重新用 WGC
+        write_control(&mut c.tx, &ControlMessage::SetMonitor { monitor_index: 0 }).await.unwrap();
+        write_control(&mut c.tx, &ControlMessage::Heartbeat { seq: 2 }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let last = *created.lock().unwrap().last().unwrap();
+        assert_eq!((last.0, last.1), (CaptureApi::Wgc, 0));
+        c.conn.close(0u32.into(), b"done");
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
     }
 
     #[tokio::test]
