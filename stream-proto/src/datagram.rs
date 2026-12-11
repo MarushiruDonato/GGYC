@@ -245,8 +245,8 @@ impl Datagram {
                     bail!("NACK 长度不匹配");
                 }
                 let mut missing_shards = Vec::with_capacity(count);
-                for chunk in data[7..].chunks_exact(2) {
-                    missing_shards.push(u16::from_be_bytes(chunk.try_into().unwrap()));
+                for chunk in data[7..].as_chunks::<2>().0 {
+                    missing_shards.push(u16::from_be_bytes(*chunk));
                 }
                 Ok(Self::VideoNack(VideoNack {
                     frame_id,

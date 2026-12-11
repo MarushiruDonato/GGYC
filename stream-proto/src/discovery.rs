@@ -102,7 +102,7 @@ pub async fn discover(wait: Duration) -> Result<Vec<FoundHost>> {
     for host in &mut found {
         host.addrs.sort_by_key(addr_rank);
     }
-    found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    found.sort_by_key(|a| a.name.to_lowercase());
     Ok(found)
 }
 

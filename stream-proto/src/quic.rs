@@ -72,15 +72,23 @@ impl LanServer {
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"shutdown");
     }
+
+    /// 关闭端点并等所有连接收尾（套接字随之释放），好让下一次立刻绑回同一端口。
+    pub async fn close_and_wait(self) {
+        self.close();
+        self.endpoint.wait_idle().await;
+    }
 }
 
-/// 局域网直连主机（M1 阶段局域网明址直连，使用自签名 TLS 1.3 加密；M3 接入 peerlink 指纹校验）。
+/// 局域网直连主机：自签名 TLS 1.3 加密。证书本身不说明对方是谁，所以不校验证书链，
+/// 但握手签名照常核对（对方必须持有所出示证书的私钥）。连上以后必须再用
+/// `peerlink::lan_auth::prove_expect` 双向核对身份，核对过之前不能用这条连接发输入。
 pub async fn connect_lan(addr: SocketAddr) -> Result<(quinn::Endpoint, quinn::Connection)> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyLanCert))
+        .with_custom_certificate_verifier(Arc::new(LanCertVerifier { provider }))
         .with_no_client_auth();
     tls.alpn_protocols = vec![STREAM_ALPN.to_vec()];
 
@@ -101,10 +109,14 @@ pub async fn connect_lan(addr: SocketAddr) -> Result<(quinn::Endpoint, quinn::Co
     Ok((endpoint, conn))
 }
 
+/// 局域网证书校验：被控端每次启动都换一张自签名证书，证书链没法校验，身份由连上后的
+/// `lan_auth` 双向签名负责；但握手签名用 rustls 默认实现核对，不能直接放行。
 #[derive(Debug)]
-struct AcceptAnyLanCert;
+struct LanCertVerifier {
+    provider: Arc<CryptoProvider>,
+}
 
-impl ServerCertVerifier for AcceptAnyLanCert {
+impl ServerCertVerifier for LanCertVerifier {
     fn verify_server_cert(
         &self,
         _end_entity: &CertificateDer<'_>,
@@ -118,30 +130,24 @@ impl ServerCertVerifier for AcceptAnyLanCert {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        CryptoProvider::get_default()
-            .map(|p| p.signature_verification_algorithms.supported_schemes())
-            .unwrap_or_else(|| {
-                rustls::crypto::ring::default_provider()
-                    .signature_verification_algorithms
-                    .supported_schemes()
-            })
+        self.provider.signature_verification_algorithms.supported_schemes()
     }
 }
 
@@ -150,6 +156,45 @@ mod tests {
     use super::*;
     use crate::control::{ControlMessage, PROTOCOL_VERSION, read_control, write_control};
     use crate::profile::Capabilities;
+
+    /// 出示别人的证书、却没有它私钥的主机（握手签名对不上）必须连不上。
+    #[tokio::test]
+    async fn lan_client_rejects_bad_handshake_signature() {
+        #[derive(Debug)]
+        struct Fixed(Arc<rustls::sign::CertifiedKey>);
+        impl rustls::server::ResolvesServerCert for Fixed {
+            fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                Some(self.0.clone())
+            }
+        }
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let victim = rcgen::generate_simple_self_signed(vec!["ggyc-lan".to_string()]).unwrap();
+        let attacker = rcgen::generate_simple_self_signed(vec!["ggyc-lan".to_string()]).unwrap();
+        let attacker_key = provider
+            .key_provider
+            .load_private_key(PrivatePkcs8KeyDer::from(attacker.signing_key.serialize_der()).into())
+            .unwrap();
+        let certified = rustls::sign::CertifiedKey::new(vec![victim.cert.der().clone()], attacker_key);
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(Fixed(Arc::new(certified))));
+        tls.alpn_protocols = vec![STREAM_ALPN.to_vec()];
+        let cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+        let server = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Some(inc) = server.accept().await {
+                let _ = inc.await;
+            }
+        });
+
+        let res = tokio::time::timeout(Duration::from_secs(10), connect_lan(addr)).await.unwrap();
+        assert!(res.is_err(), "握手签名不对的主机不能连上");
+        srv.abort();
+    }
 
     #[tokio::test]
     async fn lan_quic_control_and_datagram_roundtrip() {
