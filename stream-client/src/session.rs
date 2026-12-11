@@ -405,6 +405,18 @@ pub async fn run_client_session(
         diag::log!("client: audio offset {audio_offset_ms:+} ms");
     }
     sink.set_audio_offset(audio_offset_ms);
+    // 光标模式也在开流前告诉主机：界面在绑定窗口时就排了一个 SetControl，以前开流后才发，
+    // 第一条管线先把光标画进视频、几十毫秒后再关掉。2026-12-11 GUOSHUCHENG（3060 Laptop，
+    // 系统服务身份 + DXGI 采集）上每次连接的第一条管线都在画光标时 GPU 挂起
+    // （NV_ENC_ERR_INVALID_DEVICE / DXGI_ERROR_DEVICE_HUNG），等驱动恢复黑屏约 3.5 秒；
+    // 之后重建的管线一开始就不画光标，从没出过事。其余排好的动作开流后照常处理。
+    let mut early_actions: std::collections::VecDeque<UiAction> = std::iter::from_fn(|| sink.poll_ui_action()).collect();
+    if let Some(on) = early_actions.iter().rev().find_map(|a| match a {
+        UiAction::SetControl(on) => Some(*on),
+        _ => None,
+    }) {
+        write_control(&mut ctrl_tx, &ControlMessage::SetCursorMode { embedded: !on }).await?;
+    }
     write_control(
         &mut ctrl_tx,
         &ControlMessage::StartStream {
@@ -793,7 +805,7 @@ pub async fn run_client_session(
                 }
 
                 // 轮询控制端界面动作
-                while let Some(action) = sink.poll_ui_action() {
+                while let Some(action) = early_actions.pop_front().or_else(|| sink.poll_ui_action()) {
                     match action {
                         UiAction::SetProfile(mut profile) => {
                             // 界面切分辨率/帧率/画质时，若编码未指定或不支持则沿用当前编码

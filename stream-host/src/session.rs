@@ -685,18 +685,34 @@ pub async fn run_host_session(
                     }
                 }
                 Err(err) => {
-                    if let Some(id) = active_encoder.take() {
-                        // 控制端选的编码器起不来（比如它不支持当前格式）：退回自动选
-                        diag::warn!("host: encoder {id} failed to start, falling back to automatic: {err:#}");
-                        rebuild_at = Some(Instant::now());
-                    } else if config.capture_api == CaptureApi::Auto
+                    let wgc_fallback_possible = config.capture_api == CaptureApi::Auto
                         && config.source == CaptureSource::Desktop
                         && active_api == CaptureApi::Wgc
-                        && !capture_confirmed
-                    {
-                        diag::warn!("host: WGC start failed, falling back to DXGI: {err:#}");
+                        && !capture_confirmed;
+                    // 采集元素自己起不来（不是编码器不支持之类）。双显卡笔记本上以系统服务身份运行时，
+                    // 用核显的设备做 WGC 采集会失败（2026-12-11 GUOSHUCHENG），这时先换 DXGI，编码器不变
+                    let capture_failed = format!("{err:#}").contains("(capture:");
+                    if wgc_fallback_possible && (capture_failed || active_encoder.is_none()) {
+                        diag::warn!(
+                            "host: WGC start failed{}, falling back to DXGI: {err:#}",
+                            active_encoder.as_deref().map(|e| format!(" with encoder {e}")).unwrap_or_default()
+                        );
                         active_api = CaptureApi::Dxgi;
                         summary.fell_back_to_dxgi = true;
+                        rebuild_at = Some(Instant::now());
+                    } else if let Some(id) = active_encoder.take() {
+                        // 这个编码器在本次会话里起不来（比如它不支持当前格式、采集换了 DXGI 也不行）：
+                        // 记下来换下一个，没有了才退回自动选。只记在本次会话里，不进进程级名单。
+                        // 以前直接退回自动，自动又选到放弃过的编码器、再换回这个，两个之间每秒来回几次停不下来
+                        if !given_up_encoders.contains(&id) {
+                            given_up_encoders.push(id.clone());
+                        }
+                        let next = next_encoder(&given_up_encoders, &host_caps.encoders, active_profile.codec);
+                        diag::warn!(
+                            "host: encoder {id} failed to start, {}: {err:#}",
+                            next.as_deref().map(|n| format!("trying {n}")).unwrap_or_else(|| "falling back to automatic".into())
+                        );
+                        active_encoder = next;
                         rebuild_at = Some(Instant::now());
                     } else {
                         failures += 1;
@@ -1275,7 +1291,11 @@ mod tests {
         encoder_list: Vec<stream_proto::EncoderOption>,
         /// 这个编码器的管线起来后不出帧、马上报错（模拟 NVENC 打不开会话）
         dead_encoder: Option<String>,
+        /// 用这个编码器时 WGC 采集起不来（模拟双显卡笔记本上以系统服务身份用核显做 WGC 采集）
+        wgc_fails_with_encoder: Option<String>,
         created_encoders: Arc<Mutex<Vec<String>>>,
+        /// 每次建管线用的（采集方式, 编码器）
+        created_pairs: Arc<Mutex<Vec<(CaptureApi, Option<String>)>>>,
     }
 
     impl VideoPipelineFactory for MockFactory {
@@ -1324,6 +1344,10 @@ mod tests {
                 anyhow::bail!("WGC init failed");
             }
             let encoder_id = config.encoder_id.clone().or_else(|| self.encoder_list.first().map(|e| e.id.clone()));
+            self.created_pairs.lock().unwrap().push((config.capture_api, encoder_id.clone()));
+            if config.capture_api == CaptureApi::Wgc && encoder_id.is_some() && encoder_id == self.wgc_fails_with_encoder {
+                anyhow::bail!("启动采集管线失败: StateChangeError (capture: Failed to prepare capture object with given configuration)");
+            }
             if let Some(id) = &encoder_id {
                 self.created_encoders.lock().unwrap().push(id.clone());
             }
@@ -1511,6 +1535,36 @@ mod tests {
         assert_eq!(dead(&created[..first_ok]), 3, "first session tries the dead encoder 3 times: {created:?}");
         // 第二次连接：自动选到它时直接换，最多再建一次
         assert!(dead(&created[first_ok..]) <= 1, "second session skips the dead encoder: {created:?}");
+    }
+
+    /// 2026-12-11 GUOSHUCHENG：NVENC 一帧不出，换到 Quick Sync 后 WGC 采集又起不来。
+    /// 以前退回自动选 → 又选到 NVENC → 又换回 Quick Sync，每秒来回几次停不下来，一直黑屏。
+    /// 现在应该换 DXGI 采集（编码器不变）出画面，而且不会来回切换。
+    #[tokio::test]
+    async fn capture_failure_on_fallback_encoder_tries_dxgi_without_ping_pong() {
+        let enc = |id: &str| stream_proto::EncoderOption { id: id.into(), label: id.into(), codecs: vec![Codec::H264] };
+        let factory = Arc::new(MockFactory {
+            emit_frames: Arc::new(AtomicBool::new(true)),
+            encoder_list: vec![enc("pingdead:0"), enc("pingqsv:0")],
+            dead_encoder: Some("pingdead:0".into()),
+            wgc_fails_with_encoder: Some("pingqsv:0".into()),
+            ..Default::default()
+        });
+        let pairs = factory.created_pairs.clone();
+        let (mut c, host_task) = start(factory.clone(), HostSessionConfig::default()).await;
+        write_control(&mut c.tx, &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 })
+            .await
+            .unwrap();
+        assert!(sees_video(&c.conn, Duration::from_secs(4)).await, "no video: {:?}", pairs.lock().unwrap());
+        c.conn.close(0u32.into(), b"done");
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+        let pairs = pairs.lock().unwrap().clone();
+        assert!(
+            pairs.contains(&(CaptureApi::Dxgi, Some("pingqsv:0".into()))),
+            "should retry the fallback encoder with DXGI: {pairs:?}"
+        );
+        // 3 次 NVENC + 1 次 WGC/Quick Sync + DXGI/Quick Sync，再多就是在来回切
+        assert!(pairs.len() <= 6, "encoders ping-ponged: {pairs:?}");
     }
 
     #[tokio::test]

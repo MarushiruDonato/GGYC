@@ -83,9 +83,8 @@ const SCAN_CHILD_ENV: &str = "GGYC_GST_SCAN_CHILD";
 
 /// 在一个单独的进程里扫描插件、写好注册表缓存，本进程初始化时直接读缓存。
 ///
-/// 实测在图形界面进程里扫描，NVIDIA 编码插件会登记出坏的数据（之后 NVENC 一直
-/// `NV_ENC_ERR_INVALID_VERSION` + `CUDA_ERROR_NO_DEVICE`，删掉缓存、在命令行进程里重新扫就好了），
-/// 原因还没查清。扫描放到干净的子进程里做，不受图形界面进程状态的影响。
+/// 扫描放到干净的子进程里做，不受本进程状态的影响。（以前以为图形界面进程扫出的缓存是坏的，
+/// 2026-12-11 查明真正原因是读缓存启动时插件的加载顺序，见 `load_gpu_plugins_in_order`。）
 fn scan_plugins_in_child() {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -205,6 +204,68 @@ fn remove_stale_registry_caches(dir: &Path, current: &Path) {
 /// 再显式加载 `plugin_dir` 中的版本，保证 `amfh264enc` / `amfh265enc` 指向自建插件。
 ///
 /// 可以重复调用；内部加锁，多个线程同时调用时不会重复替换插件。
+/// 10 分钟里最多转这么多行 GStreamer 日志进诊断日志：出问题时管线每秒重建几次，不限的话会刷屏。
+const GST_LOG_LINES_PER_WINDOW: u32 = 300;
+const GST_LOG_WINDOW_SECS: u64 = 600;
+
+/// 把 GStreamer 自己的警告和错误写进诊断日志（主机进程启动时开）。
+///
+/// 总线上的错误消息只有一句概括（比如采集元素只说“Failed to prepare capture object”），
+/// 具体是哪一步、哪个 HRESULT 只在 GStreamer 的警告日志里。被控端在别人的机器上，平时不开 `GST_DEBUG`，
+/// 不转进来就只能猜。2026-12-11 GUOSHUCHENG 以系统服务身份当被控端时采集起不来，就是缺这个。
+/// 采集元素和 D3D11 设备的信息级日志也转进来（建设备时会写用的是哪块显卡）。重复调用无害。
+pub fn forward_gst_warnings() {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        static WINDOW: AtomicU64 = AtomicU64::new(0);
+        static LINES: AtomicU32 = AtomicU32::new(0);
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        gstreamer::log::set_active(true);
+        gstreamer::log::set_default_threshold(gstreamer::DebugLevel::Warning);
+        for name in ["lanscreencapsrc", "d3d11device"] {
+            if let Some(cat) = gstreamer::DebugCategory::get(name) {
+                cat.set_threshold(gstreamer::DebugLevel::Info);
+            }
+        }
+        gstreamer::log::add_log_function(|cat, level, _file, function, line, object, message| {
+            let start = START.get_or_init(std::time::Instant::now);
+            let window = start.elapsed().as_secs() / GST_LOG_WINDOW_SECS;
+            if WINDOW.swap(window, Ordering::Relaxed) != window {
+                LINES.store(0, Ordering::Relaxed);
+            }
+            let n = LINES.fetch_add(1, Ordering::Relaxed);
+            if n == GST_LOG_LINES_PER_WINDOW {
+                diag::warn!("gst: too many GStreamer log lines, muting until the next {GST_LOG_WINDOW_SECS} s window");
+            }
+            if n >= GST_LOG_LINES_PER_WINDOW {
+                return;
+            }
+            let text = message.get().map(|m| m.to_string()).unwrap_or_default();
+            let object = object.map(|o| format!(" <{o}>")).unwrap_or_default();
+            diag::log!("gst: {level:?} {}{object} {function}:{line} {text}", cat.name());
+        });
+    });
+}
+
+/// 显卡相关的官方插件按固定顺序（和 GStreamer 扫描插件时一样，按名字排）先全部加载好。
+///
+/// 从注册表缓存启动时，插件是第一次用到才加载的，顺序取决于代码先碰哪个元素：枚举编码器时
+/// 先碰到 NVIDIA 的，`nvcodec` 就排在 `mediafoundation`、`d3d12` 之前加载。2026-12-11 在
+/// GUOSHUCHENG（3060 Laptop + Iris Xe，驱动 621.47）上实测：这种顺序下之后 NVENC 一律
+/// `NV_ENC_ERR_INVALID_VERSION` + `CUDA_ERROR_NO_DEVICE`；同一进程里按名字顺序加载（现扫插件时
+/// 就是这样）则一切正常。ffmpeg、gst-launch 都正常，只有读缓存启动的 GGYC 进程坏，
+/// 以前“删缓存重扫就好了”也是这个原因（重扫的那次进程是按名字顺序加载的）。
+fn load_gpu_plugins_in_order() {
+    let started = std::time::Instant::now();
+    for name in ["d3d11", "d3d12", "mediafoundation", "nvcodec", "qsv"] {
+        if let Err(err) = gstreamer::Plugin::load_by_name(name) {
+            diag::log!("media-win: plugin {name} not loaded: {err}");
+        }
+    }
+    diag::log!("media-win: GPU plugins loaded in {} ms", started.elapsed().as_millis());
+}
+
 pub fn init_gstreamer(plugin_dir: &Path) -> Result<()> {
     static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -249,6 +310,11 @@ pub fn init_gstreamer(plugin_dir: &Path) -> Result<()> {
             Err(err) => diag::log!("media-win: {plugin_name} not loaded (expected without an AMD GPU): {err:#}"),
         }
     }
+
+    load_gpu_plugins_in_order();
+
+    // 自建插件加载后再开：采集元素的日志类别是插件加载时才登记的
+    forward_gst_warnings();
 
     // 校验关键元素确实来自自建插件（官方包自带未打补丁的 amfcodec，首帧延迟约 17 ms）。
     // AMF 插件只在有 AMD 显卡时才注册元素；没有的话改用 NVIDIA 的官方编码插件。

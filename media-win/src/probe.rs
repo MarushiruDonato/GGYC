@@ -15,28 +15,15 @@ use crate::{
     gpus::{EncoderChoice, EncoderVendor, available_decoders, available_encoders},
 };
 
-/// 把 GStreamer 自己的日志也写进诊断日志：所有类别的警告和错误，加上编码器、D3D11 设备的信息级日志。
-/// 最多记这么多行，免得刷屏。
-const MAX_GST_LOG_LINES: u32 = 600;
-
+/// 把 GStreamer 自己的日志也写进诊断日志：所有类别的警告和错误（主机启动时已经开了，见
+/// [`crate::forward_gst_warnings`]），这里再加上编码器、D3D11 设备的信息级日志。
 fn forward_gst_logs() {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static LINES: AtomicU32 = AtomicU32::new(0);
-    gst::log::set_active(true);
-    gst::log::set_default_threshold(gst::DebugLevel::Warning);
+    crate::forward_gst_warnings();
     for name in ["nvencoder", "nvh264encoder", "nvh265encoder", "d3d11device", "qsvencoder", "amfencoder", "mfvideoencoder"] {
         if let Some(cat) = gst::DebugCategory::get(name) {
             cat.set_threshold(gst::DebugLevel::Info);
         }
     }
-    gst::log::add_log_function(|cat, level, _file, function, line, object, message| {
-        if LINES.fetch_add(1, Ordering::Relaxed) >= MAX_GST_LOG_LINES {
-            return;
-        }
-        let text = message.get().map(|m| m.to_string()).unwrap_or_default();
-        let object = object.map(|o| format!(" <{o}>")).unwrap_or_default();
-        diag::log!("gst: {level:?} {}{object} {function}:{line} {text}", cat.name());
-    });
 }
 
 /// 最小管线检查：测试画面直接送进编码器跑 60 帧，看能不能跑完。返回结果描述。
