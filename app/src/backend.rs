@@ -1332,6 +1332,12 @@ impl Backend {
                         format!("正在与 {addr} 进行 QUIC 握手…"),
                     );
                     let (ep, conn) = connect_lan(addr).await?;
+                    handle_c.lock().unwrap().set_connecting(
+                        ConnectStep::Exchanging,
+                        None,
+                        "正在出示本机身份（没配对过时要等对方点“允许”）…".to_string(),
+                    );
+                    peerlink::lan_auth::prove(&conn, &store.secret_key()?, &peerlink::host_name()).await?;
                     Ok::<GuiLink, anyhow::Error>(GuiLink {
                         conn,
                         lan: Some(ep),

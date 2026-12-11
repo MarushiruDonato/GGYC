@@ -5,6 +5,7 @@
 pub mod code;
 pub mod doctor;
 pub mod events;
+pub mod lan_auth;
 pub mod net;
 pub mod node;
 pub mod pair;

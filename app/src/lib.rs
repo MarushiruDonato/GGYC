@@ -396,6 +396,9 @@ impl Link {
         match target {
             Target::Addr(addr) => {
                 let (ep, conn) = connect_lan(*addr).await?;
+                // 出示本机身份；没配对过时对方可能要弹窗确认
+                let key = Store::open()?.secret_key()?;
+                peerlink::lan_auth::prove(&conn, &key, &peerlink::host_name()).await?;
                 Ok(Self { conn, lan: Some(ep), p2p: None })
             }
             Target::Device(name) => {
@@ -684,8 +687,32 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                             let Some(inc) = incoming else { break 'accept };
                             match inc.await {
                                 Ok(conn) => {
-                                    let peer = conn.remote_address().to_string();
-                                    Some((conn, peer, None))
+                                    // 命令行主机是调试工具：核对身份只为记下是谁，没配对的也放行
+                                    let addr = conn.remote_address();
+                                    let identified = match Store::open() {
+                                        Ok(store) => peerlink::lan_auth::identify(&conn, &store).await,
+                                        Err(err) => Err(err),
+                                    };
+                                    match identified {
+                                        Ok(hs) => {
+                                            let peer = match &hs.peer {
+                                                peerlink::lan_auth::LanPeer::Paired(d) => format!("{} ({addr})", d.name),
+                                                peerlink::lan_auth::LanPeer::Unpaired { id, name } => {
+                                                    format!("{name} ({addr}, unpaired {id})")
+                                                }
+                                            };
+                                            if let Err(err) = hs.finish(true, "").await {
+                                                diag::warn!("host: LAN handshake failed: {err:#}");
+                                                continue 'accept;
+                                            }
+                                            Some((conn, peer, None))
+                                        }
+                                        Err(err) => {
+                                            diag::warn!("host: LAN connection from {addr} rejected: {err:#}");
+                                            conn.close(1u32.into(), b"identify failed");
+                                            continue 'accept;
+                                        }
+                                    }
                                 }
                                 Err(err) => {
                                     diag::warn!("host: handshake failed: {err:#}");
