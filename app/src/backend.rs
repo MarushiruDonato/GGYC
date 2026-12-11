@@ -738,10 +738,7 @@ impl Backend {
                             && !matches!(s.agent_host_status, HostStatus::Controlled { .. })
                             && b.legacy_busy.load(Ordering::Relaxed);
                         s.agent_host_status = st.host.clone();
-                        // 兼容被控端正被人连着时先显示那个
-                        if !kick_agent
-                            && (!matches!(s.host_status, HostStatus::Controlled { .. }) || agent_now_controlled)
-                        {
+                        if show_agent_status(kick_agent, agent_now_controlled, b.legacy_busy.load(Ordering::Relaxed)) {
                             s.host_status = st.host;
                         }
                         s.local_device_id = st.host_id;
@@ -1822,6 +1819,32 @@ impl HostSlot {
         if let Some(h) = self.inner.lock().unwrap().running.as_ref().and_then(|r| r.handle.as_ref()) {
             h.disconnect_peer();
         }
+    }
+}
+
+/// 服务推来新状态时界面要不要显示它：兼容被控端正被人连着时先显示那个（除非服务那边也有人连进来）。
+///
+/// 以前看的是界面当前显示的是不是“被控”：服务自己的会话断开后推来“在等待”，界面上还是服务的“被控”，
+/// 于是新状态被挡掉，“正在控制”条和断开按钮一直留着（2026-12-11）。
+#[cfg(target_os = "windows")]
+fn show_agent_status(kick_agent: bool, agent_now_controlled: bool, legacy_busy: bool) -> bool {
+    !kick_agent && (agent_now_controlled || !legacy_busy)
+}
+
+#[cfg(target_os = "windows")]
+#[cfg(test)]
+mod agent_status_tests {
+    use super::show_agent_status;
+
+    #[test]
+    fn agent_session_end_clears_controlled_banner() {
+        // 服务的会话结束、兼容被控端没人连：显示服务的新状态（在等待）
+        assert!(show_agent_status(false, false, false));
+        // 兼容被控端有人连着：继续显示那个
+        assert!(!show_agent_status(false, false, true));
+        // 服务有人连进来：显示；要被踢掉的不显示
+        assert!(show_agent_status(false, true, false));
+        assert!(!show_agent_status(true, true, true));
     }
 }
 
