@@ -208,6 +208,8 @@ pub struct GgycApp {
     // 局域网页：是否展开手动输入地址；上次自动查找的时刻
     pub(crate) lan_manual_open: bool,
     last_lan_scan: Option<Instant>,
+    // 主窗口藏在托盘里（或最小化）：这期间不发局域网发现广播、不刷新界面
+    hidden: bool,
 
     // 临时轻提示（如“已复制”）
     pub(crate) local_toast: Option<(String, Instant)>,
@@ -252,6 +254,7 @@ impl GgycApp {
                     .await;
                 let pending_tray = tray_poll.lock().unwrap().take();
                 let ver = backend_poll.version();
+                let mut visible = win_handle.update(cx, |_, window, _| window_on_screen(window)).unwrap_or(true);
                 let mut bring_to_front = false;
                 let stop = this
                     .update(cx, |view, cx| {
@@ -263,6 +266,7 @@ impl GgycApp {
                                     cx.activate(true);
                                     bring_to_front = true;
                                     changed = true;
+                                    visible = true;
                                 }
                                 TrayEvent::QuitApp => {
                                     view.backend.stop_host();
@@ -270,6 +274,27 @@ impl GgycApp {
                                     return;
                                 }
                             }
+                        }
+                        if !visible {
+                            view.hidden = true;
+                            // 看不见时不查局域网、不重绘（界面状态等再显示时一次刷新）。只有会话窗口里
+                            // 点了“打开诊断”要把主窗口叫出来
+                            if ver != view.last_version && view.backend.take_open_diagnostics_flag() {
+                                crate::platform::show_from_tray();
+                                view.last_version = ver;
+                                view.snap = view.backend.snapshot();
+                                view.nav = NavPage::Diagnostics;
+                                view.hidden = false;
+                                cx.activate(true);
+                                bring_to_front = true;
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        if std::mem::take(&mut view.hidden) {
+                            // 刚从托盘或最小化恢复：马上查一次局域网（局域网页开着时），界面状态下面一并刷新
+                            view.last_lan_scan = None;
+                            changed = true;
                         }
                         if view
                             .local_toast
@@ -351,6 +376,7 @@ impl GgycApp {
             last_tick_sec: 0,
             lan_manual_open: false,
             last_lan_scan: None,
+            hidden: false,
             local_toast: None,
             _tray: tray,
         }
@@ -1238,6 +1264,28 @@ fn win_caption_btn(
         })
         .window_control_area(area)
         .child(Icon::new(icon).size(px(14.0)))
+}
+
+/// 主窗口现在是否在屏幕上：藏到托盘（隐藏）或最小化都算不在。
+fn window_on_screen(window: &Window) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+        // Window 自己也有个 window_handle()（返回界面库的句柄），这里要的是系统窗口句柄
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(h) = handle.as_raw()
+        {
+            let hwnd = h.hwnd.get() as _;
+            return unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
+        }
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        true
+    }
 }
 
 /// 启动 GG远程 桌面图形界面主窗口。

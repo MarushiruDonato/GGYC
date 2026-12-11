@@ -482,21 +482,124 @@ mod imp {
             user = esc(&user),
             exe = esc(&exe.display().to_string()),
         );
-        let path = std::env::temp_dir().join(format!("ggyc-task-{}.xml", std::process::id()));
         let mut bytes = vec![0xFF, 0xFE];
         for u in xml.encode_utf16() {
             bytes.extend(u.to_le_bytes());
         }
-        std::fs::write(&path, bytes).context("写临时文件失败")?;
+        // 任务 XML 决定以最高权限运行什么程序，不能放在普通权限进程能改的地方（比如 %TEMP%），
+        // 否则在写完到 schtasks 读取之间可以被换掉。放到只有管理员和 SYSTEM 能写的新建目录里。
+        let dir = PrivateDir::create().context("创建临时目录失败")?;
+        let path = dir.path.join("task.xml");
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .context("写临时文件失败")?;
+            f.write_all(&bytes).context("写临时文件失败")?;
+        }
         let code = run_hidden(
             &schtasks(),
             &["/create", "/tn", &name, "/xml", &path.to_string_lossy(), "/f"],
         );
-        let _ = std::fs::remove_file(&path);
+        drop(dir);
         match code {
             Some(0) => Ok(()),
             other => bail!("登记计划任务失败（schtasks 返回 {other:?}）"),
         }
+    }
+
+    /// 只有 SYSTEM 和管理员组能访问的临时目录（不继承上级权限），用完连同里面的文件一起删掉。
+    ///
+    /// 建在 `%SystemRoot%\Temp` 下：普通用户在那里能新建东西，但删不了、改不了名别人的目录；
+    /// 放在用户自己的 %TEMP% 下的话，即使目录本身锁住了，同一账号的普通权限进程也能把整个目录改名换掉。
+    /// 目录名随机，已经存在（被人抢先占了）就换一个名字，不复用。
+    struct PrivateDir {
+        path: std::path::PathBuf,
+    }
+
+    impl PrivateDir {
+        fn create() -> Result<Self> {
+            use std::hash::{BuildHasher, Hasher};
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            let parent = std::path::Path::new(&root).join("Temp");
+            for _ in 0..16 {
+                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+                h.write_u32(std::process::id());
+                h.write_u128(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or_default(),
+                );
+                let path = parent.join(format!("ggyc-{:016x}", h.finish()));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(err).with_context(|| format!("创建 {} 失败", path.display())),
+                }
+                let dir = Self { path };
+                // 刚建好时继承了上级的权限（普通用户能往里加文件），锁住以后才往里写
+                lock_down_dir(&dir.path)?;
+                return Ok(dir);
+            }
+            bail!("创建临时目录失败：随机名字一直冲突")
+        }
+    }
+
+    impl Drop for PrivateDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// 把目录的访问权限换成只有 SYSTEM 和管理员组（完全控制，子项继承），不再继承上级目录的权限。
+    fn lock_down_dir(path: &Path) -> Result<()> {
+        use windows_sys::Win32::{
+            Foundation::LocalFree,
+            Security::{
+                ACL, Authorization::{
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+                    SetNamedSecurityInfoW,
+                },
+                DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+                PSECURITY_DESCRIPTOR,
+            },
+        };
+        let sddl = wide("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut())
+        };
+        if ok == 0 || sd.is_null() {
+            bail!("生成目录权限失败");
+        }
+        let mut present = 0;
+        let mut defaulted = 0;
+        let mut dacl: *mut ACL = null_mut();
+        let ok = unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
+        let status = if ok == 0 || present == 0 {
+            u32::MAX
+        } else {
+            let p = wide(&path.to_string_lossy());
+            unsafe {
+                SetNamedSecurityInfoW(
+                    p.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    dacl,
+                    null(),
+                )
+            }
+        };
+        unsafe { LocalFree(sd) };
+        if status != 0 {
+            bail!("设置目录权限失败（错误码 {status}）");
+        }
+        Ok(())
     }
 
     const ID_TRAY_SHOW: usize = 1001;
@@ -507,6 +610,7 @@ mod imp {
         QuitApp,
     }
 
+    #[allow(clippy::type_complexity)] // 仅此一处用到，不值得单独起类型别名
     static TRAY_CB: Mutex<Option<Arc<dyn Fn(TrayEvent) + Send + Sync>>> = Mutex::new(None);
 
     unsafe extern "system" fn tray_proc(
@@ -575,15 +679,42 @@ mod imp {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
+    /// 托盘线程和 [`TrayHandle::drop`] 之间交接窗口句柄。
+    ///
+    /// 托盘线程建好窗口后才有句柄；`drop` 可能在那之前就来了。两边在同一把锁里各做一件事：
+    /// 托盘线程登记句柄时发现已经要求退出，就自己销毁窗口退出；否则 `drop` 一定能拿到句柄发退出消息。
+    /// 不这样的话 `drop` 拿到 0 跳过发消息、直接等线程结束，线程随后进消息循环永远等不到退出消息。
+    #[derive(Default)]
+    pub(super) struct QuitLatch(Mutex<(usize, bool)>);
+
+    impl QuitLatch {
+        /// 托盘线程：登记窗口句柄。返回 false 表示已经要求退出，调用方应自己收尾退出。
+        pub(super) fn publish(&self, hwnd: usize) -> bool {
+            let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if g.1 {
+                return false;
+            }
+            g.0 = hwnd;
+            true
+        }
+
+        /// `drop`：要求退出。返回已登记的窗口句柄（还没登记时为 None，托盘线程会自己发现并退出）。
+        pub(super) fn request_quit(&self) -> Option<usize> {
+            let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            g.1 = true;
+            Some(std::mem::take(&mut g.0)).filter(|&h| h != 0)
+        }
+    }
+
     pub struct TrayHandle {
-        hwnd: Arc<AtomicUsize>,
+        hwnd: Arc<QuitLatch>,
         thread: Option<JoinHandle<()>>,
     }
 
     impl TrayHandle {
         pub fn start(on_event: Arc<dyn Fn(TrayEvent) + Send + Sync>) -> Self {
             *TRAY_CB.lock().unwrap_or_else(|e| e.into_inner()) = Some(on_event);
-            let hwnd = Arc::new(AtomicUsize::new(0));
+            let hwnd = Arc::new(QuitLatch::default());
             let hwnd_c = hwnd.clone();
             let thread = std::thread::Builder::new()
                 .name("ggyc-tray".into())
@@ -615,7 +746,12 @@ mod imp {
                     if w.is_null() {
                         return;
                     }
-                    hwnd_c.store(w as usize, Ordering::Relaxed);
+                    if !hwnd_c.publish(w as usize) {
+                        // 窗口建好之前就要求退出了
+                        DestroyWindow(w);
+                        UnregisterClassW(cls.as_ptr(), hinst);
+                        return;
+                    }
                     // 主程序以管理员权限运行时，普通权限的进程（资源管理器的托盘回调、再次启动的本程序）
                     // 发来的消息默认会被系统拦掉，这里显式放行
                     for m in [WM_TRAY_CALLBACK, WM_TRAY_SHOW, RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())] {
@@ -629,6 +765,7 @@ mod imp {
                     nid.uCallbackMessage = WM_TRAY_CALLBACK;
                     let sm_w = GetSystemMetrics(SM_CXSMICON);
                     let sm_h = GetSystemMetrics(SM_CYSMICON);
+                    #[allow(clippy::manual_dangling_ptr)] // 这里是 MAKEINTRESOURCE(1)：资源 ID 1，不是悬垂指针，不能换成 dangling()
                     let custom_icon = LoadImageW(
                         hinst,
                         1 as *const u16,
@@ -662,8 +799,7 @@ mod imp {
 
     impl Drop for TrayHandle {
         fn drop(&mut self) {
-            let h = self.hwnd.swap(0, Ordering::Relaxed);
-            if h != 0 {
+            if let Some(h) = self.hwnd.request_quit() {
                 unsafe { PostMessageW(h as HWND, WM_TRAY_QUIT, 0, 0) };
             }
             if let Some(t) = self.thread.take() {
@@ -839,10 +975,10 @@ static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsiz
 /// 记下主窗口句柄。
 pub fn remember_main_window(window: &impl raw_window_handle::HasWindowHandle) {
     #[cfg(target_os = "windows")]
-    if let Ok(handle) = window.window_handle() {
-        if let raw_window_handle::RawWindowHandle::Win32(h) = handle.as_raw() {
-            MAIN_HWND.store(h.hwnd.get(), std::sync::atomic::Ordering::Relaxed);
-        }
+    if let Ok(handle) = window.window_handle()
+        && let raw_window_handle::RawWindowHandle::Win32(h) = handle.as_raw()
+    {
+        MAIN_HWND.store(h.hwnd.get(), std::sync::atomic::Ordering::Relaxed);
     }
     #[cfg(not(target_os = "windows"))]
     let _ = window;
@@ -905,4 +1041,28 @@ pub fn third_party_notices_path() -> Option<std::path::PathBuf> {
     let beside_exe = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join(NAME)));
     let in_repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(NAME);
     beside_exe.into_iter().chain(std::iter::once(in_repo)).find(|p| p.is_file())
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::imp::QuitLatch;
+
+    /// 托盘线程还没登记窗口句柄时就要求退出：托盘线程登记时要知道该自己退出，不能死等。
+    #[test]
+    fn quit_before_window_is_seen_by_tray_thread() {
+        let latch = QuitLatch::default();
+        assert_eq!(latch.request_quit(), None);
+        assert!(!latch.publish(0x1234));
+        // 再要求一次也不会拿到句柄（没人会往一个已经自己退出的窗口发消息）
+        assert_eq!(latch.request_quit(), None);
+    }
+
+    /// 正常顺序：先登记再要求退出，`drop` 拿到句柄去发退出消息。
+    #[test]
+    fn quit_after_window_gets_handle() {
+        let latch = QuitLatch::default();
+        assert!(latch.publish(0x1234));
+        assert_eq!(latch.request_quit(), Some(0x1234));
+        assert_eq!(latch.request_quit(), None);
+    }
 }

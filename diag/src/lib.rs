@@ -124,7 +124,7 @@ fn prune(dir: &Path, keep: &Path, now: SystemTime) {
 /// 从 (路径, 大小, 最后写入时间) 里挑出要删的；`kept_bytes` 是正在写的文件的大小（它占一个名额）。
 fn pick_for_removal(logs: &mut Vec<(PathBuf, u64, SystemTime)>, now: SystemTime, kept_bytes: u64) -> Vec<PathBuf> {
     // 新的在前
-    logs.sort_by(|a, b| b.2.cmp(&a.2));
+    logs.sort_by_key(|log| std::cmp::Reverse(log.2));
     let mut remove = Vec::new();
     let (mut count, mut total) = (1usize, kept_bytes);
     for (path, len, modified) in logs.drain(..) {

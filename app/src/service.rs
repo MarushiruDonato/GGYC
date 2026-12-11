@@ -6,9 +6,10 @@
 //! 所以要借代理进程进到用户的会话里。用户登录、注销、切换用户、远程桌面接管控制台时，
 //! 控制台会话会变，服务把代理换到新会话里重新起。
 //!
-//! 服务的数据放在 `%ProgramData%\GGYC`（[`machine_dir`]）：被控身份（只有 SYSTEM 和管理员能读）、
-//! 允许连进来的设备列表、被控设置和临时连接码。界面进程通过命名管道 [`PIPE_NAME`] 和代理通信
-//! （只有 SYSTEM 和管理员能连）。
+//! 服务的数据放在 `%ProgramData%\GGYC`（[`machine_dir`]）：被控身份、允许连进来的设备列表、
+//! 被控设置和临时连接码（明文）、日志，都只有 SYSTEM 和管理员能读；普通用户只能读被控身份的公钥
+//! （`host-id`，界面配对时要告诉对方）。界面进程通过命名管道 [`PIPE_NAME`] 和代理通信
+//! （只有 SYSTEM 和管理员能连），不直接读这个目录里别的文件。
 
 use std::{
     ffi::c_void,
@@ -25,10 +26,14 @@ use peerlink::Store;
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, GetLastError, HANDLE, LocalFree, WAIT_OBJECT_0},
     Security::{
-        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
-        DACL_SECURITY_INFORMATION, DuplicateTokenEx, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        SecurityIdentification, SetFileSecurityW, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
-        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId,
+        ACL,
+        Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        },
+        DACL_SECURITY_INFORMATION, DuplicateTokenEx, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SecurityIdentification, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
+        TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId,
     },
     System::{
         Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
@@ -114,39 +119,82 @@ pub fn host_id() -> Option<EndpointId> {
 
 // ─── 数据目录和权限 ──────────────────────────────────────────────────────────
 
-/// 用 SDDL 设置文件或目录的访问权限（替换掉继承来的权限）。
+/// 数据目录的权限：SYSTEM 和管理员完全控制，并且继承给里面新建的文件和子目录（OICI）；
+/// 普通用户只有这个目录本身的“遍历、读属性”（0x1000a0 = SYNCHRONIZE | FILE_TRAVERSE | FILE_READ_ATTRIBUTES），
+/// 不能列目录、不继承：里面新建的文件（明文临时连接码 host-state.json、devices.json、日志、首次生成的
+/// secret.key）一创建出来就只有 SYSTEM 和管理员能读，没有“先建好再改权限”之间的空档。
+/// O:BA：所有者改成管理员组（目录如果是别人抢先建的，所有者不再是那个人）。
+const DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1000a0;;;BU)";
+
+/// 设备身份私钥：只有 SYSTEM 和管理员能读写。
+const SECRET_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+
+/// 被控身份的公钥：普通用户也能读（界面以普通权限运行时配对要用）。
+const HOST_ID_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)";
+
+/// 用 SDDL 设置文件或目录的访问权限（替换掉继承来的权限；SDDL 里有 `O:` 时顺便改所有者）。
+///
+/// 用 `SetNamedSecurityInfoW`：设置目录时，它会把新的可继承权限重新传给目录里已有的文件和子目录
+/// （`SetFileSecurityW` 不会，旧版本建的文件会一直留着当初继承来的“普通用户可读”）。自己有
+/// 受保护权限的文件（如 secret.key）不受影响。
 fn set_acl(path: &Path, sddl: &str) -> Result<()> {
-    let sddl = wide(sddl);
+    let sddl_w = wide(sddl);
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     unsafe {
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) == 0 {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl_w.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) == 0 {
             bail!("权限描述无效（错误 {}）", GetLastError());
         }
+        let (mut present, mut defaulted) = (0, 0);
+        let mut dacl: *mut ACL = null_mut();
+        let mut owner: PSID = null_mut();
+        if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0 || present == 0 {
+            LocalFree(sd as _);
+            bail!("权限描述里没有访问列表");
+        }
+        GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted);
         let p = wide(&path.to_string_lossy());
-        let ok = SetFileSecurityW(p.as_ptr(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
-        let err = GetLastError();
+        let err = SetNamedSecurityInfoW(
+            p.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null(),
+        );
+        // 所有者单独设，失败了不影响权限（要有对应的特权；SYSTEM 和管理员一般都有）
+        let owner_err = if owner.is_null() {
+            0
+        } else {
+            SetNamedSecurityInfoW(p.as_ptr(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, owner, null_mut(), null(), null())
+        };
         LocalFree(sd as _);
-        if ok == 0 {
+        if err != 0 {
             bail!("设置 {} 的权限失败（错误 {err}）", path.display());
+        }
+        if owner_err != 0 {
+            diag::warn!("service: setting owner of {} failed (error {owner_err})", path.display());
         }
     }
     Ok(())
 }
 
-/// 准备服务的数据目录：SYSTEM 和管理员能改，普通用户只能读；被控身份只有 SYSTEM 和管理员能读。
+/// 准备服务的数据目录：只有 SYSTEM 和管理员能读写（见 [`DIR_SDDL`]），普通用户只能读被控身份的公钥。
 /// 第一次时生成被控身份。返回被控身份的公钥。
 pub fn prepare_machine_dir() -> Result<EndpointId> {
     let dir = machine_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("创建 {} 失败", dir.display()))?;
-    // OICI：目录里新建的文件和子目录都继承；0x1200a9 = 读取和执行
-    set_acl(&dir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)")?;
+    // 一定要在生成私钥、写任何文件之前设好：之后新建的文件一创建就继承这份权限
+    set_acl(&dir, DIR_SDDL)?;
     let store = Store::at(dir.clone())?;
     let id = store.secret_key()?.public();
-    set_acl(&dir.join("secret.key"), "D:P(A;;FA;;;SY)(A;;FA;;;BA)")?;
+    // 旧版本建的私钥（继承过普通用户可读）也收紧
+    set_acl(&dir.join("secret.key"), SECRET_SDDL)?;
     let hid = host_id_path();
     if std::fs::read_to_string(&hid).ok().as_deref().map(str::trim) != Some(id.to_string().as_str()) {
         std::fs::write(&hid, id.to_string()).with_context(|| format!("写入 {} 失败", hid.display()))?;
     }
+    set_acl(&hid, HOST_ID_SDDL)?;
     Ok(id)
 }
 
