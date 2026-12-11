@@ -6,6 +6,7 @@
 //!     记下来当作“线路容量”，码率降到容量的 [`CAPACITY_SHARE`]（且至少降 15%），发送节奏也不超过容量。
 //!   - **突发超速**：平均速率远低于码率，丢包来自一阵一阵的大包（关键帧按很快的节奏摊开发，
 //!     瞬间超过线路）。这时收到的速率不代表线路容量，只把发送节奏压慢 20%，码率小降 15%。
+//!
 //!   降完等 [`DECREASE_HOLD`] 再看（丢得很重时只等 [`HEAVY_DECREASE_HOLD`]）。
 //! - 丢包低于 [`CLEAN_LOSS`] 持续 [`INCREASE_AFTER`]，并且画面确实用满了当前码率：往上加一档。
 //!   离已知的容量还远时加 10%；接近容量时要干净 [`PROBE_AFTER`] 才加 5%，小心试探；
@@ -248,7 +249,12 @@ impl RateController {
         // 两边的统计周期对不齐，扣的时候不能扣成负数
         let own_drops = own_drops.min(lost);
         let lost = lost - own_drops;
-        let loss = if total > 0 { f64::from(lost) / f64::from(total) } else { 0.0 };
+        // 线路丢包率的分母只算真正发上线路的包：主机自己丢的包根本没上网线。
+        // 原来分母还含着 own_drops，自己丢 900、发出 100 里线路丢 50（真实 50%）会被算成 5%，
+        // 进而当成“只是节奏太紧”清掉限速，线路越发越堵
+        let on_wire = total - own_drops;
+        let link_reliable = on_wire >= MIN_PACKETS;
+        let loss = if on_wire > 0 { f64::from(lost) / f64::from(on_wire) } else { 0.0 };
         let hold = if loss >= HEAVY_LOSS { HEAVY_DECREASE_HOLD } else { DECREASE_HOLD };
         let own_share = if total > 0 { f64::from(own_drops) / f64::from(total) } else { 0.0 };
         if reliable && own_share >= CONGESTED_LOSS && loss < CONGESTED_LOSS {
@@ -272,12 +278,12 @@ impl RateController {
             self.last_change = now;
             return Some(RateChange::BurstDecrease);
         }
-        self.last_loss = if reliable { loss } else { 0.0 };
+        self.last_loss = if link_reliable { loss } else { 0.0 };
         let busy = f64::from(rx_kbps) >= f64::from(self.current) * BUSY_SHARE;
         // 收到的速率和发送节奏差不多：是主机自己摊得慢，收到的速率说明不了线路能过多少
         let pace_bound = f64::from(pace_kbps) <= f64::from(rx_kbps) * 1.15;
 
-        if reliable && loss >= CONGESTED_LOSS {
+        if link_reliable && loss >= CONGESTED_LOSS {
             self.clean_since = None;
             self.last_increase = None;
             let sustained = !pace_bound && (busy || loss >= HEAVY_LOSS);
@@ -307,7 +313,7 @@ impl RateController {
             }
             return Some(change);
         }
-        if reliable && loss >= CLEAN_LOSS {
+        if link_reliable && loss >= CLEAN_LOSS {
             self.clean_since = None;
             // 刚往上加过就开始丢：这一档超过线路了，退回去，过一阵再试
             if let Some((at, prev)) = self.last_increase
@@ -538,6 +544,23 @@ mod tests {
         // 丢了 400 个，其中只有 50 个是主机自己丢的：线路照样塞满了
         assert_eq!(rc.on_report(start, 600, 400, 50, 16_000, PACE), Some(RateChange::Decrease));
         assert!(rc.current_kbps() < 24_000);
+    }
+
+    #[test]
+    fn heavy_own_drops_do_not_dilute_link_loss() {
+        let start = Instant::now();
+        let mut rc = RateController::new(24_000, start);
+        // 先测出一个容量，节奏被卡在它上面
+        rc.on_report(start, 600, 400, 0, 16_000, PACE);
+        assert!(rc.capacity_kbps().is_some());
+        // 这一周期主机自己丢了 900 个，真正发上线路的 100 个里又丢了 50 个（线路丢包 50%）。
+        // 以前分母含着自己丢的包，算成 5%，清掉限速（PaceRelaxed）
+        let later = start + Duration::from_secs(2);
+        let change = rc.on_report(later, 50, 950, 900, 2_000, 12_000);
+        assert_ne!(change, Some(RateChange::PaceRelaxed));
+        assert!(rc.pace_cap_kbps().is_some(), "pacing limit was cleared");
+        assert!((rc.last_loss() - 0.5).abs() < 1e-9, "link loss {}", rc.last_loss());
+        assert!(matches!(change, Some(RateChange::Decrease | RateChange::BurstDecrease)), "{change:?}");
     }
 
     #[test]

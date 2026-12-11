@@ -144,49 +144,125 @@ fn note_dead_start(
 /// 控制端按序号算丢包；重传的包不是。
 type PacedPacket = (Instant, bytes::Bytes, bool);
 
-fn spawn_pacer(
-    conn: quinn::Connection,
-    rate: Arc<AtomicU64>,
+/// 节拍器发数据报的出口：正式运行时是 QUIC 连接，测试里换成假的。
+trait DatagramSink: Send + 'static {
+    fn send(&self, packet: bytes::Bytes) -> Result<(), quinn::SendDatagramError>;
+}
+
+impl DatagramSink for quinn::Connection {
+    fn send(&self, packet: bytes::Bytes) -> Result<(), quinn::SendDatagramError> {
+        self.send_datagram(packet)
+    }
+}
+
+/// 节拍器和会话循环共用的计数器。
+#[derive(Clone, Default)]
+struct PacerCounters {
+    /// 交出去（或丢掉）的字节数，和进队的字节数一减就是正在排队的量
     sent_bytes: Arc<AtomicU64>,
+    /// 排太久丢掉的包
     stale_dropped: Arc<AtomicU64>,
+    /// 主机自己丢掉的首发包（排太久的、超过连接允许大小的）：接收报告里的丢包要扣掉这部分
     stale_primary: Arc<AtomicU64>,
-) -> mpsc::UnboundedSender<PacedPacket> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<PacedPacket>();
-    tokio::spawn(async move {
-        let mut tokens = PACE_BURST_BYTES;
-        let mut last = Instant::now();
-        while let Some((queued_at, packet, primary)) = rx.recv().await {
-            if queued_at.elapsed() > PACE_MAX_QUEUE_AGE {
-                // 不发也算“发过了”，排队量的统计才对得上
-                sent_bytes.fetch_add(packet.len() as u64, Ordering::Relaxed);
-                stale_dropped.fetch_add(1, Ordering::Relaxed);
-                if primary {
-                    stale_primary.fetch_add(1, Ordering::Relaxed);
-                }
-                continue;
+    /// 超过连接当前允许的数据报大小、没发出去的包
+    too_large: Arc<AtomicU64>,
+    /// 有包因为太大被丢了：会话循环看到后补一个关键帧
+    keyframe_needed: Arc<AtomicBool>,
+}
+
+/// 节拍器任务为什么结束。
+enum PacerExit {
+    /// 发送端全部丢弃了（会话结束）
+    Closed,
+    /// 连接断了、或者对端不收数据报：再发也没用，会话该结束了
+    Failed(quinn::SendDatagramError),
+}
+
+/// 启动节拍器任务，返回发送端和任务句柄（任务因发送失败结束时，会话循环据此结束会话）。
+fn spawn_pacer<S: DatagramSink>(
+    sink: S,
+    rate: Arc<AtomicU64>,
+    counters: PacerCounters,
+) -> (mpsc::UnboundedSender<PacedPacket>, JoinHandle<PacerExit>) {
+    let (tx, rx) = mpsc::unbounded_channel::<PacedPacket>();
+    (tx, tokio::spawn(run_pacer(sink, rx, rate, counters)))
+}
+
+async fn run_pacer<S: DatagramSink>(
+    sink: S,
+    mut rx: mpsc::UnboundedReceiver<PacedPacket>,
+    rate: Arc<AtomicU64>,
+    counters: PacerCounters,
+) -> PacerExit {
+    let mut tokens = PACE_BURST_BYTES;
+    let mut last = Instant::now();
+    while let Some((queued_at, packet, primary)) = rx.recv().await {
+        if queued_at.elapsed() > PACE_MAX_QUEUE_AGE {
+            // 不发也算“发过了”，排队量的统计才对得上
+            counters.sent_bytes.fetch_add(packet.len() as u64, Ordering::Relaxed);
+            counters.stale_dropped.fetch_add(1, Ordering::Relaxed);
+            if primary {
+                counters.stale_primary.fetch_add(1, Ordering::Relaxed);
             }
-            let need = packet.len() as f64;
-            loop {
-                let per_sec = rate.load(Ordering::Relaxed).max(PACE_MIN_RATE) as f64;
-                let burst = (per_sec * 0.01).clamp(PACE_BURST_MIN_BYTES, PACE_BURST_BYTES);
-                let now = Instant::now();
-                tokens = (tokens + now.saturating_duration_since(last).as_secs_f64() * per_sec).min(burst);
-                last = now;
-                if tokens >= need {
-                    break;
-                }
-                // 至少睡 1 毫秒：系统定时器的精度就这么高，睡得更短只是空转
-                let wait = ((need - tokens) / per_sec).max(0.001);
-                tokio::time::sleep(Duration::from_secs_f64(wait)).await;
-            }
-            tokens -= need;
-            sent_bytes.fetch_add(packet.len() as u64, Ordering::Relaxed);
-            if conn.send_datagram(packet).is_err() {
+            continue;
+        }
+        let need = packet.len() as f64;
+        loop {
+            let per_sec = rate.load(Ordering::Relaxed).max(PACE_MIN_RATE) as f64;
+            let burst = (per_sec * 0.01).clamp(PACE_BURST_MIN_BYTES, PACE_BURST_BYTES);
+            let now = Instant::now();
+            tokens = (tokens + now.saturating_duration_since(last).as_secs_f64() * per_sec).min(burst);
+            last = now;
+            if tokens >= need {
                 break;
             }
+            // 至少睡 1 毫秒：系统定时器的精度就这么高，睡得更短只是空转
+            let wait = ((need - tokens) / per_sec).max(0.001);
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
         }
-    });
-    tx
+        tokens -= need;
+        let len = packet.len();
+        counters.sent_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        match sink.send(packet) {
+            Ok(()) => {}
+            // 路径 MTU 变小了（或者包是按旧的大小切的）：丢掉这一个包接着发。
+            // 以前遇到一次就退出整个任务，之后视频包一个都发不出去，会话却还在，控制端永远黑屏。
+            // 下一帧会按连接新的允许大小切片；丢掉的这片让控制端补不齐，所以要一个关键帧
+            Err(quinn::SendDatagramError::TooLarge) => {
+                let n = counters.too_large.fetch_add(1, Ordering::Relaxed) + 1;
+                if primary {
+                    counters.stale_primary.fetch_add(1, Ordering::Relaxed);
+                }
+                counters.keyframe_needed.store(true, Ordering::Relaxed);
+                if n.is_power_of_two() {
+                    diag::warn!("host: datagram of {len} bytes exceeds connection limit, dropped ({n} so far)");
+                }
+            }
+            Err(err) => {
+                diag::warn!("host: video pacer stopped, sending datagram failed: {err}");
+                return PacerExit::Failed(err);
+            }
+        }
+    }
+    PacerExit::Closed
+}
+
+/// 视频包负载的分片大小上限。
+const MAX_VIDEO_PAYLOAD: usize = 1120;
+/// 分片负载至少这么大（[`packetize_frame`] 不会切得更小）。
+const MIN_VIDEO_PAYLOAD: usize = 64;
+
+/// 按连接当前允许的数据报大小算视频分片的负载大小：减掉包头，最多 [`MAX_VIDEO_PAYLOAD`]。
+///
+/// 以前是 `.clamp(256, 1120)`：连接只允许不到 284 字节时被抬到 256，切出来的每个包都超限（TooLarge），
+/// 一个也发不出去。现在只设上限，不往上抬；连最小分片都放不下时返回 None，这一帧不发。
+/// `max_datagram` 为 None（对端不收数据报）时按上限算，发送时会报错，节拍器退出、会话结束。
+fn video_payload_size(max_datagram: Option<usize>) -> Option<usize> {
+    let Some(max_dgram) = max_datagram else {
+        return Some(MAX_VIDEO_PAYLOAD);
+    };
+    let payload = max_dgram.saturating_sub(VIDEO_HEADER_LEN).min(MAX_VIDEO_PAYLOAD);
+    (payload >= MIN_VIDEO_PAYLOAD).then_some(payload)
 }
 
 fn next_keyframe_streak(streak: u32, last_forced_at: Option<Instant>) -> u32 {
@@ -275,7 +351,14 @@ impl Drop for ReleaseOnDrop {
     }
 }
 
-struct AbortOnDrop(JoinHandle<()>);
+/// 会话退出（包括会话本身被取消、中途出错返回）时中止后台任务，不让它们拿着连接一直挂着。
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl<T> From<&JoinHandle<T>> for AbortOnDrop {
+    fn from(handle: &JoinHandle<T>) -> Self {
+        Self(handle.abort_handle())
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -464,7 +547,7 @@ pub async fn run_host_session(
     let last_hb_ms = Arc::new(AtomicU64::new(0));
     let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Result<ControlMessage>>(64);
     let reader_hb = last_hb_ms.clone();
-    tokio::spawn(async move {
+    let _ctrl_reader = AbortOnDrop::from(&tokio::spawn(async move {
         loop {
             let msg = read_control(&mut ctrl_rx).await;
             if matches!(msg, Ok(ControlMessage::Heartbeat { .. } | ControlMessage::StartStream { .. })) {
@@ -475,7 +558,7 @@ pub async fn run_host_session(
                 break;
             }
         }
-    });
+    }));
     let heartbeat_age =
         || hb_base.elapsed().saturating_sub(Duration::from_millis(last_hb_ms.load(Ordering::Relaxed)));
 
@@ -495,19 +578,19 @@ pub async fn run_host_session(
     )));
     // 交给限速器的字节数和它已经发出去的字节数，差值就是正在排队的量
     let pace_queued = Arc::new(AtomicU64::new(0));
-    let pace_sent = Arc::new(AtomicU64::new(0));
     // 只算新的画面（视频包和冗余包，不含重传）：发送节奏的下限按它定
     let video_queued = Arc::new(AtomicU64::new(0));
-    let pace_stale = Arc::new(AtomicU64::new(0));
+    let pacer_counters = PacerCounters::default();
+    let pace_sent = pacer_counters.sent_bytes.clone();
+    let pace_stale = pacer_counters.stale_dropped.clone();
     // 其中首发包的个数：接收报告里的丢包要扣掉这部分（主机自己丢的，不是线路丢的）
-    let pace_stale_primary = Arc::new(AtomicU64::new(0));
-    let pacer = spawn_pacer(
-        conn.clone(),
-        pace_rate.clone(),
-        pace_sent.clone(),
-        pace_stale.clone(),
-        pace_stale_primary.clone(),
-    );
+    let pace_stale_primary = pacer_counters.stale_primary.clone();
+    let pace_too_large = pacer_counters.too_large.clone();
+    let pace_keyframe_needed = pacer_counters.keyframe_needed.clone();
+    let (pacer, mut pacer_task) = spawn_pacer(conn.clone(), pace_rate.clone(), pacer_counters);
+    let _pacer_guard = AbortOnDrop::from(&pacer_task);
+    // 节拍器任务已经结束（发送失败）：不能再 await 它的句柄
+    let mut pacer_done = false;
     let mut stale_primary_at_report = 0u64;
     let dgram_pacer = pacer.clone();
     let dgram_queued = pace_queued.clone();
@@ -553,11 +636,13 @@ pub async fn run_host_session(
         }
     });
 
+    let _dgram_guard = AbortOnDrop::from(&dgram_task);
+
     // 键鼠输入任务：独立于会话循环，采集管线重建期间也不耽误输入
     let input_target = Arc::new(AtomicU64::new(pack_input_target(active_monitor, active_profile)));
     let input_count = Arc::new(AtomicU64::new(0));
     let _input_task = factory.create_input_injector().map(|injector| {
-        AbortOnDrop(tokio::spawn(run_input_task(
+        AbortOnDrop::from(&tokio::spawn(run_input_task(
             conn.clone(),
             injector,
             input_target.clone(),
@@ -939,26 +1024,32 @@ pub async fn run_host_session(
                         frame_id = frame_id.wrapping_add(1).max(1);
                         timing_samples.push((frame.capture_us, frame.encode_us));
 
-                        let max_dgram = conn.max_datagram_size().unwrap_or(1200);
-                        let max_payload = max_dgram.saturating_sub(VIDEO_HEADER_LEN).clamp(256, 1120);
-                        // 统一按主机当前单调时钟标定采集时间戳，供时钟同步计算单程延迟
-                        let host_capture_ts_us = clock.now_us().saturating_sub(u64::from(frame.capture_us + frame.encode_us));
-                        let (shards, fecs) = packetize_frame(
-                            frame_id,
-                            host_capture_ts_us,
-                            active_profile.codec,
-                            frame.is_keyframe,
-                            &frame.data,
-                            max_payload,
-                            &mut seq,
-                        );
-                        send_cache.lock().unwrap().insert(frame_id, shards.clone(), now);
-                        for packet in shards.iter().map(|s| s.encode()).chain(fecs.iter().map(|f| f.encode())) {
-                            pace_queued.fetch_add(packet.len() as u64, Ordering::Relaxed);
-                            video_queued.fetch_add(packet.len() as u64, Ordering::Relaxed);
-                            if pacer.send((now, packet, true)).is_err() {
-                                break;
+                        // 每帧都按连接当前允许的大小切：路径 MTU 变小后下一帧就跟着变小
+                        if let Some(max_payload) = video_payload_size(conn.max_datagram_size()) {
+                            // 统一按主机当前单调时钟标定采集时间戳，供时钟同步计算单程延迟
+                            let host_capture_ts_us = clock.now_us().saturating_sub(u64::from(frame.capture_us + frame.encode_us));
+                            let (shards, fecs) = packetize_frame(
+                                frame_id,
+                                host_capture_ts_us,
+                                active_profile.codec,
+                                frame.is_keyframe,
+                                &frame.data,
+                                max_payload,
+                                &mut seq,
+                            );
+                            send_cache.lock().unwrap().insert(frame_id, shards.clone(), now);
+                            for packet in shards.iter().map(|s| s.encode()).chain(fecs.iter().map(|f| f.encode())) {
+                                pace_queued.fetch_add(packet.len() as u64, Ordering::Relaxed);
+                                video_queued.fetch_add(packet.len() as u64, Ordering::Relaxed);
+                                // 失败说明节拍器已经退出，下一轮循环会看到它的结果并结束会话
+                                if pacer.send((now, packet, true)).is_err() {
+                                    break;
+                                }
                             }
+                        } else {
+                            // 连接允许的大小连最小的分片都放不下：这一帧不发，等能发了要一个关键帧
+                            diag::warn!("host: connection datagram limit {:?} too small for video, frame dropped", conn.max_datagram_size());
+                            keyframe_pending = true;
                         }
                         summary.frames_sent += 1;
                         stat_frames += 1;
@@ -1025,6 +1116,19 @@ pub async fn run_host_session(
                 }
             }
 
+            exit = &mut pacer_task, if !pacer_done => {
+                pacer_done = true;
+                // 节拍器只在发送失败（连接断了、对端不收数据报）时自己退出：视频再也发不出去，结束会话，
+                // 不能留着一个永远黑屏的会话
+                let why = match exit {
+                    Ok(PacerExit::Failed(err)) => err.to_string(),
+                    Ok(PacerExit::Closed) => "channel closed".to_string(),
+                    Err(err) => format!("task failed: {err}"),
+                };
+                diag::warn!("host: video pacer exited ({why}), ending session");
+                break;
+            }
+
             _ = tick_100ms.tick() => {
                 let hb_age = heartbeat_age();
                 if streaming && hb_age >= config.heartbeat_timeout {
@@ -1044,6 +1148,10 @@ pub async fn run_host_session(
                     paused_by_timeout = false;
                     rebuild_at = Some(Instant::now());
                     continue;
+                }
+                // 节拍器丢了超大的包：控制端那一帧补不齐，补一个关键帧（照样受冷却限制）
+                if pace_keyframe_needed.swap(false, Ordering::Relaxed) && streaming {
+                    keyframe_pending = true;
                 }
                 if streaming && let Some(p) = slot.pipeline.as_ref() {
                     if config.source == CaptureSource::Desktop && last_frame_at.elapsed() >= config.stall_timeout {
@@ -1125,7 +1233,7 @@ pub async fn run_host_session(
                     let backlog = pace_queued.load(Ordering::Relaxed).saturating_sub(pace_sent.load(Ordering::Relaxed));
                     let backlog_ms = backlog as f64 * 1000.0 / pace_rate.load(Ordering::Relaxed).max(1) as f64;
                     diag::log!(
-                        "host: stats send_fps={:.0} tx_mbps={:.2} enc_kbps={} ceiling_kbps={} link_est_kbps={} pace_mbps={:.1} backlog_ms={backlog_ms:.0} stale_drop={} keyframes={stat_keyframes} kf_req={stat_kf_requests} rtx_total={} link_rtt_ms={:.1} cwnd={} link_lost={}/{} congestion={} streaming={streaming}",
+                        "host: stats send_fps={:.0} tx_mbps={:.2} enc_kbps={} ceiling_kbps={} link_est_kbps={} pace_mbps={:.1} backlog_ms={backlog_ms:.0} stale_drop={} too_large={} keyframes={stat_keyframes} kf_req={stat_kf_requests} rtx_total={} link_rtt_ms={:.1} cwnd={} link_lost={}/{} congestion={} streaming={streaming}",
                         stat_frames as f64 / secs,
                         stat_bytes as f64 * 8.0 / 1e6 / secs,
                         rate.current_kbps(),
@@ -1133,6 +1241,7 @@ pub async fn run_host_session(
                         rate.capacity_kbps().map_or("-".to_string(), |c| c.to_string()),
                         pace_rate.load(Ordering::Relaxed) as f64 * 8.0 / 1e6,
                         pace_stale.load(Ordering::Relaxed),
+                        pace_too_large.load(Ordering::Relaxed),
                         rtx_count.load(Ordering::Relaxed),
                         path.rtt.as_secs_f64() * 1000.0,
                         path.cwnd,
@@ -1178,6 +1287,12 @@ pub async fn run_host_session(
     slot.stop();
     slot.wait_teardowns().await;
     dgram_task.abort();
+    let _ = dgram_task.await;
+    // 发送端全部放掉后，节拍器把队列里还没过期的包发完就自己结束；等不到就中止（_pacer_guard）
+    drop(pacer);
+    if !pacer_done {
+        let _ = tokio::time::timeout(PACE_MAX_QUEUE_AGE * 2, &mut pacer_task).await;
+    }
     summary.rtx_packets_sent = rtx_count.load(Ordering::Relaxed);
     summary.input_events = input_count.load(Ordering::Relaxed);
     diag::log!("host: session end {summary:?}");
@@ -1200,6 +1315,84 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(super::note_dead_start(&mut dead, &running, &mut given_up, &encoders, Codec::Hevc), None);
         }
+    }
+
+    /// 假的数据报出口：超过 `limit` 字节报 TooLarge，`lost` 为真时一律报连接已断。
+    struct FakeSink {
+        limit: usize,
+        lost: bool,
+        sent: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl DatagramSink for FakeSink {
+        fn send(&self, packet: bytes::Bytes) -> Result<(), quinn::SendDatagramError> {
+            if self.lost {
+                return Err(quinn::SendDatagramError::ConnectionLost(quinn::ConnectionError::LocallyClosed));
+            }
+            if packet.len() > self.limit {
+                return Err(quinn::SendDatagramError::TooLarge);
+            }
+            self.sent.lock().unwrap().push(packet.len());
+            Ok(())
+        }
+    }
+
+    #[allow(clippy::type_complexity)] // 仅此一处用到，不值得单独起类型别名
+    fn fake_pacer(limit: usize, lost: bool) -> (mpsc::UnboundedSender<PacedPacket>, JoinHandle<PacerExit>, PacerCounters, Arc<Mutex<Vec<usize>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let counters = PacerCounters::default();
+        let rate = Arc::new(AtomicU64::new(100_000_000));
+        let (tx, task) = spawn_pacer(FakeSink { limit, lost, sent: sent.clone() }, rate, counters.clone());
+        (tx, task, counters, sent)
+    }
+
+    #[tokio::test]
+    async fn pacer_drops_too_large_packet_and_keeps_sending() {
+        let (tx, task, counters, sent) = fake_pacer(1000, false);
+        let pkt = |len: usize| (Instant::now(), Bytes::from(vec![0u8; len]), true);
+        tx.send(pkt(500)).unwrap();
+        // 路径 MTU 变小了：这个包超限
+        tx.send(pkt(1200)).unwrap();
+        tx.send(pkt(600)).unwrap();
+        // 以前遇到 TooLarge 任务就退出，之后的包全发不出去
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "pacer must survive TooLarge");
+        tx.send(pkt(700)).unwrap();
+        drop(tx);
+        let exit = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        assert!(matches!(exit, PacerExit::Closed));
+        assert_eq!(*sent.lock().unwrap(), vec![500, 600, 700]);
+        assert_eq!(counters.too_large.load(Ordering::Relaxed), 1);
+        // 超限丢掉的首发包是主机自己丢的，不算线路丢包
+        assert_eq!(counters.stale_primary.load(Ordering::Relaxed), 1);
+        assert!(counters.keyframe_needed.load(Ordering::Relaxed), "a keyframe must be requested");
+    }
+
+    #[tokio::test]
+    async fn pacer_reports_fatal_send_errors() {
+        let (tx, task, _, sent) = fake_pacer(1000, true);
+        tx.send((Instant::now(), Bytes::from_static(b"x"), true)).unwrap();
+        // 发送端还在，任务也要自己结束并报告原因，会话循环据此结束会话
+        let exit = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        assert!(matches!(exit, PacerExit::Failed(quinn::SendDatagramError::ConnectionLost(_))));
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(tx.send((Instant::now(), Bytes::from_static(b"x"), true)).is_err());
+    }
+
+    #[test]
+    fn video_payload_never_exceeds_connection_limit() {
+        assert_eq!(video_payload_size(Some(1200)), Some(1120));
+        assert_eq!(video_payload_size(Some(1000)), Some(1000 - VIDEO_HEADER_LEN));
+        // 以前 clamp(256, 1120) 把它抬到 256，加上包头 284 字节，超过连接允许的 200
+        assert_eq!(video_payload_size(Some(200)), Some(200 - VIDEO_HEADER_LEN));
+        for max in [VIDEO_HEADER_LEN + MIN_VIDEO_PAYLOAD, 300, 1100, 1500, 65_000] {
+            let payload = video_payload_size(Some(max)).unwrap();
+            assert!(payload + VIDEO_HEADER_LEN <= max, "{max}: {payload}");
+        }
+        // 连最小分片都放不下：不发
+        assert_eq!(video_payload_size(Some(VIDEO_HEADER_LEN + MIN_VIDEO_PAYLOAD - 1)), None);
+        assert_eq!(video_payload_size(Some(10)), None);
+        assert_eq!(video_payload_size(None), Some(MAX_VIDEO_PAYLOAD));
     }
 
     use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -1260,6 +1453,7 @@ mod tests {
     }
 
     struct MockInjector {
+        #[allow(clippy::type_complexity)] // 仅此一处用到，不值得单独起类型别名
         log: Arc<Mutex<Vec<(Option<InputEvent>, Option<InputTarget>)>>>,
     }
 
@@ -1277,6 +1471,7 @@ mod tests {
     struct MockFactory {
         /// 空表示只支持 H.264（trait 的默认值）
         codecs: Vec<Codec>,
+        #[allow(clippy::type_complexity)] // 仅此一处用到，不值得单独起类型别名
         injected: Arc<Mutex<Vec<(Option<InputEvent>, Option<InputTarget>)>>>,
         /// 管线收到的 set_cursor_embedded 调用，以及每次建管线时配置里的 cursor_embedded
         cursor_embedded: Arc<Mutex<Vec<bool>>>,
@@ -1295,6 +1490,7 @@ mod tests {
         wgc_fails_with_encoder: Option<String>,
         created_encoders: Arc<Mutex<Vec<String>>>,
         /// 每次建管线用的（采集方式, 编码器）
+        #[allow(clippy::type_complexity)] // 仅此一处用到，不值得单独起类型别名
         created_pairs: Arc<Mutex<Vec<(CaptureApi, Option<String>)>>>,
     }
 
@@ -1377,7 +1573,7 @@ mod tests {
                     if tx
                         .send(PipelineEvent::Frame(EncodedFrame {
                             data: Bytes::from(vec![0xaa; 2000]),
-                            is_keyframe: i % 30 == 0,
+                            is_keyframe: i.is_multiple_of(30),
                             capture_ts_us: i * 16_667,
                             capture_us: 1200,
                             encode_us: 3200,
@@ -1960,5 +2156,31 @@ mod tests {
         c.conn.close(0u32.into(), b"bye");
         let summary = host.await.unwrap();
         assert!(summary.audio_packets_sent >= seqs.len() as u64);
+    }
+
+    /// 会话任务被中止（上层取消）后，后台任务（数据报接收、节拍器、控制流读取）也要跟着停，
+    /// 不能拿着连接继续回 ClockPong、发视频。
+    #[tokio::test]
+    async fn background_tasks_stop_when_session_is_cancelled() {
+        async fn pong_within(conn: &quinn::Connection, within: Duration) -> bool {
+            let _ = conn.send_datagram(ClockPing { seq: 7, client_tx_us: 1 }.encode());
+            let deadline = Instant::now() + within;
+            while Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(100), conn.read_datagram()).await {
+                    Ok(Ok(dg)) if matches!(Datagram::decode(&dg), Ok(Datagram::ClockPong(_))) => return true,
+                    Ok(Err(_)) => return false,
+                    _ => {}
+                }
+            }
+            false
+        }
+
+        let factory = Arc::new(MockFactory::default());
+        let (c, host_task) = start(factory, HostSessionConfig::default()).await;
+        assert!(pong_within(&c.conn, Duration::from_secs(2)).await, "session should answer ClockPing");
+        host_task.abort();
+        let _ = host_task.await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!pong_within(&c.conn, Duration::from_millis(500)).await, "datagram task leaked after cancel");
     }
 }

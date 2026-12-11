@@ -75,7 +75,7 @@ pub fn render_hud_bgra(hud: &HudSnapshot) -> (Vec<u8>, usize, usize) {
     let b = (0.125f32 * 0.76 * 255.0).round() as u8;
     let g = (0.095f32 * 0.76 * 255.0).round() as u8;
     let r = (0.06f32 * 0.76 * 255.0).round() as u8;
-    for px in buf.chunks_exact_mut(4) {
+    for px in buf.as_chunks_mut::<4>().0.iter_mut() {
         px[0] = b;
         px[1] = g;
         px[2] = r;
@@ -103,7 +103,7 @@ pub fn render_hud_bgra(hud: &HudSnapshot) -> (Vec<u8>, usize, usize) {
             prev = None;
             continue;
         };
-        let t_norm = (1.0 - (age_s / 30.0).clamp(0.0, 1.0)) as f32;
+        let t_norm = 1.0 - (age_s / 30.0).clamp(0.0, 1.0);
         let x = (left as f32 + t_norm * (right - left) as f32).round() as i32;
         let y_norm = (ms / ceiling).clamp(0.0, 1.0);
         let y = (bottom as f32 - y_norm * (bottom - top) as f32).round() as i32;
@@ -128,6 +128,7 @@ fn put_pixel(buf: &mut [u8], width: usize, height: usize, x: i32, y: i32, bgra: 
     buf[idx..idx + 4].copy_from_slice(&bgra);
 }
 
+#[allow(clippy::too_many_arguments)] // 绘制参数均为独立标量，拆结构体收益不大
 fn draw_line(
     buf: &mut [u8],
     width: usize,

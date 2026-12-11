@@ -3,6 +3,7 @@
 use std::{
     collections::VecDeque,
     net::IpAddr,
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -15,9 +16,9 @@ use stream_proto::{
     clock::MonotonicClock,
     control::{PROTOCOL_VERSION, read_control, write_control},
     datagram::ClockPing,
-    input::{INPUT_EVENT_LEN, STREAM_TAG_INPUT, coalesce_moves},
+    input::{INPUT_EVENT_LEN, STREAM_TAG_INPUT},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::{HudSnapshot, RouteKind, UiAction, VideoSink, playout::PlayoutClock};
 
@@ -111,6 +112,8 @@ pub struct ClientSessionSummary {
     pub keyframe_requests_sent: u64,
     /// 发给主机的键鼠事件数（连续的鼠标移动合并后）
     pub input_events_sent: u64,
+    /// 主机那边收得太慢、发送队列满了被丢掉的键鼠事件数（优先丢鼠标移动）
+    pub input_events_dropped: u64,
     /// 收到的音频帧数（每帧 10 ms）与按序号算出的丢失帧数
     pub audio_packets_received: u64,
     pub audio_packets_lost: u64,
@@ -212,18 +215,18 @@ fn jitter_timeout(base_ms: u64, playout: &PlayoutClock) -> Duration {
 
 /// 测试用的模拟抖动：一个任务收数据报、记下到达时刻，另一个任务按“到达 + 随机 0..max 毫秒”
 /// 放行（不早于上一个，所以不乱序，相当于一条忽长忽短的排队）。
-fn spawn_jitter_sim(conn: quinn::Connection, max_ms: u32) -> mpsc::UnboundedReceiver<bytes::Bytes> {
+fn spawn_jitter_sim(conn: quinn::Connection, max_ms: u32) -> JitterSim {
     let (arrive_tx, mut arrive_rx) = mpsc::unbounded_channel::<(Instant, bytes::Bytes)>();
     let (out_tx, out_rx) = mpsc::unbounded_channel::<bytes::Bytes>();
-    tokio::spawn(async move {
+    let reader = AbortOnDrop(tokio::spawn(async move {
         while let Ok(dg) = conn.read_datagram().await {
             if arrive_tx.send((Instant::now(), dg)).is_err() {
                 break;
             }
         }
-    });
-    tokio::spawn(async move {
-        let mut prng = SplitMix64(0x5eed_0f_7177e5);
+    }));
+    let releaser = AbortOnDrop(tokio::spawn(async move {
+        let mut prng = SplitMix64(0x5eed_0f71_77e5);
         let mut last = Instant::now();
         while let Some((at, dg)) = arrive_rx.recv().await {
             let release = (at + Duration::from_secs_f64(prng.next_f64() * f64::from(max_ms) / 1000.0)).max(last);
@@ -233,16 +236,324 @@ fn spawn_jitter_sim(conn: quinn::Connection, max_ms: u32) -> mpsc::UnboundedRece
                 break;
             }
         }
-    });
-    out_rx
+    }));
+    JitterSim { rx: out_rx, _tasks: [reader, releaser] }
+}
+
+/// 模拟抖动的出口和它的两个后台任务（会话结束时一起取消，不再占着连接读数据报）。
+struct JitterSim {
+    rx: mpsc::UnboundedReceiver<bytes::Bytes>,
+    _tasks: [AbortOnDrop; 2],
 }
 
 /// 收下一个数据报：开了模拟抖动时从模拟器里取。
-async fn next_datagram(conn: &quinn::Connection, sim: &mut Option<mpsc::UnboundedReceiver<bytes::Bytes>>) -> Option<bytes::Bytes> {
+async fn next_datagram(conn: &quinn::Connection, sim: &mut Option<JitterSim>) -> Option<bytes::Bytes> {
     match sim {
-        Some(rx) => rx.recv().await,
+        Some(sim) => sim.rx.recv().await,
         None => conn.read_datagram().await.ok(),
     }
+}
+
+/// 后台任务的句柄：丢掉时取消任务。会话退出（包括出错提前返回）时这些任务跟着结束，
+/// 不会比会话活得久（以前控制流读任务、模拟抖动任务要等连接关掉才退出）。
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 键鼠发送队列最多攒这么多个事件（主机那边不读了时，控制端不能因此卡住）。
+const INPUT_QUEUE_CAP: usize = 1024;
+
+/// 主循环和键鼠发送任务之间的有界队列。主循环只往里放、从不等待；发送任务把攒下的一次写出去。
+/// 连续的鼠标移动只留最后一个；满了先丢最早的鼠标移动，没有可丢的移动才丢新来的事件，都计数。
+#[derive(Debug, Default)]
+struct InputQueue {
+    events: VecDeque<InputEvent>,
+    /// 已写进输入流的事件数
+    sent: u64,
+    /// 因为队列满被丢掉的事件数
+    dropped: u64,
+    /// 输入流写失败了（主机关掉了输入流）
+    closed: bool,
+}
+
+impl InputQueue {
+    fn push(&mut self, ev: InputEvent) {
+        if matches!(ev, InputEvent::MouseMove { .. })
+            && let Some(last @ InputEvent::MouseMove { .. }) = self.events.back_mut()
+        {
+            *last = ev;
+            return;
+        }
+        if self.events.len() >= INPUT_QUEUE_CAP {
+            match self.events.iter().position(|e| matches!(e, InputEvent::MouseMove { .. })) {
+                Some(i) => {
+                    self.events.remove(i);
+                }
+                None => {
+                    self.dropped += 1;
+                    return;
+                }
+            }
+            self.dropped += 1;
+        }
+        self.events.push_back(ev);
+    }
+
+    fn take(&mut self) -> Vec<InputEvent> {
+        self.events.drain(..).collect()
+    }
+}
+
+/// 加锁；另一边 panic 过也照样用里面的数据（只是些计数和排队的事件）。
+fn lock_queue(q: &Mutex<InputQueue>) -> MutexGuard<'_, InputQueue> {
+    q.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 键鼠输入的发送端：写流在独立任务里做，对方不读、流量控制卡住时也不会冻住主循环
+/// （以前在主循环里直接 `write_all().await`，一卡住画面、心跳、退出按钮全都不动）。
+struct InputSender {
+    queue: Arc<Mutex<InputQueue>>,
+    notify: Arc<Notify>,
+    _task: AbortOnDrop,
+}
+
+impl InputSender {
+    fn spawn(mut tx: quinn::SendStream) -> Self {
+        let queue = Arc::new(Mutex::new(InputQueue::default()));
+        let notify = Arc::new(Notify::new());
+        let (q, n) = (queue.clone(), notify.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                n.notified().await;
+                let batch = lock_queue(&q).take();
+                if batch.is_empty() {
+                    continue;
+                }
+                let mut buf = Vec::with_capacity(batch.len() * INPUT_EVENT_LEN);
+                for ev in &batch {
+                    buf.extend_from_slice(&ev.encode());
+                }
+                if tx.write_all(&buf).await.is_err() {
+                    lock_queue(&q).closed = true;
+                    break;
+                }
+                lock_queue(&q).sent += batch.len() as u64;
+            }
+        });
+        Self { queue, notify, _task: AbortOnDrop(task) }
+    }
+
+    /// 放进发送队列；输入流已经关了时返回 false。
+    fn send(&self, events: impl IntoIterator<Item = InputEvent>) -> bool {
+        let mut q = lock_queue(&self.queue);
+        if q.closed {
+            return false;
+        }
+        for ev in events {
+            q.push(ev);
+        }
+        drop(q);
+        self.notify.notify_one();
+        true
+    }
+
+    /// (已发送, 已丢弃)
+    fn counts(&self) -> (u64, u64) {
+        let q = lock_queue(&self.queue);
+        (q.sent, q.dropped)
+    }
+}
+
+/// 关键帧请求的节奏：冷却、画面没恢复时逐次加倍的退避，以及“请求之后迟迟没有新解码帧”的判断。
+///
+/// “恢复”指请求之后关键帧收齐、并且真的解码出了帧——只收齐不算：均衡、流畅模式下收齐的关键帧还要在
+/// 播放缓冲里合法地等 20～150 ms，负的声音偏移还会把画面再推迟最多 200 ms，这期间没有新解码帧是正常的。
+/// 以前收齐就把退避清零、判断“卡住”也不扣这段等待，于是每 150 ms 发一次不退避的请求。
+#[derive(Debug)]
+struct KeyframePacer {
+    last_sent: Option<Instant>,
+    backoff: u32,
+    recovered: bool,
+}
+
+impl KeyframePacer {
+    fn new() -> Self {
+        Self { last_sent: None, backoff: 0, recovered: true }
+    }
+
+    /// 现在“卡住”多久才再要一次：150 ms、300 ms……最长 2.4 秒。
+    fn stall_threshold(&self) -> Duration {
+        KEYFRAME_STALL_THRESHOLD * (1u32 << self.backoff.min(4))
+    }
+
+    /// 每个节拍先调用：重组器不在等关键帧、且上次请求之后解码出过帧，才算恢复。
+    fn observe(&mut self, awaiting_since: Option<Instant>, last_decoded: Option<Instant>) {
+        if awaiting_since.is_none() && self.last_sent.is_none_or(|t| last_decoded.is_some_and(|d| d >= t)) {
+            self.recovered = true;
+        }
+    }
+
+    /// 离上次请求够久了没有（够久了才去取重组器的请求标记）。
+    fn ready(&self, now: Instant) -> bool {
+        let min_gap = if self.recovered { KEYFRAME_COOLDOWN } else { self.stall_threshold() };
+        self.last_sent.is_none_or(|t| now.saturating_duration_since(t) >= min_gap)
+    }
+
+    /// 除了重组器自己要之外，画面是否卡住了需要再要一次。
+    /// `hold` 是收齐的帧合法地还要等多久才解码（播放缓冲 + 负声音偏移推迟的画面）。
+    fn stalled(&self, now: Instant, awaiting_since: Option<Instant>, last_decoded: Option<Instant>, hold: Duration) -> bool {
+        let threshold = self.stall_threshold();
+        // 一直在等关键帧（关键帧还没收齐）：和播放缓冲无关
+        if let Some(since) = awaiting_since {
+            let ref_t = self.last_sent.map_or(since, |t| t.max(since));
+            if now.saturating_duration_since(ref_t) >= threshold {
+                return true;
+            }
+        }
+        // 请求之后一直没有新解码帧：扣掉播放缓冲里合法的等待再算
+        self.last_sent.is_some_and(|last| {
+            last_decoded.is_none_or(|d| d < last) && now.saturating_duration_since(last) >= threshold + hold
+        })
+    }
+
+    /// 发出了一次请求：上次的请求没换来恢复就继续拉长间隔，恢复过就从头算。
+    fn on_sent(&mut self, now: Instant) {
+        self.backoff = if self.recovered { 0 } else { self.backoff.saturating_add(1) };
+        self.recovered = false;
+        self.last_sent = Some(now);
+    }
+}
+
+/// 收齐的帧合法地还要等多久才解码：播放缓冲，加上负声音偏移推迟的画面（见 `VideoSink::set_audio_offset`）。
+fn video_hold(playout_delay: Option<Duration>, audio_offset_ms: i32) -> Duration {
+    let offset_hold = u64::try_from(audio_offset_ms.saturating_neg()).unwrap_or(0);
+    playout_delay.unwrap_or_default() + Duration::from_millis(offset_hold)
+}
+
+/// 音频包往前跳这么多号以内算丢包；往回这么多号以内算乱序迟到，更远的当成序号重来。
+const AUDIO_SEQ_WINDOW: u32 = 1000;
+
+/// 按序号统计音频的收到 / 丢失。序号环绕安全：只有往前跳号才计丢包，乱序迟到的包不把期望序号往回拨
+/// （以前迟到包把期望序号拨回去，后面按顺序到的包又被算一遍丢包）。
+#[derive(Debug, Default)]
+struct AudioLossCounter {
+    next: Option<u32>,
+    received: u64,
+    lost: u64,
+}
+
+impl AudioLossCounter {
+    fn on_packet(&mut self, seq: u32) {
+        self.received += 1;
+        let Some(expected) = self.next else {
+            self.next = Some(seq.wrapping_add(1));
+            return;
+        };
+        let ahead = seq.wrapping_sub(expected);
+        if ahead < AUDIO_SEQ_WINDOW {
+            self.lost += u64::from(ahead);
+            self.next = Some(seq.wrapping_add(1));
+        } else if expected.wrapping_sub(seq) > AUDIO_SEQ_WINDOW {
+            // 跳得太远（往前或往后）：不计丢包，从这里重新数
+            self.next = Some(seq.wrapping_add(1));
+        }
+        // 否则是乱序迟到的包：跳号时已经算过丢包了（按网络到达口径），期望序号不动
+    }
+}
+
+/// 接收报告的统计窗口至少这么长才报：太短的窗口里几个包就能算出几百 Mbps（窗口最短按 1 ms 算），
+/// 主机会拿它当线路容量。不够长就这次不报，计数留到下一次一起报。
+/// （主机把 rx_kbps 当真实速率用，0 并不表示“没数据”，所以不能报 0。）
+const MIN_REPORT_WINDOW: Duration = Duration::from_millis(200);
+
+/// 这个窗口里的接收速率（kbps）；窗口太短返回 None（这次不报）。
+fn report_rx_kbps(bytes: u64, window: Duration) -> Option<u32> {
+    if window < MIN_REPORT_WINDOW {
+        return None;
+    }
+    let ms = window.as_millis().max(1) as u64;
+    Some((bytes.saturating_mul(8) / ms).min(u64::from(u32::MAX)) as u32)
+}
+
+/// 固定内存的分布统计（算分位数用），代替每帧往无界 `Vec<f64>` 里追加：
+/// 按微秒分桶，1024 µs 以下每微秒一桶，往上每个 2 倍区间分 512 桶（相对误差 < 0.2%），
+/// 最大约 71 分钟，更大的算进最后一桶。负数按 0 算。一个约 96 KB，用到时才分配。
+#[derive(Debug, Default)]
+struct Histogram {
+    counts: Vec<u64>,
+    total: u64,
+}
+
+const HIST_LINEAR: u64 = 1024;
+const HIST_SUB: u64 = 512;
+const HIST_OCTAVES: u64 = 22;
+const HIST_BUCKETS: usize = (HIST_LINEAR + HIST_OCTAVES * HIST_SUB) as usize;
+
+impl Histogram {
+    fn bucket(us: u64) -> usize {
+        if us < HIST_LINEAR {
+            return us as usize;
+        }
+        let us = us.min((HIST_LINEAR << HIST_OCTAVES) - 1);
+        let shift = u64::from(63 - us.leading_zeros()) - 9;
+        let mant = us >> shift;
+        (HIST_LINEAR + (shift - 1) * HIST_SUB + (mant - HIST_SUB)) as usize
+    }
+
+    /// 桶的代表值（微秒）：桶的中点。
+    fn bucket_value_us(idx: usize) -> u64 {
+        let idx = idx as u64;
+        if idx < HIST_LINEAR {
+            return idx;
+        }
+        let k = idx - HIST_LINEAR;
+        let shift = k / HIST_SUB + 1;
+        let low = (HIST_SUB + k % HIST_SUB) << shift;
+        low + (1u64 << shift) / 2
+    }
+
+    fn record(&mut self, ms: f64) {
+        if !ms.is_finite() {
+            return;
+        }
+        if self.counts.is_empty() {
+            self.counts = vec![0; HIST_BUCKETS];
+        }
+        let us = (ms.max(0.0) * 1000.0).round() as u64;
+        self.counts[Self::bucket(us)] += 1;
+        self.total += 1;
+    }
+
+    /// 第 q 分位（取法和以前排序后取 `ceil(n·q)-1` 位一致），单位毫秒。
+    fn percentile(&self, q: f64) -> Option<f64> {
+        if self.total == 0 {
+            return None;
+        }
+        let rank = ((self.total as f64 * q).ceil() as u64).saturating_sub(1).min(self.total - 1);
+        let mut cum = 0u64;
+        for (idx, &c) in self.counts.iter().enumerate() {
+            cum += c;
+            if cum > rank {
+                return Some(Self::bucket_value_us(idx) as f64 / 1000.0);
+            }
+        }
+        None
+    }
+}
+
+/// 会话里各项延迟的分布（退出时算中位数、P95）。
+#[derive(Debug, Default)]
+struct LatencyStats {
+    capture: Histogram,
+    encode: Histogram,
+    decode: Histogram,
+    cap_to_dec: Histogram,
+    present: Histogram,
+    rtt: Histogram,
 }
 
 /// 没有键鼠来源时永远挂起，让 select! 的这个分支不触发。
@@ -431,22 +742,22 @@ pub async fn run_client_session(
     let mut input_tx = if input_rx.is_some() {
         let mut tx = conn.open_uni().await.context("打开键鼠输入流失败")?;
         tx.write_all(&[STREAM_TAG_INPUT]).await.context("写入键鼠输入流失败")?;
-        Some(tx)
+        Some(InputSender::spawn(tx))
     } else {
         None
     };
-    let mut input_events_sent = 0u64;
+    // 输入流关掉之后，之前发送 / 丢弃的计数
+    let mut input_counts_closed = (0u64, 0u64);
 
     let mut audio_enabled = opts.audio;
     if audio_enabled {
         write_control(&mut ctrl_tx, &ControlMessage::SetAudio { enabled: true }).await?;
     }
-    let mut audio_stats = (0u64, 0u64); // (收到, 丢失)
-    let mut audio_next_seq: Option<u32> = None;
+    let mut audio_loss = AudioLossCounter::default();
 
-    // 独立控制流读任务
+    // 独立控制流读任务（会话退出时取消）
     let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Result<ControlMessage>>(64);
-    tokio::spawn(async move {
+    let _ctrl_reader = AbortOnDrop(tokio::spawn(async move {
         loop {
             let msg = read_control(&mut ctrl_rx).await;
             let is_err = msg.is_err();
@@ -454,7 +765,7 @@ pub async fn run_client_session(
                 break;
             }
         }
-    });
+    }));
 
     let clock = MonotonicClock::new();
     let mut clock_sync = ClockSync::default();
@@ -514,12 +825,7 @@ pub async fn run_client_session(
     let mut stat_at = Instant::now();
     diag::log!("client: session start host={} profile=\"{}\"", conn.remote_address(), active_profile.log_label());
 
-    let mut capture_samples: Vec<f64> = Vec::new();
-    let mut encode_samples: Vec<f64> = Vec::new();
-    let mut decode_samples: Vec<f64> = Vec::new();
-    let mut cap_to_dec_samples: Vec<f64> = Vec::new();
-    let mut present_samples: Vec<f64> = Vec::new();
-    let mut rtt_samples: Vec<f64> = Vec::new();
+    let mut lat = LatencyStats::default();
 
     let mut latest_capture_ms: Option<f64> = None;
     let mut latest_encode_ms: Option<f64> = None;
@@ -537,10 +843,7 @@ pub async fn run_client_session(
     let mut freeze_over_100ms = 0u64;
 
     let mut keyframe_requests_sent = 0u64;
-    let mut last_keyframe_sent_at: Option<Instant> = None;
-    let mut kf_backoff = 0u32;
-    // 上一次请求之后，画面是否恢复过（不再处于"等关键帧"状态）
-    let mut kf_recovered = true;
+    let mut kf_pacer = KeyframePacer::new();
     let mut next_switch_idx = 0usize;
     let mut sorted_switches = opts.switch_schedule.clone();
     sorted_switches.sort_by_key(|(f, _)| *f);
@@ -574,8 +877,8 @@ pub async fn run_client_session(
                         let enc_ms = f64::from(encode_us) / 1000.0;
                         latest_capture_ms = Some(cap_ms);
                         latest_encode_ms = Some(enc_ms);
-                        capture_samples.push(cap_ms);
-                        encode_samples.push(enc_ms);
+                        lat.capture.record(cap_ms);
+                        lat.encode.record(enc_ms);
                         active_profile = profile;
                         jitter_base_ms = if profile.height >= 2160 { opts.jitter_ms.max(45) } else { opts.jitter_ms };
                         reassembler.set_jitter_timeout(jitter_timeout(jitter_base_ms, &playout));
@@ -611,26 +914,20 @@ pub async fn run_client_session(
                     input_rx = None;
                     continue;
                 };
-                // 一次取完已排队的事件，连续的鼠标移动只发最后一个
+                // 一次取完已排队的事件放进发送队列（连续的鼠标移动只留最后一个），从不在这里等写流
                 let mut batch = vec![first];
                 if let Some(rx) = input_rx.as_mut() {
                     while let Ok(more) = rx.try_recv() {
                         batch.push(more);
                     }
                 }
-                coalesce_moves(&mut batch);
-                if let Some(tx) = input_tx.as_mut() {
-                    let mut buf = Vec::with_capacity(batch.len() * INPUT_EVENT_LEN);
-                    for ev in &batch {
-                        buf.extend_from_slice(&ev.encode());
-                    }
-                    if tx.write_all(&buf).await.is_ok() {
-                        input_events_sent += batch.len() as u64;
-                    } else {
-                        diag::warn!("client: input stream closed, stopped sending input");
-                        input_tx = None;
-                        input_rx = None;
-                    }
+                if let Some(tx) = input_tx.as_ref()
+                    && !tx.send(batch)
+                {
+                    diag::warn!("client: input stream closed, stopped sending input");
+                    input_counts_closed = tx.counts();
+                    input_tx = None;
+                    input_rx = None;
                 }
             }
 
@@ -642,7 +939,7 @@ pub async fn run_client_session(
                     Datagram::ClockPong(pong) => {
                         clock_sync.on_pong(pong, clock.now_us(), now);
                         if let Some(rtt) = clock_sync.latest_rtt_ms() {
-                            rtt_samples.push(rtt);
+                            lat.rtt.record(rtt);
                             reassembler.set_rtt(Duration::from_secs_f64(rtt / 1000.0));
                         }
                     }
@@ -681,14 +978,7 @@ pub async fn run_client_session(
                             continue;
                         }
                         // 只统计向前的跳号；乱序晚到的包照样交给后端，由它决定播不播
-                        if let Some(expected) = audio_next_seq {
-                            let gap = pkt.seq.wrapping_sub(expected);
-                            if gap < 1000 {
-                                audio_stats.1 += u64::from(gap);
-                            }
-                        }
-                        audio_next_seq = Some(pkt.seq.wrapping_add(1));
-                        audio_stats.0 += 1;
+                        audio_loss.on_packet(pkt.seq);
                         sink.push_audio(pkt.seq, &pkt.payload);
                     }
                     _ => {}
@@ -724,7 +1014,7 @@ pub async fn run_client_session(
                     decoded_window.push_back(ds.decoded_at);
                     frames_decoded += 1;
                     latest_decode_ms = Some(ds.decode_ms);
-                    decode_samples.push(ds.decode_ms);
+                    lat.decode.record(ds.decode_ms);
 
                     let decoded_client_us = client_now_us
                         .saturating_sub(now.saturating_duration_since(ds.decoded_at).as_micros() as u64);
@@ -732,7 +1022,7 @@ pub async fn run_client_session(
                         clock_sync.elapsed_since_host_capture_ms(ds.capture_ts_us, decoded_client_us)
                     {
                         latest_cap_to_dec_ms = Some(c2d);
-                        cap_to_dec_samples.push(c2d);
+                        lat.cap_to_dec.record(c2d);
                     }
                 }
 
@@ -740,7 +1030,7 @@ pub async fn run_client_session(
                     if ps.presented_ns >= ps.decode_done_ns {
                         let ms = (ps.presented_ns - ps.decode_done_ns) as f64 / 1_000_000.0;
                         latest_present_ms = Some(ms);
-                        present_samples.push(ms);
+                        lat.present.record(ms);
                     }
                 }
 
@@ -760,33 +1050,18 @@ pub async fn run_client_session(
                 // 每次请求主机都会发一个很大的关键帧。公网实测（4K）：一次小丢包之后按固定 100 ms 连发请求，
                 // 主机每秒发十几个关键帧、码率冲到 60 Mbps，把线路挤到丢包 50%，关键帧更到不了，
                 // 画面卡了 10 秒。所以关键帧没到时必须等，不能因为又丢了帧就马上再要。
-                let stall_threshold = KEYFRAME_STALL_THRESHOLD * (1u32 << kf_backoff.min(4));
-                if reassembler.awaiting_keyframe_since().is_none() {
-                    kf_recovered = true;
-                }
-                let min_gap = if kf_recovered { KEYFRAME_COOLDOWN } else { stall_threshold };
+                // 均衡、流畅模式（和负的声音偏移）下收齐的关键帧还要合法地等一会儿才解码，
+                // 判断“卡住”时扣掉这段等待，退避也要等真正解码出帧才清零（见 KeyframePacer）。
+                kf_pacer.observe(reassembler.awaiting_keyframe_since(), last_decoded_at);
                 // 已经有一个关键帧在路上（收到了一部分，正在补缺的分片）时不再要新的
-                if !reassembler.keyframe_in_progress(now)
-                    && last_keyframe_sent_at.is_none_or(|t| now.saturating_duration_since(t) >= min_gap)
-                {
+                if !reassembler.keyframe_in_progress(now) && kf_pacer.ready(now) {
                     let mut req_kf = reassembler.take_keyframe_request();
-                    if let Some(since) = reassembler.awaiting_keyframe_since() {
-                        let ref_t = last_keyframe_sent_at.map_or(since, |t| t.max(since));
-                        if now.saturating_duration_since(ref_t) >= stall_threshold {
-                            req_kf = true;
-                        }
-                    }
-                    if let Some(last_kf) = last_keyframe_sent_at
-                        && last_decoded_at.is_none_or(|d| d < last_kf)
-                        && now.saturating_duration_since(last_kf) >= stall_threshold
-                    {
+                    let hold = video_hold(playout.delay(), audio_offset_ms);
+                    if kf_pacer.stalled(now, reassembler.awaiting_keyframe_since(), last_decoded_at, hold) {
                         req_kf = true;
                     }
                     if req_kf {
-                        // 上次请求的关键帧到了没有：没到就继续拉长间隔，到过就从头算
-                        kf_backoff = if kf_recovered { 0 } else { kf_backoff + 1 };
-                        kf_recovered = false;
-                        last_keyframe_sent_at = Some(now);
+                        kf_pacer.on_sent(now);
                         keyframe_requests_sent += 1;
                         diag::log!("client: requesting keyframe kf_req={keyframe_requests_sent} decoded={frames_decoded}");
                         let _ = write_control(&mut ctrl_tx, &ControlMessage::RequestKeyframe).await;
@@ -921,17 +1196,12 @@ pub async fn run_client_session(
                                 total_rx_bytes,
                                 session_start.elapsed(),
                                 frames_decoded,
-                                &capture_samples,
-                                &encode_samples,
-                                &decode_samples,
-                                &cap_to_dec_samples,
-                                &rtt_samples,
-                                &present_samples,
+                                &lat,
                                 longest_decoded_gap,
                                 freeze_over_100ms,
                                 keyframe_requests_sent,
-                                input_events_sent,
-                                audio_stats,
+                                input_tx.as_ref().map_or(input_counts_closed, InputSender::counts),
+                                (audio_loss.received, audio_loss.lost),
                                 route_kind,
                                 active_profile.display_label(),
                                 true,
@@ -949,22 +1219,24 @@ pub async fn run_client_session(
 
             _ = tick_report.tick(), if send_reports => {
                 let now = Instant::now();
+                let Some(since) = report_at else {
+                    continue;
+                };
+                // 窗口太短（比如第一个视频包刚到）就这次不报，包数和字节留到下次一起报
+                let Some(rx_kbps) = report_rx_kbps(report_bytes, now.saturating_duration_since(since)) else {
+                    continue;
+                };
                 let st = reassembler.stats(now);
                 let received = st.packets_received.saturating_sub(report_base.0);
                 // 迟到的包会把之前算的丢包扣回去，所以累计值可能变小
                 let lost = st.packets_lost_raw.saturating_sub(report_base.1);
                 report_base = (st.packets_received, st.packets_lost_raw);
-                let Some(since) = report_at else {
-                    continue;
-                };
-                let ms = now.saturating_duration_since(since).as_millis().max(1) as u64;
-                let rx_kbps = report_bytes * 8 / ms;
                 report_bytes = 0;
                 report_at = Some(now);
                 let report = ControlMessage::ReceiverReport {
                     received: received.min(u64::from(u32::MAX)) as u32,
                     lost: lost.min(u64::from(u32::MAX)) as u32,
-                    rx_kbps: rx_kbps.min(u64::from(u32::MAX)) as u32,
+                    rx_kbps,
                 };
                 let _ = write_control(&mut ctrl_tx, &report).await;
             }
@@ -1058,8 +1330,8 @@ pub async fn run_client_session(
                         ms(hud.final_loss_pct),
                         loss.packets_rtx_unneeded,
                         loss.self_stalls,
-                        audio_stats.0,
-                        audio_stats.1,
+                        audio_loss.received,
+                        audio_loss.lost,
                         path.rtt.as_secs_f64() * 1000.0,
                         path.lost_packets,
                         path.sent_packets,
@@ -1095,38 +1367,37 @@ pub async fn run_client_session(
         }
         last_decoded_at = Some(ds.decoded_at);
         frames_decoded += 1;
-        decode_samples.push(ds.decode_ms);
+        lat.decode.record(ds.decode_ms);
         let decoded_client_us = client_now_us
             .saturating_sub(exit_now.saturating_duration_since(ds.decoded_at).as_micros() as u64);
         if let Some(c2d) =
             clock_sync.elapsed_since_host_capture_ms(ds.capture_ts_us, decoded_client_us)
         {
-            cap_to_dec_samples.push(c2d);
+            lat.cap_to_dec.record(c2d);
         }
     }
     for ps in sink.drain_present_samples() {
         if ps.presented_ns >= ps.decode_done_ns {
-            present_samples.push((ps.presented_ns - ps.decode_done_ns) as f64 / 1_000_000.0);
+            lat.present.record((ps.presented_ns - ps.decode_done_ns) as f64 / 1_000_000.0);
         }
     }
 
+    let input_counts = input_tx.as_ref().map_or(input_counts_closed, InputSender::counts);
+    if input_counts.1 > 0 {
+        diag::warn!("client: dropped {} input events because the host was not reading them", input_counts.1);
+    }
     let mut summary = finalize_summary(
         &mut reassembler,
         Instant::now(),
         total_rx_bytes,
         session_start.elapsed(),
         frames_decoded,
-        &capture_samples,
-        &encode_samples,
-        &decode_samples,
-        &cap_to_dec_samples,
-        &rtt_samples,
-        &present_samples,
+        &lat,
         longest_decoded_gap,
         freeze_over_100ms,
         keyframe_requests_sent,
-        input_events_sent,
-        audio_stats,
+        input_counts,
+        (audio_loss.received, audio_loss.lost),
         route_kind,
         active_profile.display_label(),
         false,
@@ -1148,16 +1419,12 @@ fn finalize_summary(
     total_rx_bytes: u64,
     elapsed: Duration,
     frames_decoded: u64,
-    capture_samples: &[f64],
-    encode_samples: &[f64],
-    decode_samples: &[f64],
-    cap_to_dec_samples: &[f64],
-    rtt_samples: &[f64],
-    present_samples: &[f64],
+    lat: &LatencyStats,
     longest_decoded_gap: Duration,
     freeze_over_100ms_count: u64,
     keyframe_requests_sent: u64,
-    input_events_sent: u64,
+    // (已发送, 已丢弃)
+    input_counts: (u64, u64),
     audio_stats: (u64, u64),
     route_kind: RouteKind,
     active_profile_label: String,
@@ -1187,18 +1454,19 @@ fn finalize_summary(
         net_loss_pct,
         final_loss_pct: loss.final_loss_pct,
         rx_mbps,
-        capture_ms_median: percentile(capture_samples, 0.50),
-        encode_ms_median: percentile(encode_samples, 0.50),
-        decode_ms_median: percentile(decode_samples, 0.50),
-        decode_ms_p95: percentile(decode_samples, 0.95),
-        capture_to_decode_ms_median: percentile(cap_to_dec_samples, 0.50),
-        capture_to_decode_ms_p95: percentile(cap_to_dec_samples, 0.95),
-        rtt_ms_median: percentile(rtt_samples, 0.50),
-        decode_to_present_ms_median: percentile(present_samples, 0.50),
+        capture_ms_median: lat.capture.percentile(0.50),
+        encode_ms_median: lat.encode.percentile(0.50),
+        decode_ms_median: lat.decode.percentile(0.50),
+        decode_ms_p95: lat.decode.percentile(0.95),
+        capture_to_decode_ms_median: lat.cap_to_dec.percentile(0.50),
+        capture_to_decode_ms_p95: lat.cap_to_dec.percentile(0.95),
+        rtt_ms_median: lat.rtt.percentile(0.50),
+        decode_to_present_ms_median: lat.present.percentile(0.50),
         longest_decoded_gap_ms: longest_decoded_gap.as_secs_f64() * 1000.0,
         freeze_over_100ms_count,
         keyframe_requests_sent,
-        input_events_sent,
+        input_events_sent: input_counts.0,
+        input_events_dropped: input_counts.1,
         audio_packets_received: audio_stats.0,
         audio_packets_lost: audio_stats.1,
         route_kind,
@@ -1209,14 +1477,291 @@ fn finalize_summary(
     }
 }
 
-fn percentile(values: &[f64], q: f64) -> Option<f64> {
-    if values.is_empty() {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(v: u64) -> Duration {
+        Duration::from_millis(v)
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let idx = ((sorted.len() as f64 * q).ceil() as usize)
-        .saturating_sub(1)
-        .min(sorted.len() - 1);
-    Some(sorted[idx])
+
+    /// 以前的算法：排序后取 `ceil(n·q)-1` 位，用来对照直方图。
+    fn exact_percentile(values: &[f64], q: f64) -> Option<f64> {
+        if values.is_empty() {
+            return None;
+        }
+        let mut sorted = values.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let idx = ((sorted.len() as f64 * q).ceil() as usize).saturating_sub(1).min(sorted.len() - 1);
+        Some(sorted[idx])
+    }
+
+    // ---- 问题 23：关键帧请求节奏 ----
+
+    /// 模拟 10 ms 节拍，返回发出请求的时刻（相对起点的毫秒）。
+    /// `awaiting(t)`：t 时重组器是否在等关键帧；`decoded(t)`：t 之前最近一次解码出帧的时刻。
+    fn run_pacer(
+        until_ms: u64,
+        hold: Duration,
+        awaiting: impl Fn(u64) -> Option<u64>,
+        decoded: impl Fn(u64) -> Option<u64>,
+        mut wants: impl FnMut(u64) -> bool,
+    ) -> Vec<u64> {
+        let start = Instant::now();
+        let at = |t: u64| start + ms(t);
+        let mut p = KeyframePacer::new();
+        let mut sent = Vec::new();
+        for t in (0..=until_ms).step_by(10) {
+            let now = at(t);
+            let aw = awaiting(t).map(at);
+            let dec = decoded(t).map(at);
+            p.observe(aw, dec);
+            if p.ready(now) {
+                let req = wants(t) | p.stalled(now, aw, dec, hold);
+                if req {
+                    p.on_sent(now);
+                    sent.push(t);
+                }
+            }
+        }
+        sent
+    }
+
+    #[test]
+    fn keyframe_held_in_smooth_buffer_does_not_trigger_more_requests() {
+        // 流畅模式缓冲 150 ms + 负声音偏移 200 ms：t=0 丢帧要关键帧，t=40 收齐，t=40+350=390 才解码出来
+        let hold = video_hold(Some(ms(150)), -200);
+        assert_eq!(hold, ms(350));
+        let sent = run_pacer(
+            1000,
+            hold,
+            |t| (t < 40).then_some(0),
+            |t| (t >= 390).then_some(390),
+            |t| t == 0,
+        );
+        assert_eq!(sent, vec![0], "合法的缓冲等待里不应再要关键帧");
+    }
+
+    #[test]
+    fn buffered_keyframe_triggers_extra_request_without_hold() {
+        // 同样的场景不扣缓冲（hold=0）：150 ms 时会多要一次，说明 hold 确实起作用
+        let sent = run_pacer(1000, Duration::ZERO, |t| (t < 40).then_some(0), |t| (t >= 390).then_some(390), |t| t == 0);
+        assert!(sent.len() >= 2, "{sent:?}");
+    }
+
+    #[test]
+    fn real_stall_backs_off_even_after_keyframe_was_assembled() {
+        // 关键帧收齐了但一直解码不出来（解码器坏了）：间隔要越拉越长，而不是每次都从 150 ms 算起
+        let hold = ms(100);
+        let sent = run_pacer(5000, hold, |t| (t < 40).then_some(0), |_| None, |t| t == 0);
+        let gaps: Vec<u64> = sent.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.len() >= 3, "{sent:?}");
+        assert!(gaps.windows(2).all(|g| g[1] >= g[0]), "间隔应不减: {gaps:?}");
+        assert!(gaps[2] > gaps[0], "间隔应变长: {gaps:?}");
+        // 每次都扣掉了合法等待
+        assert!(gaps.iter().all(|&g| g >= 150 + 100), "{gaps:?}");
+    }
+
+    #[test]
+    fn missing_keyframe_retries_with_doubling_interval() {
+        // 关键帧一直没收齐：150、300、600、1200……
+        let sent = run_pacer(4000, ms(150), |_| Some(0), |_| None, |t| t == 0);
+        assert_eq!(&sent[..4], &[0, 150, 450, 1050]);
+    }
+
+    #[test]
+    fn backoff_resets_only_after_a_frame_is_decoded() {
+        let start = Instant::now();
+        let at = |t: u64| start + ms(t);
+        let mut p = KeyframePacer::new();
+        p.on_sent(at(0));
+        p.observe(Some(at(0)), None);
+        assert!(p.stalled(at(150), Some(at(0)), None, Duration::ZERO));
+        p.on_sent(at(150));
+        assert_eq!(p.stall_threshold(), ms(300));
+        // 关键帧收齐了但还没解码：不算恢复
+        p.observe(None, Some(at(100)));
+        assert!(!p.recovered);
+        // 解码出了请求之后的帧：恢复，下次请求从 150 ms 算起
+        p.observe(None, Some(at(200)));
+        assert!(p.recovered);
+        assert!(p.ready(at(250)));
+        p.on_sent(at(260));
+        assert_eq!(p.stall_threshold(), KEYFRAME_STALL_THRESHOLD);
+    }
+
+    #[test]
+    fn video_hold_ignores_positive_offset() {
+        assert_eq!(video_hold(None, 0), Duration::ZERO);
+        assert_eq!(video_hold(None, 120), Duration::ZERO);
+        assert_eq!(video_hold(Some(ms(30)), -50), ms(80));
+    }
+
+    // ---- 问题 26：音频丢包统计 ----
+
+    fn audio(seqs: &[u32]) -> (u64, u64) {
+        let mut c = AudioLossCounter::default();
+        for &s in seqs {
+            c.on_packet(s);
+        }
+        (c.received, c.lost)
+    }
+
+    #[test]
+    fn audio_reordering_does_not_double_count() {
+        assert_eq!(audio(&[1, 2, 3, 4, 5]), (5, 0));
+        assert_eq!(audio(&[1, 2, 4, 5]), (4, 1));
+        // 3 晚到：跳号时算过一次，迟到不回拨，5 不会再被算成丢包（以前这里算出 2）
+        assert_eq!(audio(&[1, 2, 4, 3, 5]), (5, 1));
+        assert_eq!(audio(&[1, 5, 2, 3, 4, 6]), (6, 3));
+    }
+
+    #[test]
+    fn audio_seq_wraparound_is_safe() {
+        assert_eq!(audio(&[u32::MAX - 1, u32::MAX, 0, 1]), (4, 0));
+        assert_eq!(audio(&[u32::MAX - 1, 1]), (2, 2));
+        // 环绕处乱序
+        assert_eq!(audio(&[u32::MAX - 1, 0, u32::MAX, 1]), (4, 1));
+    }
+
+    #[test]
+    fn audio_large_jumps_resync_without_counting() {
+        // 往前跳太远、往回跳太远（序号重来）都不计丢包，从新位置接着数
+        assert_eq!(audio(&[10, 50_000, 50_001]), (3, 0));
+        assert_eq!(audio(&[50_000, 3, 4, 6]), (4, 1));
+    }
+
+    // ---- 问题 27：接收报告的窗口 ----
+
+    #[test]
+    fn short_report_window_is_skipped() {
+        // 第一个视频包到了 1 ms 就到报告时刻：以前算出 120 KB × 8 / 1 ms = 960 Mbps
+        assert_eq!(report_rx_kbps(120_000, ms(1)), None);
+        assert_eq!(report_rx_kbps(120_000, Duration::ZERO), None);
+        assert_eq!(report_rx_kbps(120_000, ms(199)), None);
+        assert_eq!(report_rx_kbps(125_000, ms(500)), Some(2000));
+        assert_eq!(report_rx_kbps(0, ms(500)), Some(0));
+        assert_eq!(report_rx_kbps(u64::MAX, ms(500)), Some(u32::MAX));
+    }
+
+    // ---- 问题 28：键鼠发送队列 ----
+
+    fn mv(x: u16) -> InputEvent {
+        InputEvent::MouseMove { x, y: 0 }
+    }
+
+    fn key(hid: u16, down: bool) -> InputEvent {
+        InputEvent::Key { hid, down }
+    }
+
+    #[test]
+    fn input_queue_coalesces_adjacent_moves() {
+        let mut q = InputQueue::default();
+        for ev in [mv(1), mv(2), key(4, true), mv(3), mv(4)] {
+            q.push(ev);
+        }
+        assert_eq!(q.take(), vec![mv(2), key(4, true), mv(4)]);
+        assert_eq!(q.dropped, 0);
+        assert!(q.take().is_empty());
+    }
+
+    #[test]
+    fn full_input_queue_drops_moves_first_and_counts() {
+        let mut q = InputQueue::default();
+        q.push(mv(0));
+        for i in 0..(INPUT_QUEUE_CAP - 1) {
+            q.push(key(i as u16, i % 2 == 0));
+        }
+        assert_eq!(q.events.len(), INPUT_QUEUE_CAP);
+        // 满了：先丢最早的鼠标移动，按键留着
+        q.push(key(9999, false));
+        assert_eq!(q.dropped, 1);
+        assert_eq!(q.events.len(), INPUT_QUEUE_CAP);
+        assert!(!q.events.iter().any(|e| matches!(e, InputEvent::MouseMove { .. })));
+        assert_eq!(q.events.back(), Some(&key(9999, false)));
+        // 没有可丢的移动了：新来的事件被丢，计数，队列不再长
+        q.push(mv(7));
+        q.push(key(1, true));
+        assert_eq!(q.dropped, 3);
+        assert_eq!(q.events.len(), INPUT_QUEUE_CAP);
+    }
+
+    #[test]
+    fn input_queue_never_grows_past_cap_with_moves() {
+        let mut q = InputQueue::default();
+        for i in 0..10_000u32 {
+            q.push(mv(i as u16));
+            q.push(InputEvent::Wheel { dx: 0, dy: 120 });
+        }
+        assert!(q.events.len() <= INPUT_QUEUE_CAP);
+        assert!(q.dropped > 0);
+    }
+
+    // ---- 问题 31a：固定内存的分位数 ----
+
+    #[test]
+    fn histogram_buckets_are_monotonic_and_in_range() {
+        let mut prev = 0usize;
+        for us in (0..5_000u64).chain([1 << 20, (1 << 32) - 1, 1 << 40, u64::MAX]) {
+            let b = Histogram::bucket(us);
+            assert!(b < HIST_BUCKETS, "{us} -> {b}");
+            assert!(b >= prev || us > 5_000, "{us}");
+            prev = b;
+            let v = Histogram::bucket_value_us(b);
+            if us < (HIST_LINEAR << HIST_OCTAVES) {
+                assert!((v as f64 - us as f64).abs() <= (us as f64 * 0.002).max(0.5), "{us} -> {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn histogram_percentiles_match_exact_ones() {
+        let mut rng = SplitMix64(42);
+        let mut values = Vec::new();
+        let mut h = Histogram::default();
+        for _ in 0..50_000 {
+            // 0.05～400 ms，偏向小值
+            let v = 0.05 + rng.next_f64().powi(3) * 400.0;
+            values.push(v);
+            h.record(v);
+        }
+        for q in [0.0, 0.5, 0.95, 0.99, 1.0] {
+            let exact = exact_percentile(&values, q).unwrap();
+            let approx = h.percentile(q).unwrap();
+            assert!((approx - exact).abs() <= exact * 0.003 + 0.001, "q={q} exact={exact} approx={approx}");
+        }
+    }
+
+    #[test]
+    fn histogram_small_and_edge_inputs() {
+        let mut h = Histogram::default();
+        assert_eq!(h.percentile(0.5), None);
+        assert!(h.counts.is_empty(), "没数据时不分配");
+        h.record(f64::NAN);
+        assert_eq!(h.percentile(0.5), None);
+        for v in [3.0, 1.0, 2.0] {
+            h.record(v);
+        }
+        let near = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() <= b * 0.002);
+        assert!(near(h.percentile(0.5), 2.0), "{:?}", h.percentile(0.5));
+        assert!(near(h.percentile(0.95), 3.0), "{:?}", h.percentile(0.95));
+        assert!(near(h.percentile(0.0), 1.0), "{:?}", h.percentile(0.0));
+        h.record(-5.0);
+        assert_eq!(h.percentile(0.0), Some(0.0));
+        assert_eq!(h.counts.len(), HIST_BUCKETS);
+    }
+
+    // ---- 问题 31c：后台任务托管 ----
+
+    #[tokio::test]
+    async fn abort_on_drop_cancels_the_task() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let guard = AbortOnDrop(tokio::spawn(async move {
+            // 任务被取消时 tx 被丢掉
+            let _tx = tx;
+            std::future::pending::<()>().await;
+        }));
+        drop(guard);
+        assert!(tokio::time::timeout(Duration::from_secs(5), rx).await.expect("任务没被取消").is_err());
+    }
 }
