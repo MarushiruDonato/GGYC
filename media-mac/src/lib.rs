@@ -285,6 +285,9 @@ mod macos_impl {
         hevc_supported: bool,
         /// 当前在解的编码格式，跟着收到的帧切换
         active: Codec,
+        /// 会话当前档位的编码（来自最近一次 HUD 快照）：菜单改分辨率/帧率/画质时沿用，
+        /// 不能写死 H.264，否则会把 HEVC 会话静默降级
+        profile_codec: Codec,
         presenter: *mut c_void,
         /// pts → (frame_id, capture_ts_us, 推入解码器的时刻 [pwp_now 纳秒])
         pending_push: BTreeMap<u64, (u32, u64, u64)>,
@@ -351,6 +354,7 @@ mod macos_impl {
                 h264,
                 hevc_supported,
                 active: Codec::H264,
+                profile_codec: Codec::H264,
                 presenter,
                 pending_push: BTreeMap::new(),
                 decode_samples: VecDeque::new(),
@@ -532,6 +536,7 @@ mod macos_impl {
         }
 
         fn update_hud(&mut self, hud: &HudSnapshot) {
+            self.profile_codec = hud.active_profile.codec;
             let mut entries = Vec::with_capacity(hud.monitors.len().min(16));
             for m in hud.monitors.iter().take(16) {
                 let mut name_buf = [0u8; 64];
@@ -617,7 +622,8 @@ mod macos_impl {
                             height: act.arg1 as u16,
                             fps: act.arg2 as u8,
                             quality,
-                            codec: Codec::H264,
+                            // 沿用当前会话的编码
+                            codec: self.profile_codec,
                         }));
                     }
                     GGYC_ACTION_SET_MONITOR => return Some(UiAction::SetMonitor(act.arg1)),

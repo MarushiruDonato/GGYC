@@ -15,7 +15,8 @@ fn build_presenter() {
         .flag("-Wno-deprecated-declarations")
         .compile("ggyc_mac_presenter");
 
-    for fw in ["Cocoa", "CoreGraphics", "CoreMedia", "CoreVideo", "Metal", "QuartzCore", "VideoToolbox"] {
+    // CoreText：HUD 在非主线程用 CoreText 绘制文字
+    for fw in ["Cocoa", "CoreGraphics", "CoreMedia", "CoreText", "CoreVideo", "Metal", "QuartzCore", "VideoToolbox"] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }
     println!("cargo:rustc-link-lib=objc");

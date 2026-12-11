@@ -13,6 +13,7 @@
 
 #import <Cocoa/Cocoa.h>
 #import <CoreMedia/CoreMedia.h>
+#import <CoreText/CoreText.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -368,7 +369,9 @@ typedef struct {
     int display_sync;
     int max_drawables;
     int force_upload;
-    uint64_t cache_flush_n;
+    // H.264 拉取线程与 HEVC 解码回调线程共用 cache：创建纹理 / Flush / 计数都须持 cache_lock
+    pthread_mutex_t cache_lock;
+    uint64_t cache_flush_n;  // 受 cache_lock 保护
 
     // GGYC menu state & action queue
     int menu_height, menu_fps, menu_quality, menu_monitor;
@@ -452,7 +455,11 @@ typedef struct {
 // 视频画面在视图里实际占的宽度（点）。
 - (double)videoWidthPoints
 {
+    // presenter 是弱引用：先取强引用再判空，nil 上用 -> 访问实例变量会直接崩溃
     PwpPresenter *p = self.presenter;
+    if (!p) {
+        return self.bounds.size.width;
+    }
     pthread_mutex_lock(&p->lock);
     int vw = p->c.video_w, vh = p->c.video_h;
     pthread_mutex_unlock(&p->lock);
@@ -479,6 +486,9 @@ typedef struct {
 - (void)sendMove:(NSEvent *)event clamp:(BOOL)clamp
 {
     PwpPresenter *p = self.presenter;
+    if (!p) {
+        return;
+    }
     pthread_mutex_lock(&p->lock);
     int vw = p->c.video_w, vh = p->c.video_h;
     pthread_mutex_unlock(&p->lock);
@@ -511,6 +521,9 @@ typedef struct {
         return NO;
     }
     PwpPresenter *p = self.presenter;
+    if (!p) {
+        return NO;
+    }
     switch (event.keyCode) {
     case 0x06:  // Z
         if (!event.isARepeat) {
@@ -583,7 +596,7 @@ typedef struct {
 - (void)cancelOperation:(id)sender
 {
     PwpPresenter *p = self.presenter;
-    if (![self ggycControlling] && (p->window.styleMask & NSWindowStyleMaskFullScreen)) {
+    if (p && ![self ggycControlling] && (p->window.styleMask & NSWindowStyleMaskFullScreen)) {
         [p toggleFS];
     }
 }
@@ -598,7 +611,7 @@ typedef struct {
 - (void)flagsChanged:(NSEvent *)event
 {
     PwpPresenter *p = self.presenter;
-    if (![self ggycControlling]) {
+    if (!p || ![self ggycControlling]) {
         [super flagsChanged:event];
         return;
     }
@@ -648,7 +661,7 @@ typedef struct {
 - (void)scrollWheel:(NSEvent *)event
 {
     PwpPresenter *p = self.presenter;
-    if (![self ggycControlling]) {
+    if (!p || ![self ggycControlling]) {
         [super scrollWheel:event];
         return;
     }
@@ -1435,6 +1448,34 @@ static void set_qos_interactive(void)
 @end
 
 // ---- Frame construction -----------------------------------------------------------------------------
+// 把 NV12 CVPixelBuffer 的两个平面包装成 Metal 纹理（零拷贝）。H.264 拉取线程与 HEVC 解码回调线程
+// 可能并发调用（切换编码的瞬间），CVMetalTextureCache 不保证线程安全，这里统一串行化。
+// 成功返回 1，*t0 / *t1 由调用方持有；失败返回 0 且不留下任何引用。
+static int pwp_cache_wrap_nv12(PwpPresenter *p, CVPixelBufferRef pb, CVMetalTextureRef *t0, CVMetalTextureRef *t1)
+{
+    *t0 = NULL;
+    *t1 = NULL;
+    pthread_mutex_lock(&p->cache_lock);
+    CVReturn r0 = CVMetalTextureCacheCreateTextureFromImage(
+        NULL, p->cache, pb, NULL, MTLPixelFormatR8Unorm, CVPixelBufferGetWidthOfPlane(pb, 0),
+        CVPixelBufferGetHeightOfPlane(pb, 0), 0, t0);
+    CVReturn r1 = CVMetalTextureCacheCreateTextureFromImage(
+        NULL, p->cache, pb, NULL, MTLPixelFormatRG8Unorm, CVPixelBufferGetWidthOfPlane(pb, 1),
+        CVPixelBufferGetHeightOfPlane(pb, 1), 1, t1);
+    int ok = r0 == kCVReturnSuccess && r1 == kCVReturnSuccess && *t0 && *t1;
+    if (ok && (++p->cache_flush_n & 255) == 0) {
+        CVMetalTextureCacheFlush(p->cache, 0);
+    }
+    pthread_mutex_unlock(&p->cache_lock);
+    if (!ok) {
+        if (*t0) CFRelease(*t0);
+        if (*t1) CFRelease(*t1);
+        *t0 = NULL;
+        *t1 = NULL;
+    }
+    return ok;
+}
+
 static void parse_colorimetry(const char *s, float *kr, float *kb, int *full)
 {
     *kr = 0.2126f;
@@ -1534,25 +1575,14 @@ static PwpFrame *frame_from_sample(PwpPresenter *p, void *sample, int codec, uin
             OSType pf = CVPixelBufferGetPixelFormatType(pb);
             f->full = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? 1 : (float)full;
             CVMetalTextureRef t0 = NULL, t1 = NULL;
-            CVReturn r0 = CVMetalTextureCacheCreateTextureFromImage(
-                NULL, p->cache, pb, NULL, MTLPixelFormatR8Unorm, CVPixelBufferGetWidthOfPlane(pb, 0),
-                CVPixelBufferGetHeightOfPlane(pb, 0), 0, &t0);
-            CVReturn r1 = CVMetalTextureCacheCreateTextureFromImage(
-                NULL, p->cache, pb, NULL, MTLPixelFormatRG8Unorm, CVPixelBufferGetWidthOfPlane(pb, 1),
-                CVPixelBufferGetHeightOfPlane(pb, 1), 1, &t1);
-            if (r0 == kCVReturnSuccess && r1 == kCVReturnSuccess && t0 && t1) {
+            if (pwp_cache_wrap_nv12(p, pb, &t0, &t1)) {
                 f->cvtex[0] = t0;
                 f->cvtex[1] = t1;
                 f->tex[0] = CVMetalTextureGetTexture(t0);
                 f->tex[1] = CVMetalTextureGetTexture(t1);
                 f->gstobj = sample;
-                if ((++p->cache_flush_n & 255) == 0) {
-                    CVMetalTextureCacheFlush(p->cache, 0);
-                }
                 return f;
             }
-            if (t0) CFRelease(t0);
-            if (t1) CFRelease(t1);
         }
     }
 
@@ -1718,15 +1748,7 @@ static void hevc_output(void *refcon, void *frame_refcon, OSStatus status, VTDec
         }
         dec_ring_push(p, pts, done);
         CVMetalTextureRef t0 = NULL, t1 = NULL;
-        CVReturn r0 = CVMetalTextureCacheCreateTextureFromImage(
-            NULL, p->cache, pb, NULL, MTLPixelFormatR8Unorm, CVPixelBufferGetWidthOfPlane(pb, 0),
-            CVPixelBufferGetHeightOfPlane(pb, 0), 0, &t0);
-        CVReturn r1 = CVMetalTextureCacheCreateTextureFromImage(
-            NULL, p->cache, pb, NULL, MTLPixelFormatRG8Unorm, CVPixelBufferGetWidthOfPlane(pb, 1),
-            CVPixelBufferGetHeightOfPlane(pb, 1), 1, &t1);
-        if (r0 != kCVReturnSuccess || r1 != kCVReturnSuccess || !t0 || !t1) {
-            if (t0) CFRelease(t0);
-            if (t1) CFRelease(t1);
+        if (!pwp_cache_wrap_nv12(p, pb, &t0, &t1)) {
             pthread_mutex_lock(&p->lock);
             p->c.errors++;
             pthread_mutex_unlock(&p->lock);
@@ -1753,9 +1775,6 @@ static void hevc_output(void *refcon, void *frame_refcon, OSStatus status, VTDec
         f->tex[0] = CVMetalTextureGetTexture(t0);
         f->tex[1] = CVMetalTextureGetTexture(t1);
         f->pixbuf = CVPixelBufferRetain(pb);
-        if ((++p->cache_flush_n & 255) == 0) {
-            CVMetalTextureCacheFlush(p->cache, 0);
-        }
         [p submit:f];
     }
 }
@@ -1976,6 +1995,7 @@ PWP_EXPORT void *pwp_create(int display_sync, int drawables, const char *title)
     pthread_cond_init(&p->cond, NULL);
     pthread_mutex_init(&p->ring_lock, NULL);
     pthread_mutex_init(&p->action_lock, NULL);
+    pthread_mutex_init(&p->cache_lock, NULL);
     p->menu_height = 1080;
     p->menu_fps = 60;
     p->menu_quality = 0;
@@ -2136,14 +2156,12 @@ PWP_EXPORT void pwp_set_overlay(void *handle, const void *bgra, int w, int h, in
     if (!p || !bgra || w <= 0 || h <= 0) {
         return;
     }
-    id<MTLTexture> tex = nil;
-    pthread_mutex_lock(&p->lock);
-    if (p->overlay && p->overlay_w == w && p->overlay_h == h) {
-        tex = p->overlay;
-    }
-    pthread_mutex_unlock(&p->lock);
+    // 每次更新都写入一张新纹理再整体替换指针，不覆写旧纹理：旧纹理可能正被已提交、尚未完成的
+    // command buffer 采样（命令缓冲默认 retain 其引用的资源，旧纹理会在 GPU 用完后自然释放）。
+    // HUD 更新频率很低（远低于帧率），每次分配一张约 300 KB 的小纹理开销可忽略。
+    id<MTLTexture> tex = make_tex(p->device, MTLPixelFormatBGRA8Unorm, w, h);
     if (!tex) {
-        tex = make_tex(p->device, MTLPixelFormatBGRA8Unorm, w, h);
+        return;
     }
     [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bgra bytesPerRow:stride];
     pthread_mutex_lock(&p->lock);
@@ -2416,6 +2434,65 @@ static NSString *fmt_loss(double val)
     return val >= 0.0 ? [NSString stringWithFormat:@"%.2f%%", val] : @"—";
 }
 
+// HUD 由非主线程调用，只能用线程安全的 CoreText / CoreGraphics 绘制，不能用 NSGraphicsContext、
+// NSFont、NSColor、-[NSString drawAtPoint:] 等 AppKit 接口。
+static CTFontRef hud_font(CGFloat size)
+{
+    NSDictionary *attrs = @{(__bridge id)kCTFontFamilyNameAttribute: @"PingFang SC"};
+    CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)attrs);
+    CTFontRef font = desc ? CTFontCreateWithFontDescriptor(desc, size, NULL) : NULL;
+    if (desc) {
+        CFRelease(desc);
+    }
+    if (font) {
+        // 找不到该字体族时 CoreText 会替换成别的字体，此时改用系统 UI 字体（中文自动回退到苹方）
+        NSString *family = CFBridgingRelease(CTFontCopyFamilyName(font));
+        if (![family isEqualToString:@"PingFang SC"]) {
+            CFRelease(font);
+            font = NULL;
+        }
+    }
+    if (!font) {
+        font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, size, NULL);
+    }
+    if (!font) {
+        font = CTFontCreateWithName(CFSTR("Helvetica"), size, NULL);
+    }
+    return font;
+}
+
+static CGColorRef hud_color(CGColorSpaceRef cs, CGFloat r, CGFloat g, CGFloat b)
+{
+    const CGFloat comps[4] = {r, g, b, 1.0};
+    return CGColorCreate(cs, comps);
+}
+
+// 在已翻转为左上原点（y 向下）的上下文里绘制一行文字：(x, top) 为文字左上角；
+// align_right 非 0 时 x 为右边界。
+static void hud_draw_text(CGContextRef ctx, NSString *text, CTFontRef font, CGColorRef color, CGFloat x,
+                          CGFloat top, int align_right)
+{
+    if (!text || !font || !color) {
+        return;
+    }
+    NSDictionary *attrs = @{
+        (__bridge id)kCTFontAttributeName: (__bridge id)font,
+        (__bridge id)kCTForegroundColorAttributeName: (__bridge id)color,
+    };
+    NSAttributedString *as = [[NSAttributedString alloc] initWithString:text attributes:attrs];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+    if (!line) {
+        return;
+    }
+    double w = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+    CGFloat px = align_right ? x - (CGFloat)w : x;
+    // 上下文的 CTM 已上下翻转，文字矩阵再翻一次字形才是正的；基线 = 顶部 + 字体 ascent
+    CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
+    CGContextSetTextPosition(ctx, px, top + CTFontGetAscent(font));
+    CTLineDraw(line, ctx);
+    CFRelease(line);
+}
+
 PWP_EXPORT void pwp_draw_hud(
     void *handle,
     double capture_ms,
@@ -2464,15 +2541,15 @@ PWP_EXPORT void pwp_draw_hud(
         CGContextSetRGBFillColor(ctx, 0.06, 0.095, 0.125, 0.76);
         CGContextFillRect(ctx, CGRectMake(0, 0, width, height));
 
-        NSGraphicsContext *nsCtx = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
-        [NSGraphicsContext saveGraphicsState];
-        [NSGraphicsContext setCurrentContext:nsCtx];
-
-        NSFont *font14 = [NSFont fontWithName:@"PingFang SC" size:13.0] ?: [NSFont systemFontOfSize:13.0];
-        NSFont *font11 = [NSFont fontWithName:@"PingFang SC" size:11.0] ?: [NSFont systemFontOfSize:11.0];
-        NSFont *font13 = [NSFont fontWithName:@"PingFang SC" size:12.5] ?: [NSFont systemFontOfSize:12.5];
-        NSColor *colLabel = [NSColor colorWithSRGBRed:0.82 green:0.86 blue:0.89 alpha:1.0];
-        NSColor *colValue = [NSColor colorWithSRGBRed:0.97 green:0.98 blue:1.0 alpha:1.0];
+        CTFontRef font14 = hud_font(13.0);
+        CTFontRef font11 = hud_font(11.0);
+        CTFontRef font13 = hud_font(12.5);
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGColorRef colLabel = hud_color(srgb, 0.82, 0.86, 0.89);
+        CGColorRef colValue = hud_color(srgb, 0.97, 0.98, 1.0);
+        CGColorRef colMuted = hud_color(srgb, 0.70, 0.76, 0.79);
+        CGColorRef colProf = hud_color(srgb, 0.94, 0.96, 1.0);
+        CGColorRef colHint = hud_color(srgb, 0.56, 0.88, 0.84);
 
         NSArray<NSArray<NSString *> *> *rows = @[
             @[@"采集时间", fmt_ms(capture_ms)],
@@ -2489,14 +2566,10 @@ PWP_EXPORT void pwp_draw_hud(
         [allRows addObject:@[@"网络丢包", fmt_loss(net_loss_pct)]];
         [allRows addObject:@[@"重传后丢包", fmt_loss(final_loss_pct)]];
 
-        NSDictionary *attrL = @{NSFontAttributeName: font14, NSForegroundColorAttributeName: colLabel};
-        NSDictionary *attrV = @{NSFontAttributeName: font14, NSForegroundColorAttributeName: colValue};
         for (NSUInteger i = 0; i < allRows.count; i++) {
             CGFloat y = 6.0 + (CGFloat)i * 20.0;
-            [allRows[i][0] drawAtPoint:NSMakePoint(13, y) withAttributes:attrL];
-            NSString *val = allRows[i][1];
-            NSSize sz = [val sizeWithAttributes:attrV];
-            [val drawAtPoint:NSMakePoint(width - 13 - sz.width, y) withAttributes:attrV];
+            hud_draw_text(ctx, allRows[i][0], font14, colLabel, 13, y, 0);
+            hud_draw_text(ctx, allRows[i][1], font14, colValue, width - 13, y, 1);
         }
 
         // RTT 折线图峰度计算
@@ -2512,28 +2585,25 @@ PWP_EXPORT void pwp_draw_hud(
             if (p2 > ceiling) ceiling = p2;
         }
 
-        NSColor *colMuted = [NSColor colorWithSRGBRed:0.70 green:0.76 blue:0.79 alpha:1.0];
-        NSDictionary *attrM = @{NSFontAttributeName: font11, NSForegroundColorAttributeName: colMuted};
-        [@"RTT · 最近 30 秒" drawAtPoint:NSMakePoint(13, 172 + shift) withAttributes:attrM];
+        hud_draw_text(ctx, @"RTT · 最近 30 秒", font11, colMuted, 13, 172 + shift, 0);
         NSString *ceilStr = [NSString stringWithFormat:@"0–%d ms", ceiling];
-        NSSize csz = [ceilStr sizeWithAttributes:attrM];
-        [ceilStr drawAtPoint:NSMakePoint(width - 13 - csz.width, 172 + shift) withAttributes:attrM];
+        hud_draw_text(ctx, ceilStr, font11, colMuted, width - 13, 172 + shift, 1);
 
         if (profile_label_utf8) {
             NSString *prof = [NSString stringWithUTF8String:profile_label_utf8];
-            NSDictionary *attrP = @{
-                NSFontAttributeName: font13,
-                NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.94 green:0.96 blue:1.0 alpha:1.0]
-            };
-            [prof drawAtPoint:NSMakePoint(13, 223 + shift) withAttributes:attrP];
+            hud_draw_text(ctx, prof, font13, colProf, 13, 223 + shift, 0);
         }
-        NSDictionary *attrHint = @{
-            NSFontAttributeName: font13,
-            NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.56 green:0.88 blue:0.84 alpha:1.0]
-        };
-        [@"串流设置   S / 鼠标右键" drawAtPoint:NSMakePoint(13, 244 + shift) withAttributes:attrHint];
+        hud_draw_text(ctx, @"串流设置   S / 鼠标右键", font13, colHint, 13, 244 + shift, 0);
 
-        [NSGraphicsContext restoreGraphicsState];
+        if (font14) CFRelease(font14);
+        if (font11) CFRelease(font11);
+        if (font13) CFRelease(font13);
+        CGColorRelease(colLabel);
+        CGColorRelease(colValue);
+        CGColorRelease(colMuted);
+        CGColorRelease(colProf);
+        CGColorRelease(colHint);
+        CGColorSpaceRelease(srgb);
 
         // 绘制 RTT 基线与折线（CoreGraphics Y 此时是向下的）
         CGFloat left = 13.0, right = width - 13.0;
