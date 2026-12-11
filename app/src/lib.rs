@@ -6,6 +6,12 @@
 
 mod backend;
 mod gui;
+#[cfg(target_os = "windows")]
+mod agent;
+#[cfg(target_os = "windows")]
+mod host;
+#[cfg(target_os = "windows")]
+mod service;
 mod platform;
 mod state;
 
@@ -107,6 +113,18 @@ impl From<QualityArg> for Quality {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum ServiceAction {
+    /// 由服务管理器调用
+    Run,
+    /// 安装并启动（需要管理员权限）
+    Install,
+    /// 停止并删除（数据目录保留）
+    Uninstall,
+    /// 看是否装了、在不在运行
+    Status,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum TaskAction {
     Install,
     Remove,
@@ -125,6 +143,15 @@ enum Command {
         #[arg(value_enum)]
         action: TaskAction,
     },
+    /// 系统服务（开机未登录、锁屏和 UAC 确认框时也能被控），见 src/service.rs。
+    #[command(hide = true)]
+    Service {
+        #[arg(value_enum)]
+        action: ServiceAction,
+    },
+    /// 内部用：系统服务在用户会话里起的 SYSTEM 代理进程，当被控端。
+    #[command(hide = true)]
+    Agent,
     /// 设备配对。不带参数：显示配对码并等待对方；带配对码：向显示配对码的设备发起配对。
     /// 配对期间本机的主机程序不能同时运行。
     Pair {
@@ -329,6 +356,14 @@ fn cli_sink() -> Sink {
     })
 }
 
+/// 装了系统服务时本机的被控身份（配对时告诉对方），没装时 `None`。
+pub(crate) fn machine_host_id() -> Option<peerlink::EndpointId> {
+    #[cfg(target_os = "windows")]
+    return service::host_id();
+    #[cfg(not(target_os = "windows"))]
+    return None;
+}
+
 /// 配对、设备列表和网络诊断：两个平台通用。
 fn run_peer_command(cmd: Command) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -338,8 +373,8 @@ fn run_peer_command(cmd: Command) -> Result<()> {
             let name = name.unwrap_or_else(peerlink::host_name);
             let saved = rt.block_on(async {
                 match code {
-                    Some(code) => peerlink::pair::join(&store, &code, &name).await,
-                    None => peerlink::pair::listen(&store, &name, &cli_sink()).await,
+                    Some(code) => peerlink::pair::join(&store, machine_host_id(), &code, &name).await,
+                    None => peerlink::pair::listen(&store, machine_host_id(), &name, &cli_sink()).await,
                 }
             })?;
             println!("配对成功，对方已保存为：{saved}");
@@ -946,6 +981,8 @@ fn run_windows_command(cmd: Command) -> Result<()> {
         Command::Gui
         | Command::ScanGstPlugins
         | Command::ElevationTask { .. }
+        | Command::Service { .. }
+        | Command::Agent
         | Command::Pair { .. }
         | Command::Devices
         | Command::Unpair { .. }
@@ -1026,6 +1063,8 @@ fn run_macos_command(cmd: Command) -> Result<()> {
         Command::Gui
         | Command::ScanGstPlugins
         | Command::ElevationTask { .. }
+        | Command::Service { .. }
+        | Command::Agent
         | Command::Pair { .. }
         | Command::Devices
         | Command::Unpair { .. }
@@ -1058,6 +1097,27 @@ pub fn run() -> Result<()> {
     }
     if let Command::ElevationTask { action } = &cmd {
         return platform::set_elevated_task(matches!(action, TaskAction::Install));
+    }
+    #[cfg(target_os = "windows")]
+    match &cmd {
+        Command::Service { action } => {
+            return match action {
+                ServiceAction::Run => service::run(),
+                ServiceAction::Install => service::install(),
+                ServiceAction::Uninstall => service::uninstall(),
+                ServiceAction::Status => {
+                    println!(
+                        "installed={} running={} host_id={}",
+                        service::installed(),
+                        service::running(),
+                        service::host_id().map(|id| id.to_string()).unwrap_or_default()
+                    );
+                    Ok(())
+                }
+            };
+        }
+        Command::Agent => return agent::run(),
+        _ => {}
     }
     if matches!(cmd, Command::Gui) {
         platform::hide_own_console();

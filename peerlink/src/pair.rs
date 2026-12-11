@@ -6,6 +6,10 @@
 //! 显示方的设备 ID 由它在回复里告诉输入方（只有知道短码的人才能冒充那个临时身份）。
 //!
 //! [`crate::Node`]（文件传输）还在用旧的长配对码 `<设备ID>:<口令>`，见 [`join_direct`]。
+//!
+//! 装了系统服务的 Windows 机器有两个身份（见 [`crate::Device`]）：配对时双方都用主控身份
+//! （用户数据目录里的密钥）出面，另外把被控身份（`host_id`）告诉对方。没装服务时被控身份
+//! 就是主控身份，传 `None`。旧版本不认识新字段，对它来说两个身份就是同一个。
 
 use std::time::Duration;
 
@@ -33,23 +37,44 @@ const FIND_TIMEOUT: Duration = Duration::from_secs(30);
 struct PairRequest {
     secret: String,
     name: String,
+    /// 输入方的被控身份；和它连过来用的身份（主控身份）相同时不填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct PairReply {
     ok: bool,
     name: String,
-    /// 显示方真正的设备 ID。用短码配对时必有；旧的长配对码里本来就带着 ID，不需要。
+    /// 显示方的被控身份（输入方以后连它）。用短码配对时必有；旧的长配对码里本来就带着 ID，不需要。
     #[serde(default)]
     id: Option<String>,
+    /// 显示方的主控身份（它以后连输入方时用的）；和 `id` 相同时不填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    controller_id: Option<String>,
+}
+
+/// 本机在配对里出示的身份。
+#[derive(Clone, Copy)]
+pub(crate) struct Me {
+    /// 主控身份：用户数据目录里的密钥
+    controller: EndpointId,
+    /// 被控身份：对方以后连这个
+    host: EndpointId,
+}
+
+fn parse_id(s: Option<&str>) -> Option<EndpointId> {
+    s.and_then(|s| s.parse().ok())
 }
 
 /// 生成配对码（通过 [`Event::PairCode`] 报告）并等待对方输入，过期就换一个新的继续等。
 /// 返回保存到设备列表里的对方名字。
 ///
 /// 用的是由配对码推出的临时身份，不占用本机设备 ID，可以和主机同时运行。
-pub async fn listen(store: &Store, my_name: &str, sink: &Sink) -> Result<String> {
-    let my_id = store.secret_key()?.public();
+/// `host_id` 是本机的被控身份，和 `store` 里的密钥相同时传 `None`。
+pub async fn listen(store: &Store, host_id: Option<EndpointId>, my_name: &str, sink: &Sink) -> Result<String> {
+    let controller = store.secret_key()?.public();
+    let me = Me { controller, host: host_id.unwrap_or(controller) };
     loop {
         let code = ShortCode::generate();
         let endpoint = net::bind(code.secret_key(CodeKind::Pair), &[ALPN_PAIR]).await?;
@@ -59,7 +84,7 @@ pub async fn listen(store: &Store, my_name: &str, sink: &Sink) -> Result<String>
         sink(Event::PairCode { code: code.display(), expires_in_secs: PAIR_CODE_TTL.as_secs() });
         diag::log!("pair: pairing code generated, temp id {}", endpoint.id());
 
-        let outcome = tokio::time::timeout(PAIR_CODE_TTL, serve_code(&endpoint, store, &code, my_id, my_name, sink)).await;
+        let outcome = tokio::time::timeout(PAIR_CODE_TTL, serve_code(&endpoint, store, &code, me, my_name, sink)).await;
         endpoint.close().await;
         match outcome {
             Ok(result) => return result,
@@ -72,7 +97,7 @@ async fn serve_code(
     endpoint: &Endpoint,
     store: &Store,
     code: &ShortCode,
-    my_id: EndpointId,
+    me: Me,
     my_name: &str,
     sink: &Sink,
 ) -> Result<String> {
@@ -90,7 +115,7 @@ async fn serve_code(
             conn.close(1u32.into(), b"pairing only");
             continue;
         }
-        match answer(store, &conn, &token, my_name, Some(my_id)).await {
+        match answer(store, &conn, &token, my_name, Some(me)).await {
             Ok(Some(saved)) => {
                 conn.closed().await;
                 return Ok(saved);
@@ -113,39 +138,53 @@ pub(crate) fn new_secret() -> String {
 
 /// 处理一次配对请求。口令正确时保存对方并返回保存的名字。
 ///
-/// `my_id` 是要告诉对方的本机设备 ID（短码配对时对方不知道它）。
+/// `me` 是要告诉对方的本机身份（短码配对时对方不知道它）。
 pub(crate) async fn answer(
     store: &Store,
     conn: &Connection,
     secret: &str,
     my_name: &str,
-    my_id: Option<EndpointId>,
+    me: Option<Me>,
 ) -> Result<Option<String>> {
     let (mut send, mut recv) = conn.accept_bi().await?;
     let req: PairRequest = net::read_frame(&mut recv).await?;
+    let remote = conn.remote_id();
     // 自己输入自己的配对码时不保存，回复里的 ID 让对方认出来
-    let ok = req.secret == secret && Some(conn.remote_id()) != my_id;
+    let ok = req.secret == secret && me.is_none_or(|me| remote != me.controller);
     let saved = if ok {
-        Some(store.add_device(&req.name, conn.remote_id())?)
+        let peer_host = parse_id(req.host_id.as_deref()).unwrap_or(remote);
+        Some(store.add_paired(&req.name, peer_host, Some(remote), me.map(|me| me.host))?)
     } else {
         None
     };
-    let reply = PairReply { ok, name: my_name.to_string(), id: my_id.map(|id| id.to_string()) };
+    let reply = PairReply {
+        ok,
+        name: my_name.to_string(),
+        id: me.map(|me| me.host.to_string()),
+        controller_id: me.filter(|me| me.controller != me.host).map(|me| me.controller.to_string()),
+    };
     net::write_frame(&mut send, &reply).await?;
     send.finish()?;
     Ok(saved)
 }
 
 /// 用对方显示的配对码发起配对。返回保存到设备列表里的对方名字。
-pub async fn join(store: &Store, code: &str, my_name: &str) -> Result<String> {
+/// `host_id` 是本机的被控身份，和 `store` 里的密钥相同时传 `None`。
+pub async fn join(store: &Store, host_id: Option<EndpointId>, code: &str, my_name: &str) -> Result<String> {
     let endpoint = net::bind(store.secret_key()?, &[]).await?;
-    let saved = join_with(&endpoint, store, code, my_name).await;
+    let saved = join_with(&endpoint, store, host_id, code, my_name).await;
     endpoint.close().await;
     saved
 }
 
-/// 同 [`join`]，使用已有的端点（必须是本机设备密钥的端点，对方按它记住本机）。
-pub async fn join_with(endpoint: &Endpoint, store: &Store, code: &str, my_name: &str) -> Result<String> {
+/// 同 [`join`]，使用已有的端点（必须是本机主控身份的端点，对方按它认出本机连过去的连接）。
+pub async fn join_with(
+    endpoint: &Endpoint,
+    store: &Store,
+    host_id: Option<EndpointId>,
+    code: &str,
+    my_name: &str,
+) -> Result<String> {
     let code = ShortCode::parse(code)?;
     let target = code.endpoint_id(CodeKind::Pair);
     diag::log!("pair: looking up peer by pairing code (temp id {target})");
@@ -155,7 +194,11 @@ pub async fn join_with(endpoint: &Endpoint, store: &Store, code: &str, my_name: 
         .context("找不到这个配对码对应的设备：确认码没输错，对方的“添加设备”窗口还开着，并且能上网")?
         .context("找不到这个配对码对应的设备：确认码没输错，对方的“添加设备”窗口还开着")?;
     let (mut send, mut recv) = conn.open_bi().await?;
-    let req = PairRequest { secret: code.token(CodeKind::Pair), name: my_name.to_string() };
+    let req = PairRequest {
+        secret: code.token(CodeKind::Pair),
+        name: my_name.to_string(),
+        host_id: host_id.filter(|h| *h != endpoint.id()).map(|h| h.to_string()),
+    };
     net::write_frame(&mut send, &req).await?;
     send.finish()?;
     let reply: PairReply = net::read_frame(&mut recv).await?;
@@ -167,13 +210,14 @@ pub async fn join_with(endpoint: &Endpoint, store: &Store, code: &str, my_name: 
         .parse()
         .ok()
         .context("对方回复的设备 ID 无效")?;
-    if id == endpoint.id() {
+    if id == endpoint.id() || Some(id) == host_id {
         bail!("这是本机自己的配对码，请在另一台机器上输入");
     }
     if !reply.ok {
         bail!("对方拒绝了配对：口令不对");
     }
-    store.add_device(&reply.name, id)
+    let my_host = host_id.unwrap_or(endpoint.id());
+    store.add_paired(&reply.name, id, parse_id(reply.controller_id.as_deref()), Some(my_host))
 }
 
 /// 用旧的长配对码 `<设备ID>:<口令>` 配对（[`crate::Node`] 用）：直接连对方的设备端点。
@@ -189,7 +233,7 @@ pub(crate) async fn join_direct(endpoint: &Endpoint, store: &Store, code: &str, 
         .await
         .context("连接不上对方，确认对方正在等待配对")?;
     let (mut send, mut recv) = conn.open_bi().await?;
-    let req = PairRequest { secret: secret.to_string(), name: my_name.to_string() };
+    let req = PairRequest { secret: secret.to_string(), name: my_name.to_string(), host_id: None };
     net::write_frame(&mut send, &req).await?;
     send.finish()?;
     let reply: PairReply = net::read_frame(&mut recv).await?;

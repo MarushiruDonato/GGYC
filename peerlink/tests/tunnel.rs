@@ -41,7 +41,7 @@ async fn paired_devices_get_a_direct_tunnel_and_strangers_are_rejected() {
     let (pair_sink, pair_events) = recorder();
     let listening = tokio::spawn({
         let store = host_store.clone();
-        async move { pair::listen(&store, "test-host", &pair_sink).await }
+        async move { pair::listen(&store, None, "test-host", &pair_sink).await }
     });
     let code = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -57,7 +57,7 @@ async fn paired_devices_get_a_direct_tunnel_and_strangers_are_rejected() {
     })
     .await
     .expect("30 秒内没有生成配对码");
-    let saved_host = pair::join(&client_store, &code, "test-client").await.unwrap();
+    let saved_host = pair::join(&client_store, None, &code, "test-client").await.unwrap();
     assert_eq!(saved_host, "test-host");
     assert_eq!(listening.await.unwrap().unwrap(), "test-client");
 

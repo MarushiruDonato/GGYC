@@ -198,6 +198,47 @@ impl Default for AppSettings {
     }
 }
 
+impl AppSettings {
+    /// 被控端要用的那部分设置（装了系统服务时由界面发给服务）。
+    pub fn host_config(&self) -> HostConfig {
+        HostConfig {
+            enabled: self.allow_host,
+            monitor: self.host_monitor,
+            port: self.host_port,
+            default_preset: self.default_preset.clone(),
+            idle_disconnect_mins: self.idle_disconnect_mins,
+            temp_code_rotation: self.temp_code_rotation,
+            temp_require_confirm: self.temp_require_confirm,
+        }
+    }
+}
+
+/// 被控端的设置。没装系统服务时来自界面的 [`AppSettings`]；装了服务时界面把它发给服务，
+/// 服务存在自己的数据目录里，开机还没人登录时也照着用。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_host_monitor")]
+    pub monitor: i32,
+    #[serde(default = "default_host_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub default_preset: ConnectionPreset,
+    #[serde(default)]
+    pub idle_disconnect_mins: u32,
+    #[serde(default)]
+    pub temp_code_rotation: TempCodeRotation,
+    #[serde(default = "default_true")]
+    pub temp_require_confirm: bool,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        AppSettings::default().host_config()
+    }
+}
+
 /// 临时连接码自动更换的时机。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -222,7 +263,7 @@ impl TempCodeRotation {
 }
 
 /// 当前的临时连接码（不带短横线）和生成时间。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TempCodeState {
     pub code: String,
     pub created_at: u64,
@@ -348,25 +389,36 @@ impl UiState {
     /// 当前的临时连接码；没有、或者按“每天换”已经过了 24 小时，就换一个新的。
     /// 返回码，以及是否换了新码（换了就要保存）。
     pub fn ensure_temp_code(&mut self) -> (peerlink::code::ShortCode, bool) {
-        let expired = |st: &TempCodeState| {
-            self.settings.temp_code_rotation == TempCodeRotation::Daily
-                && now_unix_secs().saturating_sub(st.created_at) >= 24 * 3600
-        };
-        if let Some(st) = &self.temp_code
-            && !expired(st)
-            && let Ok(code) = peerlink::code::ShortCode::parse(&st.code)
-        {
-            return (code, false);
-        }
-        (self.rotate_temp_code(), true)
+        ensure_temp_code(&mut self.temp_code, self.settings.temp_code_rotation)
     }
 
     /// 换一个新的临时连接码。
     pub fn rotate_temp_code(&mut self) -> peerlink::code::ShortCode {
-        let code = peerlink::code::ShortCode::generate();
-        self.temp_code = Some(TempCodeState { code: code.as_str().to_string(), created_at: now_unix_secs() });
-        code
+        rotate_temp_code(&mut self.temp_code)
     }
+}
+
+/// 见 [`UiState::ensure_temp_code`]；系统服务那边存在自己的文件里，也用这个。
+pub fn ensure_temp_code(
+    slot: &mut Option<TempCodeState>,
+    rotation: TempCodeRotation,
+) -> (peerlink::code::ShortCode, bool) {
+    let expired = |st: &TempCodeState| {
+        rotation == TempCodeRotation::Daily && now_unix_secs().saturating_sub(st.created_at) >= 24 * 3600
+    };
+    if let Some(st) = slot.as_ref()
+        && !expired(st)
+        && let Ok(code) = peerlink::code::ShortCode::parse(&st.code)
+    {
+        return (code, false);
+    }
+    (rotate_temp_code(slot), true)
+}
+
+pub fn rotate_temp_code(slot: &mut Option<TempCodeState>) -> peerlink::code::ShortCode {
+    let code = peerlink::code::ShortCode::generate();
+    *slot = Some(TempCodeState { code: code.as_str().to_string(), created_at: now_unix_secs() });
+    code
 }
 
 pub fn now_unix_secs() -> u64 {

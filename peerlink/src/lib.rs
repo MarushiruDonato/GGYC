@@ -16,6 +16,7 @@ pub mod tunnel;
 
 pub use events::{Event, Sink};
 pub use node::Node;
+pub use iroh::EndpointId;
 pub use store::{Device, Store};
 
 /// 本机主机名，用作配对时默认的设备名。

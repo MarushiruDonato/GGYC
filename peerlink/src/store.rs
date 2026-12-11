@@ -10,11 +10,34 @@ use anyhow::{Context, Result, bail};
 use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
-/// 一台已配对的设备。`id` 是对方的公钥，连接时由 TLS 握手验证。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 一台已配对的设备。ID 都是对方的公钥，连接时由 TLS 握手验证。
+///
+/// 装了系统服务的 Windows 机器有两个身份：被控身份由服务保管（开机未登录也在），
+/// 主控身份在用户自己的数据目录里。`id` 是对方的被控身份（我们去连它），
+/// `controller_id` 是对方的主控身份（它来连我们时用的）。对方只有一个身份时（没装服务、
+/// 旧版本配对的记录）`controller_id` 为空，两者都是 `id`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
     pub name: String,
     pub id: EndpointId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_id: Option<EndpointId>,
+    /// 配对时告诉对方的本机被控身份（对方以后连这个）。旧记录没有，说明对方记着的是本机原来那个
+    /// 唯一的身份：装了系统服务以后，界面还得用那个身份接着当被控端，直到重新配对（见 app 的 backend）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_host_id: Option<EndpointId>,
+}
+
+impl Device {
+    /// 这台设备连过来时用的身份。
+    pub fn controller(&self) -> EndpointId {
+        self.controller_id.unwrap_or(self.id)
+    }
+
+    /// `remote` 是不是这台设备（被控身份和主控身份都算）。
+    pub fn is(&self, remote: EndpointId) -> bool {
+        self.id == remote || self.controller_id == Some(remote)
+    }
 }
 
 /// 设备身份文件。搬数据目录时最后一个复制，它出现在新目录里就说明别的文件都搬完了。
@@ -189,11 +212,26 @@ impl Store {
         Ok(file)
     }
 
-    /// 加入或更新一台设备，返回实际保存的名字（重名时会加后缀）。
+    /// 加入或更新一台只有一个身份的设备，返回实际保存的名字（重名时会加后缀）。
     pub fn add_device(&self, name: &str, id: EndpointId) -> Result<String> {
+        self.add_paired(name, id, None, None)
+    }
+
+    /// 加入或更新一台设备：`id` 是对方的被控身份，`controller_id` 是对方的主控身份
+    /// （和 `id` 相同或不知道时传 `None`），`known_host_id` 是告诉了对方的本机被控身份。
+    /// 返回实际保存的名字（重名时会加后缀）。
+    pub fn add_paired(
+        &self,
+        name: &str,
+        id: EndpointId,
+        controller_id: Option<EndpointId>,
+        known_host_id: Option<EndpointId>,
+    ) -> Result<String> {
+        let controller_id = controller_id.filter(|c| *c != id);
         let _lock = self.lock()?;
         let mut devices = self.devices()?;
-        devices.retain(|d| d.id != id);
+        // 同一台设备重新配对：按任一身份认出旧记录换掉
+        devices.retain(|d| !d.is(id) && !controller_id.is_some_and(|c| d.is(c)));
         let base = if name.trim().is_empty() { "device" } else { name.trim() };
         let mut unique = base.to_string();
         let mut n = 2;
@@ -201,9 +239,20 @@ impl Store {
             unique = format!("{base}-{n}");
             n += 1;
         }
-        devices.push(Device { name: unique.clone(), id });
+        devices.push(Device { name: unique.clone(), id, controller_id, known_host_id });
         self.save_devices(&devices)?;
         Ok(unique)
+    }
+
+    /// 整个换成给定的设备列表（系统服务的数据目录跟着用户那边的列表同步）。
+    /// 返回列表是否有变化。
+    pub fn replace_devices(&self, devices: &[Device]) -> Result<bool> {
+        let _lock = self.lock()?;
+        if self.devices().ok().as_deref() == Some(devices) {
+            return Ok(false);
+        }
+        self.save_devices(devices)?;
+        Ok(true)
     }
 
     pub fn remove_device(&self, query: &str) -> Result<Device> {
@@ -258,8 +307,9 @@ impl Store {
         }
     }
 
+    /// 按身份查找（被控身份和主控身份都算）。
     pub fn find_by_id(&self, id: EndpointId) -> Result<Option<Device>> {
-        Ok(self.devices()?.into_iter().find(|d| d.id == id))
+        Ok(self.devices()?.into_iter().find(|d| d.is(id)))
     }
 }
 
@@ -392,5 +442,28 @@ mod tests {
         // 和其他设备重名时自动加后缀
         assert_eq!(store.rename_device(b, "desk").unwrap(), "desk-2");
         assert!(store.rename_device(b, "   ").is_err());
+    }
+
+    /// 两个身份的设备：按任一身份都能找到；重新配对时按任一身份换掉旧记录。
+    #[test]
+    fn two_identity_devices() {
+        let store = Store::at(scratch("two-ids")).unwrap();
+        let (host, ctrl, host2) =
+            (SecretKey::generate().public(), SecretKey::generate().public(), SecretKey::generate().public());
+        store.add_paired("pc", host, Some(ctrl), None).unwrap();
+        assert_eq!(store.find_by_id(ctrl).unwrap().unwrap().id, host);
+        assert_eq!(store.find_by_id(host).unwrap().unwrap().controller(), ctrl);
+        // 对方重装了服务，被控身份换了，主控身份没变
+        store.add_paired("pc", host2, Some(ctrl), Some(host)).unwrap();
+        let all = store.devices().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, host2);
+        assert_eq!(all[0].known_host_id, Some(host));
+        // 和被控身份相同的主控身份不另存
+        store.add_paired("mac", ctrl, Some(ctrl), None).unwrap();
+        assert_eq!(store.find("mac").unwrap().controller_id, None);
+        // 旧格式（没有 controller_id）照样能读
+        let old: Device = serde_json::from_str(&format!("{{\"name\":\"x\",\"id\":\"{host}\"}}")).unwrap();
+        assert_eq!(old.controller(), host);
     }
 }

@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::Ordering,
     },
     time::{Duration, Instant},
 };
@@ -20,12 +20,12 @@ use tokio::sync::Notify;
 use crate::{
     platform,
     state::{
-        AppSettings, ConnectionPreset, SessionRecord, TempCodeRotation, UiState, now_unix_secs,
+        AppSettings, ConnectionPreset, SessionRecord, UiState, now_unix_secs,
     },
 };
 
 /// 有人用临时连接码连进来时，确认框等本机用户多少秒（要比控制方等待的 45 秒短）。
-const TEMP_CONFIRM_SECS: u32 = 30;
+pub(crate) const TEMP_CONFIRM_SECS: u32 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceOnline {
@@ -35,7 +35,7 @@ pub enum DeviceOnline {
     Offline,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HostStatus {
     Off,
     Starting,
@@ -79,6 +79,10 @@ pub enum PairJoinStatus {
 
 #[derive(Debug, Clone)]
 pub struct BackendSnapshot {
+    /// 装了系统服务：被控端在服务的代理进程里跑，这里只显示它的状态、把设置发给它
+    pub service_mode: bool,
+    /// 装了系统服务时，服务最近一次报来的被控状态（兼容被控端的会话结束后恢复显示它）
+    pub agent_host_status: HostStatus,
     pub local_name: String,
     pub local_device_id: String,
     pub is_elevated: bool,
@@ -104,17 +108,15 @@ pub struct BackendSnapshot {
     pub lan_scanned: bool,
 }
 
-struct HostControl {
-    stop: Arc<AtomicBool>,
-    stop_notify: Arc<Notify>,
-    disconnect_peer: Arc<Mutex<Option<quinn::Connection>>>,
-}
-
 pub struct Backend {
     rt: Arc<tokio::runtime::Runtime>,
     store: Store,
     snap: Arc<Mutex<BackendSnapshot>>,
-    host_ctrl: Arc<Mutex<Option<HostControl>>>,
+    #[cfg(target_os = "windows")]
+    host_ctrl: Arc<Mutex<Option<crate::host::HostHandle>>>,
+    /// 装了系统服务时到代理进程的连接
+    #[cfg(target_os = "windows")]
+    agent: Mutex<Option<crate::agent::AgentLink>>,
     /// 临时连接码换了（手动换、或设置改了），通知主机重新用新码上线。
     temp_code_changed: Arc<Notify>,
     pair_listen_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -124,13 +126,13 @@ pub struct Backend {
     version: Arc<std::sync::atomic::AtomicU64>,
 }
 
-type SignalSlot = Arc<tokio::sync::Mutex<Option<peerlink::tunnel::Endpoint>>>;
+pub(crate) type SignalSlot = Arc<tokio::sync::Mutex<Option<peerlink::tunnel::Endpoint>>>;
 
 /// 取本进程唯一的信令端点，第一次用时创建，之后主机、连接、在线探测、网络诊断、配对都用它。
 ///
 /// 同一个设备密钥同时开两个端点时，信令服务器只认其中一个，另一个收不到对方的回应，
 /// 连接就报“信令超时”。所以这里的端点只开不关，也不能在别处另开。
-async fn signal_endpoint(signal: &SignalSlot, store: &Store) -> Result<peerlink::tunnel::Endpoint> {
+pub(crate) async fn signal_endpoint(signal: &SignalSlot, store: &Store) -> Result<peerlink::tunnel::Endpoint> {
     let mut slot = signal.lock().await;
     if let Some(ep) = slot.as_ref()
         && !ep.is_closed()
@@ -188,7 +190,20 @@ impl Backend {
             "当前平台仅作为控制端运行".to_string(),
         );
 
+        #[cfg(target_os = "windows")]
+        let service_mode = crate::service::installed();
+        #[cfg(not(target_os = "windows"))]
+        let service_mode = false;
+        // 装了服务时本机给别人连的是被控身份
+        let local_device_id = if service_mode {
+            crate::machine_host_id().map(|id| id.to_string()).unwrap_or(local_device_id)
+        } else {
+            local_device_id
+        };
+
         let snap = BackendSnapshot {
+            service_mode,
+            agent_host_status: HostStatus::Starting,
             local_name,
             local_device_id,
             is_elevated,
@@ -219,14 +234,22 @@ impl Backend {
             rt,
             store,
             snap: Arc::new(Mutex::new(snap)),
+            #[cfg(target_os = "windows")]
             host_ctrl: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "windows")]
+            agent: Mutex::new(None),
             temp_code_changed: Arc::new(Notify::new()),
             pair_listen_task: Arc::new(Mutex::new(None)),
             signal: Arc::new(tokio::sync::Mutex::new(None)),
             version: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         });
 
-        // 启动时若开启了“允许被控”，自动拉起主机监听
+        #[cfg(target_os = "windows")]
+        if service_mode {
+            backend.connect_agent();
+        }
+        // 启动时若开启了“允许被控”，自动拉起主机监听（装了系统服务时由服务负责，
+        // 只有还没重新配对的设备要用旧身份连时才在界面里另起一个，见 needs_legacy_host）
         if cfg!(target_os = "windows") && backend.snapshot().ui_state.settings.allow_host {
             backend.start_host();
         }
@@ -299,6 +322,12 @@ impl Backend {
         if let Err(err) = platform::set_auto_start(auto_start) {
             self.set_banner(format!("更新开机自启失败：{err:#}"));
         }
+        #[cfg(target_os = "windows")]
+        if self.send_agent_config() {
+            self.sync_legacy_host();
+            self.bump();
+            return;
+        }
         if cfg!(target_os = "windows") {
             if !old_allow && new_allow {
                 self.start_host();
@@ -328,19 +357,26 @@ impl Backend {
         });
     }
 
-    pub fn refresh_devices(&self) {
+    pub fn refresh_devices(self: &Arc<Self>) {
         let devices = self.store.devices().unwrap_or_default();
+        // 装了系统服务时，允许谁连进来以服务那边的列表为准，跟着这边同步
+        #[cfg(target_os = "windows")]
+        if let Some(link) = self.agent.lock().unwrap().as_ref() {
+            link.send(crate::agent::ToAgent::Devices { devices: devices.clone() });
+        }
         self.snap.lock().unwrap().devices = devices;
+        #[cfg(target_os = "windows")]
+        self.sync_legacy_host();
         self.bump();
     }
 
-    pub fn rename_device(&self, id: peerlink::Device, new_name: &str) -> Result<String> {
+    pub fn rename_device(self: &Arc<Self>, id: peerlink::Device, new_name: &str) -> Result<String> {
         let saved = self.store.rename_device(id.id, new_name)?;
         self.refresh_devices();
         Ok(saved)
     }
 
-    pub fn unpair_device(&self, id_str: &str) -> Result<Device> {
+    pub fn unpair_device(self: &Arc<Self>, id_str: &str) -> Result<Device> {
         let removed = self.store.remove_device(id_str)?;
         self.mutate_ui_state(|u| {
             u.device_meta.remove(&removed.id.to_string());
@@ -505,7 +541,7 @@ impl Backend {
                 _ => {}
             });
 
-            match peerlink::pair::listen(&this.store, &name, &sink).await {
+            match peerlink::pair::listen(&this.store, crate::machine_host_id(), &name, &sink).await {
                 Ok(saved) => {
                     this.refresh_devices();
                     let mut s = this.snap.lock().unwrap();
@@ -547,7 +583,7 @@ impl Backend {
         self.rt.spawn(async move {
             let name = peerlink::host_name();
             let res = match signal_endpoint(&this.signal, &this.store).await {
-                Ok(ep) => peerlink::pair::join_with(&ep, &this.store, &trimmed, &name).await,
+                Ok(ep) => peerlink::pair::join_with(&ep, &this.store, crate::machine_host_id(), &trimmed, &name).await,
                 Err(err) => Err(err),
             };
             match res {
@@ -574,257 +610,119 @@ impl Backend {
         self.bump();
     }
 
+    // ─── 系统服务的代理（Windows，装了服务时） ──────────────────────────────
+
+    /// 连上系统服务的代理进程：每次连上时把被控设置和设备列表发过去，之后显示它推过来的状态。
+    #[cfg(target_os = "windows")]
+    fn connect_agent(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let on_connect = {
+            let weak = weak.clone();
+            move || {
+                let Some(b) = weak.upgrade() else { return Vec::new() };
+                let config = b.snap.lock().unwrap().ui_state.settings.host_config();
+                let devices = b.store.devices().unwrap_or_default();
+                vec![crate::agent::ToAgent::Config { config }, crate::agent::ToAgent::Devices { devices }]
+            }
+        };
+        let on_status = move |st: Option<crate::agent::AgentStatus>| {
+            let Some(b) = weak.upgrade() else { return };
+            {
+                let mut s = b.snap.lock().unwrap();
+                match st {
+                    Some(st) => {
+                        s.agent_host_status = st.host.clone();
+                        // 兼容被控端正被人连着时先显示那个
+                        if !matches!(s.host_status, HostStatus::Controlled { .. })
+                            || matches!(st.host, HostStatus::Controlled { .. })
+                        {
+                            s.host_status = st.host;
+                        }
+                        s.local_device_id = st.host_id;
+                        // 只在内存里显示服务的临时连接码，不写进界面自己的状态文件
+                        s.ui_state.temp_code = st.temp_code;
+                    }
+                    None => {
+                        s.agent_host_status = HostStatus::Unavailable(if !crate::service::running() {
+                            "系统服务没有运行（可以在 Windows 的“服务”里启动“GG远程 服务”，或重新安装）".into()
+                        } else if !s.is_elevated {
+                            "要以管理员权限打开 GG远程 才能管理系统服务".into()
+                        } else {
+                            "正在连接系统服务…".into()
+                        });
+                        s.host_status = s.agent_host_status.clone();
+                    }
+                }
+            }
+            b.bump();
+        };
+        let link = crate::agent::AgentLink::start(self.rt.handle(), on_connect, on_status);
+        *self.agent.lock().unwrap() = Some(link);
+    }
+
+    /// 装了系统服务、但设备列表里还有对方记着本机原来身份的设备（服务装上之前配对的）：
+    /// 这些设备会去连原来的身份，服务那边用的是新的被控身份，所以界面还得用原来的身份接着当被控端
+    /// （和没装服务时一样，登录后才能被控），直到重新配对。
+    #[cfg(target_os = "windows")]
+    fn needs_legacy_host(&self) -> bool {
+        let s = self.snap.lock().unwrap();
+        if !s.service_mode {
+            return false;
+        }
+        let Some(host) = crate::machine_host_id() else { return false };
+        s.devices.iter().any(|d| d.known_host_id != Some(host))
+    }
+
+    /// 装了系统服务时按 [`Self::needs_legacy_host`] 起停界面里的兼容被控端。
+    #[cfg(target_os = "windows")]
+    fn sync_legacy_host(self: &Arc<Self>) {
+        if !self.snap.lock().unwrap().service_mode {
+            return;
+        }
+        let want = self.snap.lock().unwrap().ui_state.settings.allow_host && self.needs_legacy_host();
+        let running = self.host_ctrl.lock().unwrap().is_some();
+        if want && !running {
+            diag::log!("gui: starting legacy host for devices paired before the system service");
+            self.start_host();
+        } else if !want && running {
+            diag::log!("gui: legacy host no longer needed, stopping");
+            self.stop_host();
+        }
+    }
+
+    /// 装了系统服务时把被控设置发给它，返回 true；没装时返回 false（由界面进程自己起停被控端）。
+    #[cfg(target_os = "windows")]
+    fn send_agent_config(&self) -> bool {
+        let Some(link) = self.agent.lock().unwrap().clone() else { return false };
+        let config = self.snap.lock().unwrap().ui_state.settings.host_config();
+        link.send(crate::agent::ToAgent::Config { config });
+        true
+    }
+
     // ─── 本机主机端服务（Windows） ──────────────────────────────────────────
 
     #[cfg(target_os = "windows")]
     pub fn start_host(self: &Arc<Self>) {
-        if self.host_ctrl.lock().unwrap().is_some() {
+        if self.agent.lock().unwrap().is_some() && !self.needs_legacy_host() {
             return;
         }
-        let settings = self.snap.lock().unwrap().ui_state.settings.clone();
-        self.snap.lock().unwrap().host_status = HostStatus::Starting;
-        self.bump();
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_notify = Arc::new(Notify::new());
-        let disconnect_peer: Arc<Mutex<Option<quinn::Connection>>> = Arc::new(Mutex::new(None));
-        *self.host_ctrl.lock().unwrap() = Some(HostControl {
-            stop: stop.clone(),
-            stop_notify: stop_notify.clone(),
-            disconnect_peer: disconnect_peer.clone(),
-        });
-
-        let this = self.clone();
-        self.rt.spawn(async move {
-            use media_win::WinPipelineFactory;
-            use stream_host::{HostSessionConfig, run_host_session};
-            use stream_proto::LanServer;
-
-            if let Err(err) = init_win_host_plugins() {
-                this.snap.lock().unwrap().host_status = HostStatus::Error(format!("{err:#}"));
-                *this.host_ctrl.lock().unwrap() = None;
-                this.bump();
-                return;
-            }
-
-            let bind_addr: SocketAddr = format!("0.0.0.0:{}", settings.host_port)
-                .parse()
-                .unwrap_or_else(|_| "0.0.0.0:50680".parse().unwrap());
-            let server = match LanServer::bind(bind_addr) {
-                Ok(s) => s,
-                Err(_) => match LanServer::bind("0.0.0.0:0".parse().unwrap()) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        this.snap.lock().unwrap().host_status =
-                            HostStatus::Error(format!("启动局域网监听失败：{err:#}"));
-                        *this.host_ctrl.lock().unwrap() = None;
-                        this.bump();
-                        return;
-                    }
-                },
-            };
-            let lan_addr = server.local_addr().to_string();
-
-            // 回答局域网里的自动发现请求，带上实际的串流端口；主机停了就不再回答
-            let discovery = {
-                let s = this.snap.lock().unwrap();
-                let announce = stream_proto::discovery::Announce {
-                    name: s.local_name.clone(),
-                    device_id: s.local_device_id.clone(),
-                    port: server.local_addr().port(),
-                };
-                drop(s);
-                tokio::spawn(async move {
-                    if let Err(err) = stream_proto::discovery::serve(announce).await {
-                        diag::warn!("gui-host: LAN discovery unavailable (manual IP connect still works): {err:#}");
-                    }
-                })
-            };
-
-            let p2p_sink: Sink = Arc::new(|ev| {
-                diag::log!("gui-host-p2p: {ev:?}");
-            });
-            let mut p2p = match signal_endpoint(&this.signal, &this.store).await {
-                Ok(ep) => Some(ep),
-                Err(err) => {
-                    diag::warn!("gui-host: P2P signaling endpoint failed to start (LAN direct only): {err:#}");
-                    None
-                }
-            };
-
-            let factory = Arc::new(WinPipelineFactory);
-            let cfg = HostSessionConfig {
-                default_monitor: settings.host_monitor,
-                default_profile: settings.default_preset.to_video_profile(),
-                ..Default::default()
-            };
-
-            // 临时连接：用临时连接码推出的临时身份另开一个端点等人，和设备端点互不干扰
-            let approver: peerlink::tunnel::Approver = {
-                let this = this.clone();
-                Arc::new(move |name: String| {
-                    let need_confirm = this.snap.lock().unwrap().ui_state.settings.temp_require_confirm;
-                    Box::pin(async move {
-                        if !need_confirm {
-                            return true;
-                        }
-                        tokio::task::spawn_blocking(move || {
-                            platform::ask_allow_incoming(&name, TEMP_CONFIRM_SECS)
-                        })
-                        .await
-                        .unwrap_or(false)
-                    })
-                })
-            };
-            let mut temp: Option<(peerlink::tunnel::Endpoint, ShortCode)> = None;
-
-            while !stop.load(Ordering::Relaxed) {
-                // 码换了（手动换、按天到期、口令错太多次、被用过）就用新码重新上线
-                let code = this.current_temp_code();
-                if temp.as_ref().map(|(_, c)| c) != Some(&code) {
-                    if let Some((ep, _)) = temp.take() {
-                        ep.close().await;
-                    }
-                    match peerlink::tunnel::bind_temp(&code).await {
-                        Ok(ep) => temp = Some((ep, code)),
-                        Err(err) => diag::warn!("gui-host: temp connection endpoint failed to start: {err:#}"),
-                    }
-                }
-
-                this.snap.lock().unwrap().host_status = HostStatus::Listening {
-                    lan_addr: lan_addr.clone(),
-                    p2p_online: p2p.is_some(),
-                };
-                this.bump();
-
-                let accepted = tokio::select! {
-                    _ = stop_notify.notified() => break,
-                    _ = this.temp_code_changed.notified() => continue,
-                    // 定期回到循环开头，检查临时连接码是否按天到期
-                    _ = tokio::time::sleep(Duration::from_secs(600)) => continue,
-                    incoming = server.accept() => {
-                        let Some(inc) = incoming else { break };
-                        match inc.await {
-                            Ok(conn) => {
-                                let peer = conn.remote_address().to_string();
-                                Some((conn, peer, None, false))
-                            }
-                            Err(_) => continue,
-                        }
-                    }
-                    res = async {
-                        match &temp {
-                            Some((ep, code)) => peerlink::tunnel::accept_temp(ep, code, &approver, stream_transport_config(), &p2p_sink).await,
-                            None => std::future::pending().await,
-                        }
-                    } => match res {
-                        Ok((peer, tunnel, _report)) => {
-                            let label = format!("{}（临时连接）", peer.name);
-                            Some((tunnel.conn.clone(), label, Some(tunnel), true))
-                        }
-                        Err(err) => {
-                            if err.is::<peerlink::tunnel::TempCodeExhausted>() {
-                                diag::warn!("gui-host: temp code rotated automatically: {err}");
-                                this.mutate_ui_state(|u| {
-                                    u.rotate_temp_code();
-                                });
-                            } else {
-                                diag::warn!("gui-host: stopped waiting for temp connections: {err:#}");
-                                temp = None;
-                            }
-                            continue;
-                        }
-                    },
-                    res = async {
-                        match &p2p {
-                            Some(ep) => peerlink::tunnel::accept(ep, &this.store, stream_transport_config(), &p2p_sink).await,
-                            None => std::future::pending().await,
-                        }
-                    } => match res {
-                        Ok((dev, tunnel, _report)) => {
-                            let peer = format!("{}（{}）", dev.name, tunnel.peer_addr());
-                            Some((tunnel.conn.clone(), peer, Some(tunnel), false))
-                        }
-                        Err(err) => {
-                            diag::warn!("gui-host: P2P stopped waiting: {err:#}");
-                            p2p = None;
-                            continue;
-                        }
-                    }
-                };
-                let Some((conn, peer, tunnel, via_temp_code)) = accepted else {
-                    continue;
-                };
-
-                *disconnect_peer.lock().unwrap() = Some(conn.clone());
-                this.snap.lock().unwrap().host_status = HostStatus::Controlled {
-                    peer: peer.clone(),
-                    since_unix: now_unix_secs(),
-                    lan_addr: lan_addr.clone(),
-                };
-                this.bump();
-
-                // 无人操作自动断开计时
-                let idle_mins = this.snap.lock().unwrap().ui_state.settings.idle_disconnect_mins;
-                let mut session =
-                    tokio::spawn(run_host_session(conn.clone(), factory.clone(), cfg.clone()));
-
-                tokio::select! {
-                    _ = &mut session => {}
-                    _ = stop_notify.notified() => {
-                        conn.close(0u32.into(), &stream_proto::host_ended_reason("stopped"));
-                        let _ = session.await;
-                    }
-                    _ = async {
-                        if idle_mins > 0 {
-                            tokio::time::sleep(Duration::from_secs(u64::from(idle_mins) * 60)).await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => {
-                        diag::warn!("gui-host: session hit {idle_mins} min safety limit, disconnecting");
-                        conn.close(0u32.into(), &stream_proto::host_ended_reason("idle-timeout"));
-                        let _ = session.await;
-                    }
-                }
-                *disconnect_peer.lock().unwrap() = None;
-                if let Some(t) = tunnel {
-                    t.close().await;
-                }
-                // 设置为“每次连接后换”时，用过的临时连接码作废
-                let rotation = this.snap.lock().unwrap().ui_state.settings.temp_code_rotation;
-                if via_temp_code && rotation == TempCodeRotation::EachSession {
-                    this.mutate_ui_state(|u| {
-                        u.rotate_temp_code();
-                    });
-                }
-            }
-
-            // 信令端点是共用的，停主机时不关它；临时连接端点随主机关掉，码立即失效
-            discovery.abort();
-            drop(p2p);
-            if let Some((ep, _)) = temp.take() {
-                ep.close().await;
-            }
-            server.close();
-            this.snap.lock().unwrap().host_status = HostStatus::Off;
-            *this.host_ctrl.lock().unwrap() = None;
-            this.bump();
-        });
+        let mut ctrl = self.host_ctrl.lock().unwrap();
+        if ctrl.is_some() {
+            return;
+        }
+        let hooks = Arc::new(GuiHost(self.clone()));
+        *ctrl = Some(crate::host::spawn(self.rt.handle(), hooks));
     }
 
     #[cfg(not(target_os = "windows"))]
     pub fn start_host(self: &Arc<Self>) {}
 
     pub fn stop_host(&self) {
+        #[cfg(target_os = "windows")]
         if let Some(ctrl) = self.host_ctrl.lock().unwrap().take() {
-            ctrl.stop.store(true, Ordering::Relaxed);
-            if let Some(conn) = ctrl.disconnect_peer.lock().unwrap().take() {
-                conn.close(0u32.into(), &stream_proto::host_ended_reason("stop"));
-            }
-            ctrl.stop_notify.notify_waiters();
+            ctrl.stop();
         }
-        if cfg!(target_os = "windows") {
+        if cfg!(target_os = "windows") && !self.snap.lock().unwrap().service_mode {
             self.snap.lock().unwrap().host_status = HostStatus::Off;
             self.bump();
         }
@@ -846,6 +744,11 @@ impl Backend {
 
     /// 手动换一个临时连接码，旧码立即失效。
     pub fn rotate_temp_code(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(link) = self.agent.lock().unwrap().as_ref() {
+            link.send(crate::agent::ToAgent::RotateTempCode);
+            return;
+        }
         self.mutate_ui_state(|u| {
             u.rotate_temp_code();
         });
@@ -853,10 +756,13 @@ impl Backend {
     }
 
     pub fn disconnect_incoming_peer(&self) {
-        if let Some(ctrl) = self.host_ctrl.lock().unwrap().as_ref()
-            && let Some(conn) = ctrl.disconnect_peer.lock().unwrap().take()
-        {
-            conn.close(0u32.into(), &stream_proto::host_ended_reason("disconnect"));
+        #[cfg(target_os = "windows")]
+        if let Some(link) = self.agent.lock().unwrap().as_ref() {
+            link.send(crate::agent::ToAgent::Disconnect);
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(ctrl) = self.host_ctrl.lock().unwrap().as_ref() {
+            ctrl.disconnect_peer();
         }
     }
 
@@ -1558,12 +1464,78 @@ fn fmt_opt(v: Option<f64>) -> String {
 
 #[cfg(target_os = "windows")]
 fn init_win_host_plugins() -> Result<()> {
-    let dir = resolve_plugin_dir_auto()?;
-    media_win::init_gstreamer(&dir)
+    crate::host::init_plugins()
+}
+
+/// 没装系统服务时，被控循环在界面进程里跑，设置和状态都在界面这边。
+#[cfg(target_os = "windows")]
+struct GuiHost(Arc<Backend>);
+
+#[cfg(target_os = "windows")]
+impl crate::host::HostHooks for GuiHost {
+    fn store(&self) -> &Store {
+        &self.0.store
+    }
+    fn local_name(&self) -> String {
+        self.0.snap.lock().unwrap().local_name.clone()
+    }
+    fn config(&self) -> crate::state::HostConfig {
+        self.0.snap.lock().unwrap().ui_state.settings.host_config()
+    }
+    fn set_status(&self, status: HostStatus) {
+        let off = matches!(status, HostStatus::Off | HostStatus::Error(_));
+        {
+            let mut s = self.0.snap.lock().unwrap();
+            if s.service_mode {
+                // 界面上显示服务的状态；兼容被控端只在有人连进来时显示
+                diag::log!("gui: legacy host status {status:?}");
+                if matches!(status, HostStatus::Controlled { .. }) {
+                    s.host_status = status;
+                } else if matches!(s.host_status, HostStatus::Controlled { .. })
+                    && !matches!(s.agent_host_status, HostStatus::Controlled { .. })
+                {
+                    s.host_status = s.agent_host_status.clone();
+                }
+            } else {
+                s.host_status = status;
+            }
+        }
+        if off {
+            // 循环自己结束了（出错）：下次打开“允许被控”时能重新启动
+            self.0.host_ctrl.lock().unwrap().take();
+        }
+        self.0.bump();
+    }
+    fn temp_code(&self) -> ShortCode {
+        self.0.current_temp_code()
+    }
+    fn rotate_temp_code(&self) {
+        self.0.mutate_ui_state(|u| {
+            u.rotate_temp_code();
+        });
+    }
+    fn temp_code_changed(&self) -> Arc<Notify> {
+        self.0.temp_code_changed.clone()
+    }
+    fn unattended_check(&self) -> Result<(), String> {
+        // 界面进程只在用户登录着的桌面上运行，锁屏时也截不到画面，不用另外拦
+        Ok(())
+    }
+    fn ask_allow(&self, name: String) -> crate::host::BoxFuture<bool> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || platform::ask_allow_incoming(&name, TEMP_CONFIRM_SECS))
+                .await
+                .unwrap_or(false)
+        })
+    }
+    fn signal_endpoint(&self) -> crate::host::BoxFuture<Result<peerlink::tunnel::Endpoint>> {
+        let b = self.0.clone();
+        Box::pin(async move { signal_endpoint(&b.signal, &b.store).await })
+    }
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_plugin_dir_auto() -> Result<PathBuf> {
+pub(crate) fn resolve_plugin_dir_auto() -> Result<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
     {
