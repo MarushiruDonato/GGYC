@@ -80,7 +80,7 @@ pub fn compose_cursor(color: Option<&[u8]>, mask: &[u8], w: usize, h: usize) -> 
     let mut out = vec![0u8; w * h * 4];
     match color {
         Some(color) => {
-            let has_alpha = color.chunks_exact(4).any(|p| p[3] != 0);
+            let has_alpha = color.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
             for i in 0..w * h {
                 let (b, g, r, a) = (color[i * 4], color[i * 4 + 1], color[i * 4 + 2], color[i * 4 + 3]);
                 let alpha = if has_alpha {
@@ -241,6 +241,7 @@ fn resample_area(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<
 /// 1. 放大 8 倍，分成"整个形状"和"白色部分"两张图，各自模糊后再取阈值，一格一格的台阶就被磨成了斜线；
 /// 2. 白色部分的阈值取低一点，让白色往外长半个原始像素，黑边就只剩原来一半粗；
 /// 3. 按面积平均缩到目标大小，边缘得到半透明的过渡。
+///
 /// 结果的缩放比例是 100%，控制端不用再放大。
 pub fn smooth_monochrome(shape: &CursorShape) -> CursorShape {
     let (w, h) = (usize::from(shape.width), usize::from(shape.height));
@@ -315,7 +316,7 @@ fn read_cursor(hcursor: HCURSOR) -> Option<(CursorShape, bool)> {
         let (w, h, rgba) = match (color, mask) {
             (Some((w, h, color)), mask) => {
                 let mask_px = mask.map(|m| m.2).unwrap_or_default();
-                let has_alpha = color.chunks_exact(4).any(|p| p[3] != 0);
+                let has_alpha = color.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
                 diag::log!("cursor: color cursor {w}x{h} {}", if has_alpha { "with alpha" } else { "with mask transparency" });
                 (w, h, compose_cursor(Some(&color), &mask_px, w, h))
             }
@@ -510,8 +511,8 @@ mod tests {
         assert_eq!((out.width, out.height, out.scale_percent), (24, 24, 100));
         assert_eq!((out.hot_x, out.hot_y), (12, 6));
         assert!(out.is_valid());
-        let alphas: Vec<u8> = out.rgba.chunks_exact(4).map(|p| p[3]).collect();
-        assert!(alphas.iter().any(|&a| a == 255) && alphas.iter().any(|&a| a == 0));
+        let alphas: Vec<u8> = out.rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+        assert!(alphas.contains(&255) && alphas.contains(&0));
         assert!(alphas.iter().any(|&a| a > 0 && a < 255), "斜边应该有半透明的过渡像素");
     }
 
@@ -559,7 +560,7 @@ mod tests {
         }
         let shape = read_cursor_shape(ci.hCursor).expect("读取当前光标失败");
         assert!(shape.is_valid());
-        assert!(shape.rgba.chunks_exact(4).any(|p| p[3] != 0), "光标不应完全透明");
+        assert!(shape.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0), "光标不应完全透明");
         assert!(shape.hot_x < shape.width && shape.hot_y < shape.height);
     }
 }

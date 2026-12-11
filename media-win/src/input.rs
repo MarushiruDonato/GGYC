@@ -3,10 +3,14 @@
 //! - 鼠标位置是视频画面内的归一化坐标，先去掉黑边换算到被串流的显示器，再换成虚拟桌面的绝对坐标。
 //! - 键盘按扫描码注入（`KEYEVENTF_SCANCODE`），对应物理按键，不受主机键盘布局影响。
 //! - `SendInput` 受 UIPI 限制：主机程序不是管理员时，无法操作以管理员身份运行的窗口。
+//! - 注入都在一个专用线程上做：调用方（会话的输入任务）跑在 Tokio 线程池里，每个事件可能落在不同的工作线程上；
+//!   而跟随输入桌面要 `SetThreadDesktop` 切换线程所在的桌面，不能拿池里的线程去切（见 [`crate::desktop`]）。
 
 use std::{
     collections::HashSet,
     mem::size_of,
+    sync::mpsc,
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -78,11 +82,37 @@ pub fn px_to_absolute(px: i32, origin: i32, extent: i32) -> i32 {
     (((f64::from(px - origin) + 0.5) * 65536.0 / extent) as i32).clamp(0, 65535)
 }
 
+/// 投递给注入线程的命令。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Command {
+    Inject(InputEvent, InputTarget),
+    ReleaseAll,
+}
+
+/// 起一个专用线程按顺序处理命令；发送端全部丢掉后，处理完已投递的命令就退出。
+fn spawn_worker(
+    name: &str,
+    mut handle: impl FnMut(Command) + Send + 'static,
+) -> std::io::Result<(mpsc::Sender<Command>, JoinHandle<()>)> {
+    let (tx, rx) = mpsc::channel::<Command>();
+    let thread = std::thread::Builder::new().name(name.into()).spawn(move || {
+        while let Ok(cmd) = rx.recv() {
+            handle(cmd);
+        }
+    })?;
+    Ok((tx, thread))
+}
+
+/// 键鼠注入器。对外接口和以前一样（[`InputInjector`]），事件经通道交给专用的注入线程执行：
+/// 只有那个线程会切换桌面（锁屏、UAC 确认框时切到安全桌面），线程退出时切回原桌面并关掉句柄。
 pub struct WinInputInjector {
-    pressed_keys: HashSet<u16>,
-    pressed_buttons: HashSet<MouseButton>,
-    monitors: Vec<Rect>,
-    monitors_at: Option<Instant>,
+    backend: Backend,
+}
+
+enum Backend {
+    Thread { tx: Option<mpsc::Sender<Command>>, thread: Option<JoinHandle<()>> },
+    /// 注入线程起不来时退回到在调用线程上直接注入（不跟随输入桌面）
+    Inline(Injector),
 }
 
 impl Default for WinInputInjector {
@@ -93,11 +123,90 @@ impl Default for WinInputInjector {
 
 impl WinInputInjector {
     pub fn new() -> Self {
+        let mut injector = Injector::new(true);
+        match spawn_worker("ggyc-input-inject", move |cmd| injector.run(cmd)) {
+            Ok((tx, thread)) => Self { backend: Backend::Thread { tx: Some(tx), thread: Some(thread) } },
+            Err(err) => {
+                diag::warn!("input: cannot start injection thread, injecting inline: {err}");
+                Self { backend: Backend::Inline(Injector::new(false)) }
+            }
+        }
+    }
+
+    fn submit(&mut self, cmd: Command) {
+        match &mut self.backend {
+            Backend::Thread { tx, .. } => {
+                // 注入线程只会在发送端丢掉后退出，这里发失败说明它 panic 了：没法再注入，丢掉即可
+                if let Some(tx) = tx {
+                    let _ = tx.send(cmd);
+                }
+            }
+            Backend::Inline(injector) => injector.run(cmd),
+        }
+    }
+}
+
+impl InputInjector for WinInputInjector {
+    fn inject(&mut self, event: InputEvent, target: InputTarget) {
+        self.submit(Command::Inject(event, target));
+    }
+
+    /// 抬起所有按着的键。投递到注入线程（排在之前的事件后面）；
+    /// 注入器随后被丢掉时，线程会先处理完它再退出。
+    fn release_all(&mut self) {
+        self.submit(Command::ReleaseAll);
+    }
+}
+
+/// 丢掉注入器时最多等注入线程这么久，让排着的事件（通常是最后的“抬起所有键”）注入完。
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+impl Drop for WinInputInjector {
+    fn drop(&mut self) {
+        if let Backend::Thread { tx, thread } = &mut self.backend {
+            // 关掉发送端：线程处理完排着的命令就退出（退出时切回原桌面、关掉桌面句柄）
+            drop(tx.take());
+            if let Some(thread) = thread.take() {
+                // 调用方在 Tokio 线程上，不无限等：注入卡住时让线程自己收尾
+                let deadline = Instant::now() + DRAIN_TIMEOUT;
+                while !thread.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if thread.is_finished() {
+                    let _ = thread.join();
+                } else {
+                    diag::warn!("input: injection thread still busy after {} ms, detaching", DRAIN_TIMEOUT.as_millis());
+                }
+            }
+        }
+    }
+}
+
+/// 注入线程上的状态：记着按下的键，缓存显示器矩形。
+struct Injector {
+    /// 是否跟随输入桌面（只在专用注入线程上为真）
+    follow_desktop: bool,
+    pressed_keys: HashSet<u16>,
+    pressed_buttons: HashSet<MouseButton>,
+    monitors: Vec<Rect>,
+    monitors_at: Option<Instant>,
+}
+
+impl Injector {
+    fn new(follow_desktop: bool) -> Self {
         Self {
+            follow_desktop,
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             monitors: Vec::new(),
             monitors_at: None,
+        }
+    }
+
+    fn run(&mut self, cmd: Command) {
+        match cmd {
+            Command::Inject(event, target) => self.inject(event, target),
+            Command::ReleaseAll => self.release_all(),
         }
     }
 
@@ -113,14 +222,18 @@ impl WinInputInjector {
 
     /// 发出一个输入事件。注入线程先跟到当前输入桌面（锁屏、UAC 确认框时是安全桌面），
     /// 发失败（桌面刚切换）就强制重查一次桌面再发。
-    fn send(input: &INPUT) {
+    fn send(&self, input: &INPUT) {
+        if !self.follow_desktop {
+            unsafe { SendInput(1, input, size_of::<INPUT>() as i32) };
+            return;
+        }
         crate::desktop::follow_input_desktop(false);
         if unsafe { SendInput(1, input, size_of::<INPUT>() as i32) } == 0 && crate::desktop::follow_input_desktop(true) {
             unsafe { SendInput(1, input, size_of::<INPUT>() as i32) };
         }
     }
 
-    fn send_mouse(dx: i32, dy: i32, data: i32, flags: u32) {
+    fn send_mouse(&self, dx: i32, dy: i32, data: i32, flags: u32) {
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -134,10 +247,10 @@ impl WinInputInjector {
                 },
             },
         };
-        Self::send(&input);
+        self.send(&input);
     }
 
-    fn send_key(hid: u16, down: bool) {
+    fn send_key(&self, hid: u16, down: bool) {
         let Some((scancode, extended)) = hid_to_win_scancode(hid) else {
             return;
         };
@@ -160,10 +273,10 @@ impl WinInputInjector {
                 },
             },
         };
-        Self::send(&input);
+        self.send(&input);
     }
 
-    fn send_vk(vk: u16, down: bool) {
+    fn send_vk(&self, vk: u16, down: bool) {
         let input = INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -176,10 +289,10 @@ impl WinInputInjector {
                 },
             },
         };
-        Self::send(&input);
+        self.send(&input);
     }
 
-    fn send_button(button: MouseButton, down: bool) {
+    fn send_button(&self, button: MouseButton, down: bool) {
         let (flags, data) = match (button, down) {
             (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
             (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -192,11 +305,9 @@ impl WinInputInjector {
             (MouseButton::Forward, true) => (MOUSEEVENTF_XDOWN, XBUTTON2),
             (MouseButton::Forward, false) => (MOUSEEVENTF_XUP, XBUTTON2),
         };
-        Self::send_mouse(0, 0, data as i32, flags);
+        self.send_mouse(0, 0, data as i32, flags);
     }
-}
 
-impl InputInjector for WinInputInjector {
     fn inject(&mut self, event: InputEvent, target: InputTarget) {
         match event {
             InputEvent::MouseMove { x, y } => {
@@ -213,7 +324,7 @@ impl InputInjector for WinInputInjector {
                         GetSystemMetrics(SM_CYVIRTUALSCREEN),
                     )
                 };
-                Self::send_mouse(
+                self.send_mouse(
                     px_to_absolute(px, vx, vw),
                     px_to_absolute(py, vy, vh),
                     0,
@@ -228,15 +339,15 @@ impl InputInjector for WinInputInjector {
                     self.pressed_buttons.remove(&button)
                 };
                 if changed {
-                    Self::send_button(button, down);
+                    self.send_button(button, down);
                 }
             }
             InputEvent::Wheel { dx, dy } => {
                 if dy != 0 {
-                    Self::send_mouse(0, 0, i32::from(dy), MOUSEEVENTF_WHEEL);
+                    self.send_mouse(0, 0, i32::from(dy), MOUSEEVENTF_WHEEL);
                 }
                 if dx != 0 {
-                    Self::send_mouse(0, 0, i32::from(dx), MOUSEEVENTF_HWHEEL);
+                    self.send_mouse(0, 0, i32::from(dx), MOUSEEVENTF_HWHEEL);
                 }
             }
             InputEvent::Key { hid, down } => {
@@ -248,16 +359,16 @@ impl InputInjector for WinInputInjector {
                 {
                     diag::log!("input: Win+L, locked the workstation");
                     // 插一个没有用途的按键，免得之后单独抬起 Win 键时弹出开始菜单
-                    Self::send_vk(VK_MASK, true);
-                    Self::send_vk(VK_MASK, false);
+                    self.send_vk(VK_MASK, true);
+                    self.send_vk(VK_MASK, false);
                     return;
                 }
                 if down {
                     // 重复的按下照发：这就是按住不放时的连发
                     self.pressed_keys.insert(hid);
-                    Self::send_key(hid, true);
+                    self.send_key(hid, true);
                 } else if self.pressed_keys.remove(&hid) {
-                    Self::send_key(hid, false);
+                    self.send_key(hid, false);
                 }
             }
             InputEvent::ReleaseAll => self.release_all(),
@@ -265,11 +376,11 @@ impl InputInjector for WinInputInjector {
     }
 
     fn release_all(&mut self) {
-        for hid in self.pressed_keys.drain() {
-            Self::send_key(hid, false);
+        for hid in std::mem::take(&mut self.pressed_keys) {
+            self.send_key(hid, false);
         }
-        for button in self.pressed_buttons.drain() {
-            Self::send_button(button, false);
+        for button in std::mem::take(&mut self.pressed_buttons) {
+            self.send_button(button, false);
         }
     }
 }
@@ -277,6 +388,34 @@ impl InputInjector for WinInputInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn worker_runs_commands_in_order_on_one_dedicated_thread() {
+        let seen: Arc<Mutex<Vec<(std::thread::ThreadId, Command)>>> = Arc::default();
+        let log = seen.clone();
+        let (tx, thread) =
+            spawn_worker("test-inject", move |cmd| log.lock().unwrap().push((std::thread::current().id(), cmd))).unwrap();
+        let target = InputTarget { monitor_index: 0, video_width: 1920, video_height: 1080 };
+        let cmds = [
+            Command::Inject(InputEvent::Key { hid: 4, down: true }, target),
+            Command::Inject(InputEvent::MouseMove { x: 1, y: 2 }, target),
+            Command::ReleaseAll,
+        ];
+        // 从多个线程依次投递（模拟 Tokio 任务在不同工作线程间迁移）
+        for cmd in cmds {
+            let tx = tx.clone();
+            std::thread::spawn(move || tx.send(cmd).unwrap()).join().unwrap();
+        }
+        // 丢掉发送端后线程处理完排着的命令再退出
+        drop(tx);
+        thread.join().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.iter().map(|(_, c)| *c).collect::<Vec<_>>(), cmds);
+        let worker = seen[0].0;
+        assert_ne!(worker, std::thread::current().id());
+        assert!(seen.iter().all(|(id, _)| *id == worker));
+    }
 
     #[test]
     fn maps_full_frame_to_monitor_corners() {

@@ -21,7 +21,7 @@ pub mod displays;
 pub mod gpus;
 pub mod input;
 mod layered;
-pub mod overlay;
+mod overlay;
 pub mod probe;
 
 pub use capture::{EncoderVendor, WinCapturePipeline, WinPipelineFactory};
@@ -51,13 +51,29 @@ pub fn init_dpi_awareness() {
 /// 控制端用的 GStreamer 初始化：只用官方插件（解析、D3D11 解码和上屏、Opus、WASAPI），不需要自建插件。
 ///
 /// 程序旁边有 `gst-plugins` 目录时（免安装包），只从那里加载插件，这样目标机器不用安装 GStreamer。
+/// 可以重复调用、从多个线程调用：环境变量只在第一次设置（见 [`prepare_gstreamer_env`]），`gst::init` 本身幂等。
 pub fn init_gstreamer_client() -> Result<()> {
     use_bundled_plugins();
     gstreamer::init().context("GStreamer 初始化失败")
 }
 
+/// 准备 GStreamer 要用的环境变量（免安装包的插件目录、插件注册表缓存位置），整个进程只做一次。
+///
+/// 里面要改环境变量（`std::env::set_var`）：别的线程同时读环境变量是未定义行为（Rust 2024 起是 `unsafe`）。
+/// 请在 `main` 一开始、起 Tokio 运行时和其他线程之前调用一次；之后再调用（包括
+/// [`init_gstreamer_client`]、[`init_gstreamer`] 内部的调用）什么也不做。
+pub fn prepare_gstreamer_env() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(use_bundled_plugins_once);
+}
+
 /// 程序旁边有 `gst-plugins` 目录时（免安装包），让 GStreamer 只从那里找官方插件。要在 GStreamer 初始化之前调用。
+/// 只做一次（见 [`prepare_gstreamer_env`]）。
 fn use_bundled_plugins() {
+    prepare_gstreamer_env();
+}
+
+fn use_bundled_plugins_once() {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -65,6 +81,7 @@ fn use_bundled_plugins() {
         if bundled.is_dir() {
             // 注册表缓存放到临时目录，不和系统安装的 GStreamer 混用
             let registry = registry_cache_path(&std::env::temp_dir(), &adapter_fingerprint());
+            // SAFETY: 整个进程只执行一次（`Once`）；调用方应在起其他线程之前调用 `prepare_gstreamer_env`
             unsafe {
                 std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", &bundled);
                 std::env::remove_var("GST_PLUGIN_PATH_1_0");

@@ -120,13 +120,63 @@ GstGetActivationFactory (InterfaceType ** factory)
   } \
 } G_STMT_END
 
+/* FrameArrived 回调与采集对象之间的共享状态（引用计数）。回调在 lock 的
+ * 共享模式下访问 self；注销时以独占模式把 self 置空，从而等待正在执行的
+ * 回调结束，之后回调再也不会触碰（可能已释放的）采集对象。
+ * 注意：执行 detach 的线程不得持有 self->lock，否则与回调内取 self->lock
+ * 构成 AB-BA 死锁。 */
+struct GstLanFrameArrivedState
+{
+  LONG ref;
+  SRWLOCK lock;
+  GstLanWinRTCapture *self;
+};
+
+static GstLanFrameArrivedState *
+gst_lan_frame_arrived_state_new (GstLanWinRTCapture * self)
+{
+  GstLanFrameArrivedState *state = new GstLanFrameArrivedState;
+  state->ref = 1;
+  InitializeSRWLock (&state->lock);
+  state->self = self;
+  return state;
+}
+
+static void
+gst_lan_frame_arrived_state_ref (GstLanFrameArrivedState * state)
+{
+  InterlockedIncrement (&state->ref);
+}
+
+static void
+gst_lan_frame_arrived_state_unref (GstLanFrameArrivedState * state)
+{
+  if (InterlockedDecrement (&state->ref) == 0)
+    delete state;
+}
+
+static void
+gst_lan_frame_arrived_state_detach (GstLanFrameArrivedState * state)
+{
+  /* 独占获取：等待所有持有共享锁的回调返回 */
+  AcquireSRWLockExclusive (&state->lock);
+  state->self = nullptr;
+  ReleaseSRWLockExclusive (&state->lock);
+}
+
 struct GstLanWinRTCaptureInner
 {
   ~GstLanWinRTCaptureInner()
   {
+    /* 调用方不得持有 self->lock（见 GstLanFrameArrivedState 说明） */
     if (pool && frame_arrived_token.value) {
       pool->remove_FrameArrived (frame_arrived_token);
       frame_arrived_token.value = 0;
+    }
+    if (frame_state) {
+      gst_lan_frame_arrived_state_detach (frame_state);
+      gst_lan_frame_arrived_state_unref (frame_state);
+      frame_state = nullptr;
     }
     CLOSE_COM (session);
     CLOSE_COM (pool);
@@ -149,6 +199,7 @@ struct GstLanWinRTCaptureInner
   ComPtr < IGraphicsCaptureSession > session;
 
   EventRegistrationToken frame_arrived_token = { 0, };
+  GstLanFrameArrivedState *frame_state = nullptr;
   bool closed = false;
 };
 /* *INDENT-ON* */
@@ -261,6 +312,9 @@ struct _GstLanWinRTCapture
   gint64 pending_qpc;
   gint64 current_qpc;
   gboolean fresh;
+  /* 采集线程开始拆除时置位（持 lock），FrameArrived 回调见到后不再写入
+   * pending_frame */
+  gboolean stopping;
 };
 
 static void gst_lan_winrt_capture_constructed (GObject * object);
@@ -459,7 +513,15 @@ class FrameArrivedHandler final :
     public ITypedEventHandler < Direct3D11CaptureFramePool *, IInspectable * >
 {
 public:
-  explicit FrameArrivedHandler (GstLanWinRTCapture * self) : self_ (self) { }
+  explicit FrameArrivedHandler (GstLanFrameArrivedState * state) : state_ (state)
+  {
+    gst_lan_frame_arrived_state_ref (state_);
+  }
+
+  ~FrameArrivedHandler ()
+  {
+    gst_lan_frame_arrived_state_unref (state_);
+  }
 
   STDMETHODIMP QueryInterface (REFIID riid, void **ppv) override
   {
@@ -497,12 +559,16 @@ public:
   STDMETHODIMP Invoke (IDirect3D11CaptureFramePool * pool,
       IInspectable * args) override
   {
-    gst_lan_winrt_capture_on_frame_arrived (self_, pool);
+    /* 共享锁期间 self 保证有效；已注销（self 为空）则直接返回 */
+    AcquireSRWLockShared (&state_->lock);
+    if (state_->self)
+      gst_lan_winrt_capture_on_frame_arrived (state_->self, pool);
+    ReleaseSRWLockShared (&state_->lock);
     return S_OK;
   }
 
 private:
-  GstLanWinRTCapture *self_;
+  GstLanFrameArrivedState *state_;
   LONG ref_ = 1;
 };
 
@@ -632,7 +698,8 @@ gst_lan_winrt_configure (GstLanWinRTCapture * self)
   if (self->event_mode) {
     ComPtr < ITypedEventHandler < Direct3D11CaptureFramePool *,
         IInspectable * > > handler;
-    handler.Attach (new FrameArrivedHandler (self));
+    inner->frame_state = gst_lan_frame_arrived_state_new (self);
+    handler.Attach (new FrameArrivedHandler (inner->frame_state));
     hr = inner->pool->add_FrameArrived (handler.Get (),
         &inner->frame_arrived_token);
     if (!gst_d3d11_result (hr, self->device)) {
@@ -868,20 +935,22 @@ gst_lan_winrt_capture_thread_func (GstLanWinRTCapture * self)
   if (msg_io_channel)
     g_io_channel_unref (msg_io_channel);
 
-  /* frames must be released before the pool / device are closed */
+  /* frames must be released before the pool / device are closed.
+   * 锁内只置停止标志、取出 inner 并释放帧；remove_FrameArrived / Close 在
+   * 锁外进行（~GstLanWinRTCaptureInner），避免与正在等 self->lock 的
+   * FrameArrived 回调形成 AB-BA 死锁。 */
+  GstLanWinRTCaptureInner *inner = nullptr;
   {
     GstD3D11CSLockGuard lk (&self->lock);
-    if (self->inner && self->inner->pool && self->inner->frame_arrived_token.value) {
-      self->inner->pool->remove_FrameArrived (self->inner->frame_arrived_token);
-      self->inner->frame_arrived_token.value = 0;
-    }
+    self->stopping = TRUE;
+    inner = self->inner;
+    self->inner = nullptr;
     self->pending_frame->Reset ();
     self->current_frame->Reset ();
   }
 
-  if (self->inner)
-    delete self->inner;
-  self->inner = nullptr;
+  if (inner)
+    delete inner;
 
   g_main_context_pop_thread_default (self->context);
   winrt_vtable.RoUninitialize ();
@@ -1285,9 +1354,11 @@ again:
     self->current_frame->Reset ();
     self->pending_frame->Reset ();
     self->fresh = FALSE;
+    /* 必须与 configure 中事件模式的缓冲数一致（3）：若缩为 1，该缓冲被
+     * current_frame 持有后 DWM 无空闲缓冲，FrameArrived 将永不再触发 */
     hr = inner->pool->Recreate (inner->d3d_device.Get (),
         DirectXPixelFormat::DirectXPixelFormat_B8G8R8A8UIntNormalized,
-        1, self->pool_size);
+        3, self->pool_size);
     if (!gst_d3d11_result (hr, self->device)) {
       GST_ERROR_OBJECT (self, "Could not recreate");
       return GST_FLOW_ERROR;
@@ -1445,6 +1516,9 @@ gst_lan_winrt_capture_on_frame_arrived (GstLanWinRTCapture * self,
 
   {
     GstD3D11CSLockGuard lk (&self->lock);
+    /* 正在拆除：不再写入 pending_frame，newest 在锁外随作用域释放 */
+    if (self->stopping)
+      return;
     std::swap (*self->pending_frame, newest);
     self->pending_qpc = qpc;
     WakeAllConditionVariable (&self->cond);

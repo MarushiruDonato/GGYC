@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -19,6 +19,7 @@ use stream_proto::{Codec, CompletedFrame};
 /// 按收到的帧的编码格式解码；格式变了（只会发生在关键帧上）就换一条解码管线。
 pub struct WinVideoDecoder {
     chain: Option<DecodeChain>,
+    #[allow(clippy::type_complexity)] // 仅此一处用到，不值得单独起类型别名
     pending_push: Arc<Mutex<HashMap<u64, (u32, u64, Instant)>>>,
     decoded_samples: Arc<Mutex<VecDeque<DecodeSample>>>,
     keyframe_needed: bool,
@@ -130,11 +131,50 @@ impl WinVideoDecoder {
     }
 }
 
+/// 送出 EOS 后最多等这么久让解码器吐完剩余的帧。
+const FINISH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 等拉取线程自己结束（读到 EOS），最多等到 `deadline`；`failed` 返回真（管线报错，EOS 永远不会到）时不再等。
+/// 返回线程是否已经结束。
+fn wait_worker(worker: &JoinHandle<()>, deadline: Instant, mut failed: impl FnMut() -> bool) -> bool {
+    loop {
+        if worker.is_finished() {
+            return true;
+        }
+        if failed() || Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 impl DecodeChain {
     /// 送出 EOS 让解码器吐完剩余的帧，再停掉管线。
+    ///
+    /// 管线已经出错时 EOS 不会流到 appsink，拉取线程不会自己结束：这时（或等超时后）置停止标志再 join，
+    /// 不然这里会永远卡住。
     fn finish(&mut self) {
         let _ = self.appsrc.end_of_stream();
         if let Some(worker) = self.worker.take() {
+            let bus = self.pipeline.bus();
+            let drained = wait_worker(&worker, Instant::now() + FINISH_TIMEOUT, || {
+                let Some(bus) = bus.as_ref() else {
+                    return false;
+                };
+                match bus.pop_filtered(&[gst::MessageType::Error]) {
+                    Some(msg) => {
+                        if let gst::MessageView::Error(e) = msg.view() {
+                            diag::warn!("win-decoder: pipeline error while draining: {}", e.error());
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            });
+            if !drained {
+                diag::warn!("win-decoder: decoder did not drain after EOS, stopping");
+            }
+            self.stop.store(true, Ordering::Relaxed);
             let _ = worker.join();
         }
         let _ = self.pipeline.set_state(gst::State::Null);
@@ -215,5 +255,49 @@ impl VideoSink for WinVideoDecoder {
             chain.finish();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 模拟管线出错后的拉取线程：EOS 永远不来，只认停止标志。
+    fn stuck_worker() -> (Arc<AtomicBool>, JoinHandle<()>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let worker = std::thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        (stop, worker)
+    }
+
+    #[test]
+    fn wait_gives_up_on_pipeline_error() {
+        let (stop, worker) = stuck_worker();
+        let started = Instant::now();
+        assert!(!wait_worker(&worker, Instant::now() + Duration::from_secs(30), || true));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn wait_times_out_when_eos_never_arrives() {
+        let (stop, worker) = stuck_worker();
+        let started = Instant::now();
+        assert!(!wait_worker(&worker, Instant::now() + Duration::from_millis(50), || false));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn wait_returns_once_worker_finishes() {
+        let worker = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(20)));
+        assert!(wait_worker(&worker, Instant::now() + Duration::from_secs(30), || false));
+        worker.join().unwrap();
     }
 }

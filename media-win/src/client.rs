@@ -43,7 +43,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::layered::{Backdrop, Content, present, present_handle, render_content};
+use crate::layered::{Backdrop, Composed, Content, compose, present_handle, render_content};
 use crate::overlay::{
     CaptionButton, caption_buttons, caption_height, paint_caption, window_scale,
     ConnectStep, HitRect, MainButtonKind, STATS_COMPACT_H, STATS_COMPACT_W, SessionStage,
@@ -80,6 +80,8 @@ const WM_APP_TITLE: u32 = WM_APP + 3;
 const WM_APP_REFRESH_OVERLAYS: u32 = WM_APP + 4;
 /// 键盘钩子线程识别到快捷键后，交给界面线程去做（wparam 是 HOTKEY_*）。
 const WM_APP_HOTKEY: u32 = WM_APP + 5;
+/// 后台绘制线程合成好了工具条 / 状态角标的新一帧，交给窗口线程贴上去（`UpdateLayeredWindow`）。
+const WM_APP_PRESENT: u32 = WM_APP + 6;
 const HOTKEY_CONTROL: usize = 1;
 const HOTKEY_FULLSCREEN: usize = 2;
 const HOTKEY_QUIT: usize = 3;
@@ -203,6 +205,7 @@ struct Shared {
     /// 状态角标的样子（[`StatsMode`]），用户在“信息”菜单里选
     stats_mode: AtomicU8,
     /// 用户换了角标样子时通知（图形界面用来按设备记住）
+    #[allow(clippy::type_complexity)] // 仅此一处用到，不值得单独起类型别名
     on_stats_mode: Mutex<Option<Box<dyn Fn(StatsMode) + Send + Sync>>>,
     menu_open: AtomicBool,
     video_w: AtomicU32,
@@ -224,6 +227,11 @@ struct Shared {
     toolbar_key: Mutex<String>,
     /// 发给后台绘制线程的请求；会话窗口关掉时清空，线程随之退出。
     render_tx: Mutex<Option<std::sync::mpsc::Sender<RenderJob>>>,
+    /// 后台绘制线程；窗口销毁前等它退出，免得它还在用正要销毁的窗口
+    render_thread: Mutex<Option<JoinHandle<()>>>,
+    /// 后台绘制线程合成好、等窗口线程贴上去的工具条 / 状态角标（只留最新的一帧）
+    toolbar_frame: Mutex<Option<Composed>>,
+    stats_frame: Mutex<Option<Composed>>,
     /// 状态角标上次重画的尺寸摘要和时间，限制每秒最多重画一次。
     stats_key: Mutex<(String, Option<Instant>)>,
     toolbar_hover: Mutex<Option<ToolbarItemKind>>,
@@ -244,6 +252,7 @@ struct Shared {
     handle_hover: AtomicBool,
     handle_drag: Mutex<Option<HandleDrag>>,
     /// 用户拖完把手时通知（图形界面用来记住位置）
+    #[allow(clippy::type_complexity)] // 仅此一处用到，不值得单独起类型别名
     on_handle_moved: Mutex<Option<Box<dyn Fn(f32) + Send + Sync>>>,
 }
 
@@ -690,23 +699,64 @@ impl Shared {
         }
     }
 
-    /// 把画好的内容叠到半透明浅色底板上贴出去；底板后面的模糊由系统做（见 `enable_system_blur`）。
+    /// 把画好的内容叠到半透明浅色底板上，交给窗口线程贴出去；底板后面的模糊由系统做（见 `enable_system_blur`）。
+    /// 在后台绘制线程上执行。
     fn refresh_toolbar_glass(&self) {
-        let tb = self.toolbar_hwnd();
-        let content = self.toolbar_content.lock().unwrap();
-        if let Some(content) = content.as_ref() {
-            present(
-                tb,
+        let frame = {
+            let content = self.toolbar_content.lock().unwrap();
+            let Some(content) = content.as_ref() else {
+                return;
+            };
+            compose(
                 content,
                 overlay_scale(self),
                 (TOOLBAR_HEIGHT / 2) as f32,
                 // 几乎不透明的浅色底，不描边：圆角边缘只靠逐像素透明度抗锯齿，深色画面上不再有白边
                 Backdrop::Tint { rgb: (248, 250, 253), alpha: 0.94 },
                 None,
-                // 正在滑入滑出时按动画当时的透明度贴，不然重画的那一帧会闪一下
-                toolbar_opacity(self.toolbar_shown()),
-            );
+                "overlay-toolbar",
+            )
+        };
+        if let Some(frame) = frame {
+            *self.toolbar_frame.lock().unwrap() = Some(frame);
+            self.post_present();
         }
+    }
+
+    /// 通知窗口线程把合成好的帧贴上去。
+    fn post_present(&self) {
+        let hwnd = self.hwnd();
+        if !hwnd.is_null() {
+            unsafe { PostMessageW(hwnd, WM_APP_PRESENT, 0, 0) };
+        }
+    }
+
+    /// 把后台合成好的帧贴到工具条、状态角标上。在窗口线程上执行：
+    /// 工具条动画每帧也在这个线程上改透明度，两边不会同时更新同一个窗口。
+    fn apply_composed_frames(&self) {
+        let toolbar = self.toolbar_frame.lock().unwrap().take();
+        if let Some(frame) = toolbar {
+            // 正在滑入滑出时按动画此刻的透明度贴，不然重画的那一帧会闪一下
+            frame.apply(self.toolbar_hwnd(), toolbar_opacity(self.toolbar_shown()));
+        }
+        let stats = self.stats_frame.lock().unwrap().take();
+        if let Some(frame) = stats {
+            frame.apply(self.stats_hwnd(), 255);
+        }
+    }
+
+    /// 停掉后台绘制线程并等它退出（窗口线程上调用，销毁浮层窗口之前）。
+    ///
+    /// 绘制线程只读窗口大小、合成位图、`PostMessage`，从不同步等窗口线程，所以这里等它不会死锁。
+    fn stop_overlay_renderer(&self) {
+        // 先关掉发送端（锁随即放开），线程处理完手上的就退出
+        drop(self.render_tx.lock().unwrap().take());
+        let thread = self.render_thread.lock().unwrap().take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+        self.toolbar_frame.lock().unwrap().take();
+        self.stats_frame.lock().unwrap().take();
     }
 
     /// 重画状态角标：底板几乎全透明（90% 透明），字是实的。在后台绘制线程上执行。
@@ -736,17 +786,12 @@ impl Shared {
         let began = Instant::now();
         if let Some((content, ())) =
             render_content(rc.right, rc.bottom, scale, |hdc, logical| paint_stats_badge(hdc, logical, hud.as_ref(), mode))
+            // 80% 透明的黑底，不画边框
+            && let Some(frame) =
+                compose(&content, scale, 12.0, Backdrop::Tint { rgb: (0, 0, 0), alpha: 0.2 }, None, "overlay-stats")
         {
-            present(
-                st,
-                &content,
-                scale,
-                12.0,
-                // 80% 透明的黑底，不画边框
-                Backdrop::Tint { rgb: (0, 0, 0), alpha: 0.2 },
-                None,
-                255,
-            );
+            *self.stats_frame.lock().unwrap() = Some(frame);
+            self.post_present();
         }
         let ms = began.elapsed().as_secs_f64() * 1000.0;
         if ms > 15.0 {
@@ -789,9 +834,12 @@ enum RenderJob {
 
 /// 浮层的后台绘制线程：超采样画字、合成透明度都比较费时（十几到几十毫秒），
 /// 放在窗口线程上会拖住窗口，视频子窗口也跟着卡。这里攒一批请求只做最后一次。
-fn spawn_overlay_renderer(shared: Arc<Shared>) -> std::sync::mpsc::Sender<RenderJob> {
+///
+/// 线程只合成位图，贴到窗口上（`UpdateLayeredWindow`）由窗口线程做（见 [`WM_APP_PRESENT`]）。
+/// 发送端丢掉后线程退出；返回的句柄由窗口线程在销毁浮层窗口前 join。
+fn spawn_overlay_renderer(shared: Arc<Shared>) -> (std::sync::mpsc::Sender<RenderJob>, Option<JoinHandle<()>>) {
     let (tx, rx) = std::sync::mpsc::channel::<RenderJob>();
-    let _ = std::thread::Builder::new().name("ggyc-overlay-render".into()).spawn(move || {
+    let thread = std::thread::Builder::new().name("ggyc-overlay-render".into()).spawn(move || {
         while let Ok(first) = rx.recv() {
             let (mut toolbar, mut stats) = (false, false);
             for job in std::iter::once(first).chain(rx.try_iter()) {
@@ -808,7 +856,8 @@ fn spawn_overlay_renderer(shared: Arc<Shared>) -> std::sync::mpsc::Sender<Render
             }
         }
     });
-    tx
+    let thread = thread.map_err(|err| diag::warn!("win-client: cannot start overlay render thread: {err}")).ok();
+    (tx, thread)
 }
 
 /// 浮层按主窗口的 DPI 放大。
@@ -1310,6 +1359,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_APP_QUIT => {
             *shared.closed_size.lock().unwrap() = unsafe { normal_logical_size(hwnd, &shared) };
+            // 先停掉后台绘制线程（关通道并等它退出），再销毁它会用到的浮层窗口
+            shared.stop_overlay_renderer();
             let tb = shared.toolbar_hwnd.swap(0, Ordering::Relaxed) as HWND;
             let st = shared.stats_hwnd.swap(0, Ordering::Relaxed) as HWND;
             let hd = shared.handle_hwnd.swap(0, Ordering::Relaxed) as HWND;
@@ -1357,7 +1408,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let hits = paint_stage_screen(hdc, rc, window_scale(hwnd), &shared.device_name, &stage, hover, copied);
                 *shared.main_hits.lock().unwrap() = hits;
             }
-            unsafe { EndPaint(hwnd, &mut ps) };
+            unsafe { EndPaint(hwnd, &ps) };
             return 0;
         }
         WM_TIMER if wparam == CHILD_TIMER => {
@@ -1447,6 +1498,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_APP_REFRESH_OVERLAYS => {
             shared.sync_overlays();
+            return 0;
+        }
+        WM_APP_PRESENT => {
+            shared.apply_composed_frames();
             return 0;
         }
         WM_APP_CURSOR => {
@@ -1753,6 +1808,7 @@ fn ui_thread(
         let st_cls = wide("GgycStatsOverlay");
         let hd_cls = wide("GgycToolbarHandle");
 
+        #[allow(clippy::manual_dangling_ptr)] // 这里是 MAKEINTRESOURCE(1)：资源 ID 1，不是悬垂指针，不能换成 dangling()
         let big_icon = LoadImageW(
             hinstance,
             1 as *const u16,
@@ -1761,6 +1817,7 @@ fn ui_thread(
             0,
             LR_DEFAULTSIZE | LR_SHARED,
         ) as HICON;
+        #[allow(clippy::manual_dangling_ptr)] // 这里是 MAKEINTRESOURCE(1)：资源 ID 1，不是悬垂指针，不能换成 dangling()
         let sm_icon = LoadImageW(
             hinstance,
             1 as *const u16,
@@ -1919,7 +1976,9 @@ fn ui_thread(
             shared.handle_hwnd.store(hd_hwnd as usize, Ordering::Relaxed);
         }
 
-        *shared.render_tx.lock().unwrap() = Some(spawn_overlay_renderer(shared.clone()));
+        let (render_tx, render_thread) = spawn_overlay_renderer(shared.clone());
+        *shared.render_tx.lock().unwrap() = Some(render_tx);
+        *shared.render_thread.lock().unwrap() = render_thread;
         let hook = spawn_keyboard_hook();
         SetTimer(hwnd, CHILD_TIMER, 300, None);
         SetTimer(hwnd, OVERLAY_TIMER, 60, None);
@@ -1937,8 +1996,8 @@ fn ui_thread(
             PostThreadMessageW(tid, WM_QUIT, 0, 0);
             let _ = thread.join();
         }
-        // 关掉发送端，后台绘制线程收不到请求就退出
-        *shared.render_tx.lock().unwrap() = None;
+        // 正常情况下 WM_APP_QUIT 已经停掉了后台绘制线程；窗口被别的方式销毁时在这里补上
+        shared.stop_overlay_renderer();
         UnregisterClassW(main_cls.as_ptr(), hinstance);
         UnregisterClassW(vh_cls.as_ptr(), hinstance);
         UnregisterClassW(tb_cls.as_ptr(), hinstance);
@@ -2016,6 +2075,9 @@ impl WinSessionHandle {
             toolbar_content: Mutex::new(None),
             toolbar_key: Mutex::new(String::new()),
             render_tx: Mutex::new(None),
+            render_thread: Mutex::new(None),
+            toolbar_frame: Mutex::new(None),
+            stats_frame: Mutex::new(None),
             stats_key: Mutex::new((String::new(), None)),
             toolbar_hover: Mutex::new(None),
             toast: Mutex::new(None),
@@ -2138,9 +2200,11 @@ impl WinSessionHandle {
     }
 
     /// 这台设备记住的角标样子（会话开始前调用，不触发通知）。
+    ///
+    /// 调用方在 Tokio 线程上：摆放浮层（`ShowWindow`、`SetWindowPos`…）只能在窗口线程上做，
+    /// 这里只记下样子，再投递消息让窗口线程去摆、去重画。
     pub fn set_initial_stats_mode(&self, mode: StatsMode) {
         self.shared.stats_mode.store(mode.to_u8(), Ordering::Relaxed);
-        self.shared.sync_overlays();
         self.shared.request_overlay_refresh();
     }
 
@@ -2238,6 +2302,11 @@ impl Drop for Chain {
 struct AudioPlayback {
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
+    jitter: AudioJitter,
+}
+
+/// 抖动缓冲的排期部分（不碰 GStreamer，可以单独测试）：决定每个包丢掉还是在什么时刻播放。
+struct AudioJitter {
     target: Duration,
     /// 缓冲最浅到多少：画面有播放缓冲时（均衡、流畅模式）声音攒同样多，不然声音比画面早；
     /// 再加上用户设的声音延后量
@@ -2263,6 +2332,8 @@ struct AudioJitterStats {
     rebased_late: u64,
     dropped_backlog: u64,
     dropped_old: u64,
+    /// 序号乱跳（大幅往前或往回）后重新定起点的次数
+    resynced: u64,
     max_target_ms: u64,
 }
 
@@ -2284,6 +2355,11 @@ const AUDIO_MIN_LEAD: Duration = Duration::from_millis(15);
 /// 积压超过“目标 × 2 + 这么多”就丢包追上。上限跟着目标放宽：抖动大时，
 /// 早到的包本来就会比目标多出将近一个目标的量，不该当成积压去丢。
 const AUDIO_MAX_EXTRA: Duration = Duration::from_millis(10);
+/// 包的播放时刻比“积压上限”还晚这么多：不是积压，是序号往前乱跳了（对方重新开始计数、包被改坏等），
+/// 按这个包重新定起点。以前这种包被当成积压丢掉，却把“最后的序号”记成了极大值，之后正常的包全被当成旧包丢掉，永久静音。
+const AUDIO_RESYNC_AHEAD: Duration = Duration::from_secs(1);
+/// 包比最后推进去的那个还早这么多：不是乱序晚到，是序号往回跳了（对方重新开始计数），按这个包重新定起点。
+const AUDIO_RESYNC_BACK: Duration = Duration::from_millis(500);
 
 /// 声音偏移为正时声音缓冲要多攒的量。
 fn audio_extra(offset_ms: i32) -> Duration {
@@ -2328,9 +2404,49 @@ impl AudioPlayback {
             .map_err(|_| anyhow::anyhow!("src 不是 AppSrc"))?;
         pipeline.set_latency(Some(gst::ClockTime::ZERO));
         pipeline.set_state(gst::State::Playing).context("启动声音播放失败")?;
-        Ok(Self {
-            pipeline,
-            appsrc,
+        Ok(Self { pipeline, appsrc, jitter: AudioJitter::new() })
+    }
+
+    fn set_floor(&mut self, video_delay: Option<Duration>) {
+        self.jitter.set_floor(video_delay);
+    }
+
+    fn set_extra(&mut self, extra: Duration) {
+        self.jitter.set_extra(extra);
+    }
+
+    fn push(&mut self, seq: u32, payload: &[u8]) -> Result<()> {
+        if let Some(bus) = self.pipeline.bus()
+            && let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
+            && let gst::MessageView::Error(e) = msg.view()
+        {
+            bail!("声音播放出错: {}", e.error());
+        }
+        let dur = ct(opus_packet_duration(payload).unwrap_or(Duration::from_millis(10)));
+        let now = self.pipeline.current_running_time().unwrap_or(gst::ClockTime::ZERO);
+        let Some((pts, discont)) = self.jitter.place(seq, dur, now) else {
+            return Ok(());
+        };
+
+        let mut buffer = gst::Buffer::from_slice(payload.to_vec());
+        {
+            let b = buffer.get_mut().unwrap();
+            b.set_pts(pts);
+            b.set_duration(dur);
+            if discont {
+                b.set_flags(gst::BufferFlags::DISCONT);
+            }
+        }
+        self.appsrc
+            .push_buffer(buffer)
+            .map_err(|e| anyhow::anyhow!("音频 push_buffer 失败: {e:?}"))?;
+        Ok(())
+    }
+}
+
+impl AudioJitter {
+    fn new() -> Self {
+        Self {
             target: AUDIO_TARGET_MIN,
             floor: AUDIO_TARGET_MIN,
             video_delay: None,
@@ -2340,7 +2456,7 @@ impl AudioPlayback {
             discont: true,
             last_late: Instant::now(),
             stats: AudioJitterStats { max_target_ms: AUDIO_TARGET_MIN.as_millis() as u64, ..Default::default() },
-        })
+        }
     }
 
     /// 画面的播放缓冲变了。变深了马上按新深度重新定起点（断一下）；
@@ -2379,16 +2495,21 @@ impl AudioPlayback {
         self.discont = true;
     }
 
-    fn push(&mut self, seq: u32, payload: &[u8]) -> Result<()> {
-        if let Some(bus) = self.pipeline.bus()
-            && let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
-            && let gst::MessageView::Error(e) = msg.view()
-        {
-            bail!("声音播放出错: {}", e.error());
+    /// 序号乱跳：按这个包重新定起点（不加深缓冲，这不是网络抖动）。
+    fn resync(&mut self, seq: u32, now: gst::ClockTime, why: &str) {
+        self.stats.resynced += 1;
+        // 只记前几次，序号一直乱跳时不刷屏
+        if self.stats.resynced <= 5 {
+            diag::warn!("win-client: audio sequence jumped ({why}), resyncing at seq {seq}");
         }
-        let dur = ct(opus_packet_duration(payload).unwrap_or(Duration::from_millis(10)));
-        let now = self.pipeline.current_running_time().unwrap_or(gst::ClockTime::ZERO);
+        self.rebase(seq, now);
+    }
 
+    /// 第 `seq` 号包（时长 `dur`）现在（管线运行时间 `now`）到了：返回它的播放时间戳和是否要标 DISCONT；
+    /// 该丢掉时返回 None。
+    ///
+    /// 序号按“相对起点的有符号差”比较（`wrapping_sub` 后当 i32），`u32` 绕回 0 时照样连续。
+    fn place(&mut self, seq: u32, dur: gst::ClockTime, now: gst::ClockTime) -> Option<(gst::ClockTime, bool)> {
         // 一段时间没有来晚的包：缓冲变浅一档（多出来的积压由下面的“丢包追上”消化）
         if self.target > self.floor && self.last_late.elapsed() >= AUDIO_TARGET_DECAY_AFTER {
             self.target = self.target.saturating_sub(AUDIO_TARGET_STEP_DOWN).max(self.floor);
@@ -2402,57 +2523,68 @@ impl AudioPlayback {
         // 序号差按有符号算：比起点还早的（乱序晚到）是负数
         let index = i64::from(seq.wrapping_sub(base_seq) as i32);
         if index < 0 || self.last_index.is_some_and(|last| index <= last) {
-            self.stats.dropped_old += 1;
-            return Ok(());
-        }
-        let mut pts = base_pts + dur * index as u64;
-        if pts < now + ct(AUDIO_MIN_LEAD) {
-            // 来晚了：缓冲加深一档，按这个包重新定起点
-            self.stats.rebased_late += 1;
-            self.target = (self.target + AUDIO_TARGET_STEP_UP).min(AUDIO_TARGET_MAX.max(self.floor + AUDIO_TARGET_STEP_UP * 4));
-            self.stats.max_target_ms = self.stats.max_target_ms.max(self.target.as_millis() as u64);
-            self.last_late = Instant::now();
-            self.rebase(seq, now);
-            pts = now + ct(self.target);
-        } else if pts > now + ct(self.target * 2 + AUDIO_MAX_EXTRA) {
-            // 积压太多：丢掉这一包，起点前移一帧，后面的包接上不留空当
-            self.stats.dropped_backlog += 1;
-            self.base = Some((base_seq, base_pts.saturating_sub(dur)));
-            self.last_index = Some(index);
-            return Ok(());
-        }
-        let index = i64::from(seq.wrapping_sub(self.base.unwrap().0) as i32);
-        self.last_index = Some(index);
-
-        let mut buffer = gst::Buffer::from_slice(payload.to_vec());
-        {
-            let b = buffer.get_mut().unwrap();
-            b.set_pts(pts);
-            b.set_duration(dur);
-            if self.discont {
-                b.set_flags(gst::BufferFlags::DISCONT);
+            // 比最后推进去的早多少帧（没推过时和起点比）
+            let back = self.last_index.unwrap_or(0).max(0) - index;
+            if dur.nseconds().saturating_mul(back.unsigned_abs()) <= AUDIO_RESYNC_BACK.as_nanos() as u64 {
+                self.stats.dropped_old += 1;
+                return None;
+            }
+            // 往回跳了一大截：对方重新开始计数了，不然之后的包要等很久才会被当成新包
+            self.resync(seq, now, "backward");
+        } else {
+            // 起点 + index 帧；算溢出了也当作序号乱跳
+            let pts = dur
+                .nseconds()
+                .checked_mul(index as u64)
+                .and_then(|off| base_pts.nseconds().checked_add(off))
+                .map(gst::ClockTime::from_nseconds);
+            let backlog_limit = now + ct(self.target * 2 + AUDIO_MAX_EXTRA);
+            match pts {
+                Some(pts) if pts < now + ct(AUDIO_MIN_LEAD) => {
+                    // 来晚了：缓冲加深一档，按这个包重新定起点
+                    self.stats.rebased_late += 1;
+                    self.target =
+                        (self.target + AUDIO_TARGET_STEP_UP).min(AUDIO_TARGET_MAX.max(self.floor + AUDIO_TARGET_STEP_UP * 4));
+                    self.stats.max_target_ms = self.stats.max_target_ms.max(self.target.as_millis() as u64);
+                    self.last_late = Instant::now();
+                    self.rebase(seq, now);
+                }
+                Some(pts) if pts <= backlog_limit => {}
+                Some(pts) if pts <= backlog_limit + ct(AUDIO_RESYNC_AHEAD) => {
+                    // 积压太多：丢掉这一包，起点前移一帧，后面的包接上不留空当
+                    self.stats.dropped_backlog += 1;
+                    self.base = Some((base_seq, base_pts.saturating_sub(dur)));
+                    self.last_index = Some(index);
+                    return None;
+                }
+                _ => {
+                    // 比积压上限还晚一大截：序号往前乱跳了
+                    self.resync(seq, now, "forward");
+                }
             }
         }
-        self.discont = false;
+        let (base_seq, base_pts) = self.base.unwrap();
+        let index = i64::from(seq.wrapping_sub(base_seq) as i32);
+        self.last_index = Some(index);
+        let pts = base_pts + dur * index as u64;
+        let discont = std::mem::take(&mut self.discont);
         self.stats.pushed += 1;
-        self.appsrc
-            .push_buffer(buffer)
-            .map_err(|e| anyhow::anyhow!("音频 push_buffer 失败: {e:?}"))?;
-        Ok(())
+        Some((pts, discont))
     }
 }
 
 impl Drop for AudioPlayback {
     fn drop(&mut self) {
-        let s = self.stats;
+        let s = self.jitter.stats;
         diag::log!(
-            "win-client: audio jitter buffer pushed={} late_rebase={} backlog_drop={} old_drop={} max_target_ms={} final_target_ms={}",
+            "win-client: audio jitter buffer pushed={} late_rebase={} backlog_drop={} old_drop={} resync={} max_target_ms={} final_target_ms={}",
             s.pushed,
             s.rebased_late,
             s.dropped_backlog,
             s.dropped_old,
+            s.resynced,
             s.max_target_ms,
-            self.target.as_millis()
+            self.jitter.target.as_millis()
         );
         let _ = self.pipeline.set_state(gst::State::Null);
     }
@@ -2863,5 +2995,95 @@ mod opus_toc_tests {
         // 任意帧数（code 3），3 帧 × 10 ms
         assert_eq!(opus_packet_duration(&[0xF3, 0x03]), Some(Duration::from_millis(30)));
         assert_eq!(opus_packet_duration(&[]), None);
+    }
+}
+
+#[cfg(test)]
+mod audio_jitter_tests {
+    use super::*;
+
+    const DUR: gst::ClockTime = gst::ClockTime::from_mseconds(10);
+
+    /// 依次送 `seqs`，每个包隔 10 ms 到达（从 `t0` 开始），返回每个包是否被推进去。
+    fn feed(j: &mut AudioJitter, t0: u64, seqs: impl IntoIterator<Item = u32>) -> Vec<bool> {
+        seqs.into_iter()
+            .enumerate()
+            .map(|(i, seq)| j.place(seq, DUR, gst::ClockTime::from_mseconds(t0 + i as u64 * 10)).is_some())
+            .collect()
+    }
+
+    #[test]
+    fn steady_stream_is_pushed_with_increasing_pts() {
+        let mut j = AudioJitter::new();
+        let mut last = None;
+        for i in 0..50u32 {
+            let (pts, discont) = j.place(100 + i, DUR, gst::ClockTime::from_mseconds(u64::from(i) * 10)).unwrap();
+            assert_eq!(discont, i == 0);
+            assert!(last.is_none_or(|l| pts > l));
+            last = Some(pts);
+        }
+        assert_eq!(j.stats.pushed, 50);
+    }
+
+    #[test]
+    fn slightly_reordered_packet_is_dropped_as_old() {
+        let mut j = AudioJitter::new();
+        assert_eq!(feed(&mut j, 0, [10, 11, 12, 11, 13]), [true, true, true, false, true]);
+        assert_eq!(j.stats.dropped_old, 1);
+        assert_eq!(j.stats.resynced, 0);
+    }
+
+    #[test]
+    fn huge_forward_jump_resyncs_instead_of_muting() {
+        let mut j = AudioJitter::new();
+        assert!(feed(&mut j, 0, 0..20).iter().all(|&ok| ok));
+        // 序号往前跳了一大截，然后按新序号继续
+        let jumped: Vec<u32> = (0..50).map(|i| 1_000_000 + i).collect();
+        let pushed = feed(&mut j, 200, jumped);
+        assert!(pushed.iter().all(|&ok| ok), "{pushed:?}");
+        assert_eq!(j.stats.resynced, 1);
+    }
+
+    #[test]
+    fn single_bogus_forward_packet_does_not_mute_following_packets() {
+        let mut j = AudioJitter::new();
+        assert!(feed(&mut j, 0, 0..20).iter().all(|&ok| ok));
+        // 一个序号坏掉的包，之后接着原来的序号：后面的包不能全被当成旧包丢掉
+        let mut seqs = vec![0x7FFF_0000u32];
+        seqs.extend(20..60);
+        let pushed = feed(&mut j, 200, seqs);
+        assert!(pushed.iter().skip(1).all(|&ok| ok), "{pushed:?}");
+        assert!(j.stats.dropped_old == 0, "{:?}", j.stats);
+    }
+
+    #[test]
+    fn sequence_restart_resyncs() {
+        let mut j = AudioJitter::new();
+        assert!(feed(&mut j, 0, 5000..5020).iter().all(|&ok| ok));
+        // 对方重新从 0 开始计数
+        let pushed = feed(&mut j, 200, 0..30);
+        assert!(pushed.iter().all(|&ok| ok), "{pushed:?}");
+        assert_eq!(j.stats.resynced, 1);
+    }
+
+    #[test]
+    fn sequence_wraparound_is_continuous() {
+        let mut j = AudioJitter::new();
+        let seqs: Vec<u32> = (0..40u32).map(|i| (u32::MAX - 19).wrapping_add(i)).collect();
+        let pushed = feed(&mut j, 0, seqs);
+        assert!(pushed.iter().all(|&ok| ok), "{pushed:?}");
+        assert_eq!(j.stats.resynced, 0);
+        assert_eq!(j.stats.rebased_late, 0);
+    }
+
+    #[test]
+    fn moderate_backlog_is_still_dropped_to_catch_up() {
+        let mut j = AudioJitter::new();
+        assert!(j.place(0, DUR, gst::ClockTime::ZERO).is_some());
+        // 一下子来了一串（对方时钟快 / 突发）：超出积压上限的那些丢掉追上，不算序号乱跳
+        let burst: Vec<bool> = (1..12).map(|seq| j.place(seq, DUR, gst::ClockTime::ZERO).is_some()).collect();
+        assert!(burst.iter().any(|&ok| !ok), "{burst:?}");
+        assert!(j.stats.dropped_backlog > 0);
+        assert_eq!(j.stats.resynced, 0);
     }
 }

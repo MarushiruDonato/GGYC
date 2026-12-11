@@ -3,7 +3,8 @@
 //! 分两步：
 //! 1. [`render_content`]：把文字、按钮这些“内容”按 3 倍大小分别画在黑底和白底上，缩小后由两次结果
 //!    算出每个像素的颜色和不透明度。这样内容本身（字、按钮）是实的，只有底板按需要透明。
-//! 2. [`present`]：把内容叠到半透明底板上，按圆角轮廓抗锯齿，用 `UpdateLayeredWindow` 贴到分层窗口上。
+//! 2. [`compose`]：把内容叠到半透明底板上，按圆角轮廓抗锯齿（可在后台线程做）；
+//!    [`Composed::apply`] 在窗口线程上用 `UpdateLayeredWindow` 贴到分层窗口上。
 //!
 //! 内容按窗口 DPI 放大，高分屏上不会显得很小；圆角边缘平滑（以前用 `SetWindowRgn` 裁圆角有锯齿）。
 
@@ -112,7 +113,7 @@ pub fn render_content<R>(
         let screen = GetDC(null_mut());
         let result = (|| {
             let mut big = Dib::new(screen, phys_w * SS, phys_h * SS)?;
-            SetGraphicsMode(big.dc, GM_ADVANCED as i32);
+            SetGraphicsMode(big.dc, GM_ADVANCED);
             let k = scale * SS as f32;
             let xf = XFORM { eM11: k, eM12: 0.0, eM21: 0.0, eM22: k, eDx: 0.0, eDy: 0.0 };
             SetWorldTransform(big.dc, &xf);
@@ -174,26 +175,61 @@ fn downsample(src: &[u8], w: i32, h: i32) -> Vec<[f32; 3]> {
     out
 }
 
-/// 把内容叠到底板上，按圆角轮廓（`radius` 逻辑像素）抗锯齿后贴到分层窗口。
-/// `border` 是轮廓内侧 1 像素描边的颜色和不透明度；`opacity` 是整个窗口再乘的不透明度（动画用，255 为不变）。
-pub fn present(
-    hwnd: HWND,
+/// 合成好、等着贴到分层窗口上的一帧（预乘 alpha 的 BGRA 位图）。
+///
+/// 合成费时，放在后台绘制线程上做；[`Composed::apply`]（`UpdateLayeredWindow`）要在窗口线程上调，
+/// 这样同一个窗口不会被两个线程同时更新（工具条动画每帧也在窗口线程上改它的透明度）。
+pub struct Composed {
+    dib: Dib,
+}
+
+// Dib 里只有 GDI 句柄（进程内各线程通用）和它自己的像素内存；同一时刻只有一个线程拿着它。
+unsafe impl Send for Composed {}
+
+impl Composed {
+    /// 贴到分层窗口上。`opacity` 是整个窗口再乘的不透明度（动画用，255 为不变）。在窗口所属线程上调用。
+    pub fn apply(&self, hwnd: HWND, opacity: u8) {
+        if hwnd.is_null() {
+            return;
+        }
+        let size = SIZE { cx: self.dib.w, cy: self.dib.h };
+        let origin = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: opacity,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            let screen = GetDC(null_mut());
+            UpdateLayeredWindow(hwnd, screen, null(), &size, self.dib.dc, &origin, 0, &blend, ULW_ALPHA);
+            ReleaseDC(null_mut(), screen);
+        }
+    }
+}
+
+/// 把内容叠到底板上，按圆角轮廓（`radius` 逻辑像素）抗锯齿，得到可以贴到分层窗口上的一帧。
+/// 可以在任何线程上调用。`dump_name` 是调试转储（`GGYC_OVERLAY_DUMP`）用的文件名。
+pub fn compose(
     content: &Content,
     scale: f32,
     radius: f32,
     backdrop: Backdrop,
     border: Option<((u8, u8, u8), f32)>,
-    opacity: u8,
-) {
+    dump_name: &str,
+) -> Option<Composed> {
     let (w, h) = (content.w, content.h);
-    if hwnd.is_null() || w <= 0 || h <= 0 {
-        return;
+    if w <= 0 || h <= 0 {
+        return None;
     }
     let r_phys = radius * scale;
     let unit = |c: u8| f32::from(c) / 255.0;
     unsafe {
         let screen = GetDC(null_mut());
-        if let Some(mut out) = Dib::new(screen, w, h) {
+        let out = Dib::new(screen, w, h);
+        ReleaseDC(null_mut(), screen);
+        let mut out = out?;
+        {
             let dst = out.pixels();
             for y in 0..h as usize {
                 for x in 0..w as usize {
@@ -235,19 +271,12 @@ pub fn present(
             }
             // 调试用：设了 GGYC_OVERLAY_DUMP=目录 时把合成结果存成 BMP（工具条不进截屏，只能这样看）
             if let Some(dir) = std::env::var_os("GGYC_OVERLAY_DUMP") {
-                dump_bmp(&std::path::Path::new(&dir).join(format!("overlay-{}.bmp", hwnd as usize)), dst, w, h);
+                dump_bmp(&std::path::Path::new(&dir).join(format!("{dump_name}.bmp")), dst, w, h);
             }
-            let size = SIZE { cx: w, cy: h };
-            let origin = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: opacity,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            UpdateLayeredWindow(hwnd, screen, null(), &size, out.dc, &origin, 0, &blend, ULW_ALPHA);
         }
-        ReleaseDC(null_mut(), screen);
+        // 像素是直接写进 DIB 内存的，交给别的线程贴之前确保 GDI 那边没有挂着的批处理
+        GdiFlush();
+        Some(Composed { dib: out })
     }
 }
 
@@ -330,7 +359,7 @@ pub fn present_handle(hwnd: HWND, w: i32, h: i32, scale: f32, hover: bool) {
 /// 把预乘 alpha 的 BGRA 像素存成 32 位 BMP（铺在白底上，方便直接看）。
 fn dump_bmp(path: &std::path::Path, bgra: &[u8], w: i32, h: i32) {
     let mut px = Vec::with_capacity(bgra.len());
-    for p in bgra.chunks_exact(4) {
+    for p in bgra.as_chunks::<4>().0.iter() {
         let a = u16::from(p[3]);
         for c in &p[..3] {
             px.push((u16::from(*c) + (255 - a)).min(255) as u8);
@@ -353,6 +382,23 @@ fn dump_bmp(path: &std::path::Path, bgra: &[u8], w: i32, h: i32) {
     let _ = std::fs::write(path, data);
 }
 
+/// 只改分层窗口整体的不透明度，内容不动（工具条滑入滑出的动画每帧调一次，不重画）。
+/// 窗口还没贴过内容时什么也不做。
+pub fn set_opacity(hwnd: HWND, opacity: u8) {
+    if hwnd.is_null() {
+        return;
+    }
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: opacity,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    unsafe {
+        UpdateLayeredWindow(hwnd, null_mut(), null(), null(), null_mut(), null(), 0, &blend, ULW_ALPHA);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::rounded_coverage;
@@ -368,22 +414,5 @@ mod tests {
         let d = 20.0 - 20.0 * std::f32::consts::FRAC_1_SQRT_2;
         let edge = rounded_coverage(d, d, w, h, r);
         assert!(edge > 0.2 && edge < 0.8, "{edge}");
-    }
-}
-
-/// 只改分层窗口整体的不透明度，内容不动（工具条滑入滑出的动画每帧调一次，不重画）。
-/// 窗口还没贴过内容时什么也不做。
-pub fn set_opacity(hwnd: HWND, opacity: u8) {
-    if hwnd.is_null() {
-        return;
-    }
-    let blend = BLENDFUNCTION {
-        BlendOp: AC_SRC_OVER as u8,
-        BlendFlags: 0,
-        SourceConstantAlpha: opacity,
-        AlphaFormat: AC_SRC_ALPHA as u8,
-    };
-    unsafe {
-        UpdateLayeredWindow(hwnd, null_mut(), null(), null(), null_mut(), null(), 0, &blend, ULW_ALPHA);
     }
 }

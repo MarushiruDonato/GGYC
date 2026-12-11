@@ -18,7 +18,7 @@ use windows_sys::Win32::{
         CreateFontW, CreatePen, CreateSolidBrush, GM_ADVANCED, MWT_IDENTITY, ModifyWorldTransform,
         SetGraphicsMode, SetWorldTransform, XFORM, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
         DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
-        DeleteObject, DrawTextW, FillRect, HDC, LineTo, MoveToEx, PS_SOLID, RoundRect,
+        DeleteObject, DrawTextW, FillRect, HDC, HFONT, HGDIOBJ, LineTo, MoveToEx, PS_SOLID, RoundRect,
         SRCCOPY, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
     },
     System::{
@@ -95,6 +95,8 @@ pub enum ToolbarItemKind {
     Quality,
     Audio,
     SpecialKeys,
+    /// 预留入口：当前工具条尚未构造该项，处理分支保留。
+    #[allow(dead_code)]
     FileTransfer,
     Fullscreen,
     Pin,
@@ -223,7 +225,45 @@ pub fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
     }
 }
 
-fn make_font(height: i32, weight: i32) -> windows_sys::Win32::Graphics::Gdi::HFONT {
+/// 一组画字用的字体。创建时把第一个选进 DC 并记下 DC 原来的字体，丢掉时先换回原来的再删。
+///
+/// 不要删仍选在 DC 里的字体（GDI 的约定）：系统只是先记下、等它被换出或 DC 删掉时才真正释放，
+/// DC 一直留着用时（比如调用方传进来的 DC）字体就一直占着，DC 里还留着一个已删掉的句柄。
+/// 用这个守卫，提前 `return` 的分支也会换回去。要在 DC 删掉之前丢掉。
+struct ScopedFonts<const N: usize> {
+    hdc: HDC,
+    old: HGDIOBJ,
+    fonts: [HFONT; N],
+}
+
+impl<const N: usize> ScopedFonts<N> {
+    /// `specs` 是每个字体的（字号, 粗细）。
+    fn new(hdc: HDC, specs: [(i32, i32); N]) -> Self {
+        let fonts = specs.map(|(height, weight)| make_font(height, weight));
+        let old = match fonts.first() {
+            Some(&f) => unsafe { SelectObject(hdc, f) },
+            None => null_mut(),
+        };
+        Self { hdc, old, fonts }
+    }
+}
+
+impl<const N: usize> Drop for ScopedFonts<N> {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.old.is_null() {
+                SelectObject(self.hdc, self.old);
+            }
+            for f in self.fonts {
+                if !f.is_null() {
+                    DeleteObject(f);
+                }
+            }
+        }
+    }
+}
+
+fn make_font(height: i32, weight: i32) -> HFONT {
     let face = wide("Microsoft YaHei UI");
     unsafe {
         CreateFontW(
@@ -248,7 +288,7 @@ fn make_font(height: i32, weight: i32) -> windows_sys::Win32::Graphics::Gdi::HFO
 fn fill_round_rect(hdc: HDC, rc: RECT, radius: i32, fill: u32, border: u32) {
     unsafe {
         let brush = CreateSolidBrush(fill);
-        let pen = CreatePen(PS_SOLID as i32, 1, border);
+        let pen = CreatePen(PS_SOLID, 1, border);
         let ob = SelectObject(hdc, brush);
         let op = SelectObject(hdc, pen);
         RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
@@ -366,7 +406,7 @@ pub fn paint_stage_screen(
         let mem_dc = CreateCompatibleDC(hdc);
         let bmp = CreateCompatibleBitmap(hdc, pw, ph);
         let old_bmp = SelectObject(mem_dc, bmp);
-        SetGraphicsMode(mem_dc, GM_ADVANCED as i32);
+        SetGraphicsMode(mem_dc, GM_ADVANCED);
         let xf = XFORM { eM11: scale, eM12: 0.0, eM21: 0.0, eM22: scale, eDx: 0.0, eDy: 0.0 };
         SetWorldTransform(mem_dc, &xf);
         SetBkMode(mem_dc, TRANSPARENT as i32);
@@ -377,11 +417,8 @@ pub fn paint_stage_screen(
         FillRect(mem_dc, &full, bg);
         DeleteObject(bg);
 
-        let f_title = make_font(22, 600);
-        let f_sub = make_font(13, 400);
-        let f_body = make_font(12, 400);
-        let f_btn = make_font(13, 600);
-        let f_mono = make_font(12, 400);
+        let fonts = ScopedFonts::new(mem_dc, [(22, 600), (13, 400), (12, 400), (13, 600), (12, 400)]);
+        let [f_title, f_sub, f_body, f_btn, f_mono] = fonts.fonts;
 
         match stage {
             SessionStage::Connecting { step, round, detail } => {
@@ -429,7 +466,7 @@ pub fn paint_stage_screen(
                     if i > 0 {
                         let prev_cx = left + pad_x + col_w * (i as i32 - 1) + col_w / 2;
                         let line_col = if i <= cur_idx { rgb(37, 99, 235) } else { rgb(226, 232, 240) };
-                        let pen = CreatePen(PS_SOLID as i32, 2, line_col);
+                        let pen = CreatePen(PS_SOLID, 2, line_col);
                         let op = SelectObject(mem_dc, pen);
                         MoveToEx(mem_dc, prev_cx + 10, cy, null_mut());
                         LineTo(mem_dc, cx - 10, cy);
@@ -727,11 +764,8 @@ pub fn paint_stage_screen(
             SessionStage::Streaming => {}
         }
 
-        DeleteObject(f_title);
-        DeleteObject(f_sub);
-        DeleteObject(f_body);
-        DeleteObject(f_btn);
-        DeleteObject(f_mono);
+        // 先把原来的字体换回去再删（内存 DC 删掉之前）
+        drop(fonts);
 
         // 画到 rc 指定的位置（会话窗口有自绘标题栏时，进度页从标题栏下面开始）。
         // 先撤掉缩放，否则拷贝时会被再放大一次。
@@ -786,6 +820,7 @@ pub fn caption_buttons(width: i32, cap_h: i32, scale: f32) -> [(CaptionButton, R
 
 /// 双缓冲绘制会话窗口的标题栏：浅色底、左边像素 Logo 和标题，右边最小化 / 最大化 / 关闭。
 /// 配色和进度页、主窗口一致。
+#[allow(clippy::too_many_arguments)] // 绘制参数均为独立的标量/句柄，拆结构体收益不大
 pub fn paint_caption(
     hdc: HDC,
     width: i32,
@@ -859,7 +894,7 @@ pub fn paint_caption(
                 FillRect(mem_dc, &RECT { bottom: rc.bottom - 1, ..rc }, b);
                 DeleteObject(b);
             }
-            let pen = CreatePen(PS_SOLID as i32, s(1).max(1), ink);
+            let pen = CreatePen(PS_SOLID, s(1).max(1), ink);
             let old_pen = SelectObject(mem_dc, pen);
             let (mx, my) = ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
             let r = s(5);
@@ -931,10 +966,11 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
     unsafe {
         SetBkMode(hdc, TRANSPARENT as i32);
 
-        // 底板（毛玻璃）和外轮廓描边由 layered::present 画，这里只画内容
+        // 底板（毛玻璃）和外轮廓描边由 layered::compose 合成，这里只画内容
 
-        let f_name = make_font(13, 600);
-        let f_item = make_font(12, 500);
+        // 丢掉时换回 DC 原来的字体再删（提前返回的分支也一样）
+        let fonts = ScopedFonts::new(hdc, [(13, 600), (12, 500)]);
+        let [f_name, f_item] = fonts.fonts;
 
         // 左侧：线路圆点 + 设备名
         let route = info.hud.map_or(RouteKind::Lan, |h| h.route_kind);
@@ -951,8 +987,6 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
             draw_text_in(hdc, &text, brc, rgb(180, 83, 9), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             hits.push(HitRect { rect: brc, kind: ToolbarItemKind::LowerResolution });
             paint_toolbar_right(hdc, w, h, brc.right + 8, info, &mut hits);
-            DeleteObject(f_name);
-            DeleteObject(f_item);
             return hits;
         }
         // 设备名只在放得下时显示：按钮优先（窗口模式下标题栏里已经有设备名）
@@ -974,7 +1008,7 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
         };
 
         // 细竖分割线
-        let div_pen = CreatePen(PS_SOLID as i32, 1, rgb(226, 232, 240));
+        let div_pen = CreatePen(PS_SOLID, 1, rgb(226, 232, 240));
         let op = SelectObject(hdc, div_pen);
         MoveToEx(hdc, lx, 12, null_mut());
         LineTo(hdc, lx, h - 12);
@@ -1026,9 +1060,7 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
         }
 
         paint_toolbar_right(hdc, w, h, lx, info, &mut hits);
-
-        DeleteObject(f_name);
-        DeleteObject(f_item);
+        drop(fonts);
     }
     hits
 }
@@ -1135,20 +1167,17 @@ pub fn paint_stats_badge(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>, mode: St
 
     unsafe {
         SetBkMode(hdc, TRANSPARENT as i32);
-        // 底板是 80% 透明的黑色（由 layered::present 画），字直接用白色，不加影子
+        // 底板是 80% 透明的黑色（由 layered::compose 合成），字直接用白色，不加影子
         let full = RECT { left: 0, top: 0, right: w, bottom: h };
-        let f_head = make_font(12, 600);
-        let f_line = make_font(11, 500);
-        let fonts = [f_head, f_line];
+        // 丢掉时换回 DC 原来的字体再删（提前返回的分支也一样）
+        let fonts = ScopedFonts::new(hdc, [(12, 600), (11, 500)]);
+        let [f_head, f_line] = fonts.fonts;
         let white = rgb(255, 255, 255);
         let one_line = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
 
         let Some(hud) = hud else {
             SelectObject(hdc, f_line);
             draw_text_in(hdc, "Waiting for stats…", full, white, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            for f in fonts {
-                DeleteObject(f);
-            }
             return;
         };
 
@@ -1200,7 +1229,7 @@ pub fn paint_stats_badge(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>, mode: St
         let (plot_top, plot_bottom) = (6 + STATS_ROWS * line_h + 3, h - 6);
         let peak = hud.rtt_history.iter().filter_map(|(_, r)| *r).fold(0.0f32, f32::max);
         let ceiling = (2.0f32).powf(peak.max(1.0).log2().ceil()).max(5.0);
-        let line_pen = CreatePen(PS_SOLID as i32, 2, rgb(147, 197, 253));
+        let line_pen = CreatePen(PS_SOLID, 2, rgb(147, 197, 253));
         let op = SelectObject(hdc, line_pen);
         let mut prev: Option<(i32, i32, f32)> = None;
         for &(age_s, rtt_opt) in &hud.rtt_history {
@@ -1222,10 +1251,7 @@ pub fn paint_stats_badge(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>, mode: St
         }
         SelectObject(hdc, op);
         DeleteObject(line_pen);
-
-        for f in fonts {
-            DeleteObject(f);
-        }
+        drop(fonts);
     }
 }
 
@@ -1897,3 +1923,56 @@ pub fn update_toolbar_auto_visibility(
 
 #[allow(dead_code)]
 pub fn _check_ordering(_: Ordering) {}
+
+#[cfg(test)]
+mod gdi_tests {
+    use super::*;
+    use windows_sys::Win32::{
+        Graphics::Gdi::{GetCurrentObject, OBJ_FONT},
+        System::Threading::{GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources},
+    };
+
+    fn gdi_count() -> u32 {
+        unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) }
+    }
+
+    #[test]
+    fn painting_overlays_does_not_leak_fonts() {
+        const ROUNDS: u32 = 200;
+        let dc = unsafe { CreateCompatibleDC(null_mut()) };
+        assert!(!dc.is_null());
+        let rc = RECT { left: 0, top: 0, right: 640, bottom: 48 };
+        let info = ToolbarDrawInfo {
+            device_name: "test-device",
+            hud: None,
+            control: true,
+            audio_enabled: true,
+            fullscreen: false,
+            pinned: false,
+            hover: None,
+            toast: None,
+            suggest: None,
+        };
+        let suggest = ToolbarDrawInfo { suggest: Some("1080p"), ..info };
+        let stage = SessionStage::Ended { reason: "bye".into() };
+        // 先各画一次，让系统里按需创建的东西（字体缓存等）先建好
+        paint_toolbar(dc, rc, &info);
+        paint_toolbar(dc, rc, &suggest);
+        paint_stats_badge(dc, rc, None, StatsMode::Detailed);
+        paint_stage_screen(dc, RECT { left: 0, top: 0, right: 320, bottom: 240 }, 1.0, "dev", &stage, None, false);
+        let before = gdi_count();
+        let original = unsafe { GetCurrentObject(dc, OBJ_FONT as u32) };
+        for _ in 0..ROUNDS {
+            paint_toolbar(dc, rc, &info);
+            paint_toolbar(dc, rc, &suggest);
+            paint_stats_badge(dc, rc, None, StatsMode::Detailed);
+            paint_stage_screen(dc, RECT { left: 0, top: 0, right: 320, bottom: 240 }, 1.0, "dev", &stage, None, false);
+            // 画完 DC 里还是原来的字体：自己建的字体没有在仍被选着时删掉
+            assert_eq!(unsafe { GetCurrentObject(dc, OBJ_FONT as u32) }, original);
+        }
+        let after = gdi_count();
+        unsafe { DeleteDC(dc) };
+        // 留一点余量给并行跑的其他测试
+        assert!(after < before + ROUNDS / 4, "GDI objects grew from {before} to {after}");
+    }
+}
