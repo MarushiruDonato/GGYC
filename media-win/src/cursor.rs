@@ -404,6 +404,8 @@ pub fn watch_cursor(tx: mpsc::UnboundedSender<CursorUpdate>) -> CursorWatcher {
             let mut last_scale: u16 = 0;
             let mut last_showing: Option<bool> = None;
             while !thread_stop.load(Ordering::Relaxed) {
+                // 跟到当前输入桌面，锁屏、UAC 确认框时也读得到那边的光标（只有 SYSTEM 身份切得过去）
+                crate::desktop::follow_input_desktop(false);
                 let mut ci: CURSORINFO = unsafe { std::mem::zeroed() };
                 ci.cbSize = size_of::<CURSORINFO>() as u32;
                 // 切到安全桌面（UAC、锁屏）时会失败，等它恢复即可

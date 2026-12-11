@@ -26,7 +26,16 @@ use windows_sys::Win32::UI::{
     },
 };
 
+use windows_sys::Win32::System::Shutdown::LockWorkStation;
+
 use crate::displays::monitor_rects;
+
+/// USB HID 键码：L、左右 Win 键
+const HID_L: u16 = 0x0F;
+const HID_LEFT_GUI: u16 = 0xE3;
+const HID_RIGHT_GUI: u16 = 0xE7;
+/// 没有分配用途的虚拟键（0xE8），用来打断“单独按了一下 Win 键”
+const VK_MASK: u16 = 0xE8;
 
 /// 主机进程是否以管理员身份运行。
 ///
@@ -102,6 +111,15 @@ impl WinInputInjector {
         self.monitors.get(idx).or_else(|| self.monitors.first()).copied()
     }
 
+    /// 发出一个输入事件。注入线程先跟到当前输入桌面（锁屏、UAC 确认框时是安全桌面），
+    /// 发失败（桌面刚切换）就强制重查一次桌面再发。
+    fn send(input: &INPUT) {
+        crate::desktop::follow_input_desktop(false);
+        if unsafe { SendInput(1, input, size_of::<INPUT>() as i32) } == 0 && crate::desktop::follow_input_desktop(true) {
+            unsafe { SendInput(1, input, size_of::<INPUT>() as i32) };
+        }
+    }
+
     fn send_mouse(dx: i32, dy: i32, data: i32, flags: u32) {
         let input = INPUT {
             r#type: INPUT_MOUSE,
@@ -116,7 +134,7 @@ impl WinInputInjector {
                 },
             },
         };
-        unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
+        Self::send(&input);
     }
 
     fn send_key(hid: u16, down: bool) {
@@ -142,7 +160,23 @@ impl WinInputInjector {
                 },
             },
         };
-        unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
+        Self::send(&input);
+    }
+
+    fn send_vk(vk: u16, down: bool) {
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if down { 0 } else { KEYEVENTF_KEYUP },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        Self::send(&input);
     }
 
     fn send_button(button: MouseButton, down: bool) {
@@ -206,6 +240,18 @@ impl InputInjector for WinInputInjector {
                 }
             }
             InputEvent::Key { hid, down } => {
+                // Win+L 是系统保留的组合键，注入的按键锁不了屏：直接调锁屏
+                if down
+                    && hid == HID_L
+                    && (self.pressed_keys.contains(&HID_LEFT_GUI) || self.pressed_keys.contains(&HID_RIGHT_GUI))
+                    && unsafe { LockWorkStation() } != 0
+                {
+                    diag::log!("input: Win+L, locked the workstation");
+                    // 插一个没有用途的按键，免得之后单独抬起 Win 键时弹出开始菜单
+                    Self::send_vk(VK_MASK, true);
+                    Self::send_vk(VK_MASK, false);
+                    return;
+                }
                 if down {
                     // 重复的按下照发：这就是按住不放时的连发
                     self.pressed_keys.insert(hid);

@@ -16,6 +16,7 @@ pub mod capture;
 pub mod client;
 pub mod cursor;
 pub mod decoder;
+pub mod desktop;
 pub mod displays;
 pub mod gpus;
 pub mod input;
