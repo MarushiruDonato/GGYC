@@ -244,8 +244,10 @@ impl Store {
         Ok(unique)
     }
 
-    /// 整个换成给定的设备列表（系统服务的数据目录跟着用户那边的列表同步）。
-    /// 返回列表是否有变化。
+    /// 整个换成给定的设备列表。返回列表是否有变化。
+    ///
+    /// 系统服务那边不要用它跟着界面同步：界面读设备列表失败、或者换了个 Windows 账号登录（那个账号的
+    /// 列表是空的）时，会把服务里所有已配对设备清掉。用 [`Self::upsert_devices`] / [`Self::remove_devices`]。
     pub fn replace_devices(&self, devices: &[Device]) -> Result<bool> {
         let _lock = self.lock()?;
         if self.devices().ok().as_deref() == Some(devices) {
@@ -253,6 +255,56 @@ impl Store {
         }
         self.save_devices(devices)?;
         Ok(true)
+    }
+
+    /// 合并进给定的设备：同一台设备（按任一身份认出）换成新记录，没有的加上，列表里别的设备不动。
+    /// 名字照传进来的存（不另加后缀）。返回列表是否有变化。
+    pub fn upsert_devices(&self, devices: &[Device]) -> Result<bool> {
+        if devices.is_empty() {
+            return Ok(false);
+        }
+        let _lock = self.lock()?;
+        let before = self.devices()?;
+        let mut after = before.clone();
+        for d in devices {
+            let same = |old: &Device| old.is(d.id) || d.controller_id.is_some_and(|c| old.is(c));
+            match after.iter().position(same) {
+                Some(pos) => {
+                    after[pos] = d.clone();
+                    // 万一以前存成了两条（两个身份各一条），只留一条
+                    let mut i = pos + 1;
+                    while i < after.len() {
+                        if same(&after[i]) {
+                            after.remove(i);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                None => after.push(d.clone()),
+            }
+        }
+        if after == before {
+            return Ok(false);
+        }
+        self.save_devices(&after)?;
+        Ok(true)
+    }
+
+    /// 去掉给定身份（被控身份或主控身份都算）的设备，返回去掉了几台。
+    pub fn remove_devices(&self, ids: &[EndpointId]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let _lock = self.lock()?;
+        let mut devices = self.devices()?;
+        let before = devices.len();
+        devices.retain(|d| !ids.iter().any(|id| d.is(*id)));
+        let removed = before - devices.len();
+        if removed > 0 {
+            self.save_devices(&devices)?;
+        }
+        Ok(removed)
     }
 
     pub fn remove_device(&self, query: &str) -> Result<Device> {
@@ -344,7 +396,7 @@ pub fn to_hex(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn from_hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 || !s.is_ascii() {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
         return None;
     }
     (0..s.len())
@@ -465,5 +517,39 @@ mod tests {
         // 旧格式（没有 controller_id）照样能读
         let old: Device = serde_json::from_str(&format!("{{\"name\":\"x\",\"id\":\"{host}\"}}")).unwrap();
         assert_eq!(old.controller(), host);
+    }
+
+    /// 合并同步：空列表什么都不动；已有的按身份换掉、别的设备保留；删除只删点名的。
+    #[test]
+    fn upsert_and_remove_devices() {
+        let store = Store::at(scratch("upsert")).unwrap();
+        let (a, b, c, a_ctrl) = (
+            SecretKey::generate().public(),
+            SecretKey::generate().public(),
+            SecretKey::generate().public(),
+            SecretKey::generate().public(),
+        );
+        store.add_device("a", a).unwrap();
+        store.add_device("b", b).unwrap();
+        // 空列表（读失败、换了账号）不能清掉已有的设备
+        assert!(!store.upsert_devices(&[]).unwrap());
+        assert_eq!(store.devices().unwrap().len(), 2);
+
+        let dev = |name: &str, id, controller_id| Device { name: name.into(), id, controller_id, known_host_id: None };
+        // a 重新配对后多了主控身份、改了名，c 是新的；b 不在列表里也留着
+        assert!(store.upsert_devices(&[dev("a2", a, Some(a_ctrl)), dev("c", c, None)]).unwrap());
+        let all = store.devices().unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(store.find_by_id(a_ctrl).unwrap().unwrap().name, "a2");
+        assert!(store.find_by_id(b).unwrap().is_some());
+        // 同样的内容再来一次没有变化
+        assert!(!store.upsert_devices(&[dev("c", c, None)]).unwrap());
+
+        // 按主控身份也能删
+        assert_eq!(store.remove_devices(&[a_ctrl]).unwrap(), 1);
+        assert_eq!(store.remove_devices(&[a]).unwrap(), 0);
+        assert_eq!(store.remove_devices(&[]).unwrap(), 0);
+        let left: Vec<_> = store.devices().unwrap().into_iter().map(|d| d.id).collect();
+        assert_eq!(left, vec![b, c]);
     }
 }

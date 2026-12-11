@@ -39,13 +39,22 @@ fn route_dot_color(route: RouteKind) -> Hsla {
     }
 }
 
+/// 把后台给的编码器说明（见 `Backend::new` 里按 `media_win::EncoderVendor` 生成的文字）缩成本机页上的短名，
+/// 第二个值表示有没有可用的硬件编码器。
 fn short_encoder_name(raw: &str) -> (&'static str, bool) {
-    if raw.contains("NVIDIA") || raw.contains("NVENC") {
+    // 先排除“不可用”的几种说明：出错信息里可能带着显卡厂商的名字
+    if raw.starts_with("主机编码不可用") || raw.starts_with("未检测到") {
+        ("未检测到硬编", false)
+    } else if raw.contains("控制端") {
+        ("仅控制端", false)
+    } else if raw.contains("NVIDIA") || raw.contains("NVENC") {
         ("NVIDIA NVENC", true)
     } else if raw.contains("AMD") || raw.contains("AMF") {
         ("AMD AMF", true)
-    } else if raw.contains("控制端") {
-        ("仅控制端", false)
+    } else if raw.contains("Intel") || raw.contains("Quick Sync") || raw.contains("QSV") {
+        ("Intel Quick Sync", true)
+    } else if raw.contains("Media Foundation") {
+        ("Media Foundation", true)
     } else {
         ("未检测到硬编", false)
     }
@@ -235,11 +244,10 @@ impl GgycApp {
             self.snap.host_status,
             HostStatus::Listening { .. } | HostStatus::Controlled { .. }
         );
+        // 装了系统服务时显示服务的码（只在内存里），否则是界面自己的
         let temp_code = self
             .snap
-            .ui_state
-            .temp_code
-            .as_ref()
+            .shown_temp_code()
             .and_then(|st| peerlink::code::ShortCode::parse(&st.code).ok())
             .map(|c| c.display())
             .filter(|_| host_running);
@@ -2822,4 +2830,24 @@ fn lan_tag(label: &'static str, bg: Hsla, fg: Hsla) -> impl IntoElement {
         .text_xs()
         .text_color(fg)
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_encoder_name;
+
+    /// 后台四种硬件编码器的说明都要认成“有硬编”，不可用的几种说明不能因为带着厂商名被认错。
+    #[test]
+    fn encoder_labels_are_recognized() {
+        assert_eq!(short_encoder_name("NVIDIA NVENC 硬件编码"), ("NVIDIA NVENC", true));
+        assert_eq!(short_encoder_name("AMD AMF 硬件编码"), ("AMD AMF", true));
+        assert_eq!(short_encoder_name("Intel Quick Sync 硬件编码"), ("Intel Quick Sync", true));
+        assert_eq!(short_encoder_name("Media Foundation 硬件编码"), ("Media Foundation", true));
+        assert_eq!(short_encoder_name("当前平台仅作为控制端运行"), ("仅控制端", false));
+        assert_eq!(
+            short_encoder_name("未检测到可用硬件编码器（需要能硬件编码的显卡，核显也可以）"),
+            ("未检测到硬编", false)
+        );
+        assert_eq!(short_encoder_name("主机编码不可用：加载 NVIDIA 插件失败"), ("未检测到硬编", false));
+    }
 }

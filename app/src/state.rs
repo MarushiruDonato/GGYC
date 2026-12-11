@@ -324,7 +324,14 @@ pub struct UiState {
     /// 小把手（和工具条）拖到的水平位置：中心在会话窗口宽度的哪个比例上（0..1），没拖过为正中。
     #[serde(default)]
     pub toolbar_handle_center: Option<f32>,
+    /// 在界面里取消配对过的设备身份（被控身份和主控身份）。装了系统服务时，设备列表只往服务那边合并、
+    /// 不整份覆盖，取消配对要单独告诉服务；服务当时没连上的话，下次连上时按这里补发。重新配对后去掉。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpaired_ids: Vec<String>,
 }
+
+/// [`UiState::unpaired_ids`] 最多记多少个，多了丢掉最早的。
+const MAX_UNPAIRED_IDS: usize = 64;
 
 impl UiState {
     pub fn file_path(store_dir: &Path) -> PathBuf {
@@ -395,6 +402,25 @@ impl UiState {
     /// 换一个新的临时连接码。
     pub fn rotate_temp_code(&mut self) -> peerlink::code::ShortCode {
         rotate_temp_code(&mut self.temp_code)
+    }
+
+    /// 记下取消配对的设备（见 [`Self::unpaired_ids`]）。
+    pub fn remember_unpaired(&mut self, device: &peerlink::Device) {
+        for id in std::iter::once(device.id).chain(device.controller_id) {
+            let id = id.to_string();
+            if !self.unpaired_ids.contains(&id) {
+                self.unpaired_ids.push(id);
+            }
+        }
+        let extra = self.unpaired_ids.len().saturating_sub(MAX_UNPAIRED_IDS);
+        self.unpaired_ids.drain(..extra);
+    }
+
+    /// 又配对上的设备不再算取消配对过的。
+    pub fn forget_unpaired(&mut self, devices: &[peerlink::Device]) {
+        self.unpaired_ids.retain(|id| {
+            !devices.iter().any(|d| d.id.to_string() == *id || d.controller_id.is_some_and(|c| c.to_string() == *id))
+        });
     }
 }
 
@@ -499,5 +525,28 @@ mod tests {
         state.settings.temp_code_rotation = TempCodeRotation::Manual;
         state.temp_code.as_mut().unwrap().created_at = 0;
         assert_eq!(state.ensure_temp_code(), (second, false));
+    }
+
+    #[test]
+    fn unpaired_ids_are_remembered_and_forgotten() {
+        let key = || peerlink::code::ShortCode::generate().endpoint_id(peerlink::code::CodeKind::Pair);
+        let (host, ctrl, other) = (key(), key(), key());
+        let dev = peerlink::Device { name: "pc".into(), id: host, controller_id: Some(ctrl), known_host_id: None };
+        let mut state = UiState::default();
+        state.remember_unpaired(&dev);
+        state.remember_unpaired(&dev);
+        assert_eq!(state.unpaired_ids, vec![host.to_string(), ctrl.to_string()]);
+        // 别的设备不影响；重新配对（按任一身份）后去掉
+        let other_dev = peerlink::Device { name: "x".into(), id: other, controller_id: None, known_host_id: None };
+        state.forget_unpaired(std::slice::from_ref(&other_dev));
+        assert_eq!(state.unpaired_ids.len(), 2);
+        let again = peerlink::Device { name: "pc".into(), id: key(), controller_id: Some(ctrl), known_host_id: None };
+        state.forget_unpaired(&[again]);
+        assert_eq!(state.unpaired_ids, vec![host.to_string()]);
+        // 有上限
+        for _ in 0..100 {
+            state.remember_unpaired(&peerlink::Device { name: "y".into(), id: key(), controller_id: None, known_host_id: None });
+        }
+        assert_eq!(state.unpaired_ids.len(), MAX_UNPAIRED_IDS);
     }
 }

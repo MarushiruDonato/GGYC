@@ -204,6 +204,10 @@ enum Command {
         /// 只接受局域网 IP 直连，不上线等待已配对设备
         #[arg(long)]
         no_p2p: bool,
+        /// 调试用：允许没配对的设备经局域网 IP 直连（不弹窗确认，局域网里谁都能连上并控制本机，只在可信网络里临时打开）。
+        /// 默认只放行已配对设备
+        #[arg(long)]
+        allow_unpaired_lan: bool,
         /// 调试用：把收到的键鼠事件追加写到这个文件（会记录每一次按键，排查完就关掉）
         #[arg(long)]
         input_log: Option<PathBuf>,
@@ -214,7 +218,7 @@ enum Command {
     /// 作为控制端连接主机：打开窗口显示画面，转发键鼠，播放主机的声音。
     Connect {
         /// 已配对设备的名字（经打洞直连，局域网和公网都可用），
-        /// 或主机的 IP 地址，如 192.168.1.10、192.168.1.10:50680（局域网直连，不校验对方身份）
+        /// 或主机的 IP 地址，如 192.168.1.10、192.168.1.10:50680（局域网直连，会核对对方身份并提示是否为已配对设备）
         target: String,
         #[arg(long, default_value_t = 1080)]
         height: u16,
@@ -406,7 +410,7 @@ fn run_peer_command(cmd: Command) -> Result<()> {
 
 /// 控制端的连接目标。
 enum Target {
-    /// 局域网 IP 直连：不校验对方身份，调试和测延迟时用
+    /// 局域网 IP 直连：双向核对身份，但事先不知道对方该是谁，只提示对方是不是已配对设备；调试和测延迟时用
     Addr(SocketAddr),
     /// 已配对设备的名字：经信令找到对方并打洞直连
     Device(String),
@@ -432,8 +436,17 @@ impl Link {
             Target::Addr(addr) => {
                 let (ep, conn) = connect_lan(*addr).await?;
                 // 出示本机身份；没配对过时对方可能要弹窗确认
-                let key = Store::open()?.secret_key()?;
-                peerlink::lan_auth::prove(&conn, &key, &peerlink::host_name()).await?;
+                let store = Store::open()?;
+                let host = peerlink::lan_auth::prove(&conn, &store.secret_key()?, &peerlink::host_name()).await?;
+                // 对方身份已核对；按 IP 直连不知道事先该是谁，只能提示是不是已配对的设备
+                match host.paired(&store)? {
+                    Some(d) => diag::warn!("connect: host verified as paired device {} ({})", d.name, host.id),
+                    None => diag::warn!(
+                        "connect: host {addr} is NOT a paired device (claims name {:?}, id {}); make sure this is the machine you meant",
+                        host.name,
+                        host.id
+                    ),
+                }
                 Ok(Self { conn, lan: Some(ep), p2p: None })
             }
             Target::Device(name) => {
@@ -567,6 +580,55 @@ fn fmt_opt(v: Option<f64>) -> String {
     v.map_or("—".into(), |ms| format!("{ms:.2}"))
 }
 
+/// 命令行主机核对过、只差答复的局域网连接：连接、显示用的对方名字、待答复的握手。
+#[cfg(target_os = "windows")]
+type CliLanAdmitted = (quinn::Connection, String, peerlink::lan_auth::LanHandshake);
+
+/// 命令行主机的局域网准入：完成握手、双向核对身份。已配对设备通过；没配对的默认拒绝，
+/// 只有 `--allow-unpaired-lan` 时放行（命令行主机没有确认窗口）。拒绝时已经答复并断开。
+#[cfg(target_os = "windows")]
+async fn cli_admit_lan(inc: quinn::Incoming, allow_unpaired: bool) -> Option<CliLanAdmitted> {
+    let addr = inc.remote_address();
+    let conn = match tokio::time::timeout(std::time::Duration::from_secs(10), inc).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(err)) => {
+            diag::warn!("host: handshake failed: {err:#}");
+            return None;
+        }
+        Err(_) => {
+            diag::warn!("host: handshake from {addr} timed out");
+            return None;
+        }
+    };
+    let identified = match Store::open() {
+        Ok(store) => peerlink::lan_auth::identify(&conn, &store, &peerlink::host_name()).await,
+        Err(err) => Err(err),
+    };
+    let hs = match identified {
+        Ok(hs) => hs,
+        Err(err) => {
+            diag::warn!("host: LAN connection from {addr} rejected: {err:#}");
+            conn.close(1u32.into(), b"identify failed");
+            return None;
+        }
+    };
+    let peer = match &hs.peer {
+        peerlink::lan_auth::LanPeer::Paired(d) => format!("{} ({addr})", d.name),
+        peerlink::lan_auth::LanPeer::Unpaired { id, name } => {
+            if !allow_unpaired {
+                diag::warn!("host: refused unpaired LAN connection from {addr}: {name} {id} (pair first, or start with --allow-unpaired-lan)");
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), hs.finish(false, "对方只接受已配对的设备，请先配对"))
+                    .await;
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                conn.close(1u32.into(), b"refused");
+                return None;
+            }
+            format!("{name} ({addr}, unpaired {id})")
+        }
+    };
+    Some((conn, peer, hs))
+}
+
 #[cfg(target_os = "windows")]
 fn run_windows_command(cmd: Command) -> Result<()> {
     use media_win::{WinPipelineFactory, WinVideoDecoder, init_gstreamer, verify_plugins_loaded};
@@ -594,6 +656,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             keyframe_interval,
             plugin_dir,
             no_p2p,
+            allow_unpaired_lan,
             input_log,
             json,
         } => {
@@ -714,43 +777,31 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                     "device_id": p2p.as_ref().map(|(_, ep)| ep.id().to_string()),
                     "monitors": monitors,
                 }));
+                if allow_unpaired_lan {
+                    diag::warn!("host: --allow-unpaired-lan is on: any device on the LAN can connect and control this machine");
+                }
+                let mut lan_pending: tokio::task::JoinSet<Option<CliLanAdmitted>> = tokio::task::JoinSet::new();
                 'accept: loop {
                     // 三个来源：Ctrl+C、局域网 IP 直连、已配对设备的打洞直连
                     let accepted = tokio::select! {
                         _ = tokio::signal::ctrl_c() => break 'accept,
                         incoming = server.accept() => {
                             let Some(inc) = incoming else { break 'accept };
-                            match inc.await {
-                                Ok(conn) => {
-                                    // 命令行主机是调试工具：核对身份只为记下是谁，没配对的也放行
-                                    let addr = conn.remote_address();
-                                    let identified = match Store::open() {
-                                        Ok(store) => peerlink::lan_auth::identify(&conn, &store).await,
-                                        Err(err) => Err(err),
-                                    };
-                                    match identified {
-                                        Ok(hs) => {
-                                            let peer = match &hs.peer {
-                                                peerlink::lan_auth::LanPeer::Paired(d) => format!("{} ({addr})", d.name),
-                                                peerlink::lan_auth::LanPeer::Unpaired { id, name } => {
-                                                    format!("{name} ({addr}, unpaired {id})")
-                                                }
-                                            };
-                                            if let Err(err) = hs.finish(true, "").await {
-                                                diag::warn!("host: LAN handshake failed: {err:#}");
-                                                continue 'accept;
-                                            }
-                                            Some((conn, peer, None))
-                                        }
-                                        Err(err) => {
-                                            diag::warn!("host: LAN connection from {addr} rejected: {err:#}");
-                                            conn.close(1u32.into(), b"identify failed");
-                                            continue 'accept;
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    diag::warn!("host: handshake failed: {err:#}");
+                            // 握手和核对身份放到单独的任务里，慢连接卡不住 Ctrl+C 和别的接入
+                            if lan_pending.len() >= 8 {
+                                inc.refuse();
+                            } else {
+                                lan_pending.spawn(cli_admit_lan(inc, allow_unpaired_lan));
+                            }
+                            continue 'accept;
+                        }
+                        Some(joined) = lan_pending.join_next(), if !lan_pending.is_empty() => {
+                            let Ok(Some((conn, peer, hs))) = joined else { continue 'accept };
+                            match tokio::time::timeout(std::time::Duration::from_secs(5), hs.finish(true, "")).await {
+                                Ok(Ok(())) => Some((conn, peer, None)),
+                                _ => {
+                                    diag::warn!("host: LAN handshake with {} failed", conn.remote_address());
+                                    conn.close(1u32.into(), b"handshake failed");
                                     continue 'accept;
                                 }
                             }
@@ -778,6 +829,24 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                         p2p = None;
                         continue;
                     };
+                    // 一次只服务一路：其余还没放行的局域网连接作废。整个集合换出来再收尾：abort 对已经
+                    // 跑完的任务不起作用，结果留在集合里的话，会话结束后下一轮会把它取出来直接放行
+                    let mut stale = std::mem::take(&mut lan_pending);
+                    stale.abort_all();
+                    tokio::spawn(async move {
+                        while let Some(joined) = stale.join_next().await {
+                            if let Ok(Some((conn, _, hs))) = joined {
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
+                                    hs.finish(false, "对方电脑正在被别人控制"),
+                                )
+                                .await;
+                                // 留一点时间让答复送到再断开
+                                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                                conn.close(1u32.into(), b"busy");
+                            }
+                        }
+                    });
                     info(format!("controller connected peer={peer}"));
                     emit(serde_json::json!({ "event": "connected", "peer": peer }));
                     // 会话放到独立任务里：Ctrl+C 时先关闭连接，让会话正常拆除管线后再退出
@@ -1116,7 +1185,11 @@ pub fn run() -> Result<()> {
                 }
             };
         }
-        Command::Agent => return agent::run(),
+        Command::Agent => {
+            // 改环境变量必须赶在起 Tokio 运行时等其他线程之前（Rust 2024 起 set_var 为 unsafe）
+            media_win::prepare_gstreamer_env();
+            return agent::run();
+        }
         _ => {}
     }
     if matches!(cmd, Command::Gui) {
@@ -1143,6 +1216,9 @@ pub fn run() -> Result<()> {
                 platform::take_tray_marker(store.dir());
             }
         }
+        // 放在单实例检查和提权重启之后：退出的那份进程不必白白扫描插件
+        #[cfg(target_os = "windows")]
+        media_win::prepare_gstreamer_env();
         start_log(&cmd);
         if to_tray {
             diag::log!("app: started in tray (autostart)");
@@ -1155,6 +1231,9 @@ pub fn run() -> Result<()> {
         }
         return result;
     }
+    // 其余子命令（host、connect、probe 等）同样在起运行时之前准备好 GStreamer 环境变量
+    #[cfg(target_os = "windows")]
+    media_win::prepare_gstreamer_env();
     if matches!(
         cmd,
         Command::Pair { .. } | Command::Devices | Command::Unpair { .. } | Command::Doctor

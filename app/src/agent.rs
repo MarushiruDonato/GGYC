@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use peerlink::{Device, Store, code::ShortCode};
+use peerlink::{Device, EndpointId, Store, code::ShortCode};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -24,8 +24,8 @@ use tokio::{
 };
 
 use crate::{
-    backend::{HostStatus, SignalSlot, TEMP_CONFIRM_SECS},
-    host::{BoxFuture, HostHandle, HostHooks},
+    backend::{HostSlot, HostStatus, SignalSlot, TEMP_CONFIRM_SECS},
+    host::{BoxFuture, HostHooks},
     service::{PIPE_NAME, machine_dir},
     state::{HostConfig, TempCodeState},
 };
@@ -46,8 +46,13 @@ pub struct AgentStatus {
 pub enum ToAgent {
     /// 被控设置（界面里改了、或者刚连上时发）
     Config { config: HostConfig },
-    /// 已配对设备的完整列表（允许它们连进来）
+    /// 旧版界面发的已配对设备完整列表。现在按 [`ToAgent::UpsertDevices`] 合并处理，不再整份覆盖：
+    /// 界面读设备列表失败、或换了个没配对过设备的 Windows 账号登录时，会发来空的或不全的列表。
     Devices { devices: Vec<Device> },
+    /// 加入或更新这些已配对设备（允许它们连进来），列表里没有的设备不动
+    UpsertDevices { devices: Vec<Device> },
+    /// 去掉这些设备（被控身份或主控身份都算）：界面里取消配对了
+    RemoveDevices { ids: Vec<EndpointId> },
     RotateTempCode,
     /// 断开当前连进来的人
     Disconnect,
@@ -92,7 +97,8 @@ struct Agent {
     status: watch::Sender<AgentStatus>,
     temp_changed: Arc<Notify>,
     signal: SignalSlot,
-    host: Mutex<Option<HostHandle>>,
+    /// 被控循环（带代际号，停了马上再起时先等旧的退出，见 [`HostSlot`]）
+    host: Arc<HostSlot>,
 }
 
 impl Agent {
@@ -106,16 +112,11 @@ impl Agent {
     }
 
     fn start_host(self: &Arc<Self>) {
-        let mut host = self.host.lock().unwrap();
-        if host.is_none() {
-            *host = Some(crate::host::spawn(&self.rt, self.clone()));
-        }
+        self.host.start(&self.rt, self.clone());
     }
 
     fn stop_host(&self) {
-        if let Some(h) = self.host.lock().unwrap().take() {
-            h.stop();
-        }
+        self.host.stop();
         self.status.send_modify(|s| s.host = HostStatus::Off);
     }
 
@@ -145,17 +146,18 @@ impl Agent {
                     self.temp_changed.notify_one();
                 }
             }
-            ToAgent::Devices { devices } => match self.store.replace_devices(&devices) {
-                Ok(true) => diag::log!("agent: paired device list updated ({} devices)", devices.len()),
+            ToAgent::Devices { devices } | ToAgent::UpsertDevices { devices } => match self.store.upsert_devices(&devices) {
+                Ok(true) => diag::log!("agent: paired devices merged ({} from UI)", devices.len()),
                 Ok(false) => {}
                 Err(err) => diag::warn!("agent: saving device list failed: {err:#}"),
             },
+            ToAgent::RemoveDevices { ids } => match self.store.remove_devices(&ids) {
+                Ok(0) => {}
+                Ok(n) => diag::log!("agent: {n} unpaired devices removed"),
+                Err(err) => diag::warn!("agent: saving device list failed: {err:#}"),
+            },
             ToAgent::RotateTempCode => self.rotate_temp_code(),
-            ToAgent::Disconnect => {
-                if let Some(h) = self.host.lock().unwrap().as_ref() {
-                    h.disconnect_peer();
-                }
-            }
+            ToAgent::Disconnect => self.host.disconnect_peer(),
         }
     }
 }
@@ -171,9 +173,7 @@ impl HostHooks for Agent {
         self.file.lock().unwrap().config.clone()
     }
     fn set_status(&self, status: HostStatus) {
-        if matches!(status, HostStatus::Error(_)) {
-            self.host.lock().unwrap().take();
-        }
+        // 循环出错结束时清句柄由 HostSlot 负责（它也挡掉了已停掉的旧循环的回调）
         self.status.send_if_modified(|s| {
             let changed = s.host != status;
             s.host = status;
@@ -276,6 +276,7 @@ pub fn run() -> Result<()> {
     let host_id = store.secret_key()?.public().to_string();
     let file = AgentFile::load();
     let enabled = file.config.enabled;
+    let temp_changed = Arc::new(Notify::new());
     let (status, _) = watch::channel(AgentStatus {
         host: HostStatus::Off,
         host_id,
@@ -288,9 +289,9 @@ pub fn run() -> Result<()> {
         name: peerlink::host_name(),
         file: Mutex::new(file),
         status,
-        temp_changed: Arc::new(Notify::new()),
+        host: HostSlot::new(),
+        temp_changed,
         signal: Arc::new(tokio::sync::Mutex::new(None)),
-        host: Mutex::new(None),
     });
     if enabled {
         agent.start_host();
@@ -381,11 +382,13 @@ impl AgentLink {
         let _ = self.tx.send(cmd);
     }
 
-    /// `on_status` 收到代理的最新状态；连不上时收到 `None`。
+    /// `on_status` 收到代理的最新状态；连不上时收到 `None`。`on_delivered` 在每条命令成功写进管道后调用
+    /// （比如补发的删除已送达，就可以忘掉那些待补发的记录）。
     pub fn start(
         rt: &tokio::runtime::Handle,
         on_connect: impl Fn() -> Vec<ToAgent> + Send + Sync + 'static,
         on_status: impl Fn(Option<AgentStatus>) + Send + Sync + 'static,
+        on_delivered: impl Fn(&ToAgent) + Send + Sync + 'static,
     ) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<ToAgent>();
         rt.spawn(async move {
@@ -413,7 +416,13 @@ impl AgentLink {
                 let mut lines = BufReader::new(rd).lines();
                 let mut ok = true;
                 for cmd in on_connect() {
-                    ok &= write_cmd(&mut wr, &cmd).await;
+                    if !ok {
+                        break;
+                    }
+                    ok = write_cmd(&mut wr, &cmd).await;
+                    if ok {
+                        on_delivered(&cmd);
+                    }
                 }
                 while ok {
                     tokio::select! {
@@ -425,7 +434,12 @@ impl AgentLink {
                             _ => break,
                         },
                         cmd = rx.recv() => match cmd {
-                            Some(cmd) => ok = write_cmd(&mut wr, &cmd).await,
+                            Some(cmd) => {
+                                ok = write_cmd(&mut wr, &cmd).await;
+                                if ok {
+                                    on_delivered(&cmd);
+                                }
+                            }
                             None => return,
                         },
                     }
