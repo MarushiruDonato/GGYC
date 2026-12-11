@@ -878,7 +878,8 @@ pub fn hide_own_console() {
     }
 }
 
-/// 有人用临时连接码连进来时，弹一个置顶的确认框问本机用户。点“是”返回 true；
+/// 有人用临时连接码连进来时，弹一个置顶的系统确认框问本机用户。只在系统服务的代理起不来自绘弹窗进程时兜底用
+/// （平时用和主界面同风格的自绘弹窗，见 `gui/prompt.rs`）。点“是”返回 true；
 /// `timeout_secs` 秒内没人点按拒绝处理。会阻塞调用线程，要放在阻塞线程里调用。
 pub fn ask_allow_incoming(peer: &str, timeout_secs: u32) -> bool {
     #[cfg(target_os = "windows")]

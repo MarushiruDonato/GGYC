@@ -27,6 +27,9 @@ use crate::{
 /// 有人用临时连接码连进来时，确认框等本机用户多少秒（要比控制方等待的 45 秒短）。
 pub(crate) const TEMP_CONFIRM_SECS: u32 = 30;
 
+/// [`Backend::flash_banner`] 的提示显示多久。
+const FLASH_BANNER_SECS: u64 = 4;
+
 /// 配对码等待时连不上信令服务器的提示。
 const OFFLINE_NOTE: &str = "暂未连上信令服务器，对方可能找不到本机";
 
@@ -50,6 +53,9 @@ pub enum HostStatus {
         peer: String,
         since_unix: u64,
         lan_addr: String,
+        /// 控制方带来的控制链（它的上游加上它自己）；本机再往外连时接在它后面传下去，用来发现回环
+        #[serde(default)]
+        chain: Vec<stream_proto::ChainHop>,
     },
     Unavailable(String),
     Error(String),
@@ -61,6 +67,41 @@ pub enum DoctorStatus {
     Running,
     Done(peerlink::doctor::Report),
     Error(String),
+}
+
+/// 网络测试的结局。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkTestOutcome {
+    Running,
+    Completed,
+    /// 用户点了取消：已经测完的项目照常展示
+    Cancelled,
+    /// 连不上或中途断开：已经测完的项目照常展示
+    Failed(String),
+}
+
+/// 测试走的线路（和正式串流一样打洞得到的直连通道）。
+#[derive(Debug, Clone)]
+pub struct LinkTestRoute {
+    pub route: stream_client::RouteKind,
+    pub peer_addr: SocketAddr,
+    /// 第几轮打通
+    pub punch_rounds: u32,
+    pub punch: peerlink::punch::PunchReport,
+}
+
+/// 一次网络测试。只在内存里，关掉报表就丢掉，不保存，也不用于任何功能。
+#[derive(Debug, Clone)]
+pub struct LinkTestState {
+    pub device_id: String,
+    pub device_name: String,
+    pub outcome: LinkTestOutcome,
+    /// 正在测哪一项；还在建立连接时为 None
+    pub phase: Option<stream_proto::probe::ProbePhase>,
+    /// 现在在做什么（一句话）
+    pub stage: String,
+    pub route: Option<LinkTestRoute>,
+    pub results: stream_proto::probe::ProbeResults,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +153,8 @@ pub struct BackendSnapshot {
     pub lan_scanning: bool,
     /// 至少查找完成过一次（区分“还没找”和“找了没有”）。
     pub lan_scanned: bool,
+    /// 正在进行或刚做完的网络测试（报表关掉后为 None）
+    pub link_test: Option<LinkTestState>,
 }
 
 impl BackendSnapshot {
@@ -137,6 +180,14 @@ pub struct Backend {
     /// 临时连接码换了（手动换、或设置改了），通知主机重新用新码上线。
     temp_code_changed: Arc<Notify>,
     pair_listen_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// 正在进行的网络测试：(编号, 取消信号)。编号用来丢掉已经被关掉的旧测试的进度
+    link_test_task: Mutex<Option<(u64, tokio_util::sync::CancellationToken)>>,
+    link_test_gen: std::sync::atomic::AtomicU64,
+    /// 等着主窗口弹出来问用户的询问（见 [`Backend::ask_user`]）
+    prompts: Mutex<Vec<crate::prompt::PromptRequest>>,
+    /// 系统服务转来、正在弹窗问的临时连接请求：(询问编号, 等回答的任务)。服务那边不问了就停掉任务，弹窗跟着关
+    #[cfg(target_os = "windows")]
+    agent_ask: Mutex<Option<(u64, tokio::task::AbortHandle)>>,
     /// 本进程唯一的信令端点（见 [`signal_endpoint`]）。
     signal: SignalSlot,
     /// 递增版本号，UI 定时轮询时仅在变化时重绘。
@@ -252,6 +303,7 @@ impl Backend {
             lan_found: Vec::new(),
             lan_scanning: false,
             lan_scanned: false,
+            link_test: None,
         };
 
         let temp_code_changed = Arc::new(Notify::new());
@@ -268,6 +320,11 @@ impl Backend {
             agent: Mutex::new(None),
             temp_code_changed,
             pair_listen_task: Arc::new(Mutex::new(None)),
+            link_test_task: Mutex::new(None),
+            link_test_gen: std::sync::atomic::AtomicU64::new(0),
+            prompts: Mutex::new(Vec::new()),
+            #[cfg(target_os = "windows")]
+            agent_ask: Mutex::new(None),
             signal: Arc::new(tokio::sync::Mutex::new(None)),
             version: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         });
@@ -316,6 +373,42 @@ impl Backend {
     pub fn set_banner(&self, msg: impl Into<String>) {
         self.snap.lock().unwrap().banner_message = Some(msg.into());
         self.bump();
+    }
+
+    /// 显示一条只是告知一下的提示（比如“现在不能这么做”），[`FLASH_BANNER_SECS`] 秒后自动消失。
+    /// 到时候提示已经换成别的了就不动它。
+    /// 弹窗问本机用户（主窗口所在的屏幕上，和主界面同风格的置顶小窗）。用户选了返回 true / false；
+    /// 弹窗没能打开也按 false 处理。丢掉返回的 future（不等了）时弹窗自己关掉。
+    pub fn ask_user(&self, kind: crate::prompt::PromptKind) -> impl std::future::Future<Output = bool> + use<> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.prompts.lock().unwrap().push(crate::prompt::PromptRequest { kind, reply });
+        self.bump();
+        async move { rx.await.unwrap_or(false) }
+    }
+
+    /// 主窗口取走排队的询问去弹窗。
+    pub fn take_prompts(&self) -> Vec<crate::prompt::PromptRequest> {
+        std::mem::take(&mut *self.prompts.lock().unwrap())
+    }
+
+    pub fn flash_banner(self: &Arc<Self>, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.set_banner(msg.clone());
+        let this = self.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(FLASH_BANNER_SECS)).await;
+            let cleared = {
+                let mut s = this.snap.lock().unwrap();
+                let same = s.banner_message.as_deref() == Some(msg.as_str());
+                if same {
+                    s.banner_message = None;
+                }
+                same
+            };
+            if cleared {
+                this.bump();
+            }
+        });
     }
 
     pub fn mutate_ui_state(&self, f: impl FnOnce(&mut UiState)) {
@@ -547,6 +640,265 @@ impl Backend {
         });
     }
 
+    // ─── 回环检测 ───────────────────────────────────────────────────────────
+
+    /// 本机在控制链上的一跳：名字和本机所有身份（主控身份；装了系统服务时还有被控身份）。
+    fn self_hop(&self) -> stream_proto::ChainHop {
+        let s = self.snap.lock().unwrap();
+        let mut ids = vec![s.local_device_id.clone()];
+        if let Ok(key) = self.store.secret_key() {
+            ids.push(key.public().to_string());
+        }
+        if let Some(id) = crate::machine_host_id() {
+            ids.push(id.to_string());
+        }
+        ids.sort();
+        ids.dedup();
+        stream_proto::ChainHop { name: s.local_name.clone(), ids }
+    }
+
+    /// 系统不支持把 GGYC 自己播放的声音排除在采集之外（Windows 10 2004 之前）、而本机又正被别人控制时，
+    /// 本机这次连出去的会话不播放声音：不然播出来的声音会被本机的被控端采进去传回去，形成回声。
+    #[cfg(target_os = "windows")]
+    fn mute_to_avoid_echo(self: &Arc<Self>) -> bool {
+        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SUPPORTED.get_or_init(media_win::audio::process_loopback_supported) {
+            return false;
+        }
+        let controlled = {
+            let s = self.snap.lock().unwrap();
+            [&s.host_status, &s.agent_host_status].into_iter().any(|st| matches!(st, HostStatus::Controlled { .. }))
+        };
+        if controlled {
+            diag::warn!("gui: process loopback unsupported and this PC is being controlled, session audio muted");
+            self.flash_banner("本机正被远程控制，这台电脑的系统版本没法排除回声，这次连接先不播放声音");
+        }
+        controlled
+    }
+
+    /// 往外连时带给对方的控制链：正在控制本机的那一串设备（界面里的被控端或系统服务报来的），再加上本机。
+    fn outgoing_chain(&self) -> Vec<stream_proto::ChainHop> {
+        let mut chain = {
+            let s = self.snap.lock().unwrap();
+            [&s.host_status, &s.agent_host_status]
+                .into_iter()
+                .find_map(|st| match st {
+                    HostStatus::Controlled { chain, .. } => Some(chain.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        };
+        chain.push(self.self_hop());
+        chain
+    }
+
+    // ─── 网络测试 ───────────────────────────────────────────────────────────
+
+    /// 对一台已配对设备做一次完整的网络测试：和正式连接一样经信令打洞建立直连通道，
+    /// 再测延迟、下行、上行。结果只放在快照里给界面展示，不保存。
+    pub fn start_link_test(self: &Arc<Self>, device: Device) {
+        {
+            let mut s = self.snap.lock().unwrap();
+            if s.active_session.is_some() {
+                drop(s);
+                self.flash_banner("正在远程连接中，网络测试会和画面抢带宽，请先关闭会话窗口");
+                return;
+            }
+            if s.link_test.as_ref().is_some_and(|t| t.outcome == LinkTestOutcome::Running) {
+                return;
+            }
+            s.link_test = Some(LinkTestState {
+                device_id: device.id.to_string(),
+                device_name: device.name.clone(),
+                outcome: LinkTestOutcome::Running,
+                phase: None,
+                stage: format!("正在通过信令联系 {}…", device.name),
+                route: None,
+                results: Default::default(),
+            });
+        }
+        self.bump();
+
+        let generation = self.link_test_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        if let Some((_, old)) = self.link_test_task.lock().unwrap().replace((generation, cancel.clone())) {
+            old.cancel();
+        }
+        let this = self.clone();
+        self.rt.spawn(async move {
+            let outcome = this.run_link_test(generation, &device, &cancel).await;
+            diag::log!("gui: network test with {} ended: {outcome:?}", device.name);
+            this.update_link_test(generation, |t| {
+                t.outcome = outcome;
+                t.stage.clear();
+            });
+            let mut task = this.link_test_task.lock().unwrap();
+            if task.as_ref().is_some_and(|(g, _)| *g == generation) {
+                *task = None;
+            }
+        });
+    }
+
+    /// 取消正在进行的网络测试；已经测完的项目留着展示。
+    pub fn cancel_link_test(&self) {
+        if let Some((_, cancel)) = self.link_test_task.lock().unwrap().as_ref() {
+            cancel.cancel();
+        }
+    }
+
+    /// 关掉报表：还在测就先取消，结果直接丢掉。
+    pub fn close_link_test(&self) {
+        if let Some((_, cancel)) = self.link_test_task.lock().unwrap().take() {
+            cancel.cancel();
+        }
+        self.snap.lock().unwrap().link_test = None;
+        self.bump();
+    }
+
+    /// 只更新编号对得上的那次测试（报表关掉或重新开始后，旧测试的进度不再写进来）。
+    fn update_link_test(&self, generation: u64, f: impl FnOnce(&mut LinkTestState)) {
+        if self.link_test_gen.load(Ordering::Relaxed) != generation {
+            return;
+        }
+        let mut s = self.snap.lock().unwrap();
+        let Some(test) = s.link_test.as_mut() else { return };
+        f(test);
+        drop(s);
+        self.bump();
+    }
+
+    async fn run_link_test(
+        self: &Arc<Self>,
+        generation: u64,
+        device: &Device,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> LinkTestOutcome {
+        // 测试本身不传画面，不会形成画面嵌套；只拦本机连本机（控制链里只放本机，不带上游）
+        let chain = vec![self.self_hop()];
+        let mut allow_loop = false;
+        loop {
+            match self.run_link_test_once(generation, device, cancel, &chain, allow_loop).await {
+                Err(found) if !allow_loop => {
+                    self.update_link_test(generation, |t| {
+                        t.stage = format!("{found}，等你确认是否继续…");
+                    });
+                    let asked = found.clone();
+                    let go = tokio::select! {
+                        _ = cancel.cancelled() => return LinkTestOutcome::Cancelled,
+                        go = self.ask_user(crate::prompt::PromptKind::Loop { found: asked, what: "网络测试" }) => go,
+                    };
+                    if !go {
+                        return LinkTestOutcome::Failed(format!("{found}，已取消测试"));
+                    }
+                    diag::log!("gui: user confirmed loop for network test: {}", found.path.join(" -> "));
+                    allow_loop = true;
+                    self.update_link_test(generation, |t| {
+                        t.route = None;
+                        t.phase = None;
+                        t.results = Default::default();
+                        t.stage = format!("已确认，重新联系 {}…", device.name);
+                    });
+                }
+                Err(found) => return LinkTestOutcome::Failed(found.to_string()),
+                Ok(outcome) => return outcome,
+            }
+        }
+    }
+
+    /// 建一次直连并测一次。对方报回环（还没确认过）时返回 `Err`，由调用方问用户。
+    async fn run_link_test_once(
+        self: &Arc<Self>,
+        generation: u64,
+        device: &Device,
+        cancel: &tokio_util::sync::CancellationToken,
+        chain: &[stream_proto::ChainHop],
+        allow_loop: bool,
+    ) -> std::result::Result<LinkTestOutcome, stream_proto::LoopDetected> {
+        use stream_proto::probe::ProbePhase;
+
+        // 1. 建立直连通道：和正式连接同一条路（信令找人 → 多轮打洞），同样的 QUIC 传输参数
+        let rounds = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let sink: Sink = {
+            let this = self.clone();
+            let rounds = rounds.clone();
+            Arc::new(move |ev| {
+                let stage = match ev {
+                    Event::Exchanging => "已联系到对方，正在探测公网地址并交换候选列表…".to_string(),
+                    Event::PunchRound { round, max } => {
+                        rounds.store(round, Ordering::Relaxed);
+                        format!("正在执行第 {round} 轮 UDP 打洞（最多 {max} 轮）…")
+                    }
+                    Event::Retrying { error } => error,
+                    Event::Connected { addr, .. } => format!("已建立直连通道：{addr}"),
+                    _ => return,
+                };
+                this.update_link_test(generation, |t| t.stage = stage);
+            })
+        };
+        let connect = async {
+            let endpoint = signal_endpoint(&self.signal, &self.store).await?;
+            peerlink::tunnel::connect(&endpoint, &self.store, &device.id.to_string(), stream_transport_config(), &sink).await
+        };
+        let (tunnel, punch) = tokio::select! {
+            _ = cancel.cancelled() => return Ok(LinkTestOutcome::Cancelled),
+            res = connect => match res {
+                Ok((_, tunnel, punch)) => (tunnel, punch),
+                Err(err) => return Ok(LinkTestOutcome::Failed(format!("{err:#}"))),
+            },
+        };
+        let peer_addr = tunnel.peer_addr();
+        let route = LinkTestRoute {
+            route: stream_client::RouteKind::from_ip(peer_addr.ip()),
+            peer_addr,
+            punch_rounds: rounds.load(Ordering::Relaxed).max(1),
+            punch,
+        };
+        self.update_link_test(generation, |t| {
+            t.route = Some(route);
+            t.phase = Some(ProbePhase::Latency);
+            t.stage = "直连已建立，开始测试…".into();
+        });
+
+        // 2. 在这条通道上测；每一步的结果随时写进快照，取消或断开时已测完的项目照常展示
+        let progress = {
+            let this = self.clone();
+            move |p: stream_proto::probe::ProbeProgress| {
+                this.update_link_test(generation, |t| {
+                    t.phase = Some(p.phase);
+                    t.stage = p.detail;
+                    t.results = p.results;
+                });
+            }
+        };
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => LinkTestOutcome::Cancelled,
+            res = stream_proto::probe::run_client(&tunnel.conn, chain, allow_loop, &progress) => match res {
+                Ok(results) => {
+                    self.update_link_test(generation, |t| t.results = results);
+                    LinkTestOutcome::Completed
+                }
+                Err(err) if err.downcast_ref::<stream_proto::LoopDetected>().is_some() => {
+                    tunnel.close().await;
+                    return Err(err.downcast::<stream_proto::LoopDetected>().expect("checked above"));
+                }
+                Err(err) => {
+                    // 对方主动断开（比如它那边停了被控）时，说明比“连接已关闭”更有用
+                    let reason = match tunnel.conn.close_reason() {
+                        Some(quinn::ConnectionError::ApplicationClosed(close))
+                            if stream_proto::host_ended_on_purpose(&close.reason) =>
+                        {
+                            "对方结束了测试（可能关掉了被控，或正在被别人控制）".to_string()
+                        }
+                        _ => format!("{err:#}"),
+                    };
+                    LinkTestOutcome::Failed(reason)
+                }
+            },
+        };
+        tunnel.close().await;
+        Ok(outcome)
+    }
+
     // ─── 添加设备（配对） ───────────────────────────────────────────────────
 
     pub fn start_pair_listen(self: &Arc<Self>) {
@@ -680,7 +1032,11 @@ impl Backend {
                     let s = b.snap.lock().unwrap();
                     (s.ui_state.settings.host_config(), s.ui_state.unpaired_ids.clone())
                 };
-                let mut cmds = vec![crate::agent::ToAgent::Config { config }];
+                let mut cmds = vec![
+                    crate::agent::ToAgent::Config { config },
+                    crate::agent::ToAgent::PlaybackPid { pid: std::process::id() },
+                    crate::agent::ToAgent::PromptCapable,
+                ];
                 // 服务那边的设备列表只合并、不整份覆盖：这边读失败或换了个没配对过设备的 Windows 账号时，
                 // 不能把服务里已配对的设备清掉
                 let devices = match b.store.devices() {
@@ -727,6 +1083,7 @@ impl Backend {
         };
         let on_status = move |st: Option<crate::agent::AgentStatus>| {
             let Some(b) = weak.upgrade() else { return };
+            b.sync_agent_ask(st.as_ref().and_then(|st| st.asks.first().cloned()));
             let mut kick_agent = false;
             {
                 let mut s = b.snap.lock().unwrap();
@@ -767,6 +1124,34 @@ impl Backend {
         };
         let link = crate::agent::AgentLink::start(self.rt.handle(), on_connect, on_status, on_delivered);
         *self.agent.lock().unwrap() = Some(link);
+    }
+
+    /// 系统服务请界面帮忙问的临时连接请求：新的就弹窗问（答案发回服务），服务那边不问了就关掉弹窗。
+    #[cfg(target_os = "windows")]
+    fn sync_agent_ask(self: &Arc<Self>, want: Option<crate::agent::AgentAsk>) {
+        let mut cur = self.agent_ask.lock().unwrap();
+        if let (Some((id, _)), Some(ask)) = (cur.as_ref(), want.as_ref())
+            && *id == ask.id
+        {
+            return;
+        }
+        if let Some((_, task)) = cur.take() {
+            task.abort();
+        }
+        let Some(ask) = want else { return };
+        let id = ask.id;
+        let asked =
+            self.ask_user(crate::prompt::PromptKind::AllowIncoming { peer: ask.peer, timeout_secs: ask.timeout_secs });
+        let weak = Arc::downgrade(self);
+        let task = self.rt.spawn(async move {
+            let allow = asked.await;
+            if let Some(b) = weak.upgrade()
+                && let Some(link) = b.agent.lock().unwrap().as_ref()
+            {
+                link.send(crate::agent::ToAgent::AskAnswer { id, allow });
+            }
+        });
+        *cur = Some((id, task.abort_handle()));
     }
 
     /// 装了系统服务、但设备列表里还有对方记着本机原来身份的设备（服务装上之前配对的）：
@@ -949,9 +1334,13 @@ impl Backend {
         {
             let mut s = self.snap.lock().unwrap();
             if s.active_session.is_some() {
-                s.banner_message = Some("当前已有正在进行的远程会话，请先关闭当前会话窗口".into());
                 drop(s);
-                self.bump();
+                self.flash_banner("当前已有正在进行的远程会话，请先关闭当前会话窗口");
+                return;
+            }
+            if s.link_test.as_ref().is_some_and(|t| t.outcome == LinkTestOutcome::Running) {
+                drop(s);
+                self.flash_banner("网络测试进行中，请等测试结束或取消后再连接");
                 return;
             }
             s.active_session = Some(target.display_name());
@@ -1059,6 +1448,8 @@ impl Backend {
         });
 
         let mut preconnected: Option<GuiLink> = None;
+        // 用户确认过“是回环也照样连”（只对这个会话窗口有效）
+        let mut allow_loop = false;
         'session_loop: loop {
             // 重连时用这台设备最新记住的设置（会话里可能刚改过）
             let preset = match &device_id {
@@ -1154,11 +1545,13 @@ impl Backend {
                         desired_monitor: -1,
                         // Windows 端默认优先 HEVC（D3D11 H.264 会多压一帧）
                         preferred_codec: preset.codec.or(Some(Codec::Hevc)),
-                        audio: preset.audio,
+                        audio: preset.audio && !self.mute_to_avoid_echo(),
                         follow_host_resolution: preset.follow_host_resolution,
                         latency_mode: preset.latency_mode,
                         audio_offset_ms: preset.audio_offset_ms,
                         on_user_settings: on_user_settings.clone(),
+                        chain: self.outgoing_chain(),
+                        allow_loop,
                         ..Default::default()
                     };
 
@@ -1271,6 +1664,23 @@ impl Backend {
                                 }
                                 FailureDecision::Close => break 'session_loop,
                             }
+                        }
+                        Err(err) if err.downcast_ref::<stream_proto::LoopDetected>().is_some() => {
+                            // 对方发现绕回了本机（本机连本机，或 A → B → A）：问用户，确认了就重新连
+                            let found = err.downcast::<stream_proto::LoopDetected>().expect("checked above");
+                            handle.lock().unwrap().set_connecting(
+                                ConnectStep::StartingStream,
+                                None,
+                                format!("{found}，等你确认是否继续…"),
+                            );
+                            let asked = found.clone();
+                            let go = self.ask_user(crate::prompt::PromptKind::Loop { found: asked, what: "连接" }).await;
+                            if !go {
+                                break 'session_loop;
+                            }
+                            diag::log!("gui: user confirmed loop connection: {}", found.path.join(" -> "));
+                            allow_loop = true;
+                            continue 'session_loop;
                         }
                         Err(err) => {
                             let msg = format!("{err:#}");
@@ -1689,10 +2099,10 @@ impl crate::host::HostHooks for GuiHost {
         Ok(())
     }
     fn ask_allow(&self, name: String) -> crate::host::BoxFuture<bool> {
+        let asked = self.0.ask_user(crate::prompt::PromptKind::AllowIncoming { peer: name, timeout_secs: TEMP_CONFIRM_SECS });
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || platform::ask_allow_incoming(&name, TEMP_CONFIRM_SECS))
-                .await
-                .unwrap_or(false)
+            // 弹窗自己倒计时；这里多等两秒兜底，过了就当拒绝（丢掉等待，弹窗也跟着关）
+            tokio::time::timeout(Duration::from_secs(u64::from(TEMP_CONFIRM_SECS) + 2), asked).await.unwrap_or(false)
         })
     }
     fn signal_endpoint(&self) -> crate::host::BoxFuture<Result<peerlink::tunnel::Endpoint>> {

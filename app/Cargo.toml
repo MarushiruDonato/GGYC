@@ -17,7 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 stream-client = { path = "../stream-client" }
 stream-proto = { path = "../stream-proto" }
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "process"] }
 tokio-util = "0.7"
 
 [target.'cfg(target_os = "windows")'.dependencies]

@@ -27,7 +27,7 @@ use crate::{
     state::{TempCodeRotation, format_relative_time},
 };
 
-fn tonal_block() -> Div {
+pub(super) fn tonal_block() -> Div {
     div().p(px(16.0)).rounded(px(12.0)).bg(c_block())
 }
 
@@ -60,7 +60,7 @@ fn short_encoder_name(raw: &str) -> (&'static str, bool) {
     }
 }
 
-fn primary_btn(
+pub(super) fn primary_btn(
     id: impl Into<SharedString>,
     icon: Option<IconName>,
     label: impl Into<SharedString>,
@@ -91,7 +91,7 @@ fn primary_btn(
         .on_click(on_click)
 }
 
-fn soft_btn(
+pub(super) fn soft_btn(
     id: impl Into<SharedString>,
     icon: Option<IconName>,
     label: impl Into<SharedString>,
@@ -122,7 +122,7 @@ fn soft_btn(
         .on_click(on_click)
 }
 
-fn danger_btn(
+pub(super) fn danger_btn(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -202,6 +202,7 @@ impl GgycApp {
                     peer,
                     since_unix,
                     lan_addr,
+                    ..
                 } => (
                     c_rose_soft(),
                     c_rose(),
@@ -777,6 +778,7 @@ impl GgycApp {
 
         let dev_for_ctrl = device.clone();
         let dev_for_view = device.clone();
+        let dev_for_test = device.clone();
         let dev_for_rename = device.clone();
         let id_for_preset = device_id.clone();
         let id_for_unpair = device_id.clone();
@@ -1037,6 +1039,15 @@ impl GgycApp {
                         "仅观看",
                         cx.listener(move |this, _, _, cx| {
                             this.backend.connect_device(dev_for_view.clone(), false);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(soft_btn(
+                        "btn-link-test",
+                        Some(IconName::Activity),
+                        "网络测试",
+                        cx.listener(move |this, _, _, cx| {
+                            this.backend.start_link_test(dev_for_test.clone());
                             cx.notify();
                         }),
                     ))

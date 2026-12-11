@@ -151,6 +151,9 @@ const MAX_PENDING_LAN: usize = 8;
 /// 局域网 QUIC 握手的时限（quinn 自己也有空闲超时，这里兜底）。
 const LAN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 连上后等控制端打开控制流、发出第一条消息的时限。
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// 给主控端发放行答复的时限。
 const LAN_VERDICT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -168,7 +171,7 @@ async fn run(
     disconnect_peer: Arc<Mutex<Option<quinn::Connection>>>,
 ) -> Result<()> {
     use media_win::WinPipelineFactory;
-    use stream_host::{HostSessionConfig, run_host_session};
+    use stream_host::{HostSessionConfig, run_host_session_with};
     use stream_proto::LanServer;
 
     init_plugins()?;
@@ -395,17 +398,84 @@ async fn run(
             }
             continue;
         }
+        // 先读控制端的第一条消息：只来做网络测试的，陪它测完就接着等，不算“被控制”
+        let opened = tokio::select! {
+            _ = cancel.cancelled() => None,
+            res = tokio::time::timeout(HELLO_TIMEOUT, stream_host::accept_control(&conn)) => match res {
+                Ok(Ok(opened)) => Some(opened),
+                Ok(Err(err)) => {
+                    diag::warn!("host: {peer} did not open a control stream: {err:#}");
+                    None
+                }
+                Err(_) => {
+                    diag::warn!("host: {peer} did not say hello within {HELLO_TIMEOUT:?}");
+                    None
+                }
+            },
+        };
+        let Some(opened) = opened else {
+            conn.close(1u32.into(), b"no hello");
+            if let Some(t) = tunnel {
+                t.close().await;
+            }
+            continue;
+        };
+        // 控制链绕回了本机（本机连本机，或 A → B → A 这样绕回来）：先不开始，告诉控制端，
+        // 由它问用户要不要继续（确认后会带 allow_loop 重新连）
+        let chain = match &opened.hello {
+            stream_proto::ControlMessage::Hello { chain, .. } => chain.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(found) = loop_to_refuse(&opened.hello, hooks.as_ref()) {
+            diag::warn!("host: {peer} would close a control loop ({}), asking controller to confirm", found.path.join(" -> "));
+            let stream_host::OpenedControl { mut tx, .. } = opened;
+            let _ = stream_proto::write_control(&mut tx, &stream_proto::ControlMessage::LoopDetected { path: found.path }).await;
+            let _ = tx.finish();
+            // 让答复先送到对方再断开
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            conn.close(1u32.into(), b"loop");
+            if let Some(t) = tunnel {
+                t.close().await;
+            }
+            continue;
+        }
+        if opened.is_probe() {
+            diag::log!("host: network test requested by {peer}");
+            *disconnect_peer.lock().unwrap() = Some(conn.clone());
+            let stream_host::OpenedControl { tx, rx, .. } = opened;
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                res = stream_proto::probe::serve(conn.clone(), tx, rx) => {
+                    if let Err(err) = res {
+                        diag::warn!("host: network test with {peer} ended: {err:#}");
+                    }
+                }
+            }
+            *disconnect_peer.lock().unwrap() = None;
+            conn.close(0u32.into(), b"probe done");
+            if let Some(t) = tunnel {
+                t.close().await;
+            }
+            diag::log!("host: network test with {peer} finished");
+            continue;
+        }
+
         // 开始服务这一路：其余还在核对、等确认的局域网连接一律作废（和以前一样，会话期间不接新的）
         refuse_pending_lan(&mut lan_pending);
 
         *disconnect_peer.lock().unwrap() = Some(conn.clone());
-        hooks.set_status(HostStatus::Controlled { peer: peer.clone(), since_unix: now_unix_secs(), lan_addr: lan_addr.clone() });
+        hooks.set_status(HostStatus::Controlled {
+            peer: peer.clone(),
+            since_unix: now_unix_secs(),
+            lan_addr: lan_addr.clone(),
+            chain,
+        });
         diag::log!("host: controller connected: {peer}");
 
         // 无人操作自动断开计时
         let config = hooks.config();
         let idle_mins = config.idle_disconnect_mins;
-        let mut session = tokio::spawn(run_host_session(conn.clone(), factory.clone(), cfg.clone()));
+        let mut session = tokio::spawn(run_host_session_with(conn.clone(), opened, factory.clone(), cfg.clone()));
 
         tokio::select! {
             _ = &mut session => {}
@@ -455,6 +525,15 @@ async fn run(
         }
     }
     Ok(())
+}
+
+/// 控制端的 `Hello` 是否绕回了本机、且用户还没确认过要继续。
+fn loop_to_refuse(hello: &stream_proto::ControlMessage, hooks: &dyn HostHooks) -> Option<stream_proto::LoopDetected> {
+    let stream_proto::ControlMessage::Hello { chain, allow_loop: false, .. } = hello else {
+        return None;
+    };
+    let own_id = hooks.store().secret_key().ok()?.public().to_string();
+    stream_proto::find_loop(chain, &own_id, &hooks.local_name())
 }
 
 /// 绑定默认端口的重试窗口和间隔：旧循环刚退出时端口可能还没释放。

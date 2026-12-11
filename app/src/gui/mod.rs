@@ -1,5 +1,8 @@
 //! GPUI 桌面主窗口入口、柔光浅色平面 + 透明磨玻璃主题、状态管理与极简双栏布局。
 
+mod link_test;
+mod prompt;
+pub use prompt::run_prompt_allow;
 mod pages;
 pub(crate) mod pixel;
 
@@ -253,6 +256,16 @@ impl GgycApp {
                     .timer(Duration::from_millis(120))
                     .await;
                 let pending_tray = tray_poll.lock().unwrap().take();
+                // 要问用户的事：弹在主窗口所在的屏幕上（主窗口藏在托盘里时也是它所在的那块屏幕）
+                let prompts = backend_poll.take_prompts();
+                if !prompts.is_empty() {
+                    let display = win_handle.update(cx, |_, window, cx| window.display(cx).map(|d| d.id())).ok().flatten();
+                    cx.update(|cx| {
+                        for req in prompts {
+                            prompt::open_prompt_window(req, display, cx);
+                        }
+                    });
+                }
                 let ver = backend_poll.version();
                 let mut visible = win_handle.update(cx, |_, window, _| window_on_screen(window)).unwrap_or(true);
                 let mut bring_to_front = false;
@@ -1183,6 +1196,12 @@ impl Render for GgycApp {
             // 透明磨玻璃添加设备模态框
             .when(self.show_pair_modal, |el| {
                 el.child(self.render_pair_modal(cx))
+            })
+            // 网络测试进度与报表
+            .when_some(self.snap.link_test.clone(), |el, test| {
+                // 报表正文按窗口高度留出标题和底部按钮的位置，小窗口里正文滚动
+                let body_max = (f32::from(window.viewport_size().height) - 260.0).clamp(200.0, 560.0);
+                el.child(self.render_link_test_modal(&test, body_max, cx))
             })
     }
 }

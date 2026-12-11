@@ -13,6 +13,7 @@ mod host;
 #[cfg(target_os = "windows")]
 mod service;
 mod platform;
+mod prompt;
 mod state;
 
 use std::{
@@ -152,6 +153,15 @@ enum Command {
     /// 内部用：系统服务在用户会话里起的 SYSTEM 代理进程，当被控端。
     #[command(hide = true)]
     Agent,
+    /// 内部用：系统服务的代理在没有界面连着时，用它弹窗问临时连接请求。
+    /// 退出码 10 表示允许，11 表示拒绝（含超时、关掉弹窗）。
+    #[command(hide = true)]
+    PromptAllow {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        timeout: u32,
+    },
     /// 设备配对。不带参数：显示配对码并等待对方；带配对码：向显示配对码的设备发起配对。
     /// 配对期间本机的主机程序不能同时运行。
     Pair {
@@ -1052,6 +1062,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
         | Command::ElevationTask { .. }
         | Command::Service { .. }
         | Command::Agent
+        | Command::PromptAllow { .. }
         | Command::Pair { .. }
         | Command::Devices
         | Command::Unpair { .. }
@@ -1134,6 +1145,7 @@ fn run_macos_command(cmd: Command) -> Result<()> {
         | Command::ElevationTask { .. }
         | Command::Service { .. }
         | Command::Agent
+        | Command::PromptAllow { .. }
         | Command::Pair { .. }
         | Command::Devices
         | Command::Unpair { .. }
@@ -1163,6 +1175,10 @@ pub fn run() -> Result<()> {
         return media_win::scan_gst_plugins();
         #[cfg(not(target_os = "windows"))]
         return Ok(());
+    }
+    if let Command::PromptAllow { peer, timeout } = &cmd {
+        let allow = gui::run_prompt_allow(peer.clone(), *timeout);
+        std::process::exit(if allow { prompt::EXIT_ALLOW } else { prompt::EXIT_DENY });
     }
     if let Command::ElevationTask { action } = &cmd {
         return platform::set_elevated_task(matches!(action, TaskAction::Install));

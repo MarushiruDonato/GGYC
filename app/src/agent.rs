@@ -5,13 +5,21 @@
 //! 换临时连接码、断开当前连进来的人；代理把被控状态推给界面（[`AgentStatus`]）。
 //!
 //! 管道协议：每行一个 JSON。界面发 [`ToAgent`]，代理发 [`AgentStatus`]（连上时先发一次，之后每次变化发一次）。
+//!
+//! 临时连接请求的确认弹窗：有能弹窗的界面连着（发过 [`ToAgent::PromptCapable`]）时，把要问的事放进
+//! [`AgentStatus::asks`]，界面用自己画的弹窗问完发回 [`ToAgent::AskAnswer`]；没有这样的界面时，
+//! 起一个只显示这个弹窗的 `ggyc.exe prompt-allow` 进程来问。
 
 use std::{
     ffi::c_void,
     path::PathBuf,
     ptr::null_mut,
-    sync::{Arc, Mutex},
-    time::Duration,
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -38,6 +46,18 @@ pub struct AgentStatus {
     pub host_id: String,
     pub temp_code: Option<TempCodeState>,
     pub version: String,
+    /// 正等着本机用户确认的临时连接请求（由界面弹窗问）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<AgentAsk>,
+}
+
+/// 代理请界面帮忙问的一个临时连接请求。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentAsk {
+    pub id: u64,
+    pub peer: String,
+    /// 多少秒内不选按拒绝处理
+    pub timeout_secs: u32,
 }
 
 /// 界面发给代理的命令。
@@ -56,6 +76,21 @@ pub enum ToAgent {
     RotateTempCode,
     /// 断开当前连进来的人
     Disconnect,
+    /// 界面进程的 PID：远程声音在界面进程里播放，采集系统声音时要排除它，免得声音回环
+    PlaybackPid { pid: u32 },
+    /// 这个界面能弹窗问临时连接请求（[`AgentStatus::asks`]）。只在这条连接上有效
+    PromptCapable,
+    /// 界面弹窗问完了：`id` 是 [`AgentAsk::id`]
+    AskAnswer { id: u64, allow: bool },
+}
+
+/// 等界面回答的临时连接请求。
+#[derive(Default)]
+struct Asks {
+    next_id: AtomicU64,
+    waiting: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<bool>>>,
+    /// 连着的、能弹窗的界面个数
+    capable_uis: AtomicUsize,
 }
 
 /// 代理存在数据目录里的状态。
@@ -99,6 +134,7 @@ struct Agent {
     signal: SignalSlot,
     /// 被控循环（带代际号，停了马上再起时先等旧的退出，见 [`HostSlot`]）
     host: Arc<HostSlot>,
+    asks: Arc<Asks>,
 }
 
 impl Agent {
@@ -158,6 +194,18 @@ impl Agent {
             },
             ToAgent::RotateTempCode => self.rotate_temp_code(),
             ToAgent::Disconnect => self.host.disconnect_peer(),
+            ToAgent::PlaybackPid { pid } => {
+                diag::log!("agent: remote sound is played by UI process {pid}, excluded from capture");
+                media_win::audio::set_playback_pid(pid);
+            }
+            // 按连接记，在 serve_pipe 里处理
+            ToAgent::PromptCapable => {}
+            ToAgent::AskAnswer { id, allow } => {
+                if let Some(tx) = self.asks.waiting.lock().unwrap().remove(&id) {
+                    diag::log!("agent: UI answered temporary connection request {id}: allow={allow}");
+                    let _ = tx.send(allow);
+                }
+            }
         }
     }
 }
@@ -217,10 +265,32 @@ impl HostHooks for Agent {
         }
     }
     fn ask_allow(&self, name: String) -> BoxFuture<bool> {
+        let (asks, status) = (self.asks.clone(), self.status.clone());
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || crate::platform::ask_allow_incoming(&name, TEMP_CONFIRM_SECS))
-                .await
-                .unwrap_or(false)
+            let deadline = Instant::now() + Duration::from_secs(u64::from(TEMP_CONFIRM_SECS));
+            if asks.capable_uis.load(Ordering::Relaxed) > 0 {
+                let id = asks.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                asks.waiting.lock().unwrap().insert(id, tx);
+                status.send_modify(|s| {
+                    s.asks.push(AgentAsk { id, peer: name.clone(), timeout_secs: TEMP_CONFIRM_SECS })
+                });
+                diag::log!("agent: asking the UI about temporary connection request {id}");
+                let answer = tokio::time::timeout_at(deadline.into(), rx).await;
+                asks.waiting.lock().unwrap().remove(&id);
+                status.send_modify(|s| s.asks.retain(|a| a.id != id));
+                match answer {
+                    Ok(Ok(allow)) => return allow,
+                    Err(_) => return false,
+                    // 界面断开了：剩下的时间里自己弹窗问
+                    Ok(Err(_)) => diag::warn!("agent: UI went away while asking, asking in own window"),
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now()).as_secs() as u32;
+            if left < 3 {
+                return false;
+            }
+            ask_in_own_window(&name, left).await
         })
     }
     fn signal_endpoint(&self) -> BoxFuture<Result<peerlink::tunnel::Endpoint>> {
@@ -260,6 +330,32 @@ pub fn input_desktop_name() -> String {
     }
 }
 
+/// 没有界面能帮忙问时，起一个只显示确认弹窗的 `ggyc.exe prompt-allow` 进程来问；
+/// 这个进程起不来或异常退出时退回系统消息框。
+async fn ask_in_own_window(peer: &str, timeout_secs: u32) -> bool {
+    let spawned = std::env::current_exe().and_then(|exe| {
+        tokio::process::Command::new(exe)
+            .args(["prompt-allow", "--peer", peer, "--timeout", &timeout_secs.to_string()])
+            .kill_on_drop(true)
+            .spawn()
+    });
+    match spawned {
+        Ok(mut child) => {
+            let waited = tokio::time::timeout(Duration::from_secs(u64::from(timeout_secs) + 5), child.wait()).await;
+            match waited {
+                Ok(Ok(st)) if st.code() == Some(crate::prompt::EXIT_ALLOW) => return true,
+                Ok(Ok(st)) if st.code() == Some(crate::prompt::EXIT_DENY) => return false,
+                // 超时：kill_on_drop 会把弹窗进程结束掉
+                Err(_) => return false,
+                Ok(other) => diag::warn!("agent: prompt window process ended unexpectedly: {other:?}"),
+            }
+        }
+        Err(err) => diag::warn!("agent: starting prompt window process failed: {err}"),
+    }
+    let peer = peer.to_string();
+    tokio::task::spawn_blocking(move || crate::platform::ask_allow_incoming(&peer, timeout_secs)).await.unwrap_or(false)
+}
+
 /// `ggyc.exe agent`：由系统服务以 SYSTEM 身份起在控制台会话里，一直运行到服务把它结束。
 pub fn run() -> Result<()> {
     if let Err(err) = diag::init(&machine_dir().join("logs"), "agent") {
@@ -282,6 +378,7 @@ pub fn run() -> Result<()> {
         host_id,
         temp_code: file.temp_code.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        asks: Vec::new(),
     });
     let agent = Arc::new(Agent {
         rt: rt.handle().clone(),
@@ -292,6 +389,7 @@ pub fn run() -> Result<()> {
         host: HostSlot::new(),
         temp_changed,
         signal: Arc::new(tokio::sync::Mutex::new(None)),
+        asks: Arc::default(),
     });
     if enabled {
         agent.start_host();
@@ -357,11 +455,20 @@ async fn serve_pipe(agent: Arc<Agent>) -> Result<()> {
                 }
             });
             let mut lines = BufReader::new(rd).lines();
+            let mut prompt_capable = false;
             while let Ok(Some(line)) = lines.next_line().await {
                 match serde_json::from_str::<ToAgent>(&line) {
+                    Ok(ToAgent::PromptCapable) if !prompt_capable => {
+                        prompt_capable = true;
+                        agent.asks.capable_uis.fetch_add(1, Ordering::Relaxed);
+                    }
                     Ok(cmd) => agent.apply(cmd),
                     Err(err) => diag::warn!("agent: bad message from UI: {err}"),
                 }
+            }
+            // 最后一个能弹窗的界面走了：正在等它回答的请求改由代理自己弹窗问
+            if prompt_capable && agent.asks.capable_uis.fetch_sub(1, Ordering::Relaxed) == 1 {
+                agent.asks.waiting.lock().unwrap().clear();
             }
             writer.abort();
             diag::log!("agent: UI disconnected");
