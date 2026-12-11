@@ -2060,6 +2060,7 @@ impl GgycApp {
         let b1 = self.backend.clone();
         let b2 = self.backend.clone();
         let b3 = self.backend.clone();
+        let b4 = self.backend.clone();
 
         div()
             .flex()
@@ -2111,6 +2112,21 @@ impl GgycApp {
                                 },
                             )),
                     ),
+            )
+            // 会话窗口顶部工具条：只显示小把手（下次打开会话窗口生效）
+            .child(
+                tonal_block()
+                    .p(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(setting_toggle_row(
+                        "set-toolbar-handle",
+                        IconName::PanelTopOpen,
+                        "工具条收成顶部小把手（点开，可左右拖动）",
+                        s.toolbar_handle,
+                        false,
+                        move |v| b4.update_settings(|st| st.toolbar_handle = v),
+                    )),
             )
     }
 

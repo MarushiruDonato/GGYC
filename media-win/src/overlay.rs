@@ -161,6 +161,9 @@ pub const TOOLBAR_HEIGHT: i32 = 44;
 /// 工具条最宽多少（逻辑像素）。
 pub const TOOLBAR_MAX_W: i32 = 860;
 pub const TOOLBAR_TOP_MARGIN: i32 = 12;
+/// “小把手”模式下顶边那个半圆的大小（逻辑像素，宽是高的两倍）。
+pub const HANDLE_W: i32 = 40;
+pub const HANDLE_H: i32 = 20;
 /// 精简角标：一行。
 pub const STATS_COMPACT_W: i32 = 236;
 pub const STATS_COMPACT_H: i32 = 28;
@@ -1635,6 +1638,7 @@ pub fn sync_overlay_positions(
     stats_hwnd: HWND,
     streaming: bool,
     toolbar_shown: f32,
+    toolbar_center: f32,
     stats_mode: StatsMode,
     top_inset: i32,
     video: Option<RECT>,
@@ -1660,7 +1664,7 @@ pub fn sync_overlay_positions(
         let mut tl = POINT { x: 0, y: 0 };
         ClientToScreen(main_hwnd, &mut tl);
 
-        place_toolbar(main_hwnd, toolbar_hwnd, toolbar_shown, top_inset);
+        place_toolbar(main_hwnd, toolbar_hwnd, toolbar_shown, toolbar_center, top_inset);
         if !stats_hwnd.is_null() && stats_mode == StatsMode::Hidden {
             ShowWindow(stats_hwnd, SW_HIDE);
         } else if !stats_hwnd.is_null() {
@@ -1695,12 +1699,59 @@ fn toolbar_width(cw: i32, scale: f32) -> i32 {
     (cw - px(32)).min(px(TOOLBAR_MAX_W)).max(px(460).min(cw - px(16)).max(px(240)))
 }
 
+/// 工具条在客户区里的左右边（物理像素）：中心对着 `center`（客户区宽度的比例，0.5 是正中），
+/// 碰到窗口两边就贴边，不出界。
+fn toolbar_x_range(cw: i32, scale: f32, center: f32) -> (i32, i32) {
+    let tb_w = toolbar_width(cw, scale);
+    let x = ((center.clamp(0.0, 1.0) * cw as f32).round() as i32 - tb_w / 2).clamp(0, (cw - tb_w).max(0));
+    (x, x + tb_w)
+}
+
+/// 小把手的左边（客户区物理像素）：中心对着 `center`，不出界。
+pub fn handle_left(cw: i32, handle_w: i32, center: f32) -> i32 {
+    ((center.clamp(0.0, 1.0) * cw as f32).round() as i32 - handle_w / 2).clamp(0, (cw - handle_w).max(0))
+}
+
+/// 摆小把手：贴着标题栏下沿（全屏时是屏幕顶边），水平中心在 `center`。`visible` 为假时藏起来。
+/// 返回窗口的物理像素大小（调用方据此重画）。
+pub fn place_handle(main_hwnd: HWND, handle_hwnd: HWND, center: f32, top_inset: i32, visible: bool) -> Option<(i32, i32)> {
+    unsafe {
+        if handle_hwnd.is_null() {
+            return None;
+        }
+        if main_hwnd.is_null() || !visible || IsIconic(main_hwnd) != 0 {
+            ShowWindow(handle_hwnd, SW_HIDE);
+            return None;
+        }
+        let mut crc: RECT = std::mem::zeroed();
+        if GetClientRect(main_hwnd, &mut crc) == 0 {
+            return None;
+        }
+        let scale = window_scale(main_hwnd);
+        let px = |v: i32| (v as f32 * scale).round() as i32;
+        let (hw, hh) = (px(HANDLE_W), px(HANDLE_H));
+        let mut tl = POINT { x: 0, y: 0 };
+        ClientToScreen(main_hwnd, &mut tl);
+        let x = tl.x + handle_left(crc.right - crc.left, hw, center);
+        SetWindowPos(
+            handle_hwnd,
+            null_mut(),
+            x,
+            tl.y + top_inset,
+            hw,
+            hh,
+            SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        Some((hw, hh))
+    }
+}
+
 /// 摆工具条：`shown` 是滑出来的程度，0 收起（隐藏窗口），1 完全出来。
 ///
 /// 像 macOS 程序坞那样从顶边滑进来：窗口往上错开 `(1 - shown)` 个自身高度，
 /// 露出到标题栏（全屏时是屏幕顶边）上面的部分用窗口区域裁掉，看起来是从边上钻出来的；
 /// 同时整体透明度从 35% 渐到 100%。缓动由调用方算好（见 client 里的 `ToolbarAnim`）。
-pub fn place_toolbar(main_hwnd: HWND, toolbar_hwnd: HWND, shown: f32, top_inset: i32) {
+pub fn place_toolbar(main_hwnd: HWND, toolbar_hwnd: HWND, shown: f32, center: f32, top_inset: i32) {
     unsafe {
         if toolbar_hwnd.is_null() {
             return;
@@ -1718,7 +1769,8 @@ pub fn place_toolbar(main_hwnd: HWND, toolbar_hwnd: HWND, shown: f32, top_inset:
         let cw = (crc.right - crc.left).max(1);
         let mut tl = POINT { x: 0, y: 0 };
         ClientToScreen(main_hwnd, &mut tl);
-        let tb_w = toolbar_width(cw, scale);
+        let (tb_x, tb_x1) = toolbar_x_range(cw, scale, center);
+        let tb_w = tb_x1 - tb_x;
         let tb_h = px(TOOLBAR_HEIGHT);
         let shown = shown.min(1.0);
         let travel = px(TOOLBAR_TOP_MARGIN + TOOLBAR_HEIGHT);
@@ -1730,7 +1782,7 @@ pub fn place_toolbar(main_hwnd: HWND, toolbar_hwnd: HWND, shown: f32, top_inset:
         SetWindowPos(
             toolbar_hwnd,
             null_mut(),
-            tl.x + (cw - tb_w) / 2,
+            tl.x + tb_x,
             y,
             tb_w,
             tb_h,
@@ -1756,8 +1808,8 @@ pub fn toolbar_opacity(shown: f32) -> u8 {
 /// 检查鼠标当前是否在会话窗口顶边触发带内。
 ///
 /// 工具条收着时只认顶边中间三分之一：鼠标沿着顶边划过去（比如去点别的窗口、拖标题栏）不会弹出来。
-/// 出来之后整条工具条（左右再放宽一点）都算，方便点两头的按钮。
-pub fn cursor_in_top_trigger(main_hwnd: HWND, currently_visible: bool) -> bool {
+/// 出来之后整条工具条（左右再放宽一点）都算，方便点两头的按钮。`center` 是工具条的水平位置（见 [`place_toolbar`]）。
+pub fn cursor_in_top_trigger(main_hwnd: HWND, currently_visible: bool, center: f32) -> bool {
     unsafe {
         if main_hwnd.is_null() || IsIconic(main_hwnd) != 0 {
             return false;
@@ -1781,8 +1833,9 @@ pub fn cursor_in_top_trigger(main_hwnd: HWND, currently_visible: bool) -> bool {
             .round() as i32;
         let cw = crc.right - crc.left;
         let (x0, x1) = if currently_visible {
-            let half = toolbar_width(cw, scale) / 2 + (16.0 * scale).round() as i32;
-            (cw / 2 - half, cw / 2 + half)
+            let (l, r) = toolbar_x_range(cw, scale, center);
+            let pad = (16.0 * scale).round() as i32;
+            (l - pad, r + pad)
         } else {
             (cw / 3, cw * 2 / 3)
         };
@@ -1794,10 +1847,16 @@ pub fn cursor_in_top_trigger(main_hwnd: HWND, currently_visible: bool) -> bool {
 const TOOLBAR_DWELL: Duration = Duration::from_millis(150);
 
 /// 保持工具条可见状态更新逻辑清晰。
+///
+/// `handle_mode`（只显示小把手）时鼠标停在顶边不会弹出来，只有点了把手（调用方直接把它设成可见）才出来；
+/// 出来以后和平时一样，鼠标离开工具条一会儿就收回去。
+#[allow(clippy::too_many_arguments)]
 pub fn update_toolbar_auto_visibility(
     main_hwnd: HWND,
     pinned: bool,
     menu_open: bool,
+    handle_mode: bool,
+    center: f32,
     peek_until: &mut Option<Instant>,
     leave_since: &mut Option<Instant>,
     enter_since: &mut Option<Instant>,
@@ -1813,7 +1872,12 @@ pub fn update_toolbar_auto_visibility(
         }
         *peek_until = None;
     }
-    if cursor_in_top_trigger(main_hwnd, currently_visible) {
+    if handle_mode && !currently_visible {
+        *leave_since = None;
+        *enter_since = None;
+        return false;
+    }
+    if cursor_in_top_trigger(main_hwnd, currently_visible, center) {
         *leave_since = None;
         if currently_visible {
             return true;

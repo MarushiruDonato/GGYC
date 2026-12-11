@@ -43,7 +43,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::layered::{Backdrop, Content, present, render_content};
+use crate::layered::{Backdrop, Content, present, present_handle, render_content};
 use crate::overlay::{
     CaptionButton, caption_buttons, caption_height, paint_caption, window_scale,
     ConnectStep, HitRect, MainButtonKind, STATS_COMPACT_H, STATS_COMPACT_W, SessionStage,
@@ -51,7 +51,7 @@ use crate::overlay::{
     paint_stage_screen, paint_stats_badge, paint_toolbar, pt_in_rect, show_quality_menu, show_stats_menu, QualityChoice,
     StatsMode,
     show_special_keys_menu, sync_overlay_positions, update_toolbar_auto_visibility, wide, place_toolbar,
-    toolbar_opacity,
+    toolbar_opacity, place_handle, handle_left, HANDLE_W,
 };
 
 /// 鼠标离开窗口（`TrackMouseEvent` 请求的通知）。windows-sys 没有把它放在已启用的模块里。
@@ -235,6 +235,23 @@ struct Shared {
     enter_since: Mutex<Option<Instant>>,
     /// 窗口关闭时的普通（非最大化、非全屏）大小，按 96 DPI 折算的逻辑像素。
     closed_size: Mutex<Option<(u32, u32)>>,
+    /// 工具条收起后只在顶边显示的小把手（小把手模式开着时用）
+    handle_hwnd: AtomicUsize,
+    /// “只显示小把手”模式：鼠标停在顶边不弹工具条，点把手才出来
+    handle_mode: AtomicBool,
+    /// 把手（和工具条）的水平位置：中心在客户区宽度的哪个比例上
+    handle_center: Mutex<f32>,
+    handle_hover: AtomicBool,
+    handle_drag: Mutex<Option<HandleDrag>>,
+    /// 用户拖完把手时通知（图形界面用来记住位置）
+    on_handle_moved: Mutex<Option<Box<dyn Fn(f32) + Send + Sync>>>,
+}
+
+/// 正在按着把手：按下时鼠标的屏幕 x、鼠标相对把手中心的偏移、是否已经拖动起来了。
+struct HandleDrag {
+    start_x: i32,
+    grab_dx: i32,
+    moved: bool,
 }
 
 /// 窗口过程和键盘钩子是全局回调，只能从这里拿到状态。同一时间只有一个活跃会话窗口。
@@ -468,6 +485,38 @@ impl Shared {
         self.toolbar_anim.lock().unwrap().shown(Instant::now())
     }
 
+    fn handle_hwnd(&self) -> HWND {
+        self.handle_hwnd.load(Ordering::Relaxed) as HWND
+    }
+
+    fn handle_mode(&self) -> bool {
+        self.handle_mode.load(Ordering::Relaxed)
+    }
+
+    /// 工具条的水平位置：小把手模式下跟着把手，否则居中。
+    fn toolbar_center(&self) -> f32 {
+        if self.handle_mode() { *self.handle_center.lock().unwrap() } else { 0.5 }
+    }
+
+    /// 摆好并重画小把手：小把手模式、在串流、工具条收着（或正在收回去）时显示。
+    fn sync_handle(&self) {
+        let visible = self.handle_mode() && self.is_streaming() && !self.toolbar_visible.load(Ordering::Relaxed);
+        let center = *self.handle_center.lock().unwrap();
+        if let Some((w, h)) = place_handle(self.hwnd(), self.handle_hwnd(), center, caption_height(self.hwnd()), visible) {
+            present_handle(self.handle_hwnd(), w, h, overlay_scale(self), self.handle_hover.load(Ordering::Relaxed));
+        }
+    }
+
+    /// 点了把手：工具条在把手的位置滑出来（鼠标离开工具条一会儿后照常收回去）。
+    fn open_toolbar_from_handle(&self) {
+        *self.leave_since.lock().unwrap() = None;
+        // 把手随即藏起来，收不到鼠标离开的通知；下次出来时不该还是悬停的样子
+        self.handle_hover.store(false, Ordering::Relaxed);
+        self.toolbar_key.lock().unwrap().clear();
+        self.set_toolbar_target(true);
+        self.sync_overlays();
+    }
+
     /// 动画没走完就开逐帧定时器（10 ms 一帧，实际受系统定时器精度限制）。
     fn ensure_anim_timer(&self) {
         let hwnd = self.hwnd();
@@ -523,10 +572,12 @@ impl Shared {
             self.stats_hwnd(),
             streaming,
             shown,
+            self.toolbar_center(),
             mode,
             caption_height(self.hwnd()),
             video,
         );
+        self.sync_handle();
         unsafe {
             if !self.hwnd().is_null() && !streaming {
                 InvalidateRect(self.hwnd(), null(), 0);
@@ -1008,6 +1059,104 @@ unsafe extern "system" fn toolbar_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// 小把手：点一下工具条滑出来；按住左右拖可以挪到顶边任意位置（工具条随后也在那里出来）。
+unsafe extern "system" fn handle_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let Some(shared) = current() else {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+    match msg {
+        WM_LBUTTONDOWN => {
+            let mut pt: POINT = unsafe { std::mem::zeroed() };
+            let mut rc: RECT = unsafe { std::mem::zeroed() };
+            unsafe {
+                GetCursorPos(&mut pt);
+                GetWindowRect(hwnd, &mut rc);
+                SetCapture(hwnd);
+            }
+            *shared.handle_drag.lock().unwrap() =
+                Some(HandleDrag { start_x: pt.x, grab_dx: pt.x - (rc.left + rc.right) / 2, moved: false });
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            if !shared.handle_hover.swap(true, Ordering::Relaxed) {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe { TrackMouseEvent(&mut tme) };
+                shared.sync_handle();
+            }
+            if unsafe { GetCapture() } != hwnd {
+                return 0;
+            }
+            let mut pt: POINT = unsafe { std::mem::zeroed() };
+            unsafe { GetCursorPos(&mut pt) };
+            let main = shared.hwnd();
+            let scale = overlay_scale(&shared);
+            let center = {
+                let mut drag = shared.handle_drag.lock().unwrap();
+                let Some(d) = drag.as_mut() else { return 0 };
+                // 挪动超过几个像素才算拖，手抖一下还是点击
+                if !d.moved && (pt.x - d.start_x).abs() < (4.0 * scale).round() as i32 {
+                    return 0;
+                }
+                d.moved = true;
+                let mut tl = POINT { x: 0, y: 0 };
+                let mut crc: RECT = unsafe { std::mem::zeroed() };
+                unsafe {
+                    ClientToScreen(main, &mut tl);
+                    GetClientRect(main, &mut crc);
+                }
+                let cw = (crc.right - crc.left).max(1);
+                let hw = (HANDLE_W as f32 * scale).round() as i32;
+                // 存的是把手实际所在的位置（拖出窗口两边时贴边）
+                let left = handle_left(cw, hw, (pt.x - d.grab_dx - tl.x) as f32 / cw as f32);
+                (left + hw / 2) as f32 / cw as f32
+            };
+            *shared.handle_center.lock().unwrap() = center;
+            shared.sync_handle();
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            let drag = shared.handle_drag.lock().unwrap().take();
+            unsafe { ReleaseCapture() };
+            match drag {
+                Some(d) if d.moved => {
+                    let center = *shared.handle_center.lock().unwrap();
+                    diag::log!("win-client: toolbar handle moved to {center:.3}");
+                    if let Some(cb) = shared.on_handle_moved.lock().unwrap().as_ref() {
+                        cb(center);
+                    }
+                }
+                Some(_) => shared.open_toolbar_from_handle(),
+                None => {}
+            }
+            return 0;
+        }
+        WM_CAPTURECHANGED => {
+            // 拖到一半被别的窗口抢走了鼠标：停在哪就记哪
+            let drag = shared.handle_drag.lock().unwrap().take();
+            if drag.is_some_and(|d| d.moved)
+                && let Some(cb) = shared.on_handle_moved.lock().unwrap().as_ref()
+            {
+                cb(*shared.handle_center.lock().unwrap());
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            if shared.handle_hover.swap(false, Ordering::Relaxed) {
+                shared.sync_handle();
+            }
+            return 0;
+        }
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
 unsafe extern "system" fn stats_proc(
     hwnd: HWND,
     msg: u32,
@@ -1163,7 +1312,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             *shared.closed_size.lock().unwrap() = unsafe { normal_logical_size(hwnd, &shared) };
             let tb = shared.toolbar_hwnd.swap(0, Ordering::Relaxed) as HWND;
             let st = shared.stats_hwnd.swap(0, Ordering::Relaxed) as HWND;
+            let hd = shared.handle_hwnd.swap(0, Ordering::Relaxed) as HWND;
             unsafe {
+                if !hd.is_null() {
+                    DestroyWindow(hd);
+                }
                 if !tb.is_null() {
                     DestroyWindow(tb);
                 }
@@ -1226,7 +1379,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 (anim.shown(now), anim.settled(now))
             };
             if streaming {
-                place_toolbar(hwnd, shared.toolbar_hwnd(), shown, caption_height(hwnd));
+                place_toolbar(hwnd, shared.toolbar_hwnd(), shown, shared.toolbar_center(), caption_height(hwnd));
             }
             if settled {
                 unsafe { KillTimer(hwnd, ANIM_TIMER) };
@@ -1239,11 +1392,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let pinned = shared.toolbar_pinned.load(Ordering::Relaxed);
                 let menu_open = shared.menu_open.load(Ordering::Relaxed);
                 let cur_vis = shared.toolbar_visible.load(Ordering::Relaxed);
+                let (handle_mode, center) = (shared.handle_mode(), shared.toolbar_center());
                 let mut peek = shared.peek_until.lock().unwrap();
                 let mut leave = shared.leave_since.lock().unwrap();
                 let mut enter = shared.enter_since.lock().unwrap();
                 let next_vis = update_toolbar_auto_visibility(
-                    hwnd, pinned, menu_open, &mut peek, &mut leave, &mut enter, cur_vis,
+                    hwnd, pinned, menu_open, handle_mode, center, &mut peek, &mut leave, &mut enter, cur_vis,
                 );
                 drop(peek);
                 drop(leave);
@@ -1597,6 +1751,7 @@ fn ui_thread(
         let vh_cls = wide("GgycVideoHost");
         let tb_cls = wide("GgycToolbarOverlay");
         let st_cls = wide("GgycStatsOverlay");
+        let hd_cls = wide("GgycToolbarHandle");
 
         let big_icon = LoadImageW(
             hinstance,
@@ -1637,6 +1792,13 @@ fn ui_thread(
             hInstance: hinstance,
             hCursor: LoadCursorW(null_mut(), IDC_HAND),
             lpszClassName: tb_cls.as_ptr(),
+            ..std::mem::zeroed()
+        });
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(handle_proc),
+            hInstance: hinstance,
+            hCursor: LoadCursorW(null_mut(), IDC_HAND),
+            lpszClassName: hd_cls.as_ptr(),
             ..std::mem::zeroed()
         });
         RegisterClassW(&WNDCLASSW {
@@ -1739,6 +1901,24 @@ fn ui_thread(
             shared.stats_hwnd.store(st_hwnd as usize, Ordering::Relaxed);
         }
 
+        let hd_hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            hd_cls.as_ptr(),
+            wide("GGYC Toolbar Handle").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            40,
+            20,
+            hwnd,
+            null_mut(),
+            hinstance,
+            null(),
+        );
+        if !hd_hwnd.is_null() {
+            shared.handle_hwnd.store(hd_hwnd as usize, Ordering::Relaxed);
+        }
+
         *shared.render_tx.lock().unwrap() = Some(spawn_overlay_renderer(shared.clone()));
         let hook = spawn_keyboard_hook();
         SetTimer(hwnd, CHILD_TIMER, 300, None);
@@ -1763,6 +1943,7 @@ fn ui_thread(
         UnregisterClassW(vh_cls.as_ptr(), hinstance);
         UnregisterClassW(tb_cls.as_ptr(), hinstance);
         UnregisterClassW(st_cls.as_ptr(), hinstance);
+        UnregisterClassW(hd_cls.as_ptr(), hinstance);
     }
 }
 
@@ -1843,6 +2024,12 @@ impl WinSessionHandle {
             leave_since: Mutex::new(None),
             enter_since: Mutex::new(None),
             closed_size: Mutex::new(None),
+            handle_hwnd: AtomicUsize::new(0),
+            handle_mode: AtomicBool::new(false),
+            handle_center: Mutex::new(0.5),
+            handle_hover: AtomicBool::new(false),
+            handle_drag: Mutex::new(None),
+            on_handle_moved: Mutex::new(None),
         });
         *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(shared.clone());
 
@@ -1863,11 +2050,11 @@ impl WinSessionHandle {
     pub fn set_stage(&self, stage: SessionStage) {
         let becoming_streaming = matches!(stage, SessionStage::Streaming);
         *self.shared.stage.lock().unwrap() = stage;
-        if becoming_streaming {
-            // 刚出画面时把顶部工具条轻展 2.5 秒提示位置，随后自动收起
+        if becoming_streaming && !self.shared.handle_mode() {
+            // 刚出画面时把顶部工具条轻展 2.5 秒提示位置，随后自动收起（小把手模式下把手一直在，不用提示）
             *self.shared.peek_until.lock().unwrap() = Some(Instant::now() + Duration::from_millis(2500));
             self.shared.set_toolbar_target(true);
-        } else {
+        } else if !becoming_streaming {
             self.shared.release_all();
             self.shared.toolbar_visible.store(false, Ordering::Relaxed);
             self.shared.toolbar_anim.lock().unwrap().jump(false);
@@ -1960,6 +2147,19 @@ impl WinSessionHandle {
     /// 用户在会话里换角标样子时调用 `f`。
     pub fn on_stats_mode_changed(&self, f: impl Fn(StatsMode) + Send + Sync + 'static) {
         *self.shared.on_stats_mode.lock().unwrap() = Some(Box::new(f));
+    }
+
+    /// 顶部工具条用“小把手”模式：平时只在顶边 `center`（客户区宽度的比例，None 为正中）处显示一个
+    /// 带向下箭头的半圆，点了才出来。会话开始前调用。
+    pub fn set_toolbar_handle(&self, enabled: bool, center: Option<f32>) {
+        self.shared.handle_mode.store(enabled, Ordering::Relaxed);
+        *self.shared.handle_center.lock().unwrap() = center.filter(|c| c.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
+        self.shared.request_overlay_refresh();
+    }
+
+    /// 用户拖完小把手时调用 `f`（参数是新的水平位置，同 [`Self::set_toolbar_handle`]）。在窗口线程上调用。
+    pub fn on_toolbar_handle_moved(&self, f: impl Fn(f32) + Send + Sync + 'static) {
+        *self.shared.on_handle_moved.lock().unwrap() = Some(Box::new(f));
     }
 
     /// 窗口关闭（[`Self::close`]）后它最后的普通大小，逻辑像素；还没关或取不到时为 `None`。

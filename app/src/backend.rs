@@ -1005,6 +1005,19 @@ impl Backend {
             ConnectTarget::Device { id_str, .. } => Some(id_str.clone()),
             _ => None,
         };
+        {
+            let (enabled, center) = {
+                let snap = self.snap.lock().unwrap();
+                (snap.ui_state.settings.toolbar_handle, snap.ui_state.toolbar_handle_center)
+            };
+            let h = handle.lock().unwrap();
+            h.set_toolbar_handle(enabled, center);
+            // 小把手拖到哪，本机记住，之后所有会话都在那里
+            let this = self.clone();
+            h.on_toolbar_handle_moved(move |center| {
+                this.mutate_ui_state(|u| u.toolbar_handle_center = Some(center));
+            });
+        }
         if let Some(id) = &device_id {
             let h = handle.lock().unwrap();
             if let Some(mode) = preset.stats_mode.as_deref().and_then(media_win::StatsMode::from_key) {

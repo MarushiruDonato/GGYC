@@ -149,6 +149,10 @@ pub struct AppSettings {
     pub default_preset: ConnectionPreset,
     #[serde(default)]
     pub adaptive_bitrate: bool,
+    /// 会话窗口顶部工具条平时只显示一个小把手（顶边的半圆加向下箭头），点了才出来；
+    /// 关着时是鼠标移到顶边中间自动滑出来。
+    #[serde(default)]
+    pub toolbar_handle: bool,
 
     // 键盘
     #[serde(default = "default_mac_cmd")]
@@ -182,6 +186,7 @@ impl Default for AppSettings {
             minimize_to_tray: true,
             default_preset: ConnectionPreset::default(),
             adaptive_bitrate: false,
+            toolbar_handle: false,
             mac_command_key: default_mac_cmd(),
             idle_disconnect_mins: 0,
             temp_code_rotation: TempCodeRotation::default(),
@@ -275,6 +280,9 @@ pub struct UiState {
     /// 上次会话窗口关闭时的大小（宽、高，按 96 DPI 折算的逻辑像素）。下次连接时按这个大小居中打开。
     #[serde(default)]
     pub session_window_size: Option<(u32, u32)>,
+    /// 小把手（和工具条）拖到的水平位置：中心在会话窗口宽度的哪个比例上（0..1），没拖过为正中。
+    #[serde(default)]
+    pub toolbar_handle_center: Option<f32>,
 }
 
 impl UiState {

@@ -251,6 +251,82 @@ pub fn present(
     }
 }
 
+/// 点到线段的距离。
+fn seg_dist(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let t = (((px - a.0) * dx + (py - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+    ((px - a.0 - t * dx).powi(2) + (py - a.1 - t * dy).powi(2)).sqrt()
+}
+
+/// 顶部工具条收起时的小把手：贴着顶边的半圆（平边朝上），中间一个向下的箭头。
+/// 窗口大小 `w × h`（物理像素）应为 2:1；`hover` 时底色深一点。整块直接算像素，不经过 GDI。
+pub fn present_handle(hwnd: HWND, w: i32, h: i32, scale: f32, hover: bool) {
+    if hwnd.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    let (wf, hf) = (w as f32, h as f32);
+    let r = hf.min(wf / 2.0);
+    let cx = wf / 2.0;
+    let back = if hover { [0.90f32, 0.93, 0.98] } else { [0.973f32, 0.98, 0.992] };
+    // 底板 60% 不透明（悬停时 80%），能透出后面的画面；箭头保持实色看得清
+    let back_a = if hover { 0.80f32 } else { 0.60f32 };
+    let border = ([0.0f32, 0.0, 0.0], 0.18f32);
+    let arrow_c = [0.22f32, 0.25, 0.30];
+    // 向下的箭头（“V” 形折线），在半圆里偏上一点居中
+    let (ay, aw, ah) = (r * 0.40, r * 0.30, r * 0.17);
+    let (p0, p1, p2) = ((cx - aw, ay - ah), (cx, ay + ah), (cx + aw, ay - ah));
+    let stroke = (1.7 * scale).max(1.2);
+    unsafe {
+        let screen = GetDC(null_mut());
+        if let Some(mut out) = Dib::new(screen, w, h) {
+            let dst = out.pixels();
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                    let dist = ((fx - cx).powi(2) + fy.powi(2)).sqrt();
+                    let cov = (r - dist + 0.5).clamp(0.0, 1.0);
+                    let o = (y * w as usize + x) * 4;
+                    if cov <= 0.0 {
+                        dst[o..o + 4].fill(0);
+                        continue;
+                    }
+                    // 圆弧内侧 1 像素描边（顶上的平边不描，它贴着标题栏或屏幕顶边）
+                    let inner = (r - 1.0 - dist + 0.5).clamp(0.0, 1.0);
+                    let edge = (cov - inner).clamp(0.0, 1.0) * border.1;
+                    let mut c = [0f32; 3];
+                    for i in 0..3 {
+                        c[i] = border.0[i] * edge + back[i] * back_a * (1.0 - edge);
+                    }
+                    let mut a = edge + back_a * (1.0 - edge);
+                    let d = seg_dist(fx, fy, p0, p1).min(seg_dist(fx, fy, p1, p2));
+                    let ac = (stroke / 2.0 - d + 0.5).clamp(0.0, 1.0);
+                    for i in 0..3 {
+                        c[i] = arrow_c[i] * ac + c[i] * (1.0 - ac);
+                    }
+                    a = ac + a * (1.0 - ac);
+                    dst[o] = (c[2] * cov * 255.0).round() as u8;
+                    dst[o + 1] = (c[1] * cov * 255.0).round() as u8;
+                    dst[o + 2] = (c[0] * cov * 255.0).round() as u8;
+                    dst[o + 3] = (a * cov * 255.0).round() as u8;
+                }
+            }
+            if let Some(dir) = std::env::var_os("GGYC_OVERLAY_DUMP") {
+                dump_bmp(&std::path::Path::new(&dir).join("overlay-handle.bmp"), dst, w, h);
+            }
+            let size = SIZE { cx: w, cy: h };
+            let origin = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(hwnd, screen, null(), &size, out.dc, &origin, 0, &blend, ULW_ALPHA);
+        }
+        ReleaseDC(null_mut(), screen);
+    }
+}
+
 /// 把预乘 alpha 的 BGRA 像素存成 32 位 BMP（铺在白底上，方便直接看）。
 fn dump_bmp(path: &std::path::Path, bgra: &[u8], w: i32, h: i32) {
     let mut px = Vec::with_capacity(bgra.len());
