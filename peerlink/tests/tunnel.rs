@@ -99,7 +99,7 @@ async fn paired_devices_get_a_direct_tunnel_and_strangers_are_rejected() {
         assert!(r.error.is_none());
         assert!(r.mine.is_some() && r.peer.is_some());
         assert!(r.stun_ms.is_some() && r.signal_ms.is_some() && r.connect_ms.is_some());
-        assert!(r.to_string().contains("打洞成功"));
+        assert!(r.to_string().contains("punch succeeded"), "{r}");
     }
     // 同一台机器：必然走局域网地址，一方开门、一方拨号
     assert!(report.try_lan);

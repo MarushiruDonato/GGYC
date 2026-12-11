@@ -78,10 +78,12 @@ pub async fn listen(store: &Store, host_id: Option<EndpointId>, my_name: &str, s
     loop {
         let code = ShortCode::generate();
         let endpoint = net::bind(code.secret_key(CodeKind::Pair), &[ALPN_PAIR]).await?;
-        if !net::wait_online(&endpoint).await {
+        let online = net::wait_online(&endpoint).await;
+        // 先报配对码再报信令离线：界面收到配对码才进入“等待”状态，之前来的提示没地方显示
+        sink(Event::PairCode { code: code.display(), expires_in_secs: PAIR_CODE_TTL.as_secs() });
+        if !online {
             sink(Event::SignalingOffline);
         }
-        sink(Event::PairCode { code: code.display(), expires_in_secs: PAIR_CODE_TTL.as_secs() });
         diag::log!("pair: pairing code generated, temp id {}", endpoint.id());
 
         let outcome = tokio::time::timeout(PAIR_CODE_TTL, serve_code(&endpoint, store, &code, me, my_name, sink)).await;

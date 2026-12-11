@@ -7,7 +7,11 @@
 //! 认证链：iroh 连接由双方的设备密钥端到端认证 → 主机只接受设备列表里的设备 →
 //! 直连通道的证书指纹和一次性口令都是经这条已认证的信令交换的。
 
-use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 pub use iroh::Endpoint;
@@ -72,6 +76,12 @@ pub async fn bind_client(store: &Store) -> Result<Endpoint> {
 /// 每台设备最多记住这么多个公网 IP（最近出现的排前面）。
 const MAX_KNOWN_IPS: usize = 6;
 
+/// 端口线索（`last_port`、`min_port`）多久没有被新的观测确认就作废。
+const PORT_HINT_TTL: Duration = Duration::from_secs(3 * 24 * 3600);
+/// 新观测到的最小端口比记下的起点高出这么多，就认为对方 NAT 的起点已经变了（路由器重启、
+/// 换了线路），改记新值。不然起点只减不增，一次偏低的观测会永远拖着开门方往低处发包。
+const MIN_PORT_RAISE_GAP: u16 = 256;
+
 /// 记在数据目录里的、关于一台设备的打洞线索。
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct SavedHints {
@@ -81,6 +91,69 @@ struct SavedHints {
     last_port: Option<u16>,
     #[serde(default)]
     min_port: Option<u16>,
+    /// 端口线索最近一次被观测确认的时间（Unix 秒）。旧版本写的文件没有这一项，端口线索按已过期处理。
+    #[serde(default)]
+    ports_at: Option<u64>,
+}
+
+impl SavedHints {
+    /// 端口线索在 `now` 时是否还有效。
+    fn ports_fresh(&self, now: u64) -> bool {
+        self.ports_at.is_some_and(|at| now.saturating_sub(at) <= PORT_HINT_TTL.as_secs())
+    }
+
+    fn to_hints(&self, now: u64) -> punch::PeerHints {
+        let fresh = self.ports_fresh(now);
+        punch::PeerHints {
+            ips: self.ips.clone(),
+            last_port: self.last_port.filter(|_| fresh),
+            min_port: self.min_port.filter(|_| fresh),
+        }
+    }
+
+    /// 按一次打洞里看到的对方端口更新端口线索。
+    ///
+    /// 只有对方是对称型 NAT 时端口线索才有意义（开门方只在对方是对称型时用它）：
+    /// 对方映射固定时清掉旧线索。记下的起点只在更低、或者新观测明显更高（起点已经变了）时更新，
+    /// 并且带时间戳，长期没有新观测就过期。
+    fn observe_ports(&mut self, seen: &PortsSeen, now: u64) {
+        if !seen.symmetric {
+            self.last_port = None;
+            self.min_port = None;
+            self.ports_at = None;
+            return;
+        }
+        if !self.ports_fresh(now) {
+            self.last_port = None;
+            self.min_port = None;
+        }
+        let Some(low) = seen.ports.iter().copied().chain(seen.connected).min() else { return };
+        self.min_port = Some(match self.min_port {
+            Some(old) if low >= old && low - old <= MIN_PORT_RAISE_GAP => old,
+            _ => low,
+        });
+        if seen.connected.is_some() {
+            self.last_port = seen.connected;
+        }
+        self.ports_at = Some(now);
+    }
+}
+
+/// 一次打洞里看到的对方端口。
+#[derive(Debug, Default)]
+struct PortsSeen {
+    /// 对方是不是对称型 NAT
+    symmetric: bool,
+    /// 对方报告的、各 STUN 服务器看到的公网端口
+    ports: Vec<u16>,
+    /// 打通时对方实际使用的公网端口
+    connected: Option<u16>,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn hints_path(store: &Store) -> std::path::PathBuf {
@@ -97,57 +170,73 @@ fn load_hints(store: &Store) -> std::collections::HashMap<String, SavedHints> {
 /// 上次和这台设备打洞时记下的线索。
 fn peer_hints(store: &Store, device: &Device) -> punch::PeerHints {
     let saved = load_hints(store).remove(&device.id.to_string()).unwrap_or_default();
-    punch::PeerHints { ips: saved.ips, last_port: saved.last_port, min_port: saved.min_port }
+    saved.to_hints(unix_now())
 }
 
 /// 把这次打洞里看到的对方公网地址记下来：它自己探测到的 IP，以及成功时实际连过来的 IP 和端口。
 /// 记不下来不影响本次连接。
 fn remember_hints(store: &Store, device: &Device, outcome: &Result<(Tunnel, PunchReport)>) {
-    let public = |ip: &Ipv4Addr| !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified());
-    let mut seen: Vec<Ipv4Addr> = Vec::new();
-    let mut port = None;
+    let connected = match outcome {
+        Ok((tunnel, _)) => match tunnel.peer_addr() {
+            std::net::SocketAddr::V4(addr) => Some(addr),
+            std::net::SocketAddr::V6(_) => None,
+        },
+        Err(_) => None,
+    };
     let report = match outcome {
-        Ok((tunnel, report)) => {
-            if let std::net::SocketAddr::V4(addr) = tunnel.peer_addr()
-                && public(addr.ip())
-            {
-                seen.push(*addr.ip());
-                port = Some(addr.port());
-            }
-            Some(report)
-        }
+        Ok((_, report)) => Some(report),
         Err(err) => err.downcast_ref::<PunchReport>(),
     };
-    let mut lowest = port;
-    if let Some(side) = report.and_then(|r| r.peer.as_ref()) {
-        seen.push(side.public_ip);
-        // 对方是对称型时才有意义：映射固定的一方每次端口都不同，没有"起点"可言
-        if side.nat != punch::NatKind::Fixed {
-            lowest = side.ports.iter().copied().chain(port).min();
-        }
-    }
-    seen.retain(public);
-    if seen.is_empty() {
-        return;
-    }
+    let Some((seen, ports)) = observe(connected, report) else { return };
     let mut all = load_hints(store);
     let entry = all.entry(device.id.to_string()).or_default();
     let before = entry.clone();
+    merge_observation(entry, seen, ports.as_ref(), unix_now());
+    if *entry != before
+        && let Ok(data) = serde_json::to_vec_pretty(&all)
+    {
+        let _ = std::fs::write(hints_path(store), data);
+    }
+}
+
+/// 从一次打洞的结果里取出对方的公网 IP（最先出现的排前面）和端口观测。
+///
+/// `connected` 是打通时对方实际使用的地址。返回 None 表示没有看到对方的公网 IP，什么也不用记。
+/// 端口观测为 None 表示不知道对方的 NAT 类型（没走到交换地址那一步），不动端口线索。
+fn observe(connected: Option<SocketAddrV4>, report: Option<&PunchReport>) -> Option<(Vec<Ipv4Addr>, Option<PortsSeen>)> {
+    let public = |ip: &Ipv4Addr| !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified());
+    let mut seen: Vec<Ipv4Addr> = Vec::new();
+    // 局域网直连时对方的地址不是公网地址，端口和对方的 NAT 无关
+    let connected = connected.filter(|addr| public(addr.ip()));
+    if let Some(addr) = connected {
+        seen.push(*addr.ip());
+    }
+    let mut ports = None;
+    if let Some(side) = report.and_then(|r| r.peer.as_ref()) {
+        seen.push(side.public_ip);
+        // 对方是对称型时端口线索才有意义：映射固定的一方没有"起点"可言，开门方也用不上
+        ports = Some(PortsSeen {
+            symmetric: side.nat != punch::NatKind::Fixed,
+            ports: side.ports.clone(),
+            connected: connected.map(|addr| addr.port()),
+        });
+    }
+    seen.retain(public);
+    if seen.is_empty() {
+        return None;
+    }
+    Some((seen, ports))
+}
+
+/// 把一次观测并进记下的线索。
+fn merge_observation(entry: &mut SavedHints, seen: Vec<Ipv4Addr>, ports: Option<&PortsSeen>, now: u64) {
     for ip in seen.into_iter().rev() {
         entry.ips.retain(|known| *known != ip);
         entry.ips.insert(0, ip);
     }
     entry.ips.truncate(MAX_KNOWN_IPS);
-    if port.is_some() {
-        entry.last_port = port;
-    }
-    if let Some(low) = lowest {
-        entry.min_port = Some(entry.min_port.map_or(low, |old| old.min(low)));
-    }
-    if *entry != before
-        && let Ok(data) = serde_json::to_vec_pretty(&all)
-    {
-        let _ = std::fs::write(hints_path(store), data);
+    if let Some(ports) = ports {
+        entry.observe_ports(ports, now);
     }
 }
 
@@ -500,4 +589,117 @@ pub async fn connect_temp(
         initiate_rounds(&conn, &local_ips, &transport, sink, punch::PeerHints::default, |_| {}).await?;
     sink(Event::Connected { device: code.display(), addr: tunnel.peer_addr() });
     Ok((tunnel, report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000;
+    const PEER_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
+
+    fn report(nat: punch::NatKind, ports: Vec<u16>) -> PunchReport {
+        PunchReport {
+            peer: Some(punch::PunchSide { public_ip: PEER_IP, ports, nat, local: Vec::new() }),
+            ..Default::default()
+        }
+    }
+
+    fn symmetric(ports: Vec<u16>, connected: Option<u16>) -> PortsSeen {
+        PortsSeen { symmetric: true, ports, connected }
+    }
+
+    #[test]
+    fn fixed_peer_does_not_leave_port_hints() {
+        // 以前：对方映射固定、打通时连过来的端口也会写进 min_port，而且之后永远不会变大
+        let connected = SocketAddrV4::new(PEER_IP, 50_000);
+        let fixed = report(punch::NatKind::Fixed, vec![50_000, 50_000]);
+        let (seen, ports) = observe(Some(connected), Some(&fixed)).unwrap();
+        let mut entry = SavedHints { min_port: Some(3000), last_port: Some(3010), ports_at: Some(NOW), ..Default::default() };
+        merge_observation(&mut entry, seen, ports.as_ref(), NOW);
+        assert_eq!(entry.ips, vec![PEER_IP]);
+        assert_eq!((entry.min_port, entry.last_port, entry.ports_at), (None, None, None));
+    }
+
+    #[test]
+    fn symmetric_peer_records_lowest_port_and_connected_port() {
+        let connected = SocketAddrV4::new(PEER_IP, 40_020);
+        let sym = report(punch::NatKind::SymmetricPredictable, vec![40_050, 40_100]);
+        let (seen, ports) = observe(Some(connected), Some(&sym)).unwrap();
+        let mut entry = SavedHints::default();
+        merge_observation(&mut entry, seen, ports.as_ref(), NOW);
+        assert_eq!(entry.min_port, Some(40_020));
+        assert_eq!(entry.last_port, Some(40_020));
+        assert_eq!(entry.ports_at, Some(NOW));
+    }
+
+    #[test]
+    fn min_port_lowers_keeps_nearby_and_raises_on_big_jump() {
+        let mut entry = SavedHints { min_port: Some(40_000), ports_at: Some(NOW), ..Default::default() };
+        // 更低：跟着降
+        entry.observe_ports(&symmetric(vec![39_900, 39_950], None), NOW);
+        assert_eq!(entry.min_port, Some(39_900));
+        // 稍高（正常的递增漂移）：保留起点
+        entry.observe_ports(&symmetric(vec![40_100, 40_150], None), NOW + 10);
+        assert_eq!(entry.min_port, Some(39_900));
+        assert_eq!(entry.ports_at, Some(NOW + 10));
+        // 高出很多：起点已经变了，跟着升
+        entry.observe_ports(&symmetric(vec![55_000, 55_010], None), NOW + 20);
+        assert_eq!(entry.min_port, Some(55_000));
+    }
+
+    #[test]
+    fn port_hints_expire() {
+        let entry = SavedHints {
+            ips: vec![PEER_IP],
+            min_port: Some(1024),
+            last_port: Some(1030),
+            ports_at: Some(NOW),
+        };
+        let fresh = entry.to_hints(NOW + 60);
+        assert_eq!((fresh.min_port, fresh.last_port), (Some(1024), Some(1030)));
+        let stale = entry.to_hints(NOW + PORT_HINT_TTL.as_secs() + 1);
+        assert_eq!((stale.min_port, stale.last_port), (None, None));
+        // IP 线索不过期
+        assert_eq!(stale.ips, vec![PEER_IP]);
+        // 旧版本写的文件没有时间戳：端口线索按已过期处理
+        let legacy: SavedHints = serde_json::from_str(r#"{"ips":["203.0.113.7"],"min_port":1024}"#).unwrap();
+        assert_eq!(legacy.to_hints(NOW).min_port, None);
+    }
+
+    #[test]
+    fn stale_min_port_is_replaced_not_merged() {
+        let mut entry = SavedHints { min_port: Some(1024), last_port: Some(1030), ports_at: Some(NOW), ..Default::default() };
+        let later = NOW + PORT_HINT_TTL.as_secs() + 1;
+        entry.observe_ports(&symmetric(vec![30_100, 30_200], None), later);
+        assert_eq!(entry.min_port, Some(30_100));
+        assert_eq!(entry.last_port, None);
+        assert_eq!(entry.ports_at, Some(later));
+    }
+
+    #[test]
+    fn unknown_nat_keeps_port_hints() {
+        // 没走到交换地址那一步：只有打通的地址，不知道对方 NAT 类型，不动端口线索
+        let connected = SocketAddrV4::new(PEER_IP, 50_000);
+        let (seen, ports) = observe(Some(connected), None).unwrap();
+        assert!(ports.is_none());
+        let mut entry = SavedHints { min_port: Some(3000), ports_at: Some(NOW), ..Default::default() };
+        merge_observation(&mut entry, seen, ports.as_ref(), NOW);
+        assert_eq!(entry.min_port, Some(3000));
+        // 局域网地址不记
+        let lan = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 5), 50_000);
+        assert!(observe(Some(lan), None).is_none());
+    }
+
+    #[test]
+    fn failed_round_report_is_found_in_error() {
+        let err = anyhow::anyhow!("打洞失败").context(report(punch::NatKind::SymmetricPredictable, vec![41_000, 41_010]));
+        let outcome: Result<(Tunnel, PunchReport)> = Err(err);
+        let Err(err) = &outcome else { unreachable!() };
+        let (seen, ports) = observe(None, err.downcast_ref::<PunchReport>()).unwrap();
+        assert_eq!(seen, vec![PEER_IP]);
+        let ports = ports.unwrap();
+        assert!(ports.symmetric);
+        assert_eq!(ports.connected, None);
+    }
 }

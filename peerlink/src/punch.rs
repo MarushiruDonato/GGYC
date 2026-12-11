@@ -58,8 +58,19 @@ const PREDICT_MAX_SPREAD: u16 = 4096;
 
 /// 开门方每隔这么久把已经启用的各级目标重发一轮。
 const TIER_INTERVAL: Duration = Duration::from_millis(300);
+/// 第 0 级（发"已开门"通知之前同步发完的那一级）"最可能端口"最多这么多个。
+///
+/// 发包节奏是每 20 毫秒 8 个，512 个约 1.3 秒。以前这一级没有上限：历史线索里的起点端口
+/// 离这次的最小端口很远时，一轮要发几万个包、阻塞两分钟以上，拨号方一直等不到通知。
+const MAX_FIRST_TIER: usize = 512;
+/// 历史起点端口（[`PeerHints::min_port`]）最多往这次的最小端口下面盖这么远。
+const MAX_HINT_REACH: u16 = 256;
+/// 第一轮发包最多花这么久，超时先通知对方，没发完的留给后面每轮的重发。
+const FIRST_ROUND_BUDGET: Duration = Duration::from_millis(1500);
 /// 开门方等拨号方"可以开始了"通知的时限，超时照常开门。
 const READY_TIMEOUT: Duration = Duration::from_secs(4);
+/// 拨号方等"已开门"通知的时限：要盖住开门方等 Ready 的时限加第一轮发包的时限，再留些余量。
+const OPENED_TIMEOUT: Duration = Duration::from_secs(10);
 /// IPv6 直连：拨号方尝试这么久，不通就改走 IPv4 打洞。
 const V6_DIAL_TIMEOUT: Duration = Duration::from_millis(3500);
 /// IPv6 直连：等连接的一方最多等这么久（拨号方放弃时会提前通知，一般等不到这个时限）。
@@ -101,7 +112,7 @@ struct Hello {
     v6: Option<SocketAddrV6>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Signal {
     /// 开门方已经发完第一轮包，拨号方可以开始连接。
     Opened,
@@ -395,7 +406,8 @@ where
     // 双方都有公网 IPv6 时先试 IPv6 直连：地址和端口都是确定的，两边同时往对方发包，
     // 各自的防火墙就会放行回程，不需要猜端口。同一个局域网时不走这条路（局域网地址更直接）。
     report.v6_peer = peer.v6;
-    let mut got_ready = false;
+    // IPv6 阶段提前读到的 IPv4 阶段信令（见 [`accept_v6`]），留给后面的 IPv4 流程用
+    let mut early: Option<Signal> = None;
     match (socket6, my_v6, peer.v6) {
         // GGYC_FORCE_V6：同一个局域网里也走 IPv6（本机自测这条路径用）
         (Some(socket6), Some(_), Some(peer_v6)) if !try_lan || std::env::var_os("GGYC_FORCE_V6").is_some() => {
@@ -412,7 +424,7 @@ where
                     &token,
                     transport.clone(),
                     rx,
-                    &mut got_ready,
+                    &mut early,
                 )
                 .await
             };
@@ -480,7 +492,7 @@ where
         }
         tiers.retain(|t| !t.targets.is_empty());
         // 等拨号方说可以开始（它可能刚试完 IPv6）。旧版本的对方不会发这个通知，超时就照常开门。
-        let ready = if got_ready {
+        let ready = if opener_has_ready(early)? {
             Ok(Ok(Signal::Ready))
         } else {
             tokio::time::timeout(READY_TIMEOUT, read_frame::<_, Signal>(rx)).await
@@ -502,10 +514,18 @@ where
         // 顺序不能反：开门方先发包，本机收到"已开门"之后才向对方发第一个包。
         // 本机的包先到的话，开门方那边的路由器可能记下一条陌生来包的记录，之后就对不上了。
         // （试过让本机先敲门建好映射再让对方发包，公网实测没有改善，已撤回。）
-        write_frame(tx, &Signal::Ready).await?;
-        match read_frame(rx).await? {
-            Signal::Opened => {}
-            Signal::Ready => bail!("打洞协商出错：拨号方收到了映射通知"),
+        // 对方做开门方而本机还在等 IPv6 时，它的"已开门"可能已经在 IPv6 阶段读到了：
+        // 这时对方已经不再读信令，不用再发 Ready，直接开始连接。
+        if !dialer_has_opened(early)? {
+            write_frame(tx, &Signal::Ready).await?;
+            let opened = tokio::time::timeout(OPENED_TIMEOUT, read_frame(rx))
+                .await
+                .ok()
+                .with_context(|| format!("{} 秒内没有等到对方开门", OPENED_TIMEOUT.as_secs()))??;
+            match opened {
+                Signal::Opened => {}
+                Signal::Ready => bail!("打洞协商出错：拨号方收到了映射通知"),
+            }
         }
         diag::log!("punch: peer opened after {} ms", started.elapsed().as_millis());
         dial(socket.into_std()?, servers, &peer.cert_fp, &token, transport, report).await
@@ -552,10 +572,42 @@ fn quic_client_config(cert_fp: &str, transport: Arc<quinn::TransportConfig>) -> 
     Ok(config)
 }
 
+/// 后台任务的守卫：守卫被丢弃时任务一并停止。
+///
+/// 打洞的 future 可能被上层 `select!` 取消（会话退出、别的分支先完成），这时不会走到
+/// 函数末尾的清理代码；只靠 `JoinHandle` 的话任务会脱离出去，带着套接字一直发包。
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 开门方：IPv6 阶段是否已经读到了拨号方的 Ready（读到了就不用再等）。
+fn opener_has_ready(early: Option<Signal>) -> Result<bool> {
+    match early {
+        None => Ok(false),
+        Some(Signal::Ready) => Ok(true),
+        Some(Signal::Opened) => bail!("打洞协商出错：开门方收到了开门通知"),
+    }
+}
+
+/// 拨号方：IPv6 阶段是否已经读到了开门方的 Opened（读到了就不用再发 Ready、再等通知）。
+fn dialer_has_opened(early: Option<Signal>) -> Result<bool> {
+    match early {
+        None => Ok(false),
+        Some(Signal::Opened) => Ok(true),
+        Some(Signal::Ready) => bail!("打洞协商出错：拨号方收到了映射通知"),
+    }
+}
+
 /// IPv6 直连里等连接的一方：一边往对方地址发小包（让本方防火墙放行对方的来包），一边等对方连进来。
 ///
-/// 对方放弃 IPv6 时会接着走 IPv4 流程，发来 [`Signal::Ready`]；这里读到它就立刻返回，
-/// 并用 `got_ready` 告诉调用方这条通知已经读走了。
+/// 对方放弃 IPv6 后接着走 IPv4 流程，会发来 IPv4 阶段的信令：对方做拨号方时是 [`Signal::Ready`]，
+/// 对方做开门方时是 [`Signal::Opened`]（它等 Ready 超时后照常开门）。这条信令属于 IPv4 阶段，
+/// 不能当成错误丢掉，存进 `early` 留给调用方。读到之后没有在校验中的连接就立刻返回；
+/// 有的话等它们校验完，全部失败也立刻返回，不再等满时限。
 #[allow(clippy::too_many_arguments)]
 async fn accept_v6<R: AsyncRead + Unpin>(
     socket: std::net::UdpSocket,
@@ -565,7 +617,7 @@ async fn accept_v6<R: AsyncRead + Unpin>(
     token: &str,
     transport: Arc<quinn::TransportConfig>,
     rx: &mut R,
-    got_ready: &mut bool,
+    early: &mut Option<Signal>,
 ) -> Result<Tunnel> {
     let sprayer = socket.try_clone()?;
     let endpoint = quinn::Endpoint::new(
@@ -576,15 +628,16 @@ async fn accept_v6<R: AsyncRead + Unpin>(
     )?;
     let target = SocketAddr::V6(peer);
     diag::log!("punch: IPv6 waiting for peer, spraying {target}");
-    let keep_open = tokio::spawn(async move {
+    // 守卫随本函数的 future 一起丢弃：上层取消打洞时发包任务也停下
+    let keep_open = AbortOnDrop(tokio::spawn(async move {
         loop {
             let _ = sprayer.send_to(&[0u8], target);
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-    });
+    }));
     // 读信令的动作只创建一次、跨循环保留：读到一半被别的分支打断再重读，会把一条消息读坏
-    let already = *got_ready;
-    let mut signal_seen = false;
+    let already = early.is_some();
+    let mut seen: Option<Signal> = None;
     let next_signal = read_frame::<_, Signal>(rx);
     tokio::pin!(next_signal);
     let accepted = tokio::time::timeout(V6_ACCEPT_TIMEOUT, async {
@@ -600,14 +653,18 @@ async fn accept_v6<R: AsyncRead + Unpin>(
                     if let Ok(Some(conn)) = joined {
                         return anyhow::Ok(Some(conn));
                     }
-                }
-                signal = &mut next_signal, if !already && !signal_seen => {
-                    match signal? {
-                        Signal::Ready => signal_seen = true,
-                        Signal::Opened => bail!("打洞协商出错：开门方收到了开门通知"),
+                    // 对方已经转去 IPv4，在途的连接也都没通过：不用再等
+                    if seen.is_some() && candidates.is_empty() {
+                        return Ok(None);
                     }
-                    // 已经有连接在校验口令时再等一下，否则对方确实放弃了
-                    if candidates.is_empty() {
+                }
+                signal = &mut next_signal, if !already && seen.is_none() => {
+                    let signal = signal?;
+                    diag::log!("punch: IPv6 got IPv4-phase signal {signal:?}, peer gave up IPv6");
+                    seen = Some(signal);
+                    // 对方已经开门：它的 IPv6 拨号早就放弃了，在途的连接不会再有结果。
+                    // 对方是拨号方时，已经有连接在校验口令就再等一下，否则对方确实放弃了。
+                    if signal == Signal::Opened || candidates.is_empty() {
                         return Ok(None);
                     }
                 }
@@ -615,9 +672,9 @@ async fn accept_v6<R: AsyncRead + Unpin>(
         }
     })
     .await;
-    keep_open.abort();
-    if signal_seen {
-        *got_ready = true;
+    drop(keep_open);
+    if seen.is_some() {
+        *early = seen;
     }
     match accepted {
         Ok(Ok(Some(conn))) => Ok(Tunnel { conn, endpoint }),
@@ -807,15 +864,7 @@ fn public_tiers(peer: &Hello, hints: &PeerHints) -> Result<Vec<Tier>> {
     // 端口无法预测时在这里报错，不发任何包
     let full = spray_targets(peer)?;
 
-    let mut likely = std::collections::BTreeSet::new();
-    span(&mut likely, lo, 8, 64);
-    if let Some(base) = hints.min_port.filter(|base| *base < lo) {
-        // 从历史起点一直盖到这次的最小端口
-        likely.extend(base.saturating_sub(8).max(1024)..=lo);
-    }
-    if let Some(last) = hints.last_port {
-        span(&mut likely, last, 8, 48);
-    }
+    let likely = likely_ports(lo, hints);
     let mut around = std::collections::BTreeSet::new();
     for &seen in &peer.ports {
         span(&mut around, seen, 4, 16);
@@ -833,6 +882,33 @@ fn public_tiers(peer: &Hello, hints: &PeerHints) -> Result<Vec<Tier>> {
         Tier { after: Duration::from_millis(1000), label: "wider range above min port", targets: on(peer.ip, &wider) },
         Tier { after: Duration::from_millis(1500), label: "full predicted range", targets: full },
     ])
+}
+
+/// 第 0 级的"最可能端口"：最小观测端口附近、历史起点到最小观测端口之间、上次打通的端口往后一小段。
+///
+/// 历史起点最多往下盖 [`MAX_HINT_REACH`] 个端口；总数最多 [`MAX_FIRST_TIER`] 个
+/// （超出时留离最小观测端口最近的），保证第一轮很快发完。
+fn likely_ports(lo: u16, hints: &PeerHints) -> std::collections::BTreeSet<u16> {
+    let span = |ports: &mut std::collections::BTreeSet<u16>, center: u16, before: u16, after: u16| {
+        ports.extend(center.saturating_sub(before).max(1024)..=center.saturating_add(after));
+    };
+    let mut likely = std::collections::BTreeSet::new();
+    span(&mut likely, lo, 8, 64);
+    if let Some(base) = hints.min_port.filter(|base| *base < lo) {
+        // 从历史起点盖到这次的最小端口，但不超过 MAX_HINT_REACH：起点离得太远多半已经过时
+        let from = base.saturating_sub(8).max(lo.saturating_sub(MAX_HINT_REACH)).max(1024);
+        likely.extend(from..=lo);
+    }
+    if let Some(last) = hints.last_port {
+        span(&mut likely, last, 8, 48);
+    }
+    if likely.len() > MAX_FIRST_TIER {
+        let mut by_distance: Vec<u16> = likely.into_iter().collect();
+        by_distance.sort_by_key(|port| port.abs_diff(lo));
+        by_distance.truncate(MAX_FIRST_TIER);
+        likely = by_distance.into_iter().collect();
+    }
+    likely
 }
 
 /// 开门方要发包的目标地址。
@@ -858,6 +934,7 @@ fn spray_targets(peer: &Hello) -> Result<Vec<SocketAddr>> {
 /// 开门方：反复向目标地址发包，同时等待对方的 QUIC 连接进来。
 ///
 /// `tiers` 是分级的目标：先发最早启用的那一级，通知对方，之后每 [`TIER_INTERVAL`] 把已启用的各级重发一轮。
+#[allow(clippy::too_many_arguments)]
 async fn open_and_accept<W: AsyncWrite + Unpin>(
     socket: std::net::UdpSocket,
     tiers: Vec<Tier>,
@@ -901,12 +978,20 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
         );
     }
     let open_started = Instant::now();
-    for tier in tiers.iter().filter(|t| t.after.is_zero()) {
-        spray(&sprayer, &tier.targets).await;
+    // 第一轮有时限：发不完也先通知对方，剩下的由后面每轮重发补上，不让拨号方干等
+    let first_round = tokio::time::timeout(FIRST_ROUND_BUDGET, async {
+        for tier in tiers.iter().filter(|t| t.after.is_zero()) {
+            spray(&sprayer, &tier.targets).await;
+        }
+    })
+    .await;
+    if first_round.is_err() {
+        diag::log!("punch: first open round cut at {} ms", FIRST_ROUND_BUDGET.as_millis());
     }
     diag::log!("punch: first open round sent in {} ms, notifying peer", open_started.elapsed().as_millis());
     write_frame(tx, &Signal::Opened).await?;
-    let keep_open = tokio::spawn(async move {
+    // 守卫随本函数的 future 一起丢弃：上层取消打洞时发包任务也停下
+    let keep_open = AbortOnDrop(tokio::spawn(async move {
         let mut active = tiers.iter().filter(|t| t.after.is_zero()).count();
         let mut rounds = 1u32;
         loop {
@@ -928,11 +1013,11 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
                 spray(&sprayer, &tier.targets).await;
             }
             rounds += 1;
-            if rounds % 10 == 0 {
+            if rounds.is_multiple_of(10) {
                 diag::log!("punch: still opening, round={rounds}");
             }
         }
-    });
+    }));
 
     // 拨号方可能经多个地址同时发起连接，只留下最先成功的那条，其余的随即关闭。
     // 每条进来的连接各自校验，一条被关掉或卡住的不影响其他的。
@@ -963,7 +1048,7 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
         }
     })
     .await;
-    keep_open.abort();
+    drop(keep_open);
     report.incoming = Some(arrived.load(std::sync::atomic::Ordering::Relaxed));
 
     match accepted {
@@ -1295,4 +1380,226 @@ fn parse_mapped_address(data: &[u8]) -> Option<SocketAddrV4> {
         pos += 4 + len + (4 - len % 4) % 4;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn peer(fixed: bool, ports: Vec<u16>) -> Hello {
+        Hello {
+            fixed,
+            ip: Ipv4Addr::new(203, 0, 113, 7),
+            ports,
+            local: Vec::new(),
+            cert_fp: String::new(),
+            token: String::new(),
+            v6: None,
+        }
+    }
+
+    fn test_cert() -> (CertificateDer<'static>, PrivatePkcs8KeyDer<'static>) {
+        let cert = rcgen::generate_simple_self_signed(vec!["ggyc".to_string()]).unwrap();
+        (cert.cert.der().clone(), PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()))
+    }
+
+    #[test]
+    fn likely_ports_cover_a_near_hint_base() {
+        let hints = PeerHints { min_port: Some(40_000), ..Default::default() };
+        let likely = likely_ports(40_100, &hints);
+        // 起点往下 8 个一直到最小端口往上 64 个
+        assert!(likely.contains(&39_992));
+        assert!(likely.contains(&40_164));
+        assert!(likely.len() <= MAX_FIRST_TIER);
+    }
+
+    #[test]
+    fn likely_ports_ignore_most_of_a_far_hint_base() {
+        // 以前：起点 1024、这次最小端口 60000 时第 0 级要发约 59000 个包（约 150 秒）
+        let hints = PeerHints { min_port: Some(1024), last_port: Some(2000), ..Default::default() };
+        let likely = likely_ports(60_000, &hints);
+        assert!(likely.len() <= MAX_FIRST_TIER, "第 0 级端口数 {}", likely.len());
+        let below: Vec<u16> = likely.iter().copied().filter(|p| *p < 60_000 && *p > 3000).collect();
+        assert_eq!(*below.first().unwrap(), 60_000 - MAX_HINT_REACH);
+        // 上次打通的端口附近仍然照顾到
+        assert!(likely.contains(&2000));
+    }
+
+    #[test]
+    fn first_tier_is_bounded_for_any_hints() {
+        for (lo, base, last) in [(65_000, 1024, 1024), (1024, 1024, 65_535), (30_000, 29_999, 30_500), (5000, 1, 65_535)] {
+            let hints = PeerHints {
+                ips: vec![Ipv4Addr::new(198, 51, 100, 1), Ipv4Addr::new(198, 51, 100, 2)],
+                min_port: Some(base),
+                last_port: Some(last),
+            };
+            let tiers = public_tiers(&peer(false, vec![lo, lo.saturating_add(3)]), &hints).unwrap();
+            let first: usize = tiers.iter().filter(|t| t.after.is_zero()).map(|t| t.targets.len()).sum();
+            assert!(first <= MAX_FIRST_TIER, "lo={lo} base={base} last={last}: 第 0 级 {first} 个");
+            // 第一轮按每 20 毫秒 8 个的节奏，能在时限内发完
+            let spray_ms = first.div_ceil(8) as u64 * 20;
+            assert!(spray_ms <= FIRST_ROUND_BUDGET.as_millis() as u64);
+        }
+    }
+
+    #[test]
+    fn fixed_peer_ignores_port_hints() {
+        let hints = PeerHints { min_port: Some(1024), last_port: Some(1100), ..Default::default() };
+        let tiers = public_tiers(&peer(true, vec![50_000, 50_000]), &hints).unwrap();
+        assert_eq!(tiers.len(), 1);
+        assert_eq!(tiers[0].targets, vec![SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 50_000))]);
+    }
+
+    #[test]
+    fn early_signals_are_routed_by_role() {
+        assert!(!opener_has_ready(None).unwrap());
+        assert!(opener_has_ready(Some(Signal::Ready)).unwrap());
+        assert!(opener_has_ready(Some(Signal::Opened)).is_err());
+        assert!(!dialer_has_opened(None).unwrap());
+        assert!(dialer_has_opened(Some(Signal::Opened)).unwrap());
+        assert!(dialer_has_opened(Some(Signal::Ready)).is_err());
+    }
+
+    /// 本机能开 IPv6 回环套接字时返回一对：等连接的一方用的套接字、"对方"的地址。
+    fn v6_pair() -> Option<(std::net::UdpSocket, SocketAddrV6)> {
+        let mine = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).ok()?;
+        let other = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).ok()?;
+        let SocketAddr::V6(addr) = other.local_addr().ok()? else { return None };
+        mine.set_nonblocking(true).ok()?;
+        Some((mine, addr))
+    }
+
+    async fn run_accept_v6_with_signal(signal: Signal) -> Option<(Result<Tunnel>, Option<Signal>, Duration)> {
+        let (socket, peer_addr) = v6_pair()?;
+        let (cert, key) = test_cert();
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        let started = Instant::now();
+        let mut early = None;
+        let accepting = accept_v6(socket, peer_addr, cert, key, "token", transport(), &mut reader, &mut early);
+        let sending = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            write_frame(&mut writer, &signal).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(accepting, sending);
+        Some((result, early, started.elapsed()))
+    }
+
+    #[tokio::test]
+    async fn accept_v6_keeps_opened_for_ipv4_phase() {
+        // 发起方做开门方：它等 Ready 超时后发的 Opened 会落在本机还在等 IPv6 的时候
+        let Some((result, early, took)) = run_accept_v6_with_signal(Signal::Opened).await else {
+            eprintln!("没有 IPv6 回环，跳过");
+            return;
+        };
+        assert!(result.is_err());
+        assert_eq!(early, Some(Signal::Opened), "Opened 不能被丢掉");
+        assert!(took < Duration::from_secs(2), "读到信令应立刻退出，用了 {took:?}");
+        // 之后的 IPv4 拨号流程不再等 Opened
+        assert!(dialer_has_opened(early).unwrap());
+    }
+
+    #[tokio::test]
+    async fn accept_v6_returns_on_ready_without_candidates() {
+        let Some((result, early, took)) = run_accept_v6_with_signal(Signal::Ready).await else {
+            eprintln!("没有 IPv6 回环，跳过");
+            return;
+        };
+        assert!(result.is_err());
+        assert_eq!(early, Some(Signal::Ready));
+        assert!(took < Duration::from_secs(2), "用了 {took:?}");
+        assert!(opener_has_ready(early).unwrap());
+    }
+
+    #[tokio::test]
+    async fn accept_v6_gives_up_when_pending_candidate_fails_after_ready() {
+        let Some((socket, _)) = v6_pair() else {
+            eprintln!("没有 IPv6 回环，跳过");
+            return;
+        };
+        let SocketAddr::V6(server_addr) = socket.local_addr().unwrap() else { unreachable!() };
+        // "对方"：真正发起 QUIC 连接、但口令不对的拨号方，让一条候选处在校验中
+        let dialer_socket = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let SocketAddr::V6(dialer_addr) = dialer_socket.local_addr().unwrap() else { unreachable!() };
+        let (cert, key) = test_cert();
+        let fp = blake3::hash(&cert).to_hex().to_string();
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        let started = Instant::now();
+        let mut early = None;
+        let accepting = accept_v6(socket, dialer_addr, cert, key, "right", transport(), &mut reader, &mut early);
+        let peer_side = async {
+            let mut endpoint = quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                None,
+                dialer_socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .unwrap();
+            endpoint.set_default_client_config(quic_client_config(&fp, transport()).unwrap());
+            let conn = endpoint.connect(SocketAddr::V6(server_addr), "ggyc").unwrap().await.unwrap();
+            // 候选已经在校验口令时，对方转去 IPv4（发 Ready），随后出示错误的口令
+            write_frame(&mut writer, &Signal::Ready).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut stream = conn.open_uni().await.unwrap();
+            stream.write_all(b"wrong").await.unwrap();
+            stream.finish().unwrap();
+            let _ = conn.closed().await;
+            endpoint
+        };
+        let (result, _endpoint) = tokio::join!(accepting, peer_side);
+        assert!(result.is_err());
+        assert_eq!(early, Some(Signal::Ready));
+        // 以前要等满 V6_ACCEPT_TIMEOUT（8 秒）
+        assert!(started.elapsed() < Duration::from_secs(4), "用了 {:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_stops_task() {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let guard = AbortOnDrop(tokio::spawn({
+            let ticks = ticks.clone();
+            async move {
+                loop {
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let stopped_at = ticks.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(stopped_at > 0);
+        assert_eq!(ticks.load(Ordering::Relaxed), stopped_at);
+    }
+
+    /// 开门的 future 被上层取消（`select!` 的其他分支先完成、会话退出）后，不能再往外发包。
+    #[tokio::test]
+    async fn cancelled_open_stops_spraying() {
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let target = receiver.local_addr().unwrap();
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let tiers = vec![Tier { after: Duration::ZERO, label: "test", targets: vec![target] }];
+        let (cert, key) = test_cert();
+        let (mut writer, _reader) = tokio::io::duplex(1024);
+        let mut report = PunchReport::default();
+        // 远短于 OPEN_TIMEOUT：外层 future 在等连接时被丢弃
+        let opening = open_and_accept(socket, tiers, cert, key, "token", &mut writer, transport(), &mut report);
+        assert!(tokio::time::timeout(Duration::from_millis(800), opening).await.is_err());
+
+        let mut buf = [0u8; 16];
+        let drain = |buf: &mut [u8]| {
+            let mut n = 0;
+            while receiver.try_recv_from(buf).is_ok() {
+                n += 1;
+            }
+            n
+        };
+        assert!(drain(&mut buf) > 0, "取消之前应当发过包");
+        tokio::time::sleep(TIER_INTERVAL * 3).await;
+        assert_eq!(drain(&mut buf), 0, "取消之后不应再发包");
+    }
 }
