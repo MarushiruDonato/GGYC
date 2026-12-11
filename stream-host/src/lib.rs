@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 pub mod rate;
 pub mod session;
 
-pub use session::{HostSessionConfig, HostSessionSummary, run_host_session};
+pub use session::{HostSessionConfig, HostSessionSummary, OpenedControl, accept_control, run_host_session, run_host_session_with};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureSource {

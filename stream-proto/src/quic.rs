@@ -218,6 +218,8 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             role: "client".into(),
             capabilities: Capabilities::default(),
+            chain: vec![],
+            allow_loop: false,
         };
         write_control(&mut tx, &hello).await.unwrap();
         assert_eq!(read_control(&mut rx).await.unwrap(), hello);

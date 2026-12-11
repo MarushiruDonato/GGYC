@@ -1,5 +1,6 @@
 //! GGYC 会话协议、分片与 XOR FEC、按需重传、时钟同步与 QUIC 传输封装。
 
+pub mod chain;
 pub mod clock;
 pub mod control;
 pub mod cursor;
@@ -7,10 +8,12 @@ pub mod datagram;
 pub mod discovery;
 pub mod fec;
 pub mod input;
+pub mod probe;
 pub mod profile;
 pub mod quic;
 pub mod rtx;
 
+pub use chain::{ChainHop, LoopDetected, find_loop};
 pub use clock::ClockSync;
 pub use control::{ControlMessage, read_control, write_control};
 pub use cursor::{CursorShape, SystemCursor};

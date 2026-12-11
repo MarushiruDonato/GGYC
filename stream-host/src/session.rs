@@ -482,17 +482,44 @@ fn resolve_monitor(factory: &dyn VideoPipelineFactory, requested: i32) -> i32 {
     }
 }
 
+/// 控制端连上后打开的控制流，和它发的第一条消息（应当是 `Hello`）。
+pub struct OpenedControl {
+    pub tx: quinn::SendStream,
+    pub rx: quinn::RecvStream,
+    pub hello: ControlMessage,
+}
+
+impl OpenedControl {
+    /// 控制端是不是只来做网络测试（见 `stream_proto::probe`）。
+    pub fn is_probe(&self) -> bool {
+        matches!(&self.hello, ControlMessage::Hello { role, .. } if role == stream_proto::probe::PROBE_ROLE)
+    }
+}
+
+/// 等控制端打开控制流并读出第一条消息。
+pub async fn accept_control(conn: &quinn::Connection) -> Result<OpenedControl> {
+    let (tx, mut rx) = conn.accept_bi().await.context("等待控制端打开控制流失败")?;
+    let hello = read_control(&mut rx).await?;
+    Ok(OpenedControl { tx, rx, hello })
+}
+
 pub async fn run_host_session(
     conn: quinn::Connection,
     factory: Arc<dyn VideoPipelineFactory>,
     config: HostSessionConfig,
 ) -> Result<HostSessionSummary> {
-    let (mut ctrl_tx, mut ctrl_rx) = conn
-        .accept_bi()
-        .await
-        .context("等待控制端打开控制流失败")?;
+    let opened = accept_control(&conn).await?;
+    run_host_session_with(conn, opened, factory, config).await
+}
 
-    let hello = read_control(&mut ctrl_rx).await?;
+/// 同 [`run_host_session`]，控制流和 `Hello` 已经由调用方读出来了。
+pub async fn run_host_session_with(
+    conn: quinn::Connection,
+    opened: OpenedControl,
+    factory: Arc<dyn VideoPipelineFactory>,
+    config: HostSessionConfig,
+) -> Result<HostSessionSummary> {
+    let OpenedControl { tx: mut ctrl_tx, rx: mut ctrl_rx, hello } = opened;
     let ControlMessage::Hello {
         protocol_version,
         capabilities: client_caps,
@@ -1689,6 +1716,8 @@ mod tests {
                 protocol_version: PROTOCOL_VERSION,
                 role: "client".into(),
                 capabilities: client_caps,
+                chain: vec![],
+                allow_loop: false,
             },
         )
         .await

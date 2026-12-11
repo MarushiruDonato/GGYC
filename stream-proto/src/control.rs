@@ -4,7 +4,10 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::profile::{Capabilities, MonitorInfo, VideoProfile};
+use crate::{
+    chain::ChainHop,
+    profile::{Capabilities, MonitorInfo, VideoProfile},
+};
 
 pub const PROTOCOL_VERSION: u16 = 1;
 /// 最大的消息是光标形状：256x256 的 RGBA 经 base64 后约 350 KB
@@ -17,6 +20,19 @@ pub enum ControlMessage {
         protocol_version: u16,
         role: String,
         capabilities: Capabilities,
+        /// 控制链：正在控制本机的那一串设备（从源头开始）加上本机，主机据此发现回环（见 [`crate::chain`]）。
+        /// 旧版控制端不带
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        chain: Vec<ChainHop>,
+        /// 用户已经确认过：是回环也照样连
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_loop: bool,
+    },
+    /// 主机 → 控制端：控制链绕回了主机自己（本机连本机，或 A → B → A 这样绕回来），没有开始会话。
+    /// 控制端问过用户后可以带 `allow_loop: true` 重新连。
+    LoopDetected {
+        /// 从主机出发绕回主机经过的设备名
+        path: Vec<String>,
     },
     HostState {
         monitors: Vec<MonitorInfo>,
@@ -107,6 +123,38 @@ pub enum ControlMessage {
     SetLatencyMode {
         mode: crate::LatencyMode,
     },
+    /// 网络测试（见 [`crate::probe`]）：主机 → 控制端，接受了 `Hello { role: "probe" }`，可以开始测。
+    /// 旧版主机不认识这个角色，照常回 `HostState`。
+    ProbeReady {
+        /// 主机肯按多快的速率发测试包（kbps）
+        max_kbps: u32,
+    },
+    /// 网络测试：控制端 → 主机，请按 `kbps` 匀速发 `duration_ms` 毫秒的测试数据报，记为第 `step` 级。
+    ProbeSend {
+        step: u16,
+        kbps: u32,
+        duration_ms: u32,
+    },
+    /// 网络测试：主机 → 控制端，第 `step` 级发完了（发送队列也排空了）。
+    ProbeSent {
+        step: u16,
+        /// 交给连接发出去的包
+        sent: u32,
+        /// 发送队列已满、主机自己没发的包
+        own_drops: u32,
+        /// 这一级实际用了多久
+        duration_us: u64,
+    },
+    /// 网络测试：控制端 → 主机，第 `step` 级（控制端发的上行测试包）收到了多少。
+    ProbeCount {
+        step: u16,
+    },
+    /// 网络测试：主机 → 控制端，对 [`ControlMessage::ProbeCount`] 的回答。
+    ProbeCounted {
+        step: u16,
+        received: u32,
+        bytes: u64,
+    },
 }
 
 fn default_cursor_scale() -> u16 {
@@ -139,6 +187,35 @@ pub async fn read_control<R: AsyncRead + Unpin>(rx: &mut R) -> Result<ControlMes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 旧版控制端的 `Hello` 没有控制链：照样能解析（不做回环检测）；带控制链的能原样往返。
+    #[test]
+    fn hello_chain_is_backward_compatible() {
+        let msg = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            role: "client".into(),
+            capabilities: Capabilities::default(),
+            chain: vec![ChainHop { name: "A".into(), ids: vec!["a1".into()] }],
+            allow_loop: true,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert_eq!(serde_json::from_str::<ControlMessage>(&json).unwrap(), msg);
+        // 不带控制链时不写这两个字段，发给旧版主机的报文和原来一样
+        let plain = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            role: "client".into(),
+            capabilities: Capabilities::default(),
+            chain: vec![],
+            allow_loop: false,
+        };
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("chain") && !json.contains("allow_loop"), "{json}");
+        // 这正是旧版控制端发的报文：新版主机解析出空控制链
+        let ControlMessage::Hello { chain, allow_loop, .. } = serde_json::from_str(&json).unwrap() else {
+            panic!("应当解析成 Hello");
+        };
+        assert!(chain.is_empty() && !allow_loop);
+    }
 
     #[tokio::test]
     async fn control_roundtrip() {

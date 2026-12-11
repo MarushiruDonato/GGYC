@@ -7658,6 +7658,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bytes",
+ "diag",
  "netdev",
  "quinn",
  "rcgen",

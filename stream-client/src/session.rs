@@ -59,6 +59,10 @@ pub struct ClientOptions {
     pub audio_offset_ms: i32,
     /// 用户在会话里改了分辨率、帧率、画质、声音偏移时通知（图形界面用来按设备记住）。
     pub on_user_settings: Option<crate::UserSettingsCallback>,
+    /// 控制链（见 `stream_proto::chain`）：正在控制本机的那一串设备加上本机。空表示不做回环检测
+    pub chain: Vec<stream_proto::ChainHop>,
+    /// 用户已经确认过：是回环也照样连
+    pub allow_loop: bool,
 }
 
 impl Default for ClientOptions {
@@ -81,6 +85,8 @@ impl Default for ClientOptions {
             simulated_jitter_ms: 0,
             audio_offset_ms: 0,
             on_user_settings: None,
+            chain: Vec::new(),
+            allow_loop: false,
         }
     }
 }
@@ -637,6 +643,8 @@ pub async fn run_client_session(
             protocol_version: PROTOCOL_VERSION,
             role: "client".into(),
             capabilities: client_caps.clone(),
+            chain: opts.chain.clone(),
+            allow_loop: opts.allow_loop,
         },
     )
     .await?;
@@ -649,6 +657,7 @@ pub async fn run_client_session(
             active_profile,
             capabilities,
         } => (monitors, active_monitor, active_profile, capabilities),
+        ControlMessage::LoopDetected { path } => return Err(stream_proto::LoopDetected { path }.into()),
         other => anyhow::bail!("主机首条回复不是 HostState: {other:?}"),
     };
 
