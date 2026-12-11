@@ -6,8 +6,13 @@
 ; 要点：
 ; - 装到 Program Files\GGYC，需要管理员权限：要给程序加防火墙放行规则，以后的系统服务也要装在这里。
 ; - AppId 固定不变，新版本直接覆盖安装；安装前会先关掉正在运行的 GG远程。
+;   如果关之前程序开着，装完会自动以托盘方式重新启动它（不用点“完成”）：远程连着做升级时，
+;   连接会随程序关闭断开，装完系统服务和程序都会自己起来，主控端重新连上即可。
 ; - 用户数据（设备身份、配对记录、设置、日志）在 %LOCALAPPDATA%\GGYC，安装和升级都不碰；
 ;   卸载时可以勾选一并删除，默认保留。
+; - 系统服务“GG远程 服务”（开机未登录、锁屏、UAC 确认框时也能被控，见 app/src/service.rs）：
+;   安装时注册并启动，卸载时删除。它的数据（被控身份、允许连进来的设备）在 %ProgramData%\GGYC，
+;   和用户数据一起按勾选决定删不删。
 
 #ifndef AppVersion
   #error 需要用 /DAppVersion=x.y.z 指定版本号
@@ -57,7 +62,7 @@ zh.DesktopIcon=在桌面上创建快捷方式
 zh.LaunchApp=启动 GG远程
 zh.UninstallTitle=卸载 GG远程
 zh.UninstallPrompt=即将从这台电脑上卸载 GG远程。
-zh.DeleteData=同时删除本机的设备身份、配对记录和设置
+zh.DeleteData=同时删除本机的设备身份、配对记录和设置（包括系统服务的）
 zh.DeleteDataHint=删除后，这台电脑再装上 GG远程就是一台新设备，需要和其他设备重新配对。不勾选则保留，以后重装可以直接接着用。
 zh.UninstallButton=卸载
 zh.CancelButton=取消
@@ -79,22 +84,43 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{
 ; 登记“以管理员权限启动”的计划任务：程序普通权限启动时经它换成管理员进程（不弹 UAC），
 ; 否则远程时任务管理器这类管理员窗口收不到键鼠
 Filename: "{app}\{#AppExe}"; Parameters: "elevation-task install"; Flags: runhidden; StatusMsg: "正在设置启动方式…"
+; 注册并启动系统服务（已经装过就更新）
+Filename: "{app}\{#AppExe}"; Parameters: "service install"; Flags: runhidden; StatusMsg: "正在安装系统服务…"
 ; 用当前登录用户的身份启动，不要继承安装程序的管理员权限（程序自己会经计划任务换成管理员进程）
-Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent unchecked runasoriginaluser
+; 升级前程序开着的话装完已经自动重启了（见 CurStepChanged），就不再给这个勾选项
+Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent unchecked runasoriginaluser; Check: OfferLaunchApp
 
 [UninstallRun]
+Filename: "{app}\{#AppExe}"; Parameters: "service uninstall"; Flags: runhidden; RunOnceId: "DelService"
 Filename: "{app}\{#AppExe}"; Parameters: "elevation-task remove"; Flags: runhidden; RunOnceId: "DelElevatedTask"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#FirewallRule}"""; Flags: runhidden; RunOnceId: "DelFirewall"
 
 [Code]
 var
   DeleteUserData: Boolean;
+  { 安装前 GG远程 的界面程序是否开着（不算系统服务和它拉起的代理进程） }
+  AppWasRunning: Boolean;
 
-{ 结束正在运行的 GG远程（关窗口只会缩到托盘，所以直接结束进程） }
+{ 结束正在运行的 GG远程（关窗口只会缩到托盘，所以直接结束进程）。
+  系统服务要先正常停掉：服务进程也是 ggyc.exe，直接结束会被服务管理器当成崩溃，几秒后又拉起来。
+  停服务用 sc.exe 而不是程序自己：旧版本还不认识 service 命令。 }
 procedure StopRunningApp;
 var
-  ResultCode: Integer;
+  ResultCode, I: Integer;
 begin
+  if Exec(ExpandConstant('{sys}\sc.exe'), 'stop GGYC', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+  begin
+    { sc stop 只发出停止请求；服务停下（代理进程也结束）一般不到一秒，最多等 10 秒 }
+    for I := 1 to 20 do
+    begin
+      Sleep(500);
+      Exec(ExpandConstant('{cmd}'), '/c sc.exe query GGYC | find "STOPPED"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      if ResultCode = 0 then
+        break;
+    end;
+  end;
+  { 服务停下后还在的 ggyc.exe 就是界面程序（服务没停下来时可能把代理进程也算进去，最多是多拉起一次界面程序） }
+  AppWasRunning := Exec(ExpandConstant('{cmd}'), '/c tasklist.exe /FI "IMAGENAME eq {#AppExe}" /NH | find /I "{#AppExe}"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExe} /IM ggyc-cli.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(500);
 end;
@@ -103,6 +129,27 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   StopRunningApp;
   Result := '';
+end;
+
+{ 完成页上“启动 GG远程”的勾选项：升级前程序开着的话已经自动拉起了，不再给 }
+function OfferLaunchApp: Boolean;
+begin
+  Result := not AppWasRunning;
+end;
+
+{ 文件、防火墙、计划任务、系统服务都弄好以后（[Run] 里非 postinstall 的项已经跑完），
+  把升级前开着的程序重新拉起来。静默安装也照做；用当前登录用户的身份启动，--tray 只放托盘图标不弹窗口。 }
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if (CurStep = ssPostInstall) and AppWasRunning then
+  begin
+    if ExecAsOriginalUser(ExpandConstant('{app}\{#AppExe}'), '--tray', '', SW_SHOWNORMAL, ewNoWait, ResultCode) then
+      Log('relaunched {#AppExe} after upgrade')
+    else
+      Log('failed to relaunch {#AppExe}: ' + SysErrorMessage(ResultCode));
+  end;
 end;
 
 { 卸载前弹一个确认框，带“删除本机数据”的勾选项（默认不勾） }
@@ -187,6 +234,9 @@ begin
     { 程序自己写的开机自启项 }
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'GGYC');
     if DeleteUserData then
+    begin
       DelTree(ExpandConstant('{localappdata}\GGYC'), True, True, True);
+      DelTree(ExpandConstant('{commonappdata}\GGYC'), True, True, True);
+    end;
   end;
 end;
