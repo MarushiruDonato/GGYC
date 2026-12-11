@@ -2,7 +2,15 @@
 //!
 //! 采集的是默认播放设备正在播放的声音（本机照常出声）。每个 Opus 帧 10 ms，
 //! 约 160 字节，一个 QUIC 数据报就能装下。
+//!
+//! **防声音回环**：本机同时在播放别人传来的声音（本机也在远程控制别的电脑）时，普通环回会把这些声音
+//! 一起采进来再传出去：本机连本机、A → B → A 这样绕回来时就是自己的声音无限回授。所以采集时用
+//! 进程环回的“排除”模式，把负责播放远程声音的 GGYC 进程（及其子进程）播的声音排除掉，
+//! 见 [`set_playback_pid`]。系统不支持进程环回（Windows 10 2004 之前）时退回普通环回，
+//! [`process_loopback_supported`] 为 false，由界面另做兜底。
 //! 2026-12-09 试过 5 ms 一帧：整条声音链路只快约 5 ms，音质（频谱偏差）略差，包数翻倍，已改回。
+
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -15,17 +23,67 @@ pub const AUDIO_CHANNELS: u32 = 2;
 pub const AUDIO_FRAME_MS: u32 = 10;
 const AUDIO_BITRATE_BPS: u32 = 128_000;
 
+/// 负责播放远程声音的进程；0 表示就是本进程（界面里的被控端和播放在同一个进程）。
+static PLAYBACK_PID: AtomicU32 = AtomicU32::new(0);
+
+/// 告诉采集端哪个进程在播放远程声音（系统服务的代理进程里由界面进程告知），采集时排除它。
+/// 只影响之后开始的采集。
+pub fn set_playback_pid(pid: u32) {
+    PLAYBACK_PID.store(pid, Ordering::Relaxed);
+}
+
+/// 采集时要排除的进程。
+fn playback_pid() -> u32 {
+    match PLAYBACK_PID.load(Ordering::Relaxed) {
+        0 => std::process::id(),
+        pid => pid,
+    }
+}
+
+/// 这台电脑能不能用进程环回排除指定进程的声音（`wasapi2src` 只在系统支持时才有这个属性）。
+pub fn process_loopback_supported() -> bool {
+    gst::ElementFactory::make("wasapi2src")
+        .build()
+        .is_ok_and(|el| el.find_property("loopback-mode").is_some())
+}
+
 /// 采集管线的句柄：丢弃后停止采集。
 pub struct WinAudioCapture {
     pipeline: gst::Pipeline,
+    /// 采集时排除了哪个进程播放的声音（退回普通环回时为 None）
+    excluding: Option<u32>,
 }
 
 impl WinAudioCapture {
     /// 开始采集。编码好的 Opus 帧逐个送进 `tx`；接收端来不及取时丢弃新帧（声音宁可断一下也不能越积越晚）。
     pub fn start(tx: mpsc::Sender<Bytes>) -> Result<Self> {
+        if process_loopback_supported() {
+            let pid = playback_pid();
+            let source = format!(
+                "wasapi2src name=capture loopback=true low-latency=true \
+                 loopback-mode=exclude-process-tree loopback-target-pid={pid}"
+            );
+            match Self::start_with(&source, tx.clone()) {
+                Ok(mut capture) => {
+                    diag::log!("host-audio: capturing system sound, excluding playback process {pid}");
+                    capture.excluding = Some(pid);
+                    return Ok(capture);
+                }
+                Err(err) => diag::warn!(
+                    "host-audio: process loopback excluding {pid} failed, falling back to plain loopback \
+                     (remote sound played here may echo back): {err:#}"
+                ),
+            }
+        } else {
+            diag::warn!("host-audio: process loopback not supported on this system, using plain loopback");
+        }
+        Self::start_with("wasapi2src name=capture loopback=true low-latency=true", tx)
+    }
+
+    fn start_with(source: &str, tx: mpsc::Sender<Bytes>) -> Result<Self> {
         // restricted-lowdelay：编码器自身的延迟从 6.5 ms 降到 2.5 ms
         let desc = format!(
-            "wasapi2src name=capture loopback=true low-latency=true ! \
+            "{source} ! \
              audioconvert ! audioresample ! \
              audio/x-raw,rate={AUDIO_SAMPLE_RATE},channels={AUDIO_CHANNELS} ! \
              opusenc bitrate={AUDIO_BITRATE_BPS} frame-size={AUDIO_FRAME_MS} audio-type=restricted-lowdelay \
@@ -76,7 +134,12 @@ impl WinAudioCapture {
         pipeline
             .set_state(gst::State::Playing)
             .context("启动系统声音采集失败")?;
-        Ok(Self { pipeline })
+        Ok(Self { pipeline, excluding: None })
+    }
+
+    /// 采集时排除了哪个进程播放的声音；退回普通环回（可能回声）时为 None。
+    pub fn excluding(&self) -> Option<u32> {
+        self.excluding
     }
 }
 
@@ -89,6 +152,19 @@ impl Drop for WinAudioCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 支持进程环回的系统上，采集要排除播放远程声音的进程（默认是本进程），不能退回普通环回。
+    #[test]
+    fn capture_excludes_playback_process() {
+        gst::init().unwrap();
+        if !process_loopback_supported() {
+            eprintln!("系统不支持进程环回，跳过");
+            return;
+        }
+        let (tx, _rx) = mpsc::channel(8);
+        let capture = WinAudioCapture::start(tx).unwrap();
+        assert_eq!(capture.excluding(), Some(std::process::id()));
+    }
 
     /// 用测试音源走一遍同样的编码设置，确认帧长是 `AUDIO_FRAME_MS` 且能装进一个数据报。
     #[test]
