@@ -182,11 +182,79 @@ impl Drop for WinInputInjector {
     }
 }
 
+/// 键盘事件处理后要做的事。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyAction {
+    /// 注入一个按键（HID 键码）
+    Send(u16, bool),
+    /// 按一下没有用途的键，免得之后单独抬起 Win 键时弹出开始菜单
+    Mask,
+    /// 锁屏（Win+L）
+    Lock,
+}
+
+/// 键盘状态：记着已经注入的按下键，并处理 Win+L。不碰系统接口，方便测试。
+///
+/// Win+L 是系统保留的组合键，注入的按键锁不了屏，只能直接调锁屏。顺序很要紧：
+/// 必须先在当前桌面上发掩码键、抬起已注入的 Win 键，最后再锁屏。锁屏一调桌面就切到登录界面，
+/// 之后再发的键都落到登录界面上：掩码键挡不住开始菜单，Win 键也会一直按在原桌面里。
+/// 这次组合里的 L 和 Win 之后的连发（按住不放）和抬起全部吞掉：不然连发会重复锁屏，
+/// 或者在 Win 已经抬起后变成普通的“l”打进登录界面的密码框。
+#[derive(Debug, Default)]
+struct KeyState {
+    /// 已注入、还没抬起的键
+    pressed: HashSet<u16>,
+    /// 吞掉的键：直到控制端发来它的抬起之前，它的按下（连发）和抬起都不注入
+    swallowed: HashSet<u16>,
+}
+
+impl KeyState {
+    fn key(&mut self, hid: u16, down: bool) -> Vec<KeyAction> {
+        if self.swallowed.contains(&hid) {
+            if !down {
+                self.swallowed.remove(&hid);
+            }
+            return Vec::new();
+        }
+        if down && hid == HID_L {
+            let wins: Vec<u16> =
+                [HID_LEFT_GUI, HID_RIGHT_GUI].into_iter().filter(|k| self.pressed.contains(k)).collect();
+            if !wins.is_empty() {
+                let mut actions = vec![KeyAction::Mask];
+                for win in wins {
+                    self.pressed.remove(&win);
+                    self.swallowed.insert(win);
+                    actions.push(KeyAction::Send(win, false));
+                }
+                self.swallowed.insert(HID_L);
+                actions.push(KeyAction::Lock);
+                return actions;
+            }
+        }
+        if down {
+            // 重复的按下照发：这就是按住不放时的连发
+            self.pressed.insert(hid);
+            vec![KeyAction::Send(hid, true)]
+        } else if self.pressed.remove(&hid) {
+            vec![KeyAction::Send(hid, false)]
+        } else {
+            // 没按下过的键不发抬起（控制端可能重复发抬起）
+            Vec::new()
+        }
+    }
+
+    /// 抬起所有已注入的键，忘掉吞掉的键。
+    fn release_all(&mut self) -> Vec<KeyAction> {
+        self.swallowed.clear();
+        std::mem::take(&mut self.pressed).into_iter().map(|hid| KeyAction::Send(hid, false)).collect()
+    }
+}
+
 /// 注入线程上的状态：记着按下的键，缓存显示器矩形。
 struct Injector {
     /// 是否跟随输入桌面（只在专用注入线程上为真）
     follow_desktop: bool,
-    pressed_keys: HashSet<u16>,
+    keys: KeyState,
     pressed_buttons: HashSet<MouseButton>,
     monitors: Vec<Rect>,
     monitors_at: Option<Instant>,
@@ -196,7 +264,7 @@ impl Injector {
     fn new(follow_desktop: bool) -> Self {
         Self {
             follow_desktop,
-            pressed_keys: HashSet::new(),
+            keys: KeyState::default(),
             pressed_buttons: HashSet::new(),
             monitors: Vec::new(),
             monitors_at: None,
@@ -351,34 +419,35 @@ impl Injector {
                 }
             }
             InputEvent::Key { hid, down } => {
-                // Win+L 是系统保留的组合键，注入的按键锁不了屏：直接调锁屏
-                if down
-                    && hid == HID_L
-                    && (self.pressed_keys.contains(&HID_LEFT_GUI) || self.pressed_keys.contains(&HID_RIGHT_GUI))
-                    && unsafe { LockWorkStation() } != 0
-                {
-                    diag::log!("input: Win+L, locked the workstation");
-                    // 插一个没有用途的按键，免得之后单独抬起 Win 键时弹出开始菜单
-                    self.send_vk(VK_MASK, true);
-                    self.send_vk(VK_MASK, false);
-                    return;
-                }
-                if down {
-                    // 重复的按下照发：这就是按住不放时的连发
-                    self.pressed_keys.insert(hid);
-                    self.send_key(hid, true);
-                } else if self.pressed_keys.remove(&hid) {
-                    self.send_key(hid, false);
-                }
+                let actions = self.keys.key(hid, down);
+                self.apply_keys(&actions);
             }
             InputEvent::ReleaseAll => self.release_all(),
         }
     }
 
-    fn release_all(&mut self) {
-        for hid in std::mem::take(&mut self.pressed_keys) {
-            self.send_key(hid, false);
+    fn apply_keys(&self, actions: &[KeyAction]) {
+        for action in actions {
+            match *action {
+                KeyAction::Send(hid, down) => self.send_key(hid, down),
+                KeyAction::Mask => {
+                    self.send_vk(VK_MASK, true);
+                    self.send_vk(VK_MASK, false);
+                }
+                KeyAction::Lock => {
+                    if unsafe { LockWorkStation() } != 0 {
+                        diag::log!("input: Win+L, locked the workstation");
+                    } else {
+                        diag::warn!("input: Win+L, LockWorkStation failed: {}", std::io::Error::last_os_error());
+                    }
+                }
+            }
         }
+    }
+
+    fn release_all(&mut self) {
+        let actions = self.keys.release_all();
+        self.apply_keys(&actions);
         for button in std::mem::take(&mut self.pressed_buttons) {
             self.send_button(button, false);
         }
@@ -389,6 +458,73 @@ impl Injector {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    const HID_A: u16 = 0x04;
+
+    #[test]
+    fn win_l_masks_and_releases_win_before_locking() {
+        let mut k = KeyState::default();
+        assert_eq!(k.key(HID_LEFT_GUI, true), [KeyAction::Send(HID_LEFT_GUI, true)]);
+        assert_eq!(
+            k.key(HID_L, true),
+            [KeyAction::Mask, KeyAction::Send(HID_LEFT_GUI, false), KeyAction::Lock],
+            "掩码键和 Win 抬起都要在锁屏之前"
+        );
+        assert!(k.pressed.is_empty(), "Win 不能残留在已按下的键里");
+    }
+
+    #[test]
+    fn holding_win_l_locks_once_and_types_nothing() {
+        let mut k = KeyState::default();
+        k.key(HID_RIGHT_GUI, true);
+        assert!(k.key(HID_L, true).contains(&KeyAction::Lock));
+        // 按住不放：L 连发、Win 连发都吞掉，不再锁屏，也不打出“l”
+        for _ in 0..5 {
+            assert!(k.key(HID_L, true).is_empty());
+        }
+        assert!(k.key(HID_RIGHT_GUI, true).is_empty());
+        assert!(k.key(HID_L, false).is_empty());
+        assert!(k.key(HID_RIGHT_GUI, false).is_empty());
+        // 都松开后一切照常
+        assert_eq!(k.key(HID_L, true), [KeyAction::Send(HID_L, true)]);
+        assert_eq!(k.key(HID_L, false), [KeyAction::Send(HID_L, false)]);
+        assert!(k.pressed.is_empty() && k.swallowed.is_empty());
+    }
+
+    #[test]
+    fn both_win_keys_are_released_and_other_keys_untouched() {
+        let mut k = KeyState::default();
+        k.key(HID_A, true);
+        k.key(HID_LEFT_GUI, true);
+        k.key(HID_RIGHT_GUI, true);
+        let actions = k.key(HID_L, true);
+        assert_eq!(actions.first(), Some(&KeyAction::Mask));
+        assert_eq!(actions.last(), Some(&KeyAction::Lock));
+        assert!(actions.contains(&KeyAction::Send(HID_LEFT_GUI, false)));
+        assert!(actions.contains(&KeyAction::Send(HID_RIGHT_GUI, false)));
+        assert_eq!(k.pressed, HashSet::from([HID_A]));
+        assert_eq!(k.key(HID_A, false), [KeyAction::Send(HID_A, false)]);
+    }
+
+    #[test]
+    fn plain_keys_repeat_and_ignore_stray_key_ups() {
+        let mut k = KeyState::default();
+        assert_eq!(k.key(HID_L, true), [KeyAction::Send(HID_L, true)]);
+        assert_eq!(k.key(HID_L, true), [KeyAction::Send(HID_L, true)]);
+        assert_eq!(k.key(HID_L, false), [KeyAction::Send(HID_L, false)]);
+        assert!(k.key(HID_L, false).is_empty());
+    }
+
+    #[test]
+    fn release_all_clears_swallowed_keys() {
+        let mut k = KeyState::default();
+        k.key(HID_A, true);
+        k.key(HID_LEFT_GUI, true);
+        k.key(HID_L, true);
+        assert_eq!(k.release_all(), [KeyAction::Send(HID_A, false)]);
+        // 会话重来后控制端不会补发旧的抬起：L 必须能直接按
+        assert_eq!(k.key(HID_L, true), [KeyAction::Send(HID_L, true)]);
+    }
 
     #[test]
     fn worker_runs_commands_in_order_on_one_dedicated_thread() {
