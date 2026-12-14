@@ -64,9 +64,7 @@ pub async fn probe_online(endpoint: &Endpoint, id: iroh::EndpointId) -> bool {
 /// 表现为“信令超时”；所以常驻程序必须只开一个。没人 `accept` 时，进来的连接握手不会完成，
 /// 对方按超时处理（主机没开时在线探测显示离线）。显示配对码和临时连接码用的是由码推出的
 /// 临时身份，另开端点，不受这个限制。
-pub async fn bind_shared(store: &Store) -> Result<Endpoint> {
-    net::bind(store.secret_key()?, &[ALPN_STREAM, ALPN_PING]).await
-}
+pub use bind_host as bind_shared;
 
 /// 控制端的信令端点：只发起连接，不接受连接。
 pub async fn bind_client(store: &Store) -> Result<Endpoint> {
@@ -188,14 +186,16 @@ fn remember_hints(store: &Store, device: &Device, outcome: &Result<(Tunnel, Punc
         Err(err) => err.downcast_ref::<PunchReport>(),
     };
     let Some((seen, ports)) = observe(connected, report) else { return };
+    let Ok(_lock) = store.lock() else { return };
     let mut all = load_hints(store);
     let entry = all.entry(device.id.to_string()).or_default();
     let before = entry.clone();
     merge_observation(entry, seen, ports.as_ref(), unix_now());
     if *entry != before
         && let Ok(data) = serde_json::to_vec_pretty(&all)
+        && let Err(err) = crate::store::write_atomic(&hints_path(store), &data)
     {
-        let _ = std::fs::write(hints_path(store), data);
+        diag::warn!("tunnel: failed to persist peer hints: {err:#}");
     }
 }
 
@@ -252,7 +252,7 @@ pub async fn accept(
 ) -> Result<(Device, Tunnel, PunchReport)> {
     loop {
         let incoming = endpoint.accept().await.context("信令端点已关闭")?;
-        let Ok(conn) = incoming.await else { continue };
+        let Ok(Ok(conn)) = tokio::time::timeout(SIGNAL_TIMEOUT, incoming).await else { continue };
         let device = match store.find_by_id(conn.remote_id()) {
             Ok(Some(device)) => device,
             _ => {
@@ -302,12 +302,15 @@ async fn answer_rounds(
 ) -> std::result::Result<(Tunnel, PunchReport), String> {
     let mut rounds = 0u32;
     let mut last_err: Option<anyhow::Error> = None;
-    loop {
-        let Ok((mut tx, mut rx)) = conn.accept_bi().await else { break };
+    let began = std::time::Instant::now();
+    while rounds < MAX_ROUNDS && began.elapsed() < ROUNDS_BUDGET {
+        let wait = SIGNAL_TIMEOUT.min(ROUNDS_BUDGET.saturating_sub(began.elapsed()));
+        let Ok(Ok((mut tx, mut rx))) = tokio::time::timeout(wait, conn.accept_bi()).await else { break };
         rounds += 1;
         diag::log!("tunnel: punch round={rounds}");
-        let established =
-            punch::establish_with(&mut tx, &mut rx, false, local_ips, transport.clone(), &hints()).await;
+        let Ok(established) = tokio::time::timeout(ROUNDS_BUDGET.saturating_sub(began.elapsed()),
+            punch::establish_with(&mut tx, &mut rx, false, local_ips, transport.clone(), &hints())).await
+        else { return Err("打洞协商超时".into()) };
         remember(&established);
         match established {
             Ok(done) => return Ok(done),
@@ -376,11 +379,10 @@ async fn initiate_rounds(
         sink(Event::PunchRound { round, max: MAX_ROUNDS });
         diag::log!("tunnel: punch round={round}");
         let hints = hints();
-        let attempt = async {
-            let (mut tx, mut rx) = conn.open_bi().await?;
+        let attempt = tokio::time::timeout(ROUNDS_BUDGET.saturating_sub(began.elapsed()), async {
+            let (mut tx, mut rx) = tokio::time::timeout(SIGNAL_TIMEOUT, conn.open_bi()).await.context("等待信令流超时")??;
             punch::establish_with(&mut tx, &mut rx, true, local_ips, transport.clone(), &hints).await
-        }
-        .await;
+        }).await.context("打洞协商超时")?;
         remember(&attempt);
         let err = match attempt {
             Ok(done) => break Ok(done),
@@ -488,11 +490,45 @@ pub async fn accept_temp(
     transport: Arc<quinn::TransportConfig>,
     sink: &Sink,
 ) -> Result<(TempPeer, Tunnel, PunchReport)> {
-    let token = code.token(CodeKind::Temp);
-    let mut failures = 0usize;
+    let attempts = TempAttempts::new(code.clone());
+    accept_temp_with_attempts(endpoint, &attempts, approve, transport, sink).await
+}
+
+/// Wrong attempts belong to a code, even when a competing session cancels
+/// the current accept future or the signaling endpoint has to be rebound.
+pub struct TempAttempts {
+    code: ShortCode,
+    failures: std::sync::atomic::AtomicUsize,
+}
+
+impl TempAttempts {
+    pub fn new(code: ShortCode) -> Self {
+        Self { code, failures: std::sync::atomic::AtomicUsize::new(0) }
+    }
+
+    pub fn code(&self) -> &ShortCode { &self.code }
+
+    fn exhausted(&self) -> bool {
+        self.failures.load(std::sync::atomic::Ordering::Relaxed) >= MAX_TEMP_FAILURES
+    }
+
+    fn reject(&self) -> usize {
+        self.failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+}
+
+pub async fn accept_temp_with_attempts(
+    endpoint: &Endpoint,
+    attempts: &TempAttempts,
+    approve: &Approver,
+    transport: Arc<quinn::TransportConfig>,
+    sink: &Sink,
+) -> Result<(TempPeer, Tunnel, PunchReport)> {
+    let token = attempts.code.token(CodeKind::Temp);
     loop {
+        if attempts.exhausted() { return Err(TempCodeExhausted.into()); }
         let incoming = endpoint.accept().await.context("临时连接端点已关闭")?;
-        let Ok(conn) = incoming.await else { continue };
+        let Ok(Ok(conn)) = tokio::time::timeout(SIGNAL_TIMEOUT, incoming).await else { continue };
         if conn.alpn() != ALPN_STREAM {
             conn.close(1u32.into(), b"not streaming");
             continue;
@@ -508,29 +544,27 @@ pub async fn accept_temp(
                 continue;
             }
         };
-        let peer = TempPeer { name: hello.name.chars().take(64).collect(), id: conn.remote_id() };
+        let peer = TempPeer { name: crate::store::clean_label(&hello.name, 64), id: conn.remote_id() };
 
         let verdict = if hello.token != token {
-            failures += 1;
+            let failures = attempts.reject();
             diag::warn!("tunnel: incoming connection with wrong temp code ({failures}/{MAX_TEMP_FAILURES})");
             TempVerdict { ok: false, reason: "临时连接码不对".into() }
         } else {
             diag::log!("tunnel: {} ({}) connected with temp code, awaiting local approval", peer.name, peer.id);
-            if approve(peer.name.clone()).await {
+            if tokio::time::timeout(APPROVAL_TIMEOUT, approve(peer.name.clone())).await.unwrap_or(false) {
                 TempVerdict { ok: true, reason: String::new() }
             } else {
                 TempVerdict { ok: false, reason: "对方拒绝了这次连接".into() }
             }
         };
         let ok = verdict.ok;
-        let _ = net::write_frame(&mut tx, &verdict).await;
+        let delivered = matches!(tokio::time::timeout(SIGNAL_TIMEOUT, net::write_frame(&mut tx, &verdict)).await, Ok(Ok(())));
+        if ok && !delivered { continue; }
         let _ = tx.finish();
         if !ok {
             // 等对方读完回复后自己断开
             let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
-            if failures >= MAX_TEMP_FAILURES {
-                return Err(TempCodeExhausted.into());
-            }
             continue;
         }
 
@@ -567,8 +601,9 @@ pub async fn connect_temp(
         .context("找不到这个临时连接码对应的设备：确认码没输错，对方开着“允许远程控制”并且能上网")?
         .context("找不到这个临时连接码对应的设备：确认码没输错，对方开着“允许远程控制”")?;
 
-    let (mut tx, mut rx) = conn.open_bi().await?;
-    net::write_frame(&mut tx, &TempHello { token: code.token(CodeKind::Temp), name: my_name.to_string() }).await?;
+    let (mut tx, mut rx) = tokio::time::timeout(SIGNAL_TIMEOUT, conn.open_bi()).await.context("等待信令流超时")??;
+    let hello = TempHello { token: code.token(CodeKind::Temp), name: crate::store::clean_label(my_name, 64) };
+    tokio::time::timeout(SIGNAL_TIMEOUT, net::write_frame(&mut tx, &hello)).await.context("发送临时连接请求超时")??;
     tx.finish()?;
     sink(Event::AwaitingApproval);
     let verdict: TempVerdict = tokio::time::timeout(APPROVAL_TIMEOUT, net::read_frame(&mut rx))
@@ -578,7 +613,8 @@ pub async fn connect_temp(
         .context("对方断开了连接")?;
     if !verdict.ok {
         conn.close(0u32.into(), b"refused");
-        bail!("{}", if verdict.reason.is_empty() { "对方拒绝了这次连接" } else { &verdict.reason });
+        let reason = crate::store::clean_label(&verdict.reason, 160);
+        bail!("{}", if reason.is_empty() { "对方拒绝了这次连接" } else { &reason });
     }
 
     sink(Event::Exchanging);
@@ -701,5 +737,22 @@ mod tests {
         let ports = ports.unwrap();
         assert!(ports.symmetric);
         assert_eq!(ports.connected, None);
+    }
+}
+#[cfg(test)]
+mod attempt_tests {
+    use super::*;
+
+    #[test]
+    fn retries_survive_accept_cancellation_until_code_rotation() {
+        let budget = Arc::new(TempAttempts::new(ShortCode::generate()));
+        for n in 1..=MAX_TEMP_FAILURES {
+            let attempt = Arc::clone(&budget);
+            assert!(!attempt.exhausted());
+            assert_eq!(attempt.reject(), n);
+            drop(attempt);
+        }
+        assert!(budget.exhausted());
+        assert!(!TempAttempts::new(ShortCode::generate()).exhausted());
     }
 }

@@ -100,7 +100,7 @@ fn keying_material(conn: &quinn::Connection, ctx: &[u8]) -> Result<[u8; 32]> {
 
 fn make_proof(ekm: &[u8; 32], key: &SecretKey, name: &str) -> Proof {
     let sig = key.sign(ekm);
-    Proof { id: key.public().to_string(), name: name.to_string(), sig: to_hex(&sig.to_bytes()) }
+    Proof { id: key.public().to_string(), name: crate::store::clean_label(name, MAX_NAME_CHARS), sig: to_hex(&sig.to_bytes()) }
 }
 
 /// 核对对方对 `ekm` 的签名，返回对方身份和（截短后的）自报名字。
@@ -111,7 +111,7 @@ fn check_proof(ekm: &[u8; 32], proof: &Proof) -> Result<(EndpointId, String)> {
         .context("对方的签名格式不对")?;
     id.verify(ekm, &Signature::from_bytes(&sig))
         .map_err(|_| anyhow!("对方的签名不对，可能有人在冒充"))?;
-    Ok((id, proof.name.chars().take(MAX_NAME_CHARS).collect()))
+    Ok((id, crate::store::clean_label(&proof.name, MAX_NAME_CHARS)))
 }
 
 /// 主控端：出示身份、核对被控端身份并等被控端答复，不要求被控端是哪个身份。
@@ -131,9 +131,9 @@ pub async fn prove_expect(
     my_name: &str,
     expect: Option<EndpointId>,
 ) -> Result<LanHost> {
-    let (mut send, mut recv) = conn.open_bi().await.context("局域网身份验证：开流失败")?;
+    let (mut send, mut recv) = tokio::time::timeout(PROOF_TIMEOUT, conn.open_bi()).await.context("局域网身份验证：开流超时")?.context("局域网身份验证：开流失败")?;
     let proof = make_proof(&keying_material(conn, CTX_CONTROLLER)?, key, my_name);
-    write_frame(&mut send, &proof).await?;
+    tokio::time::timeout(PROOF_TIMEOUT, write_frame(&mut send, &proof)).await.context("发送身份超时")??;
     send.finish()?;
 
     let host_proof: Proof = tokio::time::timeout(PROOF_TIMEOUT, read_frame(&mut recv))
@@ -161,7 +161,8 @@ pub async fn prove_expect(
         .context("对方一直没有答复（可能在等对方电脑上的人点“允许”）")?
         .context("对方拒绝了连接")?;
     if !verdict.ok {
-        bail!("{}", if verdict.reason.is_empty() { "对方拒绝了连接" } else { &verdict.reason });
+        let reason = crate::store::clean_label(&verdict.reason, 160);
+        bail!("{}", if reason.is_empty() { "对方拒绝了连接" } else { &reason });
     }
     Ok(host)
 }
@@ -175,7 +176,9 @@ pub struct LanHandshake {
 impl LanHandshake {
     /// 答复主控端：放行或拒绝（`reason` 会显示在对方界面上）。
     pub async fn finish(mut self, ok: bool, reason: &str) -> Result<()> {
-        write_frame(&mut self.send, &Verdict { ok, reason: reason.to_string() }).await?;
+        let verdict = Verdict { ok, reason: crate::store::clean_label(reason, 160) };
+        tokio::time::timeout(Duration::from_secs(5), write_frame(&mut self.send, &verdict))
+            .await.context("发送局域网确认结果超时")??;
         self.send.finish()?;
         Ok(())
     }

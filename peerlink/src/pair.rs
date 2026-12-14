@@ -109,9 +109,9 @@ async fn serve_code(
         let Some(incoming) = endpoint.accept().await else {
             bail!("网络端点已关闭");
         };
-        let conn = match incoming.await {
-            Ok(conn) => conn,
-            Err(_) => continue,
+        let conn = match tokio::time::timeout(FIND_TIMEOUT, incoming).await {
+            Ok(Ok(conn)) => conn,
+            _ => continue,
         };
         if conn.alpn() != ALPN_PAIR {
             conn.close(1u32.into(), b"pairing only");
@@ -119,13 +119,13 @@ async fn serve_code(
         }
         match answer(store, &conn, &token, my_name, Some(me)).await {
             Ok(Some(saved)) => {
-                conn.closed().await;
+                let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
                 return Ok(saved);
             }
             Ok(None) => {
                 failures += 1;
                 sink(Event::PairRejected { failures, max: MAX_ATTEMPTS });
-                conn.closed().await;
+                let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
             }
             Err(err) => sink(Event::PairError { error: format!("{err:#}") }),
         }
@@ -148,8 +148,8 @@ pub(crate) async fn answer(
     my_name: &str,
     me: Option<Me>,
 ) -> Result<Option<String>> {
-    let (mut send, mut recv) = conn.accept_bi().await?;
-    let req: PairRequest = net::read_frame(&mut recv).await?;
+    let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await.context("配对握手超时")??;
+    let req: PairRequest = tokio::time::timeout(Duration::from_secs(10), net::read_frame(&mut recv)).await.context("配对握手超时")??;
     let remote = conn.remote_id();
     // 自己输入自己的配对码时不保存，回复里的 ID 让对方认出来
     let ok = req.secret == secret && me.is_none_or(|me| remote != me.controller);
@@ -161,11 +161,11 @@ pub(crate) async fn answer(
     };
     let reply = PairReply {
         ok,
-        name: my_name.to_string(),
+        name: crate::store::clean_label(my_name, 72),
         id: me.map(|me| me.host.to_string()),
         controller_id: me.filter(|me| me.controller != me.host).map(|me| me.controller.to_string()),
     };
-    net::write_frame(&mut send, &reply).await?;
+    tokio::time::timeout(Duration::from_secs(10), net::write_frame(&mut send, &reply)).await.context("配对握手超时")??;
     send.finish()?;
     Ok(saved)
 }
@@ -195,15 +195,15 @@ pub async fn join_with(
         .ok()
         .context("找不到这个配对码对应的设备：确认码没输错，对方的“添加设备”窗口还开着，并且能上网")?
         .context("找不到这个配对码对应的设备：确认码没输错，对方的“添加设备”窗口还开着")?;
-    let (mut send, mut recv) = conn.open_bi().await?;
+    let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(10), conn.open_bi()).await.context("配对握手超时")??;
     let req = PairRequest {
         secret: code.token(CodeKind::Pair),
-        name: my_name.to_string(),
+        name: crate::store::clean_label(my_name, 72),
         host_id: host_id.filter(|h| *h != endpoint.id()).map(|h| h.to_string()),
     };
-    net::write_frame(&mut send, &req).await?;
+    tokio::time::timeout(Duration::from_secs(10), net::write_frame(&mut send, &req)).await.context("配对握手超时")??;
     send.finish()?;
-    let reply: PairReply = net::read_frame(&mut recv).await?;
+    let reply: PairReply = tokio::time::timeout(Duration::from_secs(10), net::read_frame(&mut recv)).await.context("配对握手超时")??;
     conn.close(0u32.into(), b"done");
 
     let id: EndpointId = reply
@@ -230,15 +230,14 @@ pub(crate) async fn join_direct(endpoint: &Endpoint, store: &Store, code: &str, 
     if id == endpoint.id() {
         bail!("这是本机自己的配对码");
     }
-    let conn = endpoint
-        .connect(id, ALPN_PAIR)
-        .await
+    let conn = tokio::time::timeout(FIND_TIMEOUT, endpoint.connect(id, ALPN_PAIR))
+        .await.context("等待配对连接超时")?
         .context("连接不上对方，确认对方正在等待配对")?;
-    let (mut send, mut recv) = conn.open_bi().await?;
-    let req = PairRequest { secret: secret.to_string(), name: my_name.to_string(), host_id: None };
-    net::write_frame(&mut send, &req).await?;
+    let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(10), conn.open_bi()).await.context("配对握手超时")??;
+    let req = PairRequest { secret: secret.to_string(), name: crate::store::clean_label(my_name, 72), host_id: None };
+    tokio::time::timeout(Duration::from_secs(10), net::write_frame(&mut send, &req)).await.context("配对握手超时")??;
     send.finish()?;
-    let reply: PairReply = net::read_frame(&mut recv).await?;
+    let reply: PairReply = tokio::time::timeout(Duration::from_secs(10), net::read_frame(&mut recv)).await.context("配对握手超时")??;
     conn.close(0u32.into(), b"done");
 
     if !reply.ok {

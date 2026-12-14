@@ -73,6 +73,7 @@ where
     T: Serialize,
 {
     let body = serde_json::to_vec(msg)?;
+    if body.len() > MAX_FRAME { bail!("控制消息过大"); }
     send.write_all(&(body.len() as u32).to_be_bytes()).await?;
     send.write_all(&body).await?;
     send.flush().await?;
@@ -84,13 +85,59 @@ where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
 {
-    let mut len = [0u8; 4];
-    recv.read_exact(&mut len).await?;
-    let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_FRAME {
-        bail!("对方发来的控制消息过大");
+    FrameReader::new(recv).read().await
+}
+
+/// Keep this state across timeouts if a later phase needs to resume the same frame.
+pub(crate) struct FrameReader<'a, R> {
+    recv: &'a mut R,
+    header: [u8; 4],
+    body: Vec<u8>,
+    offset: usize,
+}
+
+impl<'a, R: AsyncRead + Unpin> FrameReader<'a, R> {
+    pub(crate) fn new(recv: &'a mut R) -> Self {
+        Self { recv, header: [0; 4], body: Vec::new(), offset: 0 }
     }
-    let mut body = vec![0u8; len];
-    recv.read_exact(&mut body).await?;
-    Ok(serde_json::from_slice(&body)?)
+
+    pub(crate) async fn read<T: DeserializeOwned>(&mut self) -> Result<T> {
+        while self.offset < 4 {
+            let n = self.recv.read(&mut self.header[self.offset..]).await?;
+            if n == 0 { bail!("对方已关闭控制流"); }
+            self.offset += n;
+        }
+        let len = u32::from_be_bytes(self.header) as usize;
+        if len > MAX_FRAME { bail!("对方发来的控制消息过大"); }
+        self.body.resize(len, 0);
+        while self.offset < len + 4 {
+            let n = self.recv.read(&mut self.body[self.offset - 4..]).await?;
+            if n == 0 { bail!("对方提前关闭了控制流"); }
+            self.offset += n;
+        }
+        self.offset = 0;
+        Ok(serde_json::from_slice(&self.body)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reading_resumes_after_timeout_at_every_frame_boundary() {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &"Opened").await.unwrap();
+        for split in 1..bytes.len() {
+            let (mut tx, mut rx) = tokio::io::duplex(128);
+            let mut reader = FrameReader::new(&mut rx);
+            tx.write_all(&bytes[..split]).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(2), reader.read::<String>()).await.is_err());
+            tx.write_all(&bytes[split..]).await.unwrap();
+            write_frame(&mut tx, &"Next").await.unwrap();
+            drop(tx);
+            assert_eq!(reader.read::<String>().await.unwrap(), "Opened");
+            assert_eq!(reader.read::<String>().await.unwrap(), "Next");
+        }
+    }
 }

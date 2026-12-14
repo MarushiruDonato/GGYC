@@ -1,6 +1,7 @@
 //! 本机数据：设备身份密钥和已配对设备列表。
 
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -26,9 +27,25 @@ pub struct Device {
     /// 唯一的身份：装了系统服务以后，界面还得用那个身份接着当被控端，直到重新配对（见 app 的 backend）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub known_host_id: Option<EndpointId>,
+    /// 本机完成配对的时间，不来自对端。旧记录为 0，服务据此识别撤销后重放的旧快照。
+    #[serde(default)]
+    pub paired_at_ns: u64,
 }
 
+fn local_timestamp() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_nanos().min(u64::MAX as u128) as u64
+}
+
+type Revocations = BTreeMap<String, u64>;
+
 impl Device {
+    fn revoked(&self, removed: &Revocations) -> bool {
+        !removed.is_empty() && std::iter::once(self.id).chain(self.controller_id).any(|id| {
+            removed.get(&id.to_string()).is_some_and(|at| self.paired_at_ns <= *at)
+        })
+    }
+
     /// 这台设备连过来时用的身份。
     pub fn controller(&self) -> EndpointId {
         self.controller_id.unwrap_or(self.id)
@@ -183,13 +200,32 @@ impl Store {
         Ok(key)
     }
 
-    pub fn devices(&self) -> Result<Vec<Device>> {
-        let path = self.dir.join("devices.json");
-        if !path.exists() {
-            return Ok(Vec::new());
+    // Only the agent writes this file. A different user's stale device list
+    // must never restore a revoked grant, even after restarting the service.
+    fn revocations(&self) -> Result<Revocations> {
+        match fs::read(self.dir.join("revocations.json")) {
+            Ok(data) => serde_json::from_slice(&data).context("已撤销授权列表损坏"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Revocations::new()),
+            Err(err) => Err(err).context("无法读取已撤销授权列表"),
         }
-        let text = fs::read_to_string(&path)?;
-        serde_json::from_str(&text).context("设备列表文件已损坏")
+    }
+
+    pub fn devices(&self) -> Result<Vec<Device>> {
+        let mut devices = self.device_records()?;
+        let removed = self.revocations()?;
+        devices.retain(|d| !d.revoked(&removed));
+        Ok(devices)
+    }
+
+    fn device_records(&self) -> Result<Vec<Device>> {
+        let path = self.dir.join("devices.json");
+        let text = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            result => result?,
+        };
+        let mut devices: Vec<Device> = serde_json::from_str(&text).context("设备列表文件已损坏")?;
+        for d in &mut devices { d.name = clean_label(&d.name, 80); }
+        Ok(devices)
     }
 
     /// 保存设备列表。调用方应持有 [`Self::lock`]，读到的列表和写回的之间不能被别人插进来。
@@ -200,7 +236,7 @@ impl Store {
 
     /// 修改数据文件前加的锁。命令行和图形界面可能同时运行，各自先读再改再写，
     /// 不加锁时后写的会把先写的覆盖掉。锁在返回的文件关闭时释放。
-    fn lock(&self) -> Result<File> {
+    pub(crate) fn lock(&self) -> Result<File> {
         let path = self.dir.join("store.lock");
         let file = File::options()
             .create(true)
@@ -232,6 +268,7 @@ impl Store {
         let mut devices = self.devices()?;
         // 同一台设备重新配对：按任一身份认出旧记录换掉
         devices.retain(|d| !d.is(id) && !controller_id.is_some_and(|c| d.is(c)));
+        let name = clean_label(name, 72);
         let base = if name.trim().is_empty() { "device" } else { name.trim() };
         let mut unique = base.to_string();
         let mut n = 2;
@@ -239,22 +276,9 @@ impl Store {
             unique = format!("{base}-{n}");
             n += 1;
         }
-        devices.push(Device { name: unique.clone(), id, controller_id, known_host_id });
+        devices.push(Device { name: unique.clone(), id, controller_id, known_host_id, paired_at_ns: local_timestamp() });
         self.save_devices(&devices)?;
         Ok(unique)
-    }
-
-    /// 整个换成给定的设备列表。返回列表是否有变化。
-    ///
-    /// 系统服务那边不要用它跟着界面同步：界面读设备列表失败、或者换了个 Windows 账号登录（那个账号的
-    /// 列表是空的）时，会把服务里所有已配对设备清掉。用 [`Self::upsert_devices`] / [`Self::remove_devices`]。
-    pub fn replace_devices(&self, devices: &[Device]) -> Result<bool> {
-        let _lock = self.lock()?;
-        if self.devices().ok().as_deref() == Some(devices) {
-            return Ok(false);
-        }
-        self.save_devices(devices)?;
-        Ok(true)
     }
 
     /// 合并进给定的设备：同一台设备（按任一身份认出）换成新记录，没有的加上，列表里别的设备不动。
@@ -264,9 +288,13 @@ impl Store {
             return Ok(false);
         }
         let _lock = self.lock()?;
-        let before = self.devices()?;
-        let mut after = before.clone();
-        for d in devices {
+        let removed = self.revocations()?;
+        let before = self.device_records()?;
+        let mut after: Vec<_> = before.iter().filter(|d| !d.revoked(&removed)).cloned().collect();
+        for incoming in devices {
+            if incoming.revoked(&removed) { continue; }
+            let mut d = incoming.clone();
+            d.name = clean_label(&d.name, 80);
             let same = |old: &Device| old.is(d.id) || d.controller_id.is_some_and(|c| old.is(c));
             match after.iter().position(same) {
                 Some(pos) => {
@@ -297,9 +325,25 @@ impl Store {
             return Ok(0);
         }
         let _lock = self.lock()?;
-        let mut devices = self.devices()?;
+        let mut devices = self.device_records()?;
         let before = devices.len();
-        devices.retain(|d| !ids.iter().any(|id| d.is(*id)));
+        let mut revoked = self.revocations()?;
+        let now = local_timestamp();
+        // Persist the denial first. A crash between the two atomic writes
+        // cannot reactivate an identity still present in devices.json.
+        let mut deny = |id: EndpointId, cutoff: u64| {
+            let stamp = revoked.entry(id.to_string()).or_default();
+            *stamp = (*stamp).max(cutoff);
+        };
+        for &id in ids { deny(id, now); }
+        devices.retain(|d| {
+            if !ids.iter().any(|id| d.is(*id)) { return true; }
+            let cutoff = now.max(d.paired_at_ns);
+            deny(d.id, cutoff);
+            if let Some(id) = d.controller_id { deny(id, cutoff); }
+            false
+        });
+        write_atomic(&self.dir.join("revocations.json"), &serde_json::to_vec_pretty(&revoked)?)?;
         let removed = before - devices.len();
         if removed > 0 {
             self.save_devices(&devices)?;
@@ -318,6 +362,7 @@ impl Store {
 
     /// 修改一台已配对设备的备注名，返回实际保存的名字（与其他设备重名时会加后缀）。
     pub fn rename_device(&self, id: EndpointId, new_name: &str) -> Result<String> {
+        let new_name = clean_label(new_name, 72);
         let base = new_name.trim();
         if base.is_empty() {
             bail!("设备名不能为空");
@@ -344,6 +389,8 @@ impl Store {
 
     /// 按名字（不区分大小写）或设备 ID 前缀查找。
     pub fn find(&self, query: &str) -> Result<Device> {
+        let query = query.trim();
+        if query.is_empty() { bail!("设备名或 ID 不能为空"); }
         let devices = self.devices()?;
         if let Some(d) = devices.iter().find(|d| d.name.eq_ignore_ascii_case(query)) {
             return Ok(d.clone());
@@ -379,16 +426,33 @@ fn read_key(path: &Path) -> Result<Option<SecretKey>> {
 
 /// 先写到临时文件并落盘，再改名替换目标文件。中途断电或崩溃时，目标文件要么是旧的，
 /// 要么是新的，不会只写了一半。
-fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".{}.tmp", to_hex(&SecretKey::generate().to_bytes()[..12])));
     let tmp = PathBuf::from(tmp);
-    let mut file = File::create(&tmp).with_context(|| format!("无法写入 {}", tmp.display()))?;
-    file.write_all(data)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, path).with_context(|| format!("无法写入 {}", path.display()))?;
-    Ok(())
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp).with_context(|| format!("无法写入 {}", tmp.display()))?;
+    let result = (move || {
+        file.write_all(data)?;
+        file.sync_all()
+    })().and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    result.with_context(|| format!("无法写入 {}", path.display()))
+}
+
+/// Bound peer-controlled labels before they enter logs, approval prompts or storage.
+pub(crate) fn clean_label(raw: &str, limit: usize) -> String {
+    let text: String = raw.chars()
+        .filter(|c| !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'))
+        .map(|c| if c.is_control() || c.is_whitespace() { ' ' } else { c })
+        .take(limit).collect();
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn to_hex(bytes: &[u8]) -> String {
@@ -439,6 +503,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("peerlink-unit-{}-{name}", std::process::id()));
         fs::remove_dir_all(&dir).ok();
         dir
+    }
+
+    #[test]
+    fn empty_query_never_matches_or_removes_the_only_device() {
+        let dir = scratch("empty");
+        let store = Store::at(dir.clone()).unwrap();
+        let name = store.add_device(&format!("a\nb\u{202e}{}", "x".repeat(256)), SecretKey::generate().public()).unwrap();
+        assert!(name.starts_with("a b") && name.len() <= 80);
+        assert!(store.remove_device(" \n").is_err());
+        assert!(store.find("").is_err());
+        assert_eq!(store.devices().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -521,6 +597,29 @@ mod tests {
 
     /// 合并同步：空列表什么都不动；已有的按身份换掉、别的设备保留；删除只删点名的。
     #[test]
+    fn a_stale_user_snapshot_cannot_restore_a_revoked_grant() {
+        let dir = scratch("replay");
+        let machine = Store::at(dir.clone()).unwrap();
+        let host = SecretKey::generate().public();
+        let controller = SecretKey::generate().public();
+        machine.add_paired("device", host, Some(controller), None).unwrap();
+        let old = machine.devices().unwrap();
+        let original = fs::read(dir.join("devices.json")).unwrap();
+        assert_eq!(machine.remove_devices(&[controller]).unwrap(), 1);
+        // Simulate an interrupted second write, then re-open as a new agent.
+        fs::write(dir.join("devices.json"), original).unwrap();
+        let machine = Store::at(dir).unwrap();
+        assert!(machine.devices().unwrap().is_empty());
+        machine.upsert_devices(&old).unwrap();
+        assert!(machine.devices().unwrap().is_empty());
+        let mut repaired = old.clone();
+        repaired[0].paired_at_ns = machine.revocations().unwrap()[&host.to_string()] + 1;
+        assert!(machine.upsert_devices(&repaired).unwrap());
+        assert!(!machine.upsert_devices(&old).unwrap());
+        assert_eq!(machine.devices().unwrap(), repaired);
+    }
+
+    #[test]
     fn upsert_and_remove_devices() {
         let store = Store::at(scratch("upsert")).unwrap();
         let (a, b, c, a_ctrl) = (
@@ -535,7 +634,7 @@ mod tests {
         assert!(!store.upsert_devices(&[]).unwrap());
         assert_eq!(store.devices().unwrap().len(), 2);
 
-        let dev = |name: &str, id, controller_id| Device { name: name.into(), id, controller_id, known_host_id: None };
+        let dev = |name: &str, id, controller_id| Device { name: name.into(), id, controller_id, known_host_id: None, paired_at_ns: 0 };
         // a 重新配对后多了主控身份、改了名，c 是新的；b 不在列表里也留着
         assert!(store.upsert_devices(&[dev("a2", a, Some(a_ctrl)), dev("c", c, None)]).unwrap());
         let all = store.devices().unwrap();

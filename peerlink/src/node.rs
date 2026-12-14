@@ -76,7 +76,7 @@ impl Node {
             let inner = inner.clone();
             async move {
                 if net::wait_online(&inner.endpoint).await {
-                    let dir = inner.receive_dir.lock().unwrap().clone();
+                    let dir = inner.receive_dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     (inner.sink)(Event::Listening { id: inner.endpoint.id().to_string(), dir });
                 } else {
                     (inner.sink)(Event::SignalingOffline);
@@ -92,7 +92,7 @@ impl Node {
 
     /// 修改接收目录，对之后收到的文件生效。
     pub fn set_receive_dir(&self, dir: &Path) {
-        *self.inner.receive_dir.lock().unwrap() = dir.to_path_buf();
+        *self.inner.receive_dir.lock().unwrap_or_else(|e| e.into_inner()) = dir.to_path_buf();
     }
 
     /// 开始等待配对，返回要给对方输入的配对码。再次调用会换一个新的配对码。
@@ -100,13 +100,13 @@ impl Node {
     pub fn start_pairing(&self) -> String {
         let secret = pair::new_secret();
         let code = format!("{}:{}", self.inner.endpoint.id(), secret);
-        *self.inner.pairing.lock().unwrap() = Some(Pairing { secret, failures: 0 });
+        *self.inner.pairing.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pairing { secret, failures: 0 });
         code
     }
 
     /// 让当前的配对码失效。
     pub fn stop_pairing(&self) {
-        *self.inner.pairing.lock().unwrap() = None;
+        *self.inner.pairing.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// 用对方显示的配对码发起配对，返回保存到设备列表里的对方名字。
@@ -134,7 +134,7 @@ impl Inner {
         if conn.alpn() == ALPN_PAIR {
             self.handle_pair(conn).await;
         } else {
-            let dir = self.receive_dir.lock().unwrap().clone();
+            let dir = self.receive_dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Err(err) = tokio::fs::create_dir_all(&dir).await {
                 (self.sink)(Event::ReceiveFailed {
                     device: "?".into(),
@@ -149,18 +149,18 @@ impl Inner {
     }
 
     async fn handle_pair(&self, conn: Connection) {
-        let secret = self.pairing.lock().unwrap().as_ref().map(|p| p.secret.clone());
+        let secret = self.pairing.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.secret.clone());
         let Some(secret) = secret else {
             conn.close(1u32.into(), b"not pairing");
             return;
         };
         match pair::answer(&self.store, &conn, &secret, &self.name, None).await {
             Ok(Some(device)) => {
-                *self.pairing.lock().unwrap() = None;
+                *self.pairing.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 (self.sink)(Event::Paired { device });
             }
             Ok(None) => {
-                let mut pairing = self.pairing.lock().unwrap();
+                let mut pairing = self.pairing.lock().unwrap_or_else(|e| e.into_inner());
                 // 期间配对码可能已经换过或取消了。
                 if let Some(current) = pairing.as_mut().filter(|p| p.secret == secret) {
                     current.failures += 1;
@@ -168,12 +168,13 @@ impl Inner {
                     if failures >= pair::MAX_ATTEMPTS {
                         *pairing = None;
                     }
+                    drop(pairing);
                     (self.sink)(Event::PairRejected { failures, max: pair::MAX_ATTEMPTS });
                 }
             }
             Err(err) => (self.sink)(Event::PairError { error: format!("{err:#}") }),
         }
         // 等对方读完回复后自己断开。
-        conn.closed().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), conn.closed()).await;
     }
 }

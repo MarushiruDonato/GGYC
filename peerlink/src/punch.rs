@@ -13,6 +13,7 @@
 //! 认证：开门方是 QUIC 服务端，使用临时自签名证书，证书指纹经信令（已由设备密钥
 //! 端到端认证）告诉对方，拨号方只接受这个指纹。拨号方再出示信令里约定的一次性口令。
 
+use tokio_util::task::AbortOnDropHandle;
 use std::{
     fmt,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
@@ -408,12 +409,15 @@ where
     report.v6_peer = peer.v6;
     // IPv6 阶段提前读到的 IPv4 阶段信令（见 [`accept_v6`]），留给后面的 IPv4 流程用
     let mut early: Option<Signal> = None;
+    let mut signal_reader = crate::net::FrameReader::new(rx);
+    let mut dialed_v6 = false;
     match (socket6, my_v6, peer.v6) {
         // GGYC_FORCE_V6：同一个局域网里也走 IPv6（本机自测这条路径用）
         (Some(socket6), Some(_), Some(peer_v6)) if !try_lan || std::env::var_os("GGYC_FORCE_V6").is_some() => {
             report.stage = "IPv6 direct";
             let started = Instant::now();
             let outcome = if initiator {
+                dialed_v6 = true;
                 dial_v6(socket6.into_std()?, peer_v6, &peer.cert_fp, &token, transport.clone()).await
             } else {
                 accept_v6(
@@ -423,7 +427,7 @@ where
                     key_der.clone_key(),
                     &token,
                     transport.clone(),
-                    rx,
+                    &mut signal_reader,
                     &mut early,
                 )
                 .await
@@ -492,10 +496,12 @@ where
         }
         tiers.retain(|t| !t.targets.is_empty());
         // 等拨号方说可以开始（它可能刚试完 IPv6）。旧版本的对方不会发这个通知，超时就照常开门。
-        let ready = if opener_has_ready(early)? {
+        // When our IPv6 dial timed out, Opened also tells the IPv6 listener
+        // to switch to IPv4. Waiting for Ready first would strand both peers.
+        let ready = if opener_has_ready(early)? || dialed_v6 {
             Ok(Ok(Signal::Ready))
         } else {
-            tokio::time::timeout(READY_TIMEOUT, read_frame::<_, Signal>(rx)).await
+            tokio::time::timeout(READY_TIMEOUT, signal_reader.read::<Signal>()).await
         };
         match ready {
             Ok(Ok(Signal::Ready)) => {
@@ -518,7 +524,7 @@ where
         // 这时对方已经不再读信令，不用再发 Ready，直接开始连接。
         if !dialer_has_opened(early)? {
             write_frame(tx, &Signal::Ready).await?;
-            let opened = tokio::time::timeout(OPENED_TIMEOUT, read_frame(rx))
+            let opened = tokio::time::timeout(OPENED_TIMEOUT, signal_reader.read())
                 .await
                 .ok()
                 .with_context(|| format!("{} 秒内没有等到对方开门", OPENED_TIMEOUT.as_secs()))??;
@@ -572,18 +578,6 @@ fn quic_client_config(cert_fp: &str, transport: Arc<quinn::TransportConfig>) -> 
     Ok(config)
 }
 
-/// 后台任务的守卫：守卫被丢弃时任务一并停止。
-///
-/// 打洞的 future 可能被上层 `select!` 取消（会话退出、别的分支先完成），这时不会走到
-/// 函数末尾的清理代码；只靠 `JoinHandle` 的话任务会脱离出去，带着套接字一直发包。
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 /// 开门方：IPv6 阶段是否已经读到了拨号方的 Ready（读到了就不用再等）。
 fn opener_has_ready(early: Option<Signal>) -> Result<bool> {
     match early {
@@ -616,7 +610,7 @@ async fn accept_v6<R: AsyncRead + Unpin>(
     key: PrivatePkcs8KeyDer<'static>,
     token: &str,
     transport: Arc<quinn::TransportConfig>,
-    rx: &mut R,
+    rx: &mut crate::net::FrameReader<'_, R>,
     early: &mut Option<Signal>,
 ) -> Result<Tunnel> {
     let sprayer = socket.try_clone()?;
@@ -629,7 +623,7 @@ async fn accept_v6<R: AsyncRead + Unpin>(
     let target = SocketAddr::V6(peer);
     diag::log!("punch: IPv6 waiting for peer, spraying {target}");
     // 守卫随本函数的 future 一起丢弃：上层取消打洞时发包任务也停下
-    let keep_open = AbortOnDrop(tokio::spawn(async move {
+    let keep_open = AbortOnDropHandle::new(tokio::spawn(async move {
         loop {
             let _ = sprayer.send_to(&[0u8], target);
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -638,7 +632,7 @@ async fn accept_v6<R: AsyncRead + Unpin>(
     // 读信令的动作只创建一次、跨循环保留：读到一半被别的分支打断再重读，会把一条消息读坏
     let already = early.is_some();
     let mut seen: Option<Signal> = None;
-    let next_signal = read_frame::<_, Signal>(rx);
+    let next_signal = rx.read::<Signal>();
     tokio::pin!(next_signal);
     let accepted = tokio::time::timeout(V6_ACCEPT_TIMEOUT, async {
         let mut candidates = tokio::task::JoinSet::new();
@@ -732,12 +726,27 @@ pub async fn probe_v6() -> Option<SocketAddrV6> {
 
 /// 这个 IPv6 套接字在公网上的地址：问 STUN 服务器；问不到时，如果本机出口地址是公网地址就直接用它
 /// （IPv6 一般没有地址转换，本机地址和端口就是对方看到的）。
+async fn resolve_stun(servers: &[&'static str], ipv6: bool) -> Vec<SocketAddr> {
+    let mut jobs = tokio::task::JoinSet::new();
+    for (index, &server) in servers.iter().enumerate() {
+        jobs.spawn(async move {
+            let mut addrs = tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host(server))
+                .await.ok()?.ok()?;
+            Some((index, addrs.find(|a| a.is_ipv6() == ipv6)?))
+        });
+    }
+    let mut found = Vec::new();
+    while let Some(joined) = jobs.join_next().await {
+        if let Ok(Some(addr)) = joined { found.push(addr); }
+    }
+    found.sort_by_key(|(i, _)| *i);
+    found.into_iter().map(|(_, addr)| addr).collect()
+}
+
 async fn probe_v6_on(socket: &UdpSocket) -> Option<SocketAddrV6> {
     let local_port = socket.local_addr().ok()?.port();
     let mut tids = Vec::new();
-    for server in V6_STUN_SERVERS {
-        let Ok(mut addrs) = tokio::net::lookup_host(server).await else { continue };
-        let Some(addr) = addrs.find(|a| a.is_ipv6()) else { continue };
+    for addr in resolve_stun(&V6_STUN_SERVERS, true).await {
         let mut tid = [0u8; 12];
         tid.copy_from_slice(&iroh::SecretKey::generate().to_bytes()[..12]);
         let mut request = [0u8; 20];
@@ -745,7 +754,7 @@ async fn probe_v6_on(socket: &UdpSocket) -> Option<SocketAddrV6> {
         request[4..8].copy_from_slice(&STUN_MAGIC.to_be_bytes());
         request[8..].copy_from_slice(&tid);
         if socket.send_to(&request, addr).await.is_ok() {
-            tids.push((server, tid));
+            tids.push((addr, tid));
         }
     }
     let mut buf = [0u8; 1024];
@@ -945,16 +954,7 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
     transport: Arc<quinn::TransportConfig>,
     report: &mut PunchReport,
 ) -> Result<Tunnel> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key.into())?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
-    let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    config.transport_config(transport);
-
-    // 发包用套接字的副本，和 QUIC 共用同一个本地端口，NAT 看到的是同一个来源。
+    let config = quic_server_config(cert, key, transport)?;
     let sprayer = socket.try_clone()?;
     let endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
@@ -991,7 +991,7 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
     diag::log!("punch: first open round sent in {} ms, notifying peer", open_started.elapsed().as_millis());
     write_frame(tx, &Signal::Opened).await?;
     // 守卫随本函数的 future 一起丢弃：上层取消打洞时发包任务也停下
-    let keep_open = AbortOnDrop(tokio::spawn(async move {
+    let keep_open = AbortOnDropHandle::new(tokio::spawn(async move {
         let mut active = tiers.iter().filter(|t| t.after.is_zero()).count();
         let mut rounds = 1u32;
         loop {
@@ -1169,17 +1169,7 @@ async fn dial(
     report.probe_port = port;
     let socket = socket.into_std()?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = PinnedCert { fingerprint: cert_fp.to_string(), provider: provider.clone() };
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![ALPN.to_vec()];
-    let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    config.transport_config(transport);
-
+    let config = quic_client_config(cert_fp, transport)?;
     let mut endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         None,
@@ -1204,7 +1194,7 @@ async fn dial(
                                 dials += 1;
                                 attempts.spawn(connecting);
                             }
-                            Err(err) => *last_err.lock().unwrap() = err.to_string(),
+                            Err(err) => *last_err.lock().unwrap_or_else(|e| e.into_inner()) = err.to_string(),
                         }
                     }
                 }
@@ -1219,9 +1209,9 @@ async fn dial(
                             if failures <= 3 || failures % 10 == 0 {
                                 diag::log!("punch: dial attempt failed (failures={failures}): {err}");
                             }
-                            *last_err.lock().unwrap() = err.to_string();
+                            *last_err.lock().unwrap_or_else(|e| e.into_inner()) = err.to_string();
                         }
-                        Err(err) => *last_err.lock().unwrap() = err.to_string(),
+                        Err(err) => *last_err.lock().unwrap_or_else(|e| e.into_inner()) = err.to_string(),
                     }
                 }
             }
@@ -1232,7 +1222,7 @@ async fn dial(
         Err(_) => bail!(
             "打洞失败：对方 {servers:?} 已开门，但 {} 秒内本机的包没能打通（最后一次连接的结果：{}）",
             PUNCH_TIMEOUT.as_secs(),
-            last_err.lock().unwrap()
+            last_err.lock().unwrap_or_else(|e| e.into_inner())
         ),
     };
     let mut stream = conn.open_uni().await?;
@@ -1298,10 +1288,7 @@ impl ServerCertVerifier for PinnedCert {
 /// 向多个 STUN 服务器询问本套接字的公网地址，返回公网 IP 和各服务器看到的端口。
 async fn stun_probe(socket: &UdpSocket) -> Result<(Ipv4Addr, Vec<u16>)> {
     let mut pending = Vec::new();
-    for (i, server) in STUN_SERVERS.iter().enumerate() {
-        let Ok(mut addrs) = tokio::net::lookup_host(server).await else { continue };
-        let Some(addr) = addrs.find(|a| a.is_ipv4()) else { continue };
-        // 事务 ID 里带上序号，用来把回包对应到服务器。
+    for (i, addr) in resolve_stun(&STUN_SERVERS, false).await.into_iter().enumerate() {
         let mut tid = [0u8; 12];
         tid[0] = i as u8;
         tid[1..].copy_from_slice(&iroh::SecretKey::generate().to_bytes()[..11]);
@@ -1477,6 +1464,7 @@ mod tests {
         let (mut writer, mut reader) = tokio::io::duplex(1024);
         let started = Instant::now();
         let mut early = None;
+        let mut reader = crate::net::FrameReader::new(&mut reader);
         let accepting = accept_v6(socket, peer_addr, cert, key, "token", transport(), &mut reader, &mut early);
         let sending = async {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1527,6 +1515,7 @@ mod tests {
         let (mut writer, mut reader) = tokio::io::duplex(1024);
         let started = Instant::now();
         let mut early = None;
+        let mut reader = crate::net::FrameReader::new(&mut reader);
         let accepting = accept_v6(socket, dialer_addr, cert, key, "right", transport(), &mut reader, &mut early);
         let peer_side = async {
             let mut endpoint = quinn::Endpoint::new(
@@ -1557,7 +1546,7 @@ mod tests {
     #[tokio::test]
     async fn abort_on_drop_stops_task() {
         let ticks = Arc::new(AtomicUsize::new(0));
-        let guard = AbortOnDrop(tokio::spawn({
+        let guard = AbortOnDropHandle::new(tokio::spawn({
             let ticks = ticks.clone();
             async move {
                 loop {

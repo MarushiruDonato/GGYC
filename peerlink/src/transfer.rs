@@ -347,6 +347,28 @@ pub(crate) struct Slot {
 
 pub(crate) type Slots = Arc<Mutex<HashMap<PathBuf, Arc<Slot>>>>;
 
+struct SlotLease<'a> {
+    slots: &'a Slots,
+    path: &'a Path,
+    slot: Arc<Slot>,
+}
+
+impl<'a> SlotLease<'a> {
+    fn claim(slots: &'a Slots, path: &'a Path) -> Self {
+        let slot = slots.lock().unwrap_or_else(|e| e.into_inner())
+            .entry(path.to_owned()).or_default().clone();
+        Self { slots, path, slot }
+    }
+}
+
+impl Drop for SlotLease<'_> {
+    fn drop(&mut self) {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        // Only the map and this lease remain. Check under the same lock as claim.
+        if Arc::strong_count(&self.slot) == 2 { map.remove(self.path); }
+    }
+}
+
 /// 处理一台设备的一次连接：打洞，然后接收它发来的所有文件。
 async fn receive_from(
     conn: &iroh::endpoint::Connection,
@@ -356,7 +378,7 @@ async fn receive_from(
     local_ips: &[Ipv4Addr],
     sink: &Sink,
 ) -> Result<()> {
-    let (mut sig_tx, mut sig_rx) = conn.accept_bi().await?;
+    let (mut sig_tx, mut sig_rx) = tokio::time::timeout(Duration::from_secs(15), conn.accept_bi()).await??;
     let tunnel = punch::establish(&mut sig_tx, &mut sig_rx, false, local_ips).await?;
     sink(Event::Connected { device: device.to_string(), addr: tunnel.peer_addr() });
 
@@ -379,7 +401,7 @@ async fn receive_file(
     slots: &Slots,
     sink: &Sink,
 ) -> Result<()> {
-    let offer: Offer = net::read_frame(&mut rx).await?;
+    let offer: Offer = tokio::time::timeout(Duration::from_secs(15), net::read_frame(&mut rx)).await??;
     let relative = safe_relative(&offer.path)?;
     let target = dir.join(&relative);
     let folder = target.parent().context("对方给的路径无效")?.to_path_buf();
@@ -389,7 +411,8 @@ async fn receive_file(
     let path = offer.path.clone();
 
     // 让正在写这个 .part 的旧传输让位，等它放手后再读取已有数据。
-    let slot = slots.lock().unwrap().entry(part.clone()).or_default().clone();
+    let lease = SlotLease::claim(slots, &part);
+    let slot = &lease.slot;
     slot.cancel.notify_waiters();
     let guard = slot.lock.lock().await;
     let cancelled = slot.cancel.notified();
@@ -405,7 +428,10 @@ async fn receive_file(
     };
     net::write_frame(&mut tx, &Answer { offset, prefix_hash }).await?;
 
-    let start: Start = net::read_frame(&mut rx).await?;
+    let start: Start = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(120), net::read_frame(&mut rx)) => result??,
+        _ = &mut cancelled => bail!("发送方重新发起了传输，本次接收让位"),
+    };
     let mut file = if start.offset == 0 {
         File::create(&part).await?
     } else if start.offset == offset {
@@ -450,8 +476,7 @@ async fn receive_file(
         )));
     }
     drop(file);
-    let saved_to = free_path(&folder, &name);
-    tokio::fs::rename(&part, &saved_to).await?;
+    let saved_to = publish_file(&part, &folder, &name).await?;
     drop(guard);
 
     tx.write_all(&[1]).await?;
@@ -496,20 +521,41 @@ async fn hash_prefix(path: PathBuf, len: u64) -> Result<String> {
 }
 
 /// 最终保存路径，重名时加序号。
-fn free_path(dir: &Path, name: &str) -> PathBuf {
+async fn publish_file(part: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
     let name = Path::new(name);
-    let stem = name.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let stem = name.file_stem().unwrap_or_default().to_string_lossy();
     let ext = name.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    let mut candidate = dir.join(name);
-    let mut n = 1;
-    while candidate.exists() {
-        candidate = dir.join(format!("{stem} ({n}){ext}"));
-        n += 1;
+    for n in 0..100_000 {
+        let path = if n == 0 { dir.join(name) } else { dir.join(format!("{stem} ({n}){ext}")) };
+        match tokio::fs::hard_link(part, &path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // e.g. exFAT. Reserve the destination atomically, never replace another file.
+                let mut src = File::open(part).await?;
+                let mut dst = match OpenOptions::new().create_new(true).write(true).open(&path).await {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                let result = async {
+                    tokio::io::copy(&mut src, &mut dst).await?;
+                    dst.flush().await?;
+                    dst.sync_all().await
+                }.await;
+                if let Err(e) = result {
+                    drop(dst);
+                    let _ = tokio::fs::remove_file(&path).await;
+                    return Err(e.into());
+                }
+            }
+        }
+        tokio::fs::remove_file(part).await?;
+        return Ok(path);
     }
-    candidate
+    bail!("同名文件过多")
 }
 
-/// 按固定间隔报告传输进度。
 struct Progress<'a> {
     path: String,
     total: u64,
@@ -557,6 +603,29 @@ mod tests {
 
     fn sent_paths(paths: &[PathBuf]) -> Vec<String> {
         collect_files(paths).unwrap().into_iter().map(|f| f.path).collect()
+    }
+
+    #[test]
+    fn transfer_slots_go_away_with_the_last_receiver() {
+        let slots = Slots::default();
+        let a = SlotLease::claim(&slots, Path::new("a"));
+        let b = SlotLease::claim(&slots, Path::new("a"));
+        drop(a);
+        assert_eq!(slots.lock().unwrap().len(), 1);
+        drop(b);
+        assert!(slots.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn completed_file_never_replaces_an_existing_file() {
+        let dir = scratch("publish");
+        let part = dir.join("test.part");
+        std::fs::write(&part, b"new").unwrap();
+        std::fs::write(dir.join("test.txt"), b"old").unwrap();
+        let saved = publish_file(&part, &dir, "test.txt").await.unwrap();
+        assert_eq!(std::fs::read(saved).unwrap(), b"new");
+        assert_eq!(std::fs::read(dir.join("test.txt")).unwrap(), b"old");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
