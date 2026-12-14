@@ -1,23 +1,25 @@
 //! 桌面界面后台调度层：托管 Tokio 运行时、Windows 主机端服务、设备在线探测、配对、诊断与远程会话生命周期。
 
+use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::Ordering,
     },
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use peerlink::{Device, Event, Sink, Store, code::ShortCode};
 use stream_client::{ClientOptions, run_client_session};
 use stream_proto::{Codec, MonitorInfo, connect_lan, stream_transport_config};
 use tokio::sync::Notify;
 
 use crate::{
+    DEFAULT_HOST_PORT, parse_target_addr as parse_addr,
     platform,
     state::{
         AppSettings, ConnectionPreset, SessionRecord, TempCodeState, UiState, now_unix_secs,
@@ -52,6 +54,10 @@ pub enum HostStatus {
     Controlled {
         peer: String,
         since_unix: u64,
+        #[serde(default)]
+        is_probe: bool,
+        #[serde(default)]
+        p2p_online: bool,
         lan_addr: String,
         /// 控制方带来的控制链（它的上游加上它自己）；本机再往外连时接在它后面传下去，用来发现回环
         #[serde(default)]
@@ -93,6 +99,7 @@ pub struct LinkTestRoute {
 /// 一次网络测试。只在内存里，关掉报表就丢掉，不保存，也不用于任何功能。
 #[derive(Debug, Clone)]
 pub struct LinkTestState {
+    generation: u64,
     pub device_id: String,
     pub device_name: String,
     pub outcome: LinkTestOutcome,
@@ -102,6 +109,14 @@ pub struct LinkTestState {
     pub stage: String,
     pub route: Option<LinkTestRoute>,
     pub results: stream_proto::probe::ProbeResults,
+}
+
+impl LinkTestState {
+    fn update_if_current(&mut self, generation: u64, update: impl FnOnce(&mut Self)) -> bool {
+        if self.generation != generation { return false; }
+        update(self);
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,7 +179,17 @@ impl BackendSnapshot {
     }
 }
 
+mod persistence;
+
 pub struct Backend {
+    writer: persistence::StateWriter,
+    /// 本地取消配对要先持久化待撤销项再删设备。同步线程不得把中间状态误判成重新配对。
+    device_sync: Mutex<()>,
+    pub(crate) changed: Arc<Notify>,
+    online_probe: Arc<tokio::sync::Semaphore>,
+    pair_generation: std::sync::atomic::AtomicU64,
+    join_generation: std::sync::atomic::AtomicU64,
+    pair_join_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     rt: Arc<tokio::runtime::Runtime>,
     store: Store,
     snap: Arc<Mutex<BackendSnapshot>>,
@@ -212,6 +237,15 @@ pub(crate) async fn signal_endpoint(signal: &SignalSlot, store: &Store) -> Resul
     Ok(ep)
 }
 
+fn extend_control_chain(host: &HostStatus, agent: &HostStatus, local: stream_proto::ChainHop) -> Vec<stream_proto::ChainHop> {
+    let mut chain = [host, agent].into_iter().find_map(|st| match st {
+        HostStatus::Controlled { is_probe: false, chain, .. } => Some(chain.clone()),
+        _ => None,
+    }).unwrap_or_default();
+    chain.push(local);
+    chain
+}
+
 impl Backend {
     pub fn new() -> Result<Arc<Self>> {
         let rt = Arc::new(
@@ -224,7 +258,7 @@ impl Backend {
         let local_device_id = store.secret_key()?.public().to_string();
         let local_name = peerlink::host_name();
         let devices = store.devices().unwrap_or_default();
-        let mut ui_state = UiState::load(store.dir());
+        let mut ui_state = UiState::load(store.dir())?;
         let logs_dir = store.dir().join("logs");
 
         // 应用持久化的系统设置
@@ -259,7 +293,7 @@ impl Backend {
         );
 
         #[cfg(target_os = "windows")]
-        let service_mode = crate::service::installed();
+        let service_mode = crate::service::check_installed()?;
         #[cfg(not(target_os = "windows"))]
         let service_mode = false;
         // 旧版本把服务的临时连接码也存进了界面的状态文件；装了服务时界面不用自己的码，清掉
@@ -308,12 +342,18 @@ impl Backend {
 
         let temp_code_changed = Arc::new(Notify::new());
         let backend = Arc::new(Self {
+            writer: persistence::StateWriter::new(store.dir())?,
+            device_sync: Mutex::new(()),
+            changed: Arc::new(Notify::new()),
+            online_probe: Arc::new(tokio::sync::Semaphore::new(1)),
+            pair_generation: 0.into(),
+            join_generation: 0.into(),
+            pair_join_task: Mutex::new(None),
             rt,
             store,
             snap: Arc::new(Mutex::new(snap)),
             #[cfg(target_os = "windows")]
             host: HostSlot::new(),
-            #[cfg(target_os = "windows")]
             #[cfg(target_os = "windows")]
             legacy_busy: std::sync::atomic::AtomicBool::new(false),
             #[cfg(target_os = "windows")]
@@ -349,48 +389,49 @@ impl Backend {
 
     fn bump(&self) {
         self.version.fetch_add(1, Ordering::Relaxed);
+        self.changed.notify_one();
     }
 
     pub fn snapshot(&self) -> BackendSnapshot {
-        self.snap.lock().unwrap().clone()
+        self.snap.lock().clone()
     }
 
     pub fn take_open_diagnostics_flag(&self) -> bool {
-        let mut s = self.snap.lock().unwrap();
+        let mut s = self.snap.lock();
         std::mem::take(&mut s.open_diagnostics_flag)
     }
 
     pub fn take_newly_paired_device(&self) -> Option<String> {
-        let mut s = self.snap.lock().unwrap();
+        let mut s = self.snap.lock();
         s.newly_paired_device.take()
     }
 
     pub fn clear_banner(&self) {
-        self.snap.lock().unwrap().banner_message = None;
+        self.snap.lock().banner_message = None;
         self.bump();
     }
 
     pub fn set_banner(&self, msg: impl Into<String>) {
-        self.snap.lock().unwrap().banner_message = Some(msg.into());
+        self.snap.lock().banner_message = Some(msg.into());
         self.bump();
     }
 
-    /// 显示一条只是告知一下的提示（比如“现在不能这么做”），[`FLASH_BANNER_SECS`] 秒后自动消失。
-    /// 到时候提示已经换成别的了就不动它。
     /// 弹窗问本机用户（主窗口所在的屏幕上，和主界面同风格的置顶小窗）。用户选了返回 true / false；
     /// 弹窗没能打开也按 false 处理。丢掉返回的 future（不等了）时弹窗自己关掉。
     pub fn ask_user(&self, kind: crate::prompt::PromptKind) -> impl std::future::Future<Output = bool> + use<> {
         let (reply, rx) = tokio::sync::oneshot::channel();
-        self.prompts.lock().unwrap().push(crate::prompt::PromptRequest { kind, reply });
+        self.prompts.lock().push(crate::prompt::PromptRequest { kind, reply });
         self.bump();
         async move { rx.await.unwrap_or(false) }
     }
 
     /// 主窗口取走排队的询问去弹窗。
     pub fn take_prompts(&self) -> Vec<crate::prompt::PromptRequest> {
-        std::mem::take(&mut *self.prompts.lock().unwrap())
+        std::mem::take(&mut *self.prompts.lock())
     }
 
+    /// 显示一条只是告知一下的提示（比如“现在不能这么做”），[`FLASH_BANNER_SECS`] 秒后自动消失。
+    /// 到时候提示已经换成别的了就不动它。
     pub fn flash_banner(self: &Arc<Self>, msg: impl Into<String>) {
         let msg = msg.into();
         self.set_banner(msg.clone());
@@ -398,7 +439,7 @@ impl Backend {
         self.rt.spawn(async move {
             tokio::time::sleep(Duration::from_secs(FLASH_BANNER_SECS)).await;
             let cleared = {
-                let mut s = this.snap.lock().unwrap();
+                let mut s = this.snap.lock();
                 let same = s.banner_message.as_deref() == Some(msg.as_str());
                 if same {
                     s.banner_message = None;
@@ -412,50 +453,45 @@ impl Backend {
     }
 
     pub fn mutate_ui_state(&self, f: impl FnOnce(&mut UiState)) {
-        let mut s = self.snap.lock().unwrap();
+        let mut s = self.snap.lock();
         f(&mut s.ui_state);
-        if let Err(err) = s.ui_state.save(self.store.dir()) {
-            diag::warn!("gui: saving UI state failed: {err:#}");
-        }
+        self.writer.save(&s.ui_state);
         drop(s);
         self.bump();
     }
 
+    pub fn flush_settings(&self) -> Result<()> {
+        self.writer.flush()
+    }
+
     pub fn update_settings(self: &Arc<Self>, f: impl FnOnce(&mut AppSettings)) {
-        let (old_allow, new_allow, old_mon, new_mon, auto_start, prevent_sleep) = {
-            let mut s = self.snap.lock().unwrap();
-            let old_allow = s.ui_state.settings.allow_host;
-            let old_mon = s.ui_state.settings.host_monitor;
+        let (old, new) = {
+            let mut s = self.snap.lock();
+            let old = s.ui_state.settings.clone();
             f(&mut s.ui_state.settings);
-            let st = &s.ui_state.settings;
-            let res = (
-                old_allow,
-                st.allow_host,
-                old_mon,
-                st.host_monitor,
-                st.auto_start,
-                st.prevent_sleep,
-            );
-            let _ = s.ui_state.save(self.store.dir());
-            res
+            self.writer.save(&s.ui_state);
+            (old, s.ui_state.settings.clone())
         };
-        platform::set_prevent_sleep(prevent_sleep);
-        if let Err(err) = platform::set_auto_start(auto_start) {
+        if old.prevent_sleep != new.prevent_sleep {
+            platform::set_prevent_sleep(new.prevent_sleep);
+        }
+        if old.auto_start != new.auto_start && let Err(err) = platform::set_auto_start(new.auto_start) {
+            self.mutate_ui_state(|s| s.settings.auto_start = old.auto_start);
             self.set_banner(format!("更新开机自启失败：{err:#}"));
         }
-        #[cfg(target_os = "windows")]
-        if self.send_agent_config() {
-            self.sync_legacy_host();
-            self.bump();
-            return;
+        if old.temp_code_rotation != new.temp_code_rotation {
+            self.temp_code_changed.notify_one();
         }
-        if cfg!(target_os = "windows") {
-            if !old_allow && new_allow {
-                self.start_host();
-            } else if old_allow && !new_allow {
-                self.stop_host();
-            } else if new_allow && old_mon != new_mon {
-                self.stop_host();
+        #[cfg(target_os = "windows")]
+        if old.host_config() != new.host_config() {
+            let restart = old.host_monitor != new.host_monitor || old.host_config().port != new.host_config().port;
+            if self.send_agent_config() {
+                if restart && self.host.is_running() { self.stop_host(); }
+                self.sync_legacy_host();
+            } else if !new.allow_host {
+                if old.allow_host { self.stop_host(); }
+            } else if !old.allow_host || restart {
+                if old.allow_host { self.stop_host(); }
                 self.start_host();
             }
         }
@@ -479,6 +515,7 @@ impl Backend {
     }
 
     pub fn refresh_devices(self: &Arc<Self>) {
+        let sync = self.device_sync.lock();
         // 读失败时保留界面上原来的列表，也不同步给服务（空列表不能当成“没有设备”）
         let devices = match self.store.devices() {
             Ok(devices) => devices,
@@ -489,7 +526,7 @@ impl Backend {
         };
         // 重新配对过的设备不再算“取消配对过的”
         let stale = {
-            let s = self.snap.lock().unwrap();
+            let s = self.snap.lock();
             s.ui_state.unpaired_ids.iter().any(|id| devices.iter().any(|d| d.id.to_string() == *id
                 || d.controller_id.is_some_and(|c| c.to_string() == *id)))
         };
@@ -500,11 +537,14 @@ impl Backend {
         // 取消配对单独发 RemoveDevices）
         #[cfg(target_os = "windows")]
         if !devices.is_empty()
-            && let Some(link) = self.agent.lock().unwrap().as_ref()
+            && let Some(link) = self.agent.lock().as_ref()
         {
-            link.send(crate::agent::ToAgent::UpsertDevices { devices: devices.clone() });
+            for batch in devices.chunks(128) {
+                link.send(crate::agent::ToAgent::UpsertDevices { devices: batch.to_vec() });
+            }
         }
-        self.snap.lock().unwrap().devices = devices;
+        self.snap.lock().devices = devices;
+        drop(sync);
         #[cfg(target_os = "windows")]
         self.sync_legacy_host();
         self.bump();
@@ -517,17 +557,22 @@ impl Backend {
     }
 
     pub fn unpair_device(self: &Arc<Self>, id_str: &str) -> Result<Device> {
-        let removed = self.store.remove_device(id_str)?;
+        let sync = self.device_sync.lock();
+        let device = self.store.find(id_str)?;
+        // Persist the pending revocation before its only source disappears.
+        self.mutate_ui_state(|u| u.remember_unpaired(&device));
+        self.flush_settings()?;
+        let removed = self.store.remove_device(&device.id.to_string())?;
         // 记下来：服务这次没连上的话，下次连上时补发删除
         self.mutate_ui_state(|u| {
             u.device_meta.remove(&removed.id.to_string());
-            u.remember_unpaired(&removed);
         });
         #[cfg(target_os = "windows")]
-        if let Some(link) = self.agent.lock().unwrap().as_ref() {
+        if let Some(link) = self.agent.lock().as_ref() {
             let ids = std::iter::once(removed.id).chain(removed.controller_id).collect();
             link.send(crate::agent::ToAgent::RemoveDevices { ids });
         }
+        drop(sync);
         self.refresh_devices();
         Ok(removed)
     }
@@ -536,62 +581,51 @@ impl Backend {
         #[cfg(target_os = "windows")]
         {
             let mons = media_win::enumerate_monitors();
-            self.snap.lock().unwrap().monitors = mons;
+            self.snap.lock().monitors = mons;
             self.bump();
         }
     }
 
     /// 轻量探测所有已配对设备在线状态。
     pub fn probe_online_all(self: &Arc<Self>) {
-        let devices = self.store.devices().unwrap_or_default();
-        if devices.is_empty() {
-            return;
-        }
-        {
-            let mut s = self.snap.lock().unwrap();
-            for d in &devices {
-                s.online_map
-                    .entry(d.id.to_string())
-                    .or_insert(DeviceOnline::Checking);
-            }
-        }
+        let Ok(permit) = self.online_probe.clone().try_acquire_owned() else { return };
+        let devices = {
+            let mut s = self.snap.lock();
+            let ids: std::collections::HashSet<_> = s.devices.iter().map(|d| d.id).collect();
+            for id in &ids { s.online_map.entry(id.to_string()).or_insert(DeviceOnline::Checking); }
+            ids
+        };
+        if devices.is_empty() { return; }
         self.bump();
-
         let this = self.clone();
         self.rt.spawn(async move {
-            let Ok(ep) = signal_endpoint(&this.signal, &this.store).await else {
-                return;
-            };
-            let ep = Arc::new(ep);
-            let mut handles = Vec::new();
-            for dev in devices {
-                let ep_c = ep.clone();
-                let this_c = this.clone();
-                handles.push(tokio::spawn(async move {
-                    let online = peerlink::tunnel::probe_online(&ep_c, dev.id).await;
-                    this_c.snap.lock().unwrap().online_map.insert(
-                        dev.id.to_string(),
-                        if online {
-                            DeviceOnline::Online
-                        } else {
-                            DeviceOnline::Offline
-                        },
-                    );
-                    this_c.bump();
-                }));
+            let _permit = permit;
+            let ep = signal_endpoint(&this.signal, &this.store).await.ok();
+            let mut jobs = tokio::task::JoinSet::new();
+            for id in devices {
+                if jobs.len() >= 8 { jobs.join_next().await; }
+                let ep = ep.clone();
+                let this = this.clone();
+                jobs.spawn(async move {
+                    let online = match ep {
+                        Some(ep) => peerlink::tunnel::probe_online(&ep, id).await,
+                        None => false,
+                    };
+                    let mut snap = this.snap.lock();
+                    if snap.devices.iter().any(|d| d.id == id) {
+                        snap.online_map.insert(id.to_string(), if online { DeviceOnline::Online } else { DeviceOnline::Offline });
+                        drop(snap);
+                        this.bump();
+                    }
+                });
             }
-            for h in handles {
-                let _ = h.await;
-            }
+            while jobs.join_next().await.is_some() {}
         });
     }
 
-    // ─── 局域网自动发现 ─────────────────────────────────────────────────────
-
-    /// 广播查找局域网里开着主机的机器，约 1.5 秒后更新结果。正在找时再调用不重复发起。
     pub fn scan_lan(self: &Arc<Self>) {
         {
-            let mut s = self.snap.lock().unwrap();
+            let mut s = self.snap.lock();
             if s.lan_scanning {
                 return;
             }
@@ -601,7 +635,7 @@ impl Backend {
         let this = self.clone();
         self.rt.spawn(async move {
             let found = stream_proto::discovery::discover(Duration::from_millis(1500)).await;
-            let mut s = this.snap.lock().unwrap();
+            let mut s = this.snap.lock();
             match found {
                 Ok(found) => s.lan_found = found,
                 Err(err) => diag::warn!("gui: LAN scan failed: {err:#}"),
@@ -617,7 +651,7 @@ impl Backend {
 
     pub fn run_doctor(self: &Arc<Self>) {
         {
-            let mut s = self.snap.lock().unwrap();
+            let mut s = self.snap.lock();
             if matches!(s.doctor, DoctorStatus::Running) {
                 return;
             }
@@ -630,7 +664,7 @@ impl Backend {
                 Ok(ep) => Ok(peerlink::doctor::run_with(&ep).await),
                 Err(err) => Err(err),
             };
-            let mut s = this.snap.lock().unwrap();
+            let mut s = this.snap.lock();
             s.doctor = match res {
                 Ok(report) => DoctorStatus::Done(report),
                 Err(err) => DoctorStatus::Error(format!("{err:#}")),
@@ -644,8 +678,11 @@ impl Backend {
 
     /// 本机在控制链上的一跳：名字和本机所有身份（主控身份；装了系统服务时还有被控身份）。
     fn self_hop(&self) -> stream_proto::ChainHop {
-        let s = self.snap.lock().unwrap();
-        let mut ids = vec![s.local_device_id.clone()];
+        let (name, local_id) = {
+            let s = self.snap.lock();
+            (s.local_name.clone(), s.local_device_id.clone())
+        };
+        let mut ids = vec![local_id];
         if let Ok(key) = self.store.secret_key() {
             ids.push(key.public().to_string());
         }
@@ -654,7 +691,7 @@ impl Backend {
         }
         ids.sort();
         ids.dedup();
-        stream_proto::ChainHop { name: s.local_name.clone(), ids }
+        stream_proto::ChainHop { name: stream_proto::chain::display_name(&name), ids }
     }
 
     /// 系统不支持把 GGYC 自己播放的声音排除在采集之外（Windows 10 2004 之前）、而本机又正被别人控制时，
@@ -666,7 +703,7 @@ impl Backend {
             return false;
         }
         let controlled = {
-            let s = self.snap.lock().unwrap();
+            let s = self.snap.lock();
             [&s.host_status, &s.agent_host_status].into_iter().any(|st| matches!(st, HostStatus::Controlled { .. }))
         };
         if controlled {
@@ -678,18 +715,9 @@ impl Backend {
 
     /// 往外连时带给对方的控制链：正在控制本机的那一串设备（界面里的被控端或系统服务报来的），再加上本机。
     fn outgoing_chain(&self) -> Vec<stream_proto::ChainHop> {
-        let mut chain = {
-            let s = self.snap.lock().unwrap();
-            [&s.host_status, &s.agent_host_status]
-                .into_iter()
-                .find_map(|st| match st {
-                    HostStatus::Controlled { chain, .. } => Some(chain.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default()
-        };
-        chain.push(self.self_hop());
-        chain
+        let local = self.self_hop();
+        let s = self.snap.lock();
+        extend_control_chain(&s.host_status, &s.agent_host_status, local)
     }
 
     // ─── 网络测试 ───────────────────────────────────────────────────────────
@@ -697,9 +725,14 @@ impl Backend {
     /// 对一台已配对设备做一次完整的网络测试：和正式连接一样经信令打洞建立直连通道，
     /// 再测延迟、下行、上行。结果只放在快照里给界面展示，不保存。
     pub fn start_link_test(self: &Arc<Self>, device: Device) {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let generation;
+        #[cfg(target_os = "windows")]
+        let lease;
         {
-            let mut s = self.snap.lock().unwrap();
-            if s.active_session.is_some() {
+            let mut s = self.snap.lock();
+            if s.active_session.is_some() || matches!(s.host_status, HostStatus::Controlled { .. })
+                || matches!(s.agent_host_status, HostStatus::Controlled { .. }) {
                 drop(s);
                 self.flash_banner("正在远程连接中，网络测试会和画面抢带宽，请先关闭会话窗口");
                 return;
@@ -707,7 +740,21 @@ impl Backend {
             if s.link_test.as_ref().is_some_and(|t| t.outcome == LinkTestOutcome::Running) {
                 return;
             }
+            #[cfg(target_os = "windows")]
+            {
+                let Ok(guard) = crate::host::SessionLease::claim() else {
+                    drop(s);
+                    self.flash_banner("本机正忙，请在远程会话或测速结束后再试");
+                    return;
+                };
+                lease = guard;
+            }
+            generation = self.link_test_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some((_, old)) = self.link_test_task.lock().replace((generation, cancel.clone())) {
+                old.cancel();
+            }
             s.link_test = Some(LinkTestState {
+                generation,
                 device_id: device.id.to_string(),
                 device_name: device.name.clone(),
                 outcome: LinkTestOutcome::Running,
@@ -719,20 +766,17 @@ impl Backend {
         }
         self.bump();
 
-        let generation = self.link_test_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let cancel = tokio_util::sync::CancellationToken::new();
-        if let Some((_, old)) = self.link_test_task.lock().unwrap().replace((generation, cancel.clone())) {
-            old.cancel();
-        }
         let this = self.clone();
         self.rt.spawn(async move {
             let outcome = this.run_link_test(generation, &device, &cancel).await;
+            #[cfg(target_os = "windows")]
+            drop(lease);
             diag::log!("gui: network test with {} ended: {outcome:?}", device.name);
             this.update_link_test(generation, |t| {
                 t.outcome = outcome;
                 t.stage.clear();
             });
-            let mut task = this.link_test_task.lock().unwrap();
+            let mut task = this.link_test_task.lock();
             if task.as_ref().is_some_and(|(g, _)| *g == generation) {
                 *task = None;
             }
@@ -741,28 +785,27 @@ impl Backend {
 
     /// 取消正在进行的网络测试；已经测完的项目留着展示。
     pub fn cancel_link_test(&self) {
-        if let Some((_, cancel)) = self.link_test_task.lock().unwrap().as_ref() {
+        if let Some((_, cancel)) = self.link_test_task.lock().as_ref() {
             cancel.cancel();
         }
     }
 
     /// 关掉报表：还在测就先取消，结果直接丢掉。
     pub fn close_link_test(&self) {
-        if let Some((_, cancel)) = self.link_test_task.lock().unwrap().take() {
+        let mut s = self.snap.lock();
+        if let Some((_, cancel)) = self.link_test_task.lock().take() {
             cancel.cancel();
         }
-        self.snap.lock().unwrap().link_test = None;
+        s.link_test = None;
+        drop(s);
         self.bump();
     }
 
     /// 只更新编号对得上的那次测试（报表关掉或重新开始后，旧测试的进度不再写进来）。
     fn update_link_test(&self, generation: u64, f: impl FnOnce(&mut LinkTestState)) {
-        if self.link_test_gen.load(Ordering::Relaxed) != generation {
-            return;
-        }
-        let mut s = self.snap.lock().unwrap();
+        let mut s = self.snap.lock();
         let Some(test) = s.link_test.as_mut() else { return };
-        f(test);
+        if !test.update_if_current(generation, f) { return; }
         drop(s);
         self.bump();
     }
@@ -902,21 +945,28 @@ impl Backend {
     // ─── 添加设备（配对） ───────────────────────────────────────────────────
 
     pub fn start_pair_listen(self: &Arc<Self>) {
-        self.cancel_pair_listen();
-        // 配对码用的是由码推出的临时身份，和主机的设备端点不冲突，主机不用暂停
-        self.snap.lock().unwrap().pair_listen = PairListenStatus::Starting;
+        let mut slot = self.pair_listen_task.lock();
+        let generation = {
+            let mut snap = self.snap.lock();
+            if matches!(snap.pair_listen, PairListenStatus::Starting | PairListenStatus::Waiting { .. }) { return; }
+            if let Some(task) = slot.take() { task.abort(); }
+            snap.pair_listen = PairListenStatus::Starting;
+            self.pair_generation.fetch_add(1, Ordering::Relaxed) + 1
+        };
         self.bump();
-
         let this = self.clone();
         let handle = self.rt.spawn(async move {
             let name = peerlink::host_name();
             let this_sink = this.clone();
             // 信令离线的提示可能先于配对码到（旧版 peerlink 就是这个顺序），先记着，等进入“等待”时补上
             let offline_pending = std::sync::atomic::AtomicBool::new(false);
-            let sink: Sink = Arc::new(move |ev| match ev {
+            let sink: Sink = Arc::new(move |ev| {
+                let mut state = this_sink.snap.lock();
+                if this_sink.pair_generation.load(Ordering::Relaxed) != generation { return; }
+                match ev {
                 Event::PairCode { code, expires_in_secs } => {
                     let note = offline_pending.swap(false, Ordering::Relaxed).then(|| OFFLINE_NOTE.to_string());
-                    this_sink.snap.lock().unwrap().pair_listen = PairListenStatus::Waiting {
+                    state.pair_listen = PairListenStatus::Waiting {
                         code,
                         note,
                         expires_at: Instant::now() + Duration::from_secs(expires_in_secs),
@@ -924,7 +974,7 @@ impl Backend {
                     this_sink.bump();
                 }
                 Event::SignalingOffline => {
-                    match &mut this_sink.snap.lock().unwrap().pair_listen {
+                    match &mut state.pair_listen {
                         PairListenStatus::Waiting { note, .. } => *note = Some(OFFLINE_NOTE.into()),
                         _ => offline_pending.store(true, Ordering::Relaxed),
                     }
@@ -932,7 +982,7 @@ impl Backend {
                 }
                 Event::PairRejected { failures, max } => {
                     if let PairListenStatus::Waiting { note, .. } =
-                        &mut this_sink.snap.lock().unwrap().pair_listen
+                        &mut state.pair_listen
                     {
                         *note = Some(format!("收到一次口令错误的请求（{failures}/{max}）"));
                     }
@@ -940,19 +990,21 @@ impl Backend {
                 }
                 Event::PairError { error } => {
                     if let PairListenStatus::Waiting { note, .. } =
-                        &mut this_sink.snap.lock().unwrap().pair_listen
+                        &mut state.pair_listen
                     {
                         *note = Some(format!("配对请求出错：{error}"));
                     }
                     this_sink.bump();
                 }
                 _ => {}
+                }
             });
 
             match peerlink::pair::listen(&this.store, crate::machine_host_id(), &name, &sink).await {
                 Ok(saved) => {
                     this.refresh_devices();
-                    let mut s = this.snap.lock().unwrap();
+                    let mut s = this.snap.lock();
+                    if this.pair_generation.load(Ordering::Relaxed) != generation { return; }
                     s.pair_listen = PairListenStatus::Succeeded(saved.clone());
                     s.newly_paired_device = Some(saved);
                     drop(s);
@@ -960,35 +1012,45 @@ impl Backend {
                     this.probe_online_all();
                 }
                 Err(err) => {
-                    this.snap.lock().unwrap().pair_listen =
+                    let mut s = this.snap.lock();
+                    if this.pair_generation.load(Ordering::Relaxed) != generation { return; }
+                    s.pair_listen =
                         PairListenStatus::Error(format!("{err:#}"));
                     this.bump();
                 }
             }
         });
-        *self.pair_listen_task.lock().unwrap() = Some(handle);
+        *slot = Some(handle);
     }
 
     pub fn cancel_pair_listen(self: &Arc<Self>) {
         // 中止任务时临时身份的端点随之释放，配对码立即失效
-        if let Some(h) = self.pair_listen_task.lock().unwrap().take() {
+        let mut slot = self.pair_listen_task.lock();
+        self.pair_generation.fetch_add(1, Ordering::Relaxed);
+        if let Some(h) = slot.take() {
             h.abort();
         }
-        self.snap.lock().unwrap().pair_listen = PairListenStatus::Idle;
+        self.snap.lock().pair_listen = PairListenStatus::Idle;
         self.bump();
     }
 
     pub fn start_pair_join(self: &Arc<Self>, code: String) {
         let trimmed = code.trim().to_string();
-        if trimmed.is_empty() {
-            self.snap.lock().unwrap().pair_join = PairJoinStatus::Error("请输入对方显示的配对码".into());
-            self.bump();
-            return;
-        }
-        self.snap.lock().unwrap().pair_join = PairJoinStatus::Joining;
+        let mut slot = self.pair_join_task.lock();
+        let generation = {
+            let mut snap = self.snap.lock();
+            if matches!(snap.pair_join, PairJoinStatus::Joining) { return; }
+            if trimmed.is_empty() {
+                snap.pair_join = PairJoinStatus::Error("请输入对方显示的配对码".into());
+                self.bump();
+                return;
+            }
+            snap.pair_join = PairJoinStatus::Joining;
+            self.join_generation.fetch_add(1, Ordering::Relaxed) + 1
+        };
         self.bump();
         let this = self.clone();
-        self.rt.spawn(async move {
+        *slot = Some(self.rt.spawn(async move {
             let name = peerlink::host_name();
             let res = match signal_endpoint(&this.signal, &this.store).await {
                 Ok(ep) => peerlink::pair::join_with(&ep, &this.store, crate::machine_host_id(), &trimmed, &name).await,
@@ -997,7 +1059,8 @@ impl Backend {
             match res {
                 Ok(saved) => {
                     this.refresh_devices();
-                    let mut s = this.snap.lock().unwrap();
+                    let mut s = this.snap.lock();
+                    if this.join_generation.load(Ordering::Relaxed) != generation { return; }
                     s.pair_join = PairJoinStatus::Succeeded(saved.clone());
                     s.newly_paired_device = Some(saved);
                     drop(s);
@@ -1005,16 +1068,21 @@ impl Backend {
                     this.probe_online_all();
                 }
                 Err(err) => {
-                    this.snap.lock().unwrap().pair_join =
+                    let mut s = this.snap.lock();
+                    if this.join_generation.load(Ordering::Relaxed) != generation { return; }
+                    s.pair_join =
                         PairJoinStatus::Error(format!("{err:#}"));
                     this.bump();
                 }
             }
-        });
+        }));
     }
 
     pub fn reset_pair_join(&self) {
-        self.snap.lock().unwrap().pair_join = PairJoinStatus::Idle;
+        let mut slot = self.pair_join_task.lock();
+        self.join_generation.fetch_add(1, Ordering::Relaxed);
+        if let Some(task) = slot.take() { task.abort(); }
+        self.snap.lock().pair_join = PairJoinStatus::Idle;
         self.bump();
     }
 
@@ -1028,8 +1096,9 @@ impl Backend {
             let weak = weak.clone();
             move || {
                 let Some(b) = weak.upgrade() else { return Vec::new() };
+                let _sync = b.device_sync.lock();
                 let (config, unpaired) = {
-                    let s = b.snap.lock().unwrap();
+                    let s = b.snap.lock();
                     (s.ui_state.settings.host_config(), s.ui_state.unpaired_ids.clone())
                 };
                 let mut cmds = vec![
@@ -1056,11 +1125,12 @@ impl Backend {
                 }
                 let ids: Vec<peerlink::EndpointId> =
                     unpaired.iter().filter(|id| !is_paired(id)).filter_map(|id| id.parse().ok()).collect();
-                if !devices.is_empty() {
-                    cmds.push(crate::agent::ToAgent::UpsertDevices { devices });
+                // 撤销优先，分批发送，避免断线积攒的命令突破单条管道消息上限。
+                for batch in ids.chunks(128) {
+                    cmds.push(crate::agent::ToAgent::RemoveDevices { ids: batch.to_vec() });
                 }
-                if !ids.is_empty() {
-                    cmds.push(crate::agent::ToAgent::RemoveDevices { ids });
+                for batch in devices.chunks(128) {
+                    cmds.push(crate::agent::ToAgent::UpsertDevices { devices: batch.to_vec() });
                 }
                 cmds
             }
@@ -1073,8 +1143,9 @@ impl Backend {
                 if let crate::agent::ToAgent::RemoveDevices { ids } = cmd
                     && let Some(b) = weak.upgrade()
                 {
+                    let _sync = b.device_sync.lock();
                     let sent: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
-                    let pending = b.snap.lock().unwrap().ui_state.unpaired_ids.iter().any(|id| sent.contains(id));
+                    let pending = b.snap.lock().ui_state.unpaired_ids.iter().any(|id| sent.contains(id));
                     if pending {
                         b.mutate_ui_state(|u| u.unpaired_ids.retain(|id| !sent.contains(id)));
                     }
@@ -1086,16 +1157,15 @@ impl Backend {
             b.sync_agent_ask(st.as_ref().and_then(|st| st.asks.first().cloned()));
             let mut kick_agent = false;
             {
-                let mut s = b.snap.lock().unwrap();
+                let mut s = b.snap.lock();
                 match st {
                     Some(st) => {
                         let agent_now_controlled = matches!(st.host, HostStatus::Controlled { .. });
                         // 服务那边刚有人连进来，而兼容被控端已经有人连着：一次只服务一个，后来的断掉
-                        kick_agent = agent_now_controlled
-                            && !matches!(s.agent_host_status, HostStatus::Controlled { .. })
-                            && b.legacy_busy.load(Ordering::Relaxed);
+                        let legacy_busy = b.legacy_busy.load(Ordering::Relaxed);
+                        kick_agent = agent_now_controlled && legacy_busy;
                         s.agent_host_status = st.host.clone();
-                        if show_agent_status(kick_agent, agent_now_controlled, b.legacy_busy.load(Ordering::Relaxed)) {
+                        if show_agent_status(legacy_busy) {
                             s.host_status = st.host;
                         }
                         s.local_device_id = st.host_id;
@@ -1110,26 +1180,28 @@ impl Backend {
                         } else {
                             "正在连接系统服务…".into()
                         });
-                        s.host_status = s.agent_host_status.clone();
+                        if show_agent_status(b.legacy_busy.load(Ordering::Relaxed)) {
+                            s.host_status = s.agent_host_status.clone();
+                        }
                     }
                 }
             }
             if kick_agent {
                 diag::warn!("gui: legacy host is busy, disconnecting the session that just came in through the service");
-                if let Some(link) = b.agent.lock().unwrap().as_ref() {
+                if let Some(link) = b.agent.lock().as_ref() {
                     link.send(crate::agent::ToAgent::Disconnect);
                 }
             }
             b.bump();
         };
         let link = crate::agent::AgentLink::start(self.rt.handle(), on_connect, on_status, on_delivered);
-        *self.agent.lock().unwrap() = Some(link);
+        *self.agent.lock() = Some(link);
     }
 
     /// 系统服务请界面帮忙问的临时连接请求：新的就弹窗问（答案发回服务），服务那边不问了就关掉弹窗。
     #[cfg(target_os = "windows")]
     fn sync_agent_ask(self: &Arc<Self>, want: Option<crate::agent::AgentAsk>) {
-        let mut cur = self.agent_ask.lock().unwrap();
+        let mut cur = self.agent_ask.lock();
         if let (Some((id, _)), Some(ask)) = (cur.as_ref(), want.as_ref())
             && *id == ask.id
         {
@@ -1146,7 +1218,7 @@ impl Backend {
         let task = self.rt.spawn(async move {
             let allow = asked.await;
             if let Some(b) = weak.upgrade()
-                && let Some(link) = b.agent.lock().unwrap().as_ref()
+                && let Some(link) = b.agent.lock().as_ref()
             {
                 link.send(crate::agent::ToAgent::AskAnswer { id, allow });
             }
@@ -1159,7 +1231,7 @@ impl Backend {
     /// （和没装服务时一样，登录后才能被控），直到重新配对。
     #[cfg(target_os = "windows")]
     fn needs_legacy_host(&self) -> bool {
-        let s = self.snap.lock().unwrap();
+        let s = self.snap.lock();
         if !s.service_mode {
             return false;
         }
@@ -1170,10 +1242,11 @@ impl Backend {
     /// 装了系统服务时按 [`Self::needs_legacy_host`] 起停界面里的兼容被控端。
     #[cfg(target_os = "windows")]
     fn sync_legacy_host(self: &Arc<Self>) {
-        if !self.snap.lock().unwrap().service_mode {
+        if !self.snap.lock().service_mode {
             return;
         }
-        let want = self.snap.lock().unwrap().ui_state.settings.allow_host && self.needs_legacy_host();
+        let enabled = self.snap.lock().ui_state.settings.allow_host;
+        let want = enabled && self.needs_legacy_host();
         let running = self.host.is_running();
         if want && !running {
             diag::log!("gui: starting legacy host for devices paired before the system service");
@@ -1187,8 +1260,8 @@ impl Backend {
     /// 装了系统服务时把被控设置发给它，返回 true；没装时返回 false（由界面进程自己起停被控端）。
     #[cfg(target_os = "windows")]
     fn send_agent_config(&self) -> bool {
-        let Some(link) = self.agent.lock().unwrap().clone() else { return false };
-        let config = self.snap.lock().unwrap().ui_state.settings.host_config();
+        let Some(link) = self.agent.lock().clone() else { return false };
+        let config = self.snap.lock().ui_state.settings.host_config();
         link.send(crate::agent::ToAgent::Config { config });
         true
     }
@@ -1197,7 +1270,7 @@ impl Backend {
 
     #[cfg(target_os = "windows")]
     pub fn start_host(self: &Arc<Self>) {
-        if self.agent.lock().unwrap().is_some() && !self.needs_legacy_host() {
+        if self.agent.lock().is_some() && !self.needs_legacy_host() {
             return;
         }
         // 上一个循环还没退出完时，HostSlot 会先等它退出（让出端口）再起新的
@@ -1210,23 +1283,21 @@ impl Backend {
     pub fn stop_host(&self) {
         #[cfg(target_os = "windows")]
         {
-            self.host.stop();
-            self.legacy_busy.store(false, Ordering::Relaxed);
-        }
-        if cfg!(target_os = "windows") && !self.snap.lock().unwrap().service_mode {
-            self.snap.lock().unwrap().host_status = HostStatus::Off;
+            self.host.stop_with(|| {
+                self.legacy_busy.store(false, Ordering::Relaxed);
+                let mut s = self.snap.lock();
+                s.host_status = if s.service_mode { s.agent_host_status.clone() } else { HostStatus::Off };
+            });
             self.bump();
         }
     }
 
     /// 当前的临时连接码，没有或到期就先换一个新的。
     fn current_temp_code(&self) -> ShortCode {
-        let mut s = self.snap.lock().unwrap();
+        let mut s = self.snap.lock();
         let (code, fresh) = s.ui_state.ensure_temp_code();
         if fresh {
-            if let Err(err) = s.ui_state.save(self.store.dir()) {
-                diag::warn!("gui: saving UI state failed: {err:#}");
-            }
+            self.writer.save(&s.ui_state);
             drop(s);
             self.bump();
         }
@@ -1236,7 +1307,7 @@ impl Backend {
     /// 手动换一个临时连接码，旧码立即失效。
     pub fn rotate_temp_code(&self) {
         #[cfg(target_os = "windows")]
-        if let Some(link) = self.agent.lock().unwrap().as_ref() {
+        if let Some(link) = self.agent.lock().as_ref() {
             link.send(crate::agent::ToAgent::RotateTempCode);
             return;
         }
@@ -1248,7 +1319,7 @@ impl Backend {
 
     pub fn disconnect_incoming_peer(&self) {
         #[cfg(target_os = "windows")]
-        if let Some(link) = self.agent.lock().unwrap().as_ref() {
+        if let Some(link) = self.agent.lock().as_ref() {
             link.send(crate::agent::ToAgent::Disconnect);
         }
         #[cfg(target_os = "windows")]
@@ -1261,7 +1332,6 @@ impl Backend {
         let preset = self
             .snap
             .lock()
-            .unwrap()
             .ui_state
             .preset_for_device(&device.id.to_string());
         self.launch_session(
@@ -1332,7 +1402,7 @@ impl Backend {
         control: bool,
     ) {
         {
-            let mut s = self.snap.lock().unwrap();
+            let mut s = self.snap.lock();
             if s.active_session.is_some() {
                 drop(s);
                 self.flash_banner("当前已有正在进行的远程会话，请先关闭当前会话窗口");
@@ -1349,9 +1419,15 @@ impl Backend {
 
         let this = self.clone();
         self.rt.spawn(async move {
+            struct SessionGuard(Arc<Backend>);
+            impl Drop for SessionGuard {
+                fn drop(&mut self) {
+                    self.0.snap.lock().active_session = None;
+                    self.0.bump();
+                }
+            }
+            let _guard = SessionGuard(this.clone());
             this.run_windows_gui_session(target, preset, control).await;
-            this.snap.lock().unwrap().active_session = None;
-            this.bump();
         });
     }
 
@@ -1380,12 +1456,13 @@ impl Backend {
             return;
         }
 
+        let audio = preset.audio && !self.mute_to_avoid_echo();
         let display_name = target.display_name();
-        let last_size = self.snap.lock().unwrap().ui_state.session_window_size;
+        let last_size = self.snap.lock().ui_state.session_window_size;
         let mut handle = match WinSessionHandle::open(
             &display_name,
             control,
-            preset.audio,
+            audio,
             SessionStage::Connecting {
                 step: ConnectStep::Contacting,
                 round: None,
@@ -1406,10 +1483,10 @@ impl Backend {
         };
         {
             let (enabled, center) = {
-                let snap = self.snap.lock().unwrap();
+                let snap = self.snap.lock();
                 (snap.ui_state.settings.toolbar_handle, snap.ui_state.toolbar_handle_center)
             };
-            let h = handle.lock().unwrap();
+            let h = handle.lock();
             h.set_toolbar_handle(enabled, center);
             // 小把手拖到哪，本机记住，之后所有会话都在那里
             let this = self.clone();
@@ -1418,7 +1495,7 @@ impl Backend {
             });
         }
         if let Some(id) = &device_id {
-            let h = handle.lock().unwrap();
+            let h = handle.lock();
             if let Some(mode) = preset.stats_mode.as_deref().and_then(media_win::StatsMode::from_key) {
                 h.set_initial_stats_mode(mode);
             }
@@ -1453,7 +1530,7 @@ impl Backend {
         'session_loop: loop {
             // 重连时用这台设备最新记住的设置（会话里可能刚改过）
             let preset = match &device_id {
-                Some(id) => self.snap.lock().unwrap().ui_state.preset_for_device(id),
+                Some(id) => self.snap.lock().ui_state.preset_for_device(id),
                 None => preset.clone(),
             };
             let started_at = now_unix_secs();
@@ -1463,7 +1540,7 @@ impl Backend {
             let link_result = if let Some(link) = preconnected.take() {
                 ConnectAttempt::Connected(link)
             } else {
-                handle.lock().unwrap().set_connecting(
+                handle.lock().set_connecting(
                     ConnectStep::Contacting,
                     None,
                     match &target {
@@ -1503,11 +1580,11 @@ impl Backend {
                             },
                         });
                     });
-                    handle.lock().unwrap().set_failed(reason, diagnostics);
+                    handle.lock().set_failed(reason, diagnostics);
                     match wait_failure_action(&handle).await {
                         FailureDecision::Retry => continue 'session_loop,
                         FailureDecision::OpenDiagnostics => {
-                            self.snap.lock().unwrap().open_diagnostics_flag = true;
+                            self.snap.lock().open_diagnostics_flag = true;
                             self.bump();
                             self.run_doctor();
                             break 'session_loop;
@@ -1523,18 +1600,23 @@ impl Backend {
                         }
                         None => "直连已建立，正在协商视频参数并启动画面…".to_string(),
                     };
-                    handle.lock().unwrap().set_connecting(ConnectStep::StartingStream, None, starting);
-                    let sink_res = handle.lock().unwrap().attach_sink();
+                    handle.lock().set_connecting(ConnectStep::StartingStream, None, starting);
+                    let sink_res = handle.lock().attach_sink();
                     let sink = match sink_res {
                         Ok(s) => s,
                         Err(err) => {
                             link.close().await;
                             handle
                                 .lock()
-                                .unwrap()
                                 .set_failed("初始化视频解码管线失败", format!("{err:#}"));
-                            if matches!(wait_failure_action(&handle).await, FailureDecision::Retry) {
-                                continue 'session_loop;
+                            match wait_failure_action(&handle).await {
+                                FailureDecision::Retry => continue 'session_loop,
+                                FailureDecision::OpenDiagnostics => {
+                                    self.snap.lock().open_diagnostics_flag = true;
+                                    self.bump();
+                                    self.run_doctor();
+                                }
+                                FailureDecision::Close => {}
                             }
                             break 'session_loop;
                         }
@@ -1545,7 +1627,7 @@ impl Backend {
                         desired_monitor: -1,
                         // Windows 端默认优先 HEVC（D3D11 H.264 会多压一帧）
                         preferred_codec: preset.codec.or(Some(Codec::Hevc)),
-                        audio: preset.audio && !self.mute_to_avoid_echo(),
+                        audio,
                         follow_host_resolution: preset.follow_host_resolution,
                         latency_mode: preset.latency_mode,
                         audio_offset_ms: preset.audio_offset_ms,
@@ -1596,7 +1678,7 @@ impl Backend {
                             // 被控端主动断开：不自动重连，也不给重试
                             if summary.host_ended {
                                 // 页面上只写“被对方断开”
-                                handle.lock().unwrap().set_ended("");
+                                handle.lock().set_ended("");
                                 while !matches!(
                                     wait_failure_action(&handle).await,
                                     FailureDecision::Close
@@ -1605,14 +1687,14 @@ impl Backend {
                             }
                             // 临时连接不自动重连：对方可能已经换了码，重连还要对方再点一次“允许”
                             if matches!(target, ConnectTarget::Temp(_)) {
-                                handle.lock().unwrap().set_failed(
+                                handle.lock().set_failed(
                                     "连接已断开",
                                     "临时连接断开后不会自动重连。点“重试”会用同一个码再连一次（对方要重新点“允许”）；如果对方设置了每次连接后换码，需要请对方给新的码。",
                                 );
                                 match wait_failure_action(&handle).await {
                                     FailureDecision::Retry => continue 'session_loop,
                                     FailureDecision::OpenDiagnostics => {
-                                        self.snap.lock().unwrap().open_diagnostics_flag = true;
+                                        self.snap.lock().open_diagnostics_flag = true;
                                         self.bump();
                                         self.run_doctor();
                                         break 'session_loop;
@@ -1623,14 +1705,14 @@ impl Backend {
                             // 意外断线：自动重连（最多 3 次），超时转失败页
                             let mut last_err = ("连接意外中断".to_string(), "对端连接已关闭或网络超时".to_string());
                             for attempt in 1..=3u32 {
-                                handle.lock().unwrap().set_reconnecting(
+                                handle.lock().set_reconnecting(
                                     attempt,
                                     3,
                                     "正在重新打洞并恢复画面…",
                                 );
                                 tokio::time::sleep(Duration::from_millis(800)).await;
                                 if matches!(
-                                    handle.lock().unwrap().poll_event(),
+                                    handle.lock().poll_event(),
                                     Some(SessionWindowEvent::CancelOrClose)
                                 ) {
                                     break 'session_loop;
@@ -1653,11 +1735,11 @@ impl Backend {
                             if preconnected.is_some() {
                                 continue 'session_loop;
                             }
-                            handle.lock().unwrap().set_failed(last_err.0, last_err.1);
+                            handle.lock().set_failed(last_err.0, last_err.1);
                             match wait_failure_action(&handle).await {
                                 FailureDecision::Retry => continue 'session_loop,
                                 FailureDecision::OpenDiagnostics => {
-                                    self.snap.lock().unwrap().open_diagnostics_flag = true;
+                                    self.snap.lock().open_diagnostics_flag = true;
                                     self.bump();
                                     self.run_doctor();
                                     break 'session_loop;
@@ -1668,14 +1750,19 @@ impl Backend {
                         Err(err) if err.downcast_ref::<stream_proto::LoopDetected>().is_some() => {
                             // 对方发现绕回了本机（本机连本机，或 A → B → A）：问用户，确认了就重新连
                             let found = err.downcast::<stream_proto::LoopDetected>().expect("checked above");
-                            handle.lock().unwrap().set_connecting(
+                            handle.lock().set_connecting(
                                 ConnectStep::StartingStream,
                                 None,
                                 format!("{found}，等你确认是否继续…"),
                             );
                             let asked = found.clone();
-                            let go = self.ask_user(crate::prompt::PromptKind::Loop { found: asked, what: "连接" }).await;
-                            if !go {
+                            let ask = self.ask_user(crate::prompt::PromptKind::Loop { found: asked, what: "连接" });
+                            let go = tokio::select! {
+                                biased;
+                                _ = wait_failure_action(&handle) => false,
+                                allow = ask => allow,
+                            };
+                            if !go || matches!(handle.lock().poll_event(), Some(SessionWindowEvent::CancelOrClose)) {
                                 break 'session_loop;
                             }
                             diag::log!("gui: user confirmed loop connection: {}", found.path.join(" -> "));
@@ -1701,11 +1788,11 @@ impl Backend {
                                     detail: msg.clone(),
                                 });
                             });
-                            handle.lock().unwrap().set_failed("串流会话异常中断", msg);
+                            handle.lock().set_failed("串流会话异常中断", msg);
                             match wait_failure_action(&handle).await {
                                 FailureDecision::Retry => continue 'session_loop,
                                 FailureDecision::OpenDiagnostics => {
-                                    self.snap.lock().unwrap().open_diagnostics_flag = true;
+                                    self.snap.lock().open_diagnostics_flag = true;
                                     self.bump();
                                     self.run_doctor();
                                     break 'session_loop;
@@ -1718,10 +1805,11 @@ impl Backend {
             }
         }
 
-        let closed_size = handle.lock().ok().and_then(|mut h| {
+        let closed_size = {
+            let mut h = handle.lock();
             h.close();
             h.closed_size()
-        });
+        };
         if let Some(size) = closed_size
             && Some(size) != last_size
         {
@@ -1749,13 +1837,13 @@ impl Backend {
             match target_c {
                 ConnectTarget::Lan { addr: raw, device_id, .. } => {
                     let addr = parse_addr(&raw, DEFAULT_HOST_PORT)?;
-                    handle_c.lock().unwrap().set_connecting(
+                    handle_c.lock().set_connecting(
                         ConnectStep::Exchanging,
                         None,
                         format!("正在与 {addr} 进行 QUIC 握手…"),
                     );
                     let (ep, conn) = connect_lan(addr).await?;
-                    handle_c.lock().unwrap().set_connecting(
+                    handle_c.lock().set_connecting(
                         ConnectStep::Exchanging,
                         None,
                         "正在出示本机身份（没配对过时要等对方点“允许”）…".to_string(),
@@ -1787,21 +1875,21 @@ impl Backend {
                     let endpoint = signal_endpoint(&signal, &store).await?;
                     let sink: Sink = Arc::new(move |ev| match ev {
                         Event::Connecting { device } => {
-                            handle_c.lock().unwrap().set_connecting(
+                            handle_c.lock().set_connecting(
                                 ConnectStep::Contacting,
                                 None,
                                 format!("正在通过信令寻找 {device}…"),
                             );
                         }
                         Event::AwaitingApproval => {
-                            handle_c.lock().unwrap().set_connecting(
+                            handle_c.lock().set_connecting(
                                 ConnectStep::Contacting,
                                 None,
                                 "已找到对方，正在等对方点“允许”（最多 30 秒）…",
                             );
                         }
                         Event::Exchanging => {
-                            handle_c.lock().unwrap().set_connecting(
+                            handle_c.lock().set_connecting(
                                 ConnectStep::Exchanging,
                                 None,
                                 "已联系到对方，正在探测公网地址并交换候选列表…",
@@ -1809,7 +1897,7 @@ impl Backend {
                         }
                         Event::PunchRound { round, max } => {
                             rounds_c.store(round, Ordering::Relaxed);
-                            handle_c.lock().unwrap().set_connecting(
+                            handle_c.lock().set_connecting(
                                 ConnectStep::Punching,
                                 Some((round, max)),
                                 format!("正在执行第 {round} 轮 UDP 打洞（最多 {max} 轮）…"),
@@ -1817,14 +1905,14 @@ impl Backend {
                         }
                         Event::Retrying { error } => {
                             let r = rounds_c.load(Ordering::Relaxed);
-                            handle_c.lock().unwrap().set_connecting(
+                            handle_c.lock().set_connecting(
                                 ConnectStep::Punching,
                                 Some((r, 25)),
                                 error,
                             );
                         }
                         Event::Connected { addr, .. } => {
-                            handle_c.lock().unwrap().set_connecting(
+                            handle_c.lock().set_connecting(
                                 ConnectStep::StartingStream,
                                 None,
                                 format!("已建立直连通道：{addr}"),
@@ -1860,7 +1948,7 @@ impl Backend {
             loop {
                 tokio::time::sleep(Duration::from_millis(80)).await;
                 if matches!(
-                    handle.lock().unwrap().poll_event(),
+                    handle.lock().poll_event(),
                     Some(SessionWindowEvent::CancelOrClose)
                 ) {
                     return;
@@ -1956,7 +2044,7 @@ async fn wait_failure_action(handle: &Arc<Mutex<media_win::WinSessionHandle>>) -
     use media_win::SessionWindowEvent;
     loop {
         tokio::time::sleep(Duration::from_millis(80)).await;
-        if let Some(ev) = handle.lock().unwrap().poll_event() {
+        if let Some(ev) = handle.lock().poll_event() {
             match ev {
                 SessionWindowEvent::Retry => return FailureDecision::Retry,
                 SessionWindowEvent::OpenDiagnostics => return FailureDecision::OpenDiagnostics,
@@ -1965,9 +2053,6 @@ async fn wait_failure_action(handle: &Arc<Mutex<media_win::WinSessionHandle>>) -
         }
     }
 }
-
-/// 局域网直连没写端口时用的默认端口（`connect_lan` 在所有平台上都用它校验地址，不能只在 Windows 上编译）。
-const DEFAULT_HOST_PORT: u16 = 50680;
 
 /// 整理用户输入的地址：去掉空白，把中文输入法下打出来的全角句号、冒号和全角数字换成半角。
 /// （中文输入法开着时按句点键出来的是“。”，看着像对的，其实解析不了。）
@@ -1981,15 +2066,6 @@ fn normalize_addr_input(raw: &str) -> String {
             other => other,
         })
         .collect()
-}
-
-fn parse_addr(raw: &str, default_port: u16) -> Result<SocketAddr> {
-    if let Ok(addr) = raw.parse::<SocketAddr>() {
-        return Ok(addr);
-    }
-    format!("{raw}:{default_port}")
-        .parse::<SocketAddr>()
-        .with_context(|| format!("无效的局域网地址：{raw}（示例：192.168.1.10 或 192.168.1.10:50680）"))
 }
 
 #[cfg(target_os = "windows")]
@@ -2013,7 +2089,7 @@ struct GuiHost(Arc<Backend>);
 #[cfg(target_os = "windows")]
 impl GuiHost {
     fn service_mode(&self) -> bool {
-        self.0.snap.lock().unwrap().service_mode
+        self.0.snap.lock().service_mode
     }
 }
 
@@ -2023,16 +2099,16 @@ impl crate::host::HostHooks for GuiHost {
         &self.0.store
     }
     fn local_name(&self) -> String {
-        self.0.snap.lock().unwrap().local_name.clone()
+        self.0.snap.lock().local_name.clone()
     }
     fn config(&self) -> crate::state::HostConfig {
-        let s = self.0.snap.lock().unwrap();
+        let s = self.0.snap.lock();
         s.ui_state.settings.host_config()
     }
     fn set_status(&self, status: HostStatus) {
         let mut kick_self = false;
         {
-            let mut s = self.0.snap.lock().unwrap();
+            let mut s = self.0.snap.lock();
             if s.service_mode {
                 // 界面上显示服务的状态；兼容被控端只在有人连进来时显示
                 diag::log!("gui: legacy host status {status:?}");
@@ -2083,7 +2159,7 @@ impl crate::host::HostHooks for GuiHost {
         !self.service_mode()
     }
     fn may_accept(&self) -> Result<(), String> {
-        let s = self.0.snap.lock().unwrap();
+        let s = self.0.snap.lock();
         if s.service_mode && matches!(s.agent_host_status, HostStatus::Controlled { .. }) {
             // 一次只服务一个：服务那边已经有人连着
             return Err("对方电脑正在被别人控制".into());
@@ -2156,15 +2232,22 @@ impl HostSlot {
         Arc::new(Self { inner: Mutex::new(SlotInner::default()) })
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_previous_exit(exit: crate::host::HostExit) -> Arc<Self> {
+        let slot = Self::new();
+        slot.inner.lock().stopping = Some(exit);
+        slot
+    }
+
     /// 有没有在运行（或正等着上一个退出后启动）的循环。
     pub(crate) fn is_running(&self) -> bool {
-        self.inner.lock().unwrap().running.is_some()
+        self.inner.lock().running.is_some()
     }
 
     /// 起一个被控循环；已经有了就什么都不做。上一个循环还没退出时，先等它退出再起。
     pub(crate) fn start<H: crate::host::HostHooks>(self: &Arc<Self>, rt: &tokio::runtime::Handle, hooks: Arc<H>) {
         let (generation, prev) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock();
             if g.running.is_some() {
                 return;
             }
@@ -2172,12 +2255,12 @@ impl HostSlot {
             let generation = g.generation;
             let prev = g.stopping.take();
             g.running = Some(RunningHost { generation, handle: None, waiting_on: prev.clone() });
+            hooks.set_status(HostStatus::Starting);
             (generation, prev)
         };
         match prev {
             None => self.launch(rt, generation, hooks),
             Some(exit) => {
-                hooks.set_status(HostStatus::Starting);
                 let this = self.clone();
                 let rt2 = rt.clone();
                 rt.spawn(async move {
@@ -2189,31 +2272,20 @@ impl HostSlot {
     }
 
     fn launch<H: crate::host::HostHooks>(self: &Arc<Self>, rt: &tokio::runtime::Handle, generation: u64, inner: Arc<H>) {
-        if self.inner.lock().unwrap().generation != generation {
-            // 等旧循环退出的时候又被停了
-            return;
-        }
+        let mut g = self.inner.lock();
+        let Some(running) = g.running.as_mut().filter(|r| r.generation == generation) else { return };
         let hooks = Arc::new(GenHooks { inner, slot: Arc::downgrade(self), generation });
-        // 不能拿着锁调：spawn 里会同步回调 set_status，那里要拿这把锁
-        let handle = crate::host::spawn(rt, hooks);
-        let mut g = self.inner.lock().unwrap();
-        match g.running.as_mut() {
-            Some(r) if r.generation == generation => {
-                r.handle = Some(handle);
-            }
-            _ => {
-                // 刚起来就被停了（或者自己出错结束了）
-                handle.stop();
-                g.stopping = Some(handle.exit_waiter());
-            }
-        }
+        // spawn only enqueues work. Publish the exit handle before stop can take the slot.
+        running.handle = Some(crate::host::spawn(rt, hooks));
+        running.waiting_on = None;
     }
 
-    /// 停掉当前的循环（不等它退出；下次 [`Self::start`] 时会等）。返回原来有没有在运行。
-    pub(crate) fn stop(&self) -> bool {
-        let mut g = self.inner.lock().unwrap();
+    /// Publish Off before unlocking, so a concurrent start cannot be overwritten by this stop.
+    pub(crate) fn stop_with(&self, publish: impl FnOnce()) {
+        let mut g = self.inner.lock();
         g.generation += 1;
-        let Some(r) = g.running.take() else { return false };
+        publish();
+        let Some(r) = g.running.take() else { return };
         if let Some(h) = r.handle {
             h.stop();
             g.stopping = Some(h.exit_waiter());
@@ -2221,48 +2293,72 @@ impl HostSlot {
             // 新循环还没起（在等上一个退出）就被停了：上一个可能还没退，凭据放回去给下次启动等
             g.stopping = Some(prev);
         }
-        true
     }
 
-    /// 断开当前连进来的人（循环接着等下一个）。
+    /// 等待最近停止的主机循环释放其端点。
+    pub(crate) async fn wait_stopped(&self) {
+        let stopped = self.inner.lock().stopping.clone();
+        if let Some(wait) = stopped { wait.wait().await; }
+    }
+
     pub(crate) fn disconnect_peer(&self) {
-        if let Some(h) = self.inner.lock().unwrap().running.as_ref().and_then(|r| r.handle.as_ref()) {
+        if let Some(h) = self.inner.lock().running.as_ref().and_then(|r| r.handle.as_ref()) {
             h.disconnect_peer();
         }
     }
 }
 
-/// 服务推来新状态时界面要不要显示它：兼容被控端正被人连着时先显示那个（除非服务那边也有人连进来）。
-///
-/// 以前看的是界面当前显示的是不是“被控”：服务自己的会话断开后推来“在等待”，界面上还是服务的“被控”，
-/// 于是新状态被挡掉，“正在控制”条和断开按钮一直留着（2026-12-11）。
+/// 兼容主机被控时，服务的状态刷新或断连不能盖掉当前的断开按钮。
 #[cfg(target_os = "windows")]
-fn show_agent_status(kick_agent: bool, agent_now_controlled: bool, legacy_busy: bool) -> bool {
-    !kick_agent && (agent_now_controlled || !legacy_busy)
+fn show_agent_status(legacy_busy: bool) -> bool {
+    !legacy_busy
 }
 
-#[cfg(target_os = "windows")]
 #[cfg(test)]
-mod agent_status_tests {
-    use super::show_agent_status;
+mod session_status_tests {
+    use super::{extend_control_chain, HostStatus, LinkTestOutcome, LinkTestState};
+    use stream_proto::ChainHop;
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn agent_session_end_clears_controlled_banner() {
-        // 服务的会话结束、兼容被控端没人连：显示服务的新状态（在等待）
-        assert!(show_agent_status(false, false, false));
-        // 兼容被控端有人连着：继续显示那个
-        assert!(!show_agent_status(false, false, true));
-        // 服务有人连进来：显示；要被踢掉的不显示
-        assert!(show_agent_status(false, true, false));
-        assert!(!show_agent_status(true, true, true));
+        assert!(super::show_agent_status(false));
+        assert!(!super::show_agent_status(true));
+    }
+
+    #[test]
+    fn delayed_cancel_cannot_replace_a_new_measurement() {
+        let mut next = LinkTestState {
+            generation: 2, device_id: "id".into(), device_name: "test".into(),
+            outcome: LinkTestOutcome::Running, phase: None, stage: String::new(), route: None, results: Default::default(),
+        };
+        assert!(!next.update_if_current(1, |state| state.outcome = LinkTestOutcome::Cancelled));
+        assert_eq!(next.outcome, LinkTestOutcome::Running);
+        assert!(next.update_if_current(2, |state| state.outcome = LinkTestOutcome::Completed));
+        assert_eq!(next.outcome, LinkTestOutcome::Completed);
+    }
+
+    #[test]
+    fn outgoing_chain_carries_control_but_not_a_probe() {
+        let local = ChainHop { name: "local".into(), ids: vec!["controller".into(), "host".into()] };
+        let remote = ChainHop { name: "peer".into(), ids: vec!["remote".into()] };
+        let active = |is_probe| HostStatus::Controlled {
+            peer: "peer".into(), since_unix: 0, is_probe, p2p_online: false,
+            lan_addr: String::new(), chain: vec![remote.clone()],
+        };
+        let expected = vec![remote.clone(), local.clone()];
+        assert_eq!(extend_control_chain(&active(false), &HostStatus::Off, local.clone()), expected);
+        assert_eq!(extend_control_chain(&HostStatus::Off, &active(false), local.clone()), expected);
+        assert_eq!(extend_control_chain(&active(true), &HostStatus::Off, local.clone()), vec![local]);
     }
 }
 
 /// 等旧循环退出（它退出前已显式关掉端点，端口随之释放），最多等 [`HOST_EXIT_WAIT`]。
 #[cfg(target_os = "windows")]
 async fn wait_host_exit(exit: crate::host::HostExit) {
-    if tokio::time::timeout(HOST_EXIT_WAIT, exit.wait()).await.is_err() {
-        diag::warn!("host: previous host loop did not exit within {HOST_EXIT_WAIT:?}, starting anyway");
+    if tokio::time::timeout(HOST_EXIT_WAIT, exit.clone().wait()).await.is_err() {
+        diag::warn!("host: previous loop still stopping after {HOST_EXIT_WAIT:?}, waiting for port release");
+        exit.wait().await;
     }
 }
 
@@ -2288,7 +2384,7 @@ impl<H: crate::host::HostHooks> crate::host::HostHooks for GenHooks<H> {
     fn set_status(&self, status: HostStatus) {
         let Some(slot) = self.slot.upgrade() else { return };
         // 拿着锁转发：免得刚核对完代际号就被停掉重起，旧状态又盖到新循环上
-        let mut g = slot.inner.lock().unwrap();
+        let mut g = slot.inner.lock();
         if g.generation != self.generation {
             diag::log!("host: ignoring status from a stopped host loop: {status:?}");
             return;
@@ -2331,30 +2427,6 @@ impl<H: crate::host::HostHooks> crate::host::HostHooks for GenHooks<H> {
     fn signal_endpoint(&self) -> crate::host::BoxFuture<Result<peerlink::tunnel::Endpoint>> {
         self.inner.signal_endpoint()
     }
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) fn resolve_plugin_dir_auto() -> Result<PathBuf> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        let beside = parent.join("plugins");
-        if beside.is_dir() {
-            return Ok(beside);
-        }
-    }
-    let workspace_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("native/build/plugins");
-    if workspace_plugins.is_dir() {
-        return Ok(workspace_plugins);
-    }
-    let rel = PathBuf::from("native/build/plugins");
-    if rel.is_dir() {
-        return Ok(rel);
-    }
-    bail!("找不到自建 GStreamer 插件目录（plugins/ 或 native/build/plugins/）")
 }
 
 #[cfg(test)]

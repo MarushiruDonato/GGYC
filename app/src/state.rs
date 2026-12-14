@@ -56,7 +56,7 @@ fn default_host_monitor() -> i32 {
     -1
 }
 fn default_host_port() -> u16 {
-    50680
+    crate::DEFAULT_HOST_PORT
 }
 fn default_mac_cmd() -> String {
     "Win".to_string()
@@ -193,7 +193,7 @@ impl Default for AppSettings {
             temp_require_confirm: true,
             allow_host: cfg!(target_os = "windows"),
             host_monitor: -1,
-            host_port: 50680,
+            host_port: default_host_port(),
         }
     }
 }
@@ -330,29 +330,25 @@ pub struct UiState {
     pub unpaired_ids: Vec<String>,
 }
 
-/// [`UiState::unpaired_ids`] 最多记多少个，多了丢掉最早的。
-const MAX_UNPAIRED_IDS: usize = 64;
-
 impl UiState {
     pub fn file_path(store_dir: &Path) -> PathBuf {
         store_dir.join("ui-state.json")
     }
 
-    pub fn load(store_dir: &Path) -> Self {
+    pub fn load(store_dir: &Path) -> Result<Self> {
         let path = Self::file_path(store_dir);
-        fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        match fs::read(&path) {
+            Ok(data) => serde_json::from_slice(&data)
+                .with_context(|| format!("界面配置已损坏，原件已保留在 {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("无法读取界面配置 {}", path.display())),
+        }
     }
 
     pub fn save(&self, store_dir: &Path) -> Result<()> {
-        let path = Self::file_path(store_dir);
-        let tmp = store_dir.join("ui-state.json.tmp");
+        fs::create_dir_all(store_dir)?;
         let data = serde_json::to_vec_pretty(self).context("序列化界面状态失败")?;
-        fs::write(&tmp, &data).with_context(|| format!("写入 {} 失败", tmp.display()))?;
-        fs::rename(&tmp, &path).with_context(|| format!("替换 {} 失败", path.display()))?;
-        Ok(())
+        peerlink::store::write_atomic(&Self::file_path(store_dir), &data)
     }
 
     pub fn preset_for_device(&self, device_id: &str) -> ConnectionPreset {
@@ -412,8 +408,6 @@ impl UiState {
                 self.unpaired_ids.push(id);
             }
         }
-        let extra = self.unpaired_ids.len().saturating_sub(MAX_UNPAIRED_IDS);
-        self.unpaired_ids.drain(..extra);
     }
 
     /// 又配对上的设备不再算取消配对过的。
@@ -454,23 +448,6 @@ pub fn now_unix_secs() -> u64 {
 }
 
 /// 将 Unix 时间戳格式化为简短的本地/相对可读时间。
-pub fn format_relative_time(ts: u64) -> String {
-    let now = now_unix_secs();
-    if ts == 0 || now < ts {
-        return "刚刚".to_string();
-    }
-    let diff = now - ts;
-    if diff < 60 {
-        "刚刚".to_string()
-    } else if diff < 3600 {
-        format!("{} 分钟前", diff / 60)
-    } else if diff < 86400 {
-        format!("{} 小时前", diff / 3600)
-    } else {
-        format!("{} 天前", diff / 86400)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,7 +477,7 @@ mod tests {
         });
         state.save(&dir).unwrap();
 
-        let loaded = UiState::load(&dir);
+        let loaded = UiState::load(&dir).unwrap();
         // 连接记录不保存，只留下设备页用的“上次线路和延迟”
         assert!(!fs::read_to_string(UiState::file_path(&dir)).unwrap().contains("records"));
         assert_eq!(loaded.device_meta["dev-1"].last_punch_rounds, Some(2));
@@ -531,22 +508,23 @@ mod tests {
     fn unpaired_ids_are_remembered_and_forgotten() {
         let key = || peerlink::code::ShortCode::generate().endpoint_id(peerlink::code::CodeKind::Pair);
         let (host, ctrl, other) = (key(), key(), key());
-        let dev = peerlink::Device { name: "pc".into(), id: host, controller_id: Some(ctrl), known_host_id: None };
+        let dev = peerlink::Device { name: "pc".into(), id: host, controller_id: Some(ctrl), known_host_id: None, paired_at_ns: 0 };
         let mut state = UiState::default();
         state.remember_unpaired(&dev);
         state.remember_unpaired(&dev);
         assert_eq!(state.unpaired_ids, vec![host.to_string(), ctrl.to_string()]);
         // 别的设备不影响；重新配对（按任一身份）后去掉
-        let other_dev = peerlink::Device { name: "x".into(), id: other, controller_id: None, known_host_id: None };
+        let other_dev = peerlink::Device { name: "x".into(), id: other, controller_id: None, known_host_id: None, paired_at_ns: 0 };
         state.forget_unpaired(std::slice::from_ref(&other_dev));
         assert_eq!(state.unpaired_ids.len(), 2);
-        let again = peerlink::Device { name: "pc".into(), id: key(), controller_id: Some(ctrl), known_host_id: None };
+        let again = peerlink::Device { name: "pc".into(), id: key(), controller_id: Some(ctrl), known_host_id: None, paired_at_ns: 0 };
         state.forget_unpaired(&[again]);
         assert_eq!(state.unpaired_ids, vec![host.to_string()]);
         // 有上限
         for _ in 0..100 {
-            state.remember_unpaired(&peerlink::Device { name: "y".into(), id: key(), controller_id: None, known_host_id: None });
+            state.remember_unpaired(&peerlink::Device { name: "y".into(), id: key(), controller_id: None, known_host_id: None, paired_at_ns: 0 });
         }
-        assert_eq!(state.unpaired_ids.len(), MAX_UNPAIRED_IDS);
+        assert_eq!(state.unpaired_ids.len(), 101);
+        assert_eq!(state.unpaired_ids[0], host.to_string(), "未确认的撤销不能因超过 64 条被丢弃");
     }
 }

@@ -21,19 +21,21 @@ use crate::{
 /// （Windows 上无框窗口的透明背景不可靠，留阴影边距会露出一圈黑框）。
 const DIALOG_W: f32 = 480.0;
 
+fn prompt_label(raw: &str) -> String {
+    let clean = stream_proto::chain::display_name(raw);
+    if clean.chars().count() <= 32 { return clean; }
+    let first: String = clean.chars().take(19).collect();
+    let last: String = clean.chars().skip(clean.chars().count() - 12).collect();
+    format!("{first}…{last}")
+}
+
 fn dialog_height(kind: &PromptKind) -> f32 {
     match kind {
-        PromptKind::AllowIncoming { .. } => 256.0,
-        PromptKind::Loop { found, what } => {
-            // 绕回来的路径、说明文字长了会折行，每多一行加一行高
-            let path_len: usize = found.path.iter().map(|s| s.chars().count() + 3).sum::<usize>() + 8;
-            let extra_lines = path_len / 30 + what.chars().count() / 30;
-            284.0 + 22.0 * extra_lines as f32
-        }
+        PromptKind::AllowIncoming { .. } => 296.0,
+        PromptKind::Loop { found, .. } => 304.0 + 22.0 * found.path.len().min(5) as f32,
     }
 }
 
-/// 在 `display` 这块屏幕的中间弹出询问（None 时用主屏幕）。打不开时丢掉 `req`，提问的一方收到“拒绝”。
 pub(crate) fn open_prompt_window(req: PromptRequest, display: Option<DisplayId>, cx: &mut App) {
     let size = size(px(DIALOG_W), px(dialog_height(&req.kind)));
     let bounds = Bounds::centered(display, size, cx);
@@ -52,7 +54,7 @@ pub(crate) fn open_prompt_window(req: PromptRequest, display: Option<DisplayId>,
         ..Default::default()
     };
     let title = match &req.kind {
-        PromptKind::AllowIncoming { .. } => "临时连接请求",
+        PromptKind::AllowIncoming { .. } => "远程控制请求",
         PromptKind::Loop { .. } => "回环连接",
     };
     let opened = gpui_kit::open_window(options, cx, move |window, cx| {
@@ -101,7 +103,7 @@ impl PromptDialog {
                         if v.deadline.is_some_and(|d| Instant::now() >= d) {
                             v.answer(false);
                         }
-                        cx.notify();
+                        if v.deadline.is_some() { cx.notify(); }
                         v.reply.is_none()
                     })
                     .unwrap_or(true);
@@ -146,12 +148,12 @@ impl Render for PromptDialog {
                 IconName::Shield,
                 c_blue(),
                 c_blue_soft(),
-                "临时连接请求".into(),
+                "远程控制请求".into(),
                 vec![
                     div()
                         .text_sm()
                         .text_color(c_ink())
-                        .child(format!("“{peer}”正在用临时连接码请求控制本机。"))
+                        .child(format!("“{}”请求控制本机。", prompt_label(peer)))
                         .into_any_element(),
                     div()
                         .text_sm()
@@ -222,6 +224,7 @@ impl Render for PromptDialog {
                     .child(
                         div()
                             .id("prompt-title")
+                            .flex_shrink_0()
                             .flex()
                             .flex_col()
                             .gap(px(8.0))
@@ -262,12 +265,13 @@ impl Render for PromptDialog {
                             )
                             .child(pixel_accent_bar()),
                     )
-                    .child(div().flex().flex_col().gap(px(6.0)).children(lines))
-                    .child(div().flex_1())
+                    .child(div().id("prompt-body").flex_1().min_h_0().overflow_y_scroll()
+                        .child(div().flex().flex_col().gap(px(6.0)).children(lines)))
                     .child(
                         div()
                             .flex()
                             .justify_end()
+                            .flex_shrink_0()
                             .gap(px(10.0))
                             .child(soft_btn(
                                 "prompt-no",
@@ -310,4 +314,24 @@ pub fn run_prompt_allow(peer: String, timeout_secs: u32) -> bool {
         .detach();
     });
     rx.try_recv().unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PromptKind, prompt_label, dialog_height};
+
+    #[test]
+    fn labels_cannot_insert_new_lines_or_expand_the_dialog() {
+        let label = prompt_label(&format!("peer\n\n\u{202e}{}（局域网，未配对）", "界".repeat(50)));
+        assert!(label.chars().count() <= 32);
+        assert!(!label.contains(['\n', '\u{202e}']));
+        assert!(label.ends_with("（局域网，未配对）"));
+        let raw = "界".repeat(500);
+        let direct = PromptKind::AllowIncoming { peer: raw.clone(), timeout_secs: 30 };
+        assert_eq!(dialog_height(&direct), 296.0);
+        for (len, height) in [(0, 304.0), (1, 326.0), (5, 414.0), (1000, 414.0)] {
+            let found = stream_proto::LoopDetected { path: vec![raw.clone(); len] };
+            assert_eq!(dialog_height(&PromptKind::Loop { found, what: "测试" }), height);
+        }
+    }
 }

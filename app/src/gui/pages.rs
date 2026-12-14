@@ -24,7 +24,7 @@ use crate::{
         seg_item, seg_track,
     },
     platform,
-    state::{TempCodeRotation, format_relative_time},
+    state::TempCodeRotation,
 };
 
 pub(super) fn tonal_block() -> Div {
@@ -202,13 +202,15 @@ impl GgycApp {
                     peer,
                     since_unix,
                     lan_addr,
+                    p2p_online,
+                    is_probe,
                     ..
                 } => (
                     c_rose_soft(),
                     c_rose(),
-                    "正在被控".to_string(),
-                    format!("{lan_addr}  ·  P2P 在线"),
-                    Some((peer.clone(), *since_unix)),
+                    if *is_probe { "正在测速" } else { "正在被控" }.to_string(),
+                    format!("{lan_addr}  ·  {}", if *p2p_online { "P2P 在线" } else { "仅局域网" }),
+                    Some((peer.clone(), *since_unix, *is_probe)),
                 ),
                 HostStatus::Starting => (
                     c_amber_soft(),
@@ -429,7 +431,7 @@ impl GgycApp {
                 )
             })
             // 正在被控柔和浅玫警示条
-            .when_some(controlled, |el, (peer, since)| {
+            .when_some(controlled, |el, (peer, since, is_probe)| {
                 let b = self.backend.clone();
                 el.child(
                     div()
@@ -453,8 +455,9 @@ impl GgycApp {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(c_ink())
                                         .child(format!(
-                                            "{peer} 正在控制 · {}",
-                                            format_relative_time(since)
+                                            "{peer} {} · {}",
+                                            if is_probe { "正在测速" } else { "正在控制" },
+                                            elapsed_label(crate::state::now_unix_secs().saturating_sub(since))
                                         )),
                                 ),
                         )
@@ -1993,7 +1996,7 @@ impl GgycApp {
             .flex_col()
             .gap(px(14.0))
             // 分组 1：基础开关
-            .child(
+            .when(cfg!(target_os = "windows"), |el| el.child(
                 tonal_block()
                     .p(px(0.0))
                     .flex()
@@ -2022,7 +2025,7 @@ impl GgycApp {
                         true,
                         move |v| b3.update_settings(|st| st.minimize_to_tray = v),
                     )),
-            )
+            ))
             // 分组 2：会话快捷键速览（平铺键帽）
             .child(render_shortcuts_block())
             // 分组 3：诊断日志目录
@@ -2077,8 +2080,6 @@ impl GgycApp {
     fn render_settings_media(&self) -> impl IntoElement {
         let s = &self.snap.ui_state.settings;
         let b1 = self.backend.clone();
-        let b2 = self.backend.clone();
-        let b3 = self.backend.clone();
         let b4 = self.backend.clone();
 
         div()
@@ -2105,35 +2106,7 @@ impl GgycApp {
                         }),
                     )),
             )
-            .child(
-                tonal_block()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c_ink())
-                            .child("码率模式"),
-                    )
-                    .child(
-                        seg_track()
-                            .child(seg_item("rate-cbr", "固定码率", !s.adaptive_bitrate, move || {
-                                b2.update_settings(|st| st.adaptive_bitrate = false);
-                            }))
-                            .child(seg_item(
-                                "rate-abr",
-                                "自适应（计划中）",
-                                s.adaptive_bitrate,
-                                move || {
-                                    b3.update_settings(|st| st.adaptive_bitrate = true);
-                                },
-                            )),
-                    ),
-            )
-            // 会话窗口顶部工具条：只显示小把手（下次打开会话窗口生效）
-            .child(
+            .when(cfg!(target_os = "windows"), |el| el.child(
                 tonal_block()
                     .p(px(0.0))
                     .flex()
@@ -2146,41 +2119,11 @@ impl GgycApp {
                         false,
                         move |v| b4.update_settings(|st| st.toolbar_handle = v),
                     )),
-            )
+            ))
     }
 
     fn render_settings_keyboard(&self) -> impl IntoElement {
-        let cur_map = self.snap.ui_state.settings.mac_command_key.clone();
-        let b1 = self.backend.clone();
-        let b2 = self.backend.clone();
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .child(render_shortcuts_block())
-            .child(
-                tonal_block()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c_ink())
-                            .child("macOS Command 映射"),
-                    )
-                    .child(
-                        seg_track()
-                            .child(seg_item("cmd-win", "Win 键", cur_map == "Win", move || {
-                                b1.update_settings(|st| st.mac_command_key = "Win".into());
-                            }))
-                            .child(seg_item("cmd-ctrl", "Ctrl 键", cur_map == "Ctrl", move || {
-                                b2.update_settings(|st| st.mac_command_key = "Ctrl".into());
-                            })),
-                    ),
-            )
+        render_shortcuts_block()
     }
 
     fn render_settings_security(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2242,7 +2185,7 @@ impl GgycApp {
                     ),
             )
             // 临时连接码
-            .child(
+            .when(cfg!(target_os = "windows"), |el| el.child(
                 tonal_block()
                     .p(px(0.0))
                     .flex()
@@ -2298,7 +2241,7 @@ impl GgycApp {
                                 }),
                             )),
                     ),
-            )
+            ))
             // 已信任设备列表
             .child(
                 div()
@@ -2841,6 +2784,11 @@ fn lan_tag(label: &'static str, bg: Hsla, fg: Hsla) -> impl IntoElement {
         .text_xs()
         .text_color(fg)
         .child(label)
+}
+
+fn elapsed_label(secs: u64) -> String {
+    if secs >= 3600 { format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60) }
+    else { format!("{:02}:{:02}", secs / 60, secs % 60) }
 }
 
 #[cfg(test)]

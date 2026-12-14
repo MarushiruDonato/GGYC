@@ -387,7 +387,7 @@ fn render_latency_section(latency: Option<&LatencyStats>) -> impl IntoElement {
 
 /// 按测出的稳定带宽给一个参考档位（标准画质、60 帧），和自动调码率留的余量一致。
 fn suggested_profile(stable_kbps: u32) -> String {
-    let usable = f64::from(stable_kbps) * stream_host::rate::CAPACITY_SHARE;
+    let usable = f64::from(stable_kbps) * stream_proto::profile::CAPACITY_SHARE;
     let candidates = [(2160u16, "4K"), (1440, "2K"), (1080, "1080p"), (720, "720p")];
     for (height, label) in candidates {
         let profile = stream_proto::VideoProfile { height, fps: 60, ..Default::default() };
@@ -450,7 +450,7 @@ fn bucketize(samples: &[RttSample]) -> Vec<Bucket> {
     for s in samples {
         let idx = ((s.at_s / span) * (CURVE_BARS as f32 - 1.0)).round().clamp(0.0, CURVE_BARS as f32 - 1.0) as usize;
         buckets[idx] = match (buckets[idx], s.rtt_ms) {
-            (Bucket::Rtt(old, p), Some(r)) => Bucket::Rtt(old.max(r), p),
+            (Bucket::Rtt(old, p), Some(r)) => if r > old { Bucket::Rtt(r, s.phase) } else { Bucket::Rtt(old, p) },
             (Bucket::Rtt(old, p), None) => Bucket::Rtt(old, p),
             (_, Some(r)) => Bucket::Rtt(r, s.phase),
             (_, None) => Bucket::Lost(s.phase),
@@ -485,11 +485,11 @@ fn render_curve_section(results: &ProbeResults) -> impl IntoElement {
             _ => None,
         })
         .fold(0.0f32, f32::max);
-    let body = if max <= 0.0 {
+    let body = if buckets.iter().all(|b| matches!(b, Bucket::Empty)) {
         tonal_block().p(px(12.0)).text_xs().text_color(c_ink_muted()).child(NOT_MEASURED).into_any_element()
     } else {
         // 纵轴从 0 到最高值，留一点头部空间
-        let top = max * 1.1;
+        let top = max.max(1.0) * 1.1;
         tonal_block()
             .p(px(12.0))
             .flex()

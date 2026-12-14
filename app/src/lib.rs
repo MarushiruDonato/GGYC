@@ -6,6 +6,9 @@
 
 mod backend;
 mod gui;
+/// GUI、CLI 和服务共用的默认局域网串流端口。
+const DEFAULT_HOST_PORT: u16 = 50680;
+
 #[cfg(target_os = "windows")]
 mod agent;
 #[cfg(target_os = "windows")]
@@ -152,12 +155,15 @@ enum Command {
     },
     /// 内部用：系统服务在用户会话里起的 SYSTEM 代理进程，当被控端。
     #[command(hide = true)]
-    Agent,
+    Agent {
+        #[arg(long, hide = true)]
+        stop_event: Option<String>,
+    },
     /// 内部用：系统服务的代理在没有界面连着时，用它弹窗问临时连接请求。
     /// 退出码 10 表示允许，11 表示拒绝（含超时、关掉弹窗）。
     #[command(hide = true)]
     PromptAllow {
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         peer: String,
         #[arg(long)]
         timeout: u32,
@@ -186,7 +192,7 @@ enum Command {
     },
     /// 启动 Windows 主机端：等待局域网直连，以及已配对设备经打洞建立的直连。
     Host {
-        #[arg(long, default_value = "0.0.0.0:50680")]
+        #[arg(long, default_value_t = format!("0.0.0.0:{DEFAULT_HOST_PORT}"))]
         bind: String,
         #[arg(long, value_enum, default_value = "desktop")]
         source: SourceArg,
@@ -278,7 +284,8 @@ enum Command {
         frames: Option<u64>,
         #[arg(long)]
         json: bool,
-        #[arg(long)]
+        /// 控制端额外扫描的 GStreamer 插件目录。仅在启动时设置。
+        #[arg(long, conflicts_with = "no_display")]
         plugin_dir: Option<PathBuf>,
     },
     /// 本机 QUIC 回环基准测试（测量采集、编码、传输、丢包恢复与硬解延迟）。
@@ -405,7 +412,14 @@ fn run_peer_command(cmd: Command) -> Result<()> {
             Ok(())
         }
         Command::Unpair { device } => {
-            let removed = store.remove_device(&device)?;
+            let target = store.find(&device)?;
+            #[cfg(target_os = "windows")]
+            if service::check_installed().context("未能确认系统服务状态，本地记录已保留")? {
+                let mut ids = vec![target.id];
+                ids.extend(target.controller_id);
+                rt.block_on(agent::revoke(ids)).context("服务授权撤销未获确认，本地记录已保留")?;
+            }
+            let removed = store.remove_device(&target.id.to_string())?;
             println!("已删除：{}", removed.name);
             Ok(())
         }
@@ -427,7 +441,7 @@ enum Target {
 }
 
 fn parse_target(raw: &str) -> Target {
-    match parse_target_addr(raw, 50680) {
+    match parse_target_addr(raw, DEFAULT_HOST_PORT) {
         Ok(addr) => Target::Addr(addr),
         Err(_) => Target::Device(raw.to_string()),
     }
@@ -499,6 +513,9 @@ impl Link {
 fn parse_target_addr(raw: &str, default_port: u16) -> Result<SocketAddr> {
     if let Ok(addr) = raw.parse::<SocketAddr>() {
         return Ok(addr);
+    }
+    if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, default_port));
     }
     let with_port = format!("{raw}:{default_port}");
     with_port
@@ -592,12 +609,12 @@ fn fmt_opt(v: Option<f64>) -> String {
 
 /// 命令行主机核对过、只差答复的局域网连接：连接、显示用的对方名字、待答复的握手。
 #[cfg(target_os = "windows")]
-type CliLanAdmitted = (quinn::Connection, String, peerlink::lan_auth::LanHandshake);
+type CliLanAdmitted = host::Accepted;
 
 /// 命令行主机的局域网准入：完成握手、双向核对身份。已配对设备通过；没配对的默认拒绝，
 /// 只有 `--allow-unpaired-lan` 时放行（命令行主机没有确认窗口）。拒绝时已经答复并断开。
 #[cfg(target_os = "windows")]
-async fn cli_admit_lan(inc: quinn::Incoming, allow_unpaired: bool) -> Option<CliLanAdmitted> {
+async fn cli_admit_lan(inc: quinn::Incoming, allow_unpaired: bool, store: Store) -> Option<CliLanAdmitted> {
     let addr = inc.remote_address();
     let conn = match tokio::time::timeout(std::time::Duration::from_secs(10), inc).await {
         Ok(Ok(conn)) => conn,
@@ -610,10 +627,7 @@ async fn cli_admit_lan(inc: quinn::Incoming, allow_unpaired: bool) -> Option<Cli
             return None;
         }
     };
-    let identified = match Store::open() {
-        Ok(store) => peerlink::lan_auth::identify(&conn, &store, &peerlink::host_name()).await,
-        Err(err) => Err(err),
-    };
+    let identified = peerlink::lan_auth::identify(&conn, &store, &peerlink::host_name()).await;
     let hs = match identified {
         Ok(hs) => hs,
         Err(err) => {
@@ -636,7 +650,8 @@ async fn cli_admit_lan(inc: quinn::Incoming, allow_unpaired: bool) -> Option<Cli
             format!("{name} ({addr}, unpaired {id})")
         }
     };
-    Some((conn, peer, hs))
+    hs.finish(true, "").await.ok()?;
+    host::open_control(conn, peer, None, false).await
 }
 
 #[cfg(target_os = "windows")]
@@ -693,7 +708,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             info(format!("plugins loaded\n  capture: {}\n  encoder: {}", sc_path.display(), amf_path.display()));
 
             let profile = build_profile(height, fps, quality)?;
-            let bind_addr = parse_target_addr(&bind, 50680)?;
+            let bind_addr = parse_target_addr(&bind, DEFAULT_HOST_PORT)?;
             let factory = Arc::new(WinPipelineFactory);
             let monitors = stream_host::VideoPipelineFactory::enumerate_monitors(factory.as_ref());
             info(format!("monitors found: {}", monitors.len()));
@@ -756,6 +771,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                     );
                 }
                 // 已配对设备经信令找到本机后打洞直连；信令端点起不来时只保留局域网 IP 直连
+                let lan_store = Store::open()?;
                 let p2p_sink = cli_sink();
                 let mut p2p = if no_p2p {
                     None
@@ -791,7 +807,12 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                     diag::warn!("host: --allow-unpaired-lan is on: any device on the LAN can connect and control this machine");
                 }
                 let mut lan_pending: tokio::task::JoinSet<Option<CliLanAdmitted>> = tokio::task::JoinSet::new();
+                let mut paired_wait = None;
+                let mut retry = tokio::time::Instant::now() + host::RETRY_AFTER;
                 'accept: loop {
+                    if paired_wait.is_none() && let Some((store, ep)) = &p2p {
+                        paired_wait = Some(host::accept_paired(ep.clone(), store.clone(), p2p_sink.clone()));
+                    }
                     // 三个来源：Ctrl+C、局域网 IP 直连、已配对设备的打洞直连
                     let accepted = tokio::select! {
                         _ = tokio::signal::ctrl_c() => break 'accept,
@@ -801,67 +822,56 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                             if lan_pending.len() >= 8 {
                                 inc.refuse();
                             } else {
-                                lan_pending.spawn(cli_admit_lan(inc, allow_unpaired_lan));
+                                lan_pending.spawn(cli_admit_lan(inc, allow_unpaired_lan, lan_store.clone()));
                             }
                             continue 'accept;
                         }
                         Some(joined) = lan_pending.join_next(), if !lan_pending.is_empty() => {
-                            let Ok(Some((conn, peer, hs))) = joined else { continue 'accept };
-                            match tokio::time::timeout(std::time::Duration::from_secs(5), hs.finish(true, "")).await {
-                                Ok(Ok(())) => Some((conn, peer, None)),
-                                _ => {
-                                    diag::warn!("host: LAN handshake with {} failed", conn.remote_address());
-                                    conn.close(1u32.into(), b"handshake failed");
-                                    continue 'accept;
+                            joined.ok().flatten()
+                        }
+                        result = host::poll_slot(&mut paired_wait) => {
+                            paired_wait = None;
+                            match result {
+                                Ok(candidate) => candidate,
+                                Err(err) => {
+                                    diag::warn!("host: paired endpoint unavailable, retrying: {err:#}");
+                                    if let Some((_, ep)) = p2p.take() { ep.close().await; }
+                                    retry = tokio::time::Instant::now() + host::RETRY_AFTER;
+                                    None
                                 }
                             }
                         }
-                        res = async {
-                            match &p2p {
-                                Some((store, endpoint)) => {
-                                    peerlink::tunnel::accept(endpoint, store, stream_transport_config(), &p2p_sink).await
-                                }
-                                None => std::future::pending().await,
+                        _ = tokio::time::sleep_until(retry), if !no_p2p && p2p.is_none() => {
+                            if let Ok(store) = Store::open()
+                                && let Ok(ep) = peerlink::tunnel::bind_host(&store).await
+                            {
+                                p2p = Some((store, ep));
                             }
-                        } => match res {
-                            Ok((device, tunnel, report)) => {
-                                info(format!("{report}"));
-                                let peer = format!("{} ({})", device.name, tunnel.peer_addr());
-                                Some((tunnel.conn.clone(), peer, Some(tunnel)))
-                            }
-                            Err(err) => {
-                                diag::warn!("host: stopped waiting for paired devices: {err:#}");
-                                None
-                            }
-                        },
+                            retry = tokio::time::Instant::now() + host::RETRY_AFTER;
+                            continue;
+                        }
                     };
-                    let Some((conn, peer, tunnel)) = accepted else {
-                        p2p = None;
+                    let Some(host::Accepted { conn, peer, tunnel, opened, .. }) = accepted else { continue };
+                    let Ok(_lease) = host::SessionLease::claim() else {
+                        conn.close(1u32.into(), &stream_proto::host_ended_reason("busy"));
                         continue;
                     };
-                    // 一次只服务一路：其余还没放行的局域网连接作废。整个集合换出来再收尾：abort 对已经
-                    // 跑完的任务不起作用，结果留在集合里的话，会话结束后下一轮会把它取出来直接放行
-                    let mut stale = std::mem::take(&mut lan_pending);
-                    stale.abort_all();
-                    tokio::spawn(async move {
-                        while let Some(joined) = stale.join_next().await {
-                            if let Ok(Some((conn, _, hs))) = joined {
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_secs(5),
-                                    hs.finish(false, "对方电脑正在被别人控制"),
-                                )
-                                .await;
-                                // 留一点时间让答复送到再断开
-                                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                                conn.close(1u32.into(), b"busy");
-                            }
-                        }
-                    });
+                    paired_wait = None;
+                    host::refuse_pending_lan(&mut lan_pending);
                     info(format!("controller connected peer={peer}"));
                     emit(serde_json::json!({ "event": "connected", "peer": peer }));
                     // 会话放到独立任务里：Ctrl+C 时先关闭连接，让会话正常拆除管线后再退出
-                    let mut session = tokio::spawn(run_host_session(conn.clone(), factory.clone(), cfg.clone()));
+                    let session_conn = conn.clone();
+                    let (session_factory, session_cfg) = (factory.clone(), cfg.clone());
+                    let mut session = tokio::spawn(async move {
+                        if opened.is_probe() {
+                            stream_proto::probe::serve(session_conn, opened.tx, opened.rx).await?;
+                            return Ok(Default::default());
+                        }
+                        stream_host::run_host_session_with(session_conn, opened, session_factory, session_cfg).await
+                    });
                     let (res, quit) = tokio::select! {
+                        _ = host::refuse_while_busy(Some(&server)) => unreachable!(),
                         res = &mut session => (res, false),
                         _ = tokio::signal::ctrl_c() => {
                             conn.close(0u32.into(), &stream_proto::host_ended_reason("exit"));
@@ -1061,7 +1071,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
         | Command::ScanGstPlugins
         | Command::ElevationTask { .. }
         | Command::Service { .. }
-        | Command::Agent
+        | Command::Agent { .. }
         | Command::PromptAllow { .. }
         | Command::Pair { .. }
         | Command::Devices
@@ -1144,7 +1154,7 @@ fn run_macos_command(cmd: Command) -> Result<()> {
         | Command::ScanGstPlugins
         | Command::ElevationTask { .. }
         | Command::Service { .. }
-        | Command::Agent
+        | Command::Agent { .. }
         | Command::PromptAllow { .. }
         | Command::Pair { .. }
         | Command::Devices
@@ -1172,12 +1182,13 @@ pub fn run() -> Result<()> {
     let cmd = cli.cmd.unwrap_or(Command::Gui);
     if matches!(cmd, Command::ScanGstPlugins) {
         #[cfg(target_os = "windows")]
-        return media_win::scan_gst_plugins();
+        return unsafe { media_win::scan_gst_plugins() };
         #[cfg(not(target_os = "windows"))]
         return Ok(());
     }
     if let Command::PromptAllow { peer, timeout } = &cmd {
-        let allow = gui::run_prompt_allow(peer.clone(), *timeout);
+        start_log(&cmd);
+        let allow = gui::run_prompt_allow(stream_proto::chain::display_name(peer), (*timeout).min(120));
         std::process::exit(if allow { prompt::EXIT_ALLOW } else { prompt::EXIT_DENY });
     }
     if let Command::ElevationTask { action } = &cmd {
@@ -1201,10 +1212,10 @@ pub fn run() -> Result<()> {
                 }
             };
         }
-        Command::Agent => {
+        Command::Agent { stop_event } => {
             // 改环境变量必须赶在起 Tokio 运行时等其他线程之前（Rust 2024 起 set_var 为 unsafe）
-            media_win::prepare_gstreamer_env();
-            return agent::run();
+            unsafe { media_win::prepare_gstreamer_env() };
+            return agent::run(stop_event.as_deref());
         }
         _ => {}
     }
@@ -1234,7 +1245,7 @@ pub fn run() -> Result<()> {
         }
         // 放在单实例检查和提权重启之后：退出的那份进程不必白白扫描插件
         #[cfg(target_os = "windows")]
-        media_win::prepare_gstreamer_env();
+        unsafe { media_win::prepare_gstreamer_env() };
         start_log(&cmd);
         if to_tray {
             diag::log!("app: started in tray (autostart)");
@@ -1249,7 +1260,20 @@ pub fn run() -> Result<()> {
     }
     // 其余子命令（host、connect、probe 等）同样在起运行时之前准备好 GStreamer 环境变量
     #[cfg(target_os = "windows")]
-    media_win::prepare_gstreamer_env();
+    unsafe { media_win::prepare_gstreamer_env() };
+    if let Command::Connect { plugin_dir: Some(dir), .. } = &cmd {
+        if !dir.is_dir() {
+            bail!("插件目录不存在：{}", dir.display());
+        }
+        let mut paths = vec![dir.canonicalize()?];
+        if let Some(existing) = std::env::var_os("GST_PLUGIN_PATH_1_0")
+            .or_else(|| std::env::var_os("GST_PLUGIN_PATH"))
+        {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        // SAFETY: CLI 初始化期间，无日志线程、媒体线程或 Tokio 运行时。
+        unsafe { std::env::set_var("GST_PLUGIN_PATH_1_0", std::env::join_paths(paths)?) };
+    }
     if matches!(
         cmd,
         Command::Pair { .. } | Command::Devices | Command::Unpair { .. } | Command::Doctor
@@ -1297,4 +1321,17 @@ fn run_platform_command(cmd: Command) -> Result<()> {
     return run_macos_command(cmd);
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     return run_other_command(cmd);
+}
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn prompt_peer_is_data_even_if_it_looks_like_an_option() {
+        for name in ["-x", "--help", "--tray", "名字 有 空格"] {
+            let cli = Cli::try_parse_from(["ggyc", "prompt-allow", &format!("--peer={name}"), "--timeout", "10"]).unwrap();
+            assert!(!cli.tray);
+            assert!(matches!(cli.cmd, Some(Command::PromptAllow { peer, timeout: 10 }) if peer == name));
+        }
+    }
 }

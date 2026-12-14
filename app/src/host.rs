@@ -91,14 +91,14 @@ impl HostExit {
 impl HostHandle {
     pub fn stop(&self) {
         self.cancel.cancel();
-        if let Some(conn) = self.disconnect_peer.lock().unwrap().take() {
+        if let Some(conn) = self.disconnect_peer.lock().unwrap_or_else(|e| e.into_inner()).take() {
             conn.close(0u32.into(), &stream_proto::host_ended_reason("stop"));
         }
     }
 
     /// 断开当前连进来的人（被控循环接着等下一个）。
     pub fn disconnect_peer(&self) {
-        if let Some(conn) = self.disconnect_peer.lock().unwrap().take() {
+        if let Some(conn) = self.disconnect_peer.lock().unwrap_or_else(|e| e.into_inner()).take() {
             conn.close(0u32.into(), &stream_proto::host_ended_reason("disconnect"));
         }
     }
@@ -120,7 +120,7 @@ impl Drop for ExitGuard {
 
 /// 加载被控端要用的 GStreamer 插件（采集和编码）。
 pub fn init_plugins() -> Result<()> {
-    let dir = crate::backend::resolve_plugin_dir_auto()?;
+    let dir = crate::resolve_plugin_dir(None)?;
     media_win::init_gstreamer(&dir)
 }
 
@@ -130,7 +130,6 @@ pub fn spawn(rt: &tokio::runtime::Handle, hooks: Arc<dyn HostHooks>) -> HostHand
     let disconnect_peer: Arc<Mutex<Option<quinn::Connection>>> = Arc::new(Mutex::new(None));
     let (exit_tx, exited) = watch::channel(false);
     let handle = HostHandle { cancel: cancel.clone(), disconnect_peer: disconnect_peer.clone(), exited };
-    hooks.set_status(HostStatus::Starting);
     rt.spawn(async move {
         let _guard = ExitGuard(exit_tx);
         let status = match run(hooks.clone(), cancel, disconnect_peer).await {
@@ -143,26 +142,85 @@ pub fn spawn(rt: &tokio::runtime::Handle, hooks: Arc<dyn HostHooks>) -> HostHand
 }
 
 /// 等到的一个连接：连接、显示用的对方名字、打洞通道（局域网直连没有）、是不是用临时连接码连的。
-type Accepted = (quinn::Connection, String, Option<Tunnel>, bool);
+pub(crate) struct Accepted {
+    pub conn: quinn::Connection,
+    pub peer: String,
+    pub tunnel: Option<Tunnel>,
+    pub via_temp_code: bool,
+    pub opened: stream_host::OpenedControl,
+}
 
-/// 同时在握手、核对身份、等本机用户确认的局域网连接最多几条；再多的直接拒绝。
 const MAX_PENDING_LAN: usize = 8;
-
-/// 局域网 QUIC 握手的时限（quinn 自己也有空闲超时，这里兜底）。
 const LAN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// 连上后等控制端打开控制流、发出第一条消息的时限。
-const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// 给主控端发放行答复的时限。
 const LAN_VERDICT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(3);
 
-/// 核对过身份、本机也同意放行，只差答复主控端的局域网连接。答复由主循环在确定接下来
-/// 服务它的时候再发，保证同一时刻只放行一路会话。
-struct LanAdmitted {
-    conn: quinn::Connection,
-    label: String,
-    hs: peerlink::lan_auth::LanHandshake,
+// Keep the named kernel object alive for the whole session. No thread ownership:
+// the Tokio future can migrate between workers. A crash releases the handle too.
+pub(crate) struct SessionLease { _handle: std::os::windows::io::OwnedHandle }
+
+impl SessionLease {
+    pub fn claim() -> Result<Self, String> {
+        Self::named(r"Global\GGYC.Host.Active")
+    }
+
+    fn named(name: &str) -> Result<Self, String> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::{Foundation::{GetLastError, ERROR_ALREADY_EXISTS}, System::Threading::CreateMutexW};
+        let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let busy = || "对方电脑正在被控制或测速，请稍后再试".to_string();
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            if handle.is_null() { return Err(busy()); }
+            let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+            let guard = Self { _handle: std::os::windows::io::OwnedHandle::from_raw_handle(handle) };
+            if exists { return Err(busy()); }
+            Ok(guard)
+        }
+    }
+}
+
+pub(crate) type AcceptFuture = BoxFuture<Result<Option<Accepted>>>;
+
+pub(crate) async fn poll_slot<T>(slot: &mut Option<BoxFuture<T>>) -> T {
+    match slot {
+        Some(wait) => wait.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// During a stream or link test, actively refuse new LAN handshakes instead
+/// of leaving them in the QUIC backlog until the current session ends.
+pub(crate) async fn refuse_while_busy(server: Option<&stream_proto::LanServer>) {
+    if let Some(server) = server {
+        while let Some(incoming) = server.accept().await {
+            incoming.refuse();
+            tokio::task::yield_now().await;
+        }
+    }
+    std::future::pending().await
+}
+
+pub(crate) fn accept_paired(ep: peerlink::tunnel::Endpoint, store: Store, sink: Sink) -> AcceptFuture {
+    Box::pin(async move {
+        let (device, tunnel, report) = peerlink::tunnel::accept(&ep, &store, stream_transport_config(), &sink).await?;
+        diag::log!("host: {report}");
+        let peer = format!("{}（{}）", device.name, tunnel.peer_addr());
+        Ok(open_control(tunnel.conn.clone(), peer, Some(tunnel), false).await)
+    })
+}
+
+pub(crate) async fn open_control(
+    conn: quinn::Connection, peer: String, tunnel: Option<Tunnel>, via_temp_code: bool,
+) -> Option<Accepted> {
+    match stream_host::accept_control(&conn).await {
+        Ok(opened) => Some(Accepted { conn, peer, tunnel, via_temp_code, opened }),
+        Err(err) => {
+            diag::warn!("host: {peer} control handshake failed: {err:#}");
+            conn.close(1u32.into(), b"invalid hello");
+            None
+        }
+    }
 }
 
 async fn run(
@@ -194,25 +252,9 @@ async fn run(
     let lan_addr = server.as_ref().map(|s| s.local_addr().to_string()).unwrap_or_default();
 
     let p2p_sink: Sink = Arc::new(|ev| diag::log!("host-p2p: {ev:?}"));
-    let signal = tokio::select! {
-        _ = cancel.cancelled() => None,
-        res = hooks.signal_endpoint() => Some(res),
-    };
-    let Some(signal) = signal else {
-        if let Some(s) = &server {
-            s.close();
-        }
-        return Ok(());
-    };
-    let mut p2p = match signal {
-        Ok(ep) => Some(ep),
-        Err(err) => {
-            diag::warn!("host: P2P signaling endpoint failed to start (LAN direct only): {err:#}");
-            None
-        }
-    };
-
-    // 回答局域网里的自动发现请求，带上实际的串流端口和被控身份；被控循环停了就不再回答
+    let mut p2p: Option<peerlink::tunnel::Endpoint> = None;
+    let mut binding_paired = None;
+    let mut binding_temp: Option<BoxFuture<Result<peerlink::tunnel::Endpoint>>> = None;
     let discovery = match (&server, discovery_on) {
         (Some(server), true) => {
             let announce = stream_proto::discovery::Announce {
@@ -248,9 +290,12 @@ async fn run(
     };
 
     // 临时连接：用临时连接码推出的临时身份另开一个端点等人，和设备端点互不干扰
+    let confirm_gate = Arc::new(Semaphore::new(1));
     let approver: peerlink::tunnel::Approver = {
+        let gate = confirm_gate.clone();
         let hooks = hooks.clone();
         Arc::new(move |name: String| {
+            let gate = gate.clone();
             let hooks = hooks.clone();
             Box::pin(async move {
                 if let Err(reason) = hooks.unattended_check() {
@@ -265,40 +310,54 @@ async fn run(
                 if !hooks.config().temp_require_confirm {
                     return true;
                 }
+                let Ok(_permit) = gate.try_acquire() else { return false };
                 hooks.ask_allow(name).await
             })
         })
     };
-    let mut temp: Option<(peerlink::tunnel::Endpoint, ShortCode)> = None;
+    let mut temp: Option<peerlink::tunnel::Endpoint> = None;
+    let mut attempts: Option<Arc<peerlink::tunnel::TempAttempts>> = None;
     let temp_changed = hooks.temp_code_changed();
     let mut last_listening: Option<HostStatus> = None;
 
     // 局域网直连的握手和准入放到单独的任务里做：慢连接、等本机用户点“允许”都不能卡住主循环
     // （否则别的接入方式和停止都没反应）。结果回到主循环，由主循环决定放行哪一个。
-    let mut lan_pending: JoinSet<Option<LanAdmitted>> = JoinSet::new();
-    // 同一时刻只弹一个“是否允许”窗口
-    let confirm_gate = Arc::new(Semaphore::new(1));
-
+    let mut lan_pending = JoinSet::<Option<Accepted>>::new();
+    let mut paired_wait: Option<AcceptFuture> = None;
+    let mut temp_wait: Option<AcceptFuture> = None;
+    let mut retry_temp = tokio::time::Instant::now();
+    let mut retry_paired = tokio::time::Instant::now();
+    let mut refresh = tokio::time::interval(Duration::from_secs(600));
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while !cancel.is_cancelled() {
-        // 码换了（手动换、按天到期、口令错太多次、被用过）就用新码重新上线
         if temp_on {
             let code = hooks.temp_code();
-            if temp.as_ref().map(|(_, c)| c) != Some(&code) {
-                if let Some((ep, _)) = temp.take() {
-                    close_endpoint(ep).await;
-                }
-                // 绑定期间收到停止也要马上退出
-                let bound = tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    res = peerlink::tunnel::bind_temp(&code) => res,
-                };
-                match bound {
-                    Ok(ep) => temp = Some((ep, code)),
-                    Err(err) => diag::warn!("host: temp connection endpoint failed to start: {err:#}"),
-                }
+            if attempts.as_ref().is_none_or(|a| a.code() != &code) {
+                temp_wait = None;
+                binding_temp = None;
+                if let Some(ep) = temp.take() { close_endpoint(ep).await; }
+                attempts = Some(Arc::new(peerlink::tunnel::TempAttempts::new(code.clone())));
+                retry_temp = tokio::time::Instant::now();
+            }
+            if temp.is_none() && binding_temp.is_none() && tokio::time::Instant::now() >= retry_temp {
+                binding_temp = Some(Box::pin(async move { peerlink::tunnel::bind_temp(&code).await }));
             }
         }
-
+        if p2p.is_none() && binding_paired.is_none() && tokio::time::Instant::now() >= retry_paired {
+            binding_paired = Some(hooks.signal_endpoint());
+        }
+        // Retain every in-flight future until that specific operation completes.
+        if paired_wait.is_none() && let Some(ep) = &p2p {
+            paired_wait = Some(accept_paired(ep.clone(), hooks.store().clone(), p2p_sink.clone()));
+        }
+        if temp_wait.is_none() && let (Some(ep), Some(attempts)) = (temp.clone(), attempts.clone()) {
+            let (approve, sink) = (approver.clone(), p2p_sink.clone());
+            temp_wait = Some(Box::pin(async move {
+                let (peer, tunnel, _) = peerlink::tunnel::accept_temp_with_attempts(&ep, &attempts, &approve, stream_transport_config(), &sink).await?;
+                let label = format!("{}（临时连接）", peer.name);
+                Ok(open_control(tunnel.conn.clone(), label, Some(tunnel), true).await)
+            }));
+        }
         let listening = HostStatus::Listening { lan_addr: lan_addr.clone(), p2p_online: p2p.is_some() };
         if Some(&listening) != last_listening.as_ref() {
             diag::log!("host: waiting for connections lan={lan_addr} p2p={} temp={}", p2p.is_some(), temp.is_some());
@@ -309,8 +368,31 @@ async fn run(
         let accepted: Option<Accepted> = tokio::select! {
             _ = cancel.cancelled() => break,
             _ = temp_changed.notified() => continue,
-            // 定期回到循环开头，检查临时连接码是否按天到期
-            _ = tokio::time::sleep(Duration::from_secs(600)) => continue,
+            _ = refresh.tick() => continue,
+            _ = tokio::time::sleep_until(retry_temp), if temp_on && temp.is_none() && binding_temp.is_none() => continue,
+            _ = tokio::time::sleep_until(retry_paired), if p2p.is_none() && binding_paired.is_none() => continue,
+            res = poll_slot(&mut binding_paired) => {
+                binding_paired = None;
+                match res {
+                    Ok(ep) => p2p = Some(ep),
+                    Err(err) => {
+                        diag::warn!("host: signaling unavailable, retrying: {err:#}");
+                        retry_paired = tokio::time::Instant::now() + RETRY_AFTER;
+                    }
+                }
+                continue;
+            }
+            res = poll_slot(&mut binding_temp) => {
+                binding_temp = None;
+                match res {
+                    Ok(ep) => temp = Some(ep),
+                    Err(err) => {
+                        diag::warn!("host: temp endpoint unavailable: {err:#}");
+                        retry_temp = tokio::time::Instant::now() + RETRY_AFTER;
+                    }
+                }
+                continue;
+            }
             incoming = async {
                 match &server {
                     Some(server) => server.accept().await,
@@ -327,69 +409,38 @@ async fn run(
                 continue;
             }
             Some(joined) = lan_pending.join_next(), if !lan_pending.is_empty() => {
-                let Ok(Some(LanAdmitted { conn, label, hs })) = joined else { continue };
-                // 核对期间可能已经有别的会话占上了（比如服务那边被人连了）：放行前再问一次
-                if let Err(reason) = hooks.may_accept() {
-                    diag::warn!("host: LAN connection {label} refused at admission: {reason}");
-                    refuse_lan_later(conn, hs, reason);
-                    continue;
-                }
-                match tokio::time::timeout(LAN_VERDICT_TIMEOUT, hs.finish(true, "")).await {
-                    Ok(Ok(())) => Some((conn, label, None, false)),
-                    Ok(Err(err)) => {
-                        diag::warn!("host: LAN handshake with {} failed: {err:#}", conn.remote_address());
-                        conn.close(1u32.into(), b"handshake failed");
-                        continue;
-                    }
-                    Err(_) => {
-                        diag::warn!("host: LAN handshake with {} timed out", conn.remote_address());
-                        conn.close(1u32.into(), b"handshake timeout");
+                joined.ok().flatten()
+            }
+            res = poll_slot(&mut temp_wait) => {
+                temp_wait = None;
+                match res {
+                    Ok(candidate) => candidate,
+                    Err(err) => {
+                        if let Some(ep) = temp.take() { close_endpoint(ep).await; }
+                        if err.is::<peerlink::tunnel::TempCodeExhausted>() {
+                            hooks.rotate_temp_code();
+                        } else {
+                            diag::warn!("host: temporary endpoint failed, retrying: {err:#}");
+                            retry_temp = tokio::time::Instant::now() + RETRY_AFTER;
+                        }
                         continue;
                     }
                 }
             }
-            res = async {
-                match &temp {
-                    Some((ep, code)) => peerlink::tunnel::accept_temp(ep, code, &approver, stream_transport_config(), &p2p_sink).await,
-                    None => std::future::pending().await,
-                }
-            } => match res {
-                Ok((peer, tunnel, _report)) => {
-                    let label = format!("{}（临时连接）", peer.name);
-                    Some((tunnel.conn.clone(), label, Some(tunnel), true))
-                }
-                Err(err) => {
-                    if err.is::<peerlink::tunnel::TempCodeExhausted>() {
-                        diag::warn!("host: temp code rotated automatically: {err}");
-                        hooks.rotate_temp_code();
-                    } else {
-                        diag::warn!("host: stopped waiting for temp connections: {err:#}");
-                        temp = None;
+            res = poll_slot(&mut paired_wait) => {
+                paired_wait = None;
+                match res {
+                    Ok(candidate) => candidate,
+                    Err(err) => {
+                        diag::warn!("host: P2P accept failed, retrying: {err:#}");
+                        p2p = None;
+                        retry_paired = tokio::time::Instant::now() + RETRY_AFTER;
+                        continue;
                     }
-                    continue;
-                }
-            },
-            res = async {
-                match &p2p {
-                    Some(ep) => peerlink::tunnel::accept(ep, hooks.store(), stream_transport_config(), &p2p_sink).await,
-                    None => std::future::pending().await,
-                }
-            } => match res {
-                Ok((dev, tunnel, _report)) => {
-                    let peer = format!("{}（{}）", dev.name, tunnel.peer_addr());
-                    Some((tunnel.conn.clone(), peer, Some(tunnel), false))
-                }
-                Err(err) => {
-                    diag::warn!("host: P2P stopped waiting: {err:#}");
-                    p2p = None;
-                    continue;
                 }
             }
         };
-        let Some((conn, peer, tunnel, via_temp_code)) = accepted else {
-            continue;
-        };
-        // 每接入一路会话前问一次 hooks（临时码和局域网在准入时也问过，这里兜底竞态，也覆盖已配对打洞）
+        let Some(Accepted { conn, peer, tunnel, via_temp_code, opened }) = accepted else { continue };
         if let Err(reason) = hooks.may_accept() {
             diag::warn!("host: refused connection from {peer}: {reason}");
             conn.close(1u32.into(), &stream_proto::host_ended_reason("refused"));
@@ -399,29 +450,7 @@ async fn run(
             continue;
         }
         // 先读控制端的第一条消息：只来做网络测试的，陪它测完就接着等，不算“被控制”
-        let opened = tokio::select! {
-            _ = cancel.cancelled() => None,
-            res = tokio::time::timeout(HELLO_TIMEOUT, stream_host::accept_control(&conn)) => match res {
-                Ok(Ok(opened)) => Some(opened),
-                Ok(Err(err)) => {
-                    diag::warn!("host: {peer} did not open a control stream: {err:#}");
-                    None
-                }
-                Err(_) => {
-                    diag::warn!("host: {peer} did not say hello within {HELLO_TIMEOUT:?}");
-                    None
-                }
-            },
-        };
-        let Some(opened) = opened else {
-            conn.close(1u32.into(), b"no hello");
-            if let Some(t) = tunnel {
-                t.close().await;
-            }
-            continue;
-        };
-        // 控制链绕回了本机（本机连本机，或 A → B → A 这样绕回来）：先不开始，告诉控制端，
-        // 由它问用户要不要继续（确认后会带 allow_loop 重新连）
+        // Authentication and Hello have already completed in independent accept futures.
         let chain = match &opened.hello {
             stream_proto::ControlMessage::Hello { chain, .. } => chain.clone(),
             _ => Vec::new(),
@@ -439,34 +468,23 @@ async fn run(
             }
             continue;
         }
-        if opened.is_probe() {
-            diag::log!("host: network test requested by {peer}");
-            *disconnect_peer.lock().unwrap() = Some(conn.clone());
-            let stream_host::OpenedControl { tx, rx, .. } = opened;
-            tokio::select! {
-                _ = cancel.cancelled() => {}
-                res = stream_proto::probe::serve(conn.clone(), tx, rx) => {
-                    if let Err(err) = res {
-                        diag::warn!("host: network test with {peer} ended: {err:#}");
-                    }
-                }
-            }
-            *disconnect_peer.lock().unwrap() = None;
-            conn.close(0u32.into(), b"probe done");
-            if let Some(t) = tunnel {
-                t.close().await;
-            }
-            diag::log!("host: network test with {peer} finished");
+        let Ok(_lease) = SessionLease::claim() else {
+            conn.close(1u32.into(), &stream_proto::host_ended_reason("busy"));
             continue;
-        }
-
-        // 开始服务这一路：其余还在核对、等确认的局域网连接一律作废（和以前一样，会话期间不接新的）
+        };
         refuse_pending_lan(&mut lan_pending);
-
-        *disconnect_peer.lock().unwrap() = Some(conn.clone());
+        temp_wait = None;
+        paired_wait = None;
+        // An in-flight binding may own the shared signal-slot mutex.
+        binding_paired = None;
+        binding_temp = None;
+        let is_probe = opened.is_probe();
+        *disconnect_peer.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn.clone());
         hooks.set_status(HostStatus::Controlled {
             peer: peer.clone(),
             since_unix: now_unix_secs(),
+            is_probe,
+            p2p_online: p2p.is_some(),
             lan_addr: lan_addr.clone(),
             chain,
         });
@@ -474,40 +492,50 @@ async fn run(
 
         // 无人操作自动断开计时
         let config = hooks.config();
-        let idle_mins = config.idle_disconnect_mins;
-        let mut session = tokio::spawn(run_host_session_with(conn.clone(), opened, factory.clone(), cfg.clone()));
-
-        tokio::select! {
-            _ = &mut session => {}
-            _ = cancel.cancelled() => {
-                conn.close(0u32.into(), &stream_proto::host_ended_reason("stopped"));
-                let _ = session.await;
-            }
-            _ = async {
-                if idle_mins > 0 {
-                    tokio::time::sleep(Duration::from_secs(u64::from(idle_mins) * 60)).await;
-                } else {
-                    std::future::pending::<()>().await;
+        let mut cfg = cfg.clone();
+        cfg.default_profile = config.default_preset.to_video_profile();
+        cfg.default_monitor = config.monitor;
+        cfg.idle_timeout = (config.idle_disconnect_mins != 0)
+            .then(|| Duration::from_secs(u64::from(config.idle_disconnect_mins) * 60));
+        if is_probe {
+            diag::log!("host: network test requested by {peer}");
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = refuse_while_busy(server.as_ref()) => unreachable!(),
+                res = stream_proto::probe::serve(conn.clone(), opened.tx, opened.rx) => {
+                    if let Err(err) = res { diag::warn!("host: network test with {peer} ended: {err:#}"); }
                 }
-            } => {
-                diag::warn!("host: session hit {idle_mins} min safety limit, disconnecting");
-                conn.close(0u32.into(), &stream_proto::host_ended_reason("idle-timeout"));
-                let _ = session.await;
+            }
+            conn.close(0u32.into(), b"probe done");
+        } else {
+            let mut session = tokio::spawn(run_host_session_with(conn.clone(), opened, factory.clone(), cfg));
+            tokio::select! {
+                _ = refuse_while_busy(server.as_ref()) => unreachable!(),
+                res = &mut session => match res {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => diag::warn!("host: session failed: {err:#}"),
+                    Err(err) => diag::warn!("host: session task failed: {err}"),
+                },
+                _ = cancel.cancelled() => {
+                    conn.close(0u32.into(), &stream_proto::host_ended_reason("stopped"));
+                    let _ = session.await;
+                }
             }
         }
-        *disconnect_peer.lock().unwrap() = None;
+        *disconnect_peer.lock().unwrap_or_else(|e| e.into_inner()) = None;
         diag::log!("host: controller disconnected: {peer}");
         if let Some(t) = tunnel {
             t.close().await;
         }
         // 设置为“每次连接后换”时，用过的临时连接码作废
-        if via_temp_code && config.temp_code_rotation == TempCodeRotation::EachSession {
+        if via_temp_code && hooks.config().temp_code_rotation == TempCodeRotation::EachSession {
             hooks.rotate_temp_code();
         }
     }
 
     // 收尾：关掉所有端点并等它们真正关完，端口才能马上被下一个循环重新绑定
     refuse_pending_lan(&mut lan_pending);
+    drop((paired_wait, temp_wait, binding_paired, binding_temp));
     if let Some(d) = discovery {
         d.abort();
         let _ = d.await;
@@ -515,7 +543,7 @@ async fn run(
     // 信令端点（p2p）是 `hooks.signal_endpoint()` 借来的、全进程共享的（界面里主动连接、在线探测、
     // 诊断、配对都在用），只放掉自己这份引用，不能关；临时码端点和局域网监听是本循环独占的，才关
     drop(p2p.take());
-    if let Some((ep, _)) = temp.take() {
+    if let Some(ep) = temp.take() {
         close_endpoint(ep).await;
     }
     if let Some(server) = server {
@@ -553,8 +581,8 @@ async fn close_endpoint(ep: peerlink::tunnel::Endpoint) {
 /// （多半是上一个循环还没释放），仍不行才退到随机端口。绑定期间收到停止返回 `None`。
 async fn bind_lan(port: u16, cancel: &CancellationToken) -> Option<Result<stream_proto::LanServer>> {
     use stream_proto::LanServer;
-    let random: SocketAddr = "0.0.0.0:0".parse().unwrap();
-    let bind_addr: SocketAddr = format!("0.0.0.0:{port}").parse().unwrap_or_else(|_| "0.0.0.0:50680".parse().unwrap());
+    let random = SocketAddr::from(([0, 0, 0, 0], 0));
+    let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
     if bind_addr.port() != 0 {
         let started = tokio::time::Instant::now();
         loop {
@@ -578,30 +606,18 @@ async fn bind_lan(port: u16, cancel: &CancellationToken) -> Option<Result<stream
 }
 
 /// 告诉局域网对方“不行”（附原因），让答复先送到再断开；不占着调用方。
-fn refuse_lan_later(conn: quinn::Connection, hs: peerlink::lan_auth::LanHandshake, reason: String) {
-    tokio::spawn(async move {
-        let _ = tokio::time::timeout(LAN_VERDICT_TIMEOUT, hs.finish(false, &reason)).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        conn.close(1u32.into(), b"refused");
-    });
-}
-
-/// 作废所有还没放行的局域网连接：已经核对完的告诉对方“正忙”，还在进行的直接取消（连接随之关闭）。
-fn refuse_pending_lan(pending: &mut JoinSet<Option<LanAdmitted>>) {
-    // 整个集合换出来：abort 对已经跑完（或正好在 abort 时跑完）的任务不起作用，它们的放行结果
-    // 要是留在主循环的集合里，会话结束后会被 join_next 取出来直接放行
+pub(crate) fn refuse_pending_lan(pending: &mut JoinSet<Option<Accepted>>) {
     let mut old = std::mem::take(pending);
     old.abort_all();
     tokio::spawn(async move {
         while let Some(joined) = old.join_next().await {
-            if let Ok(Some(LanAdmitted { conn, hs, .. })) = joined {
-                refuse_lan_later(conn, hs, "对方电脑正在被别人控制".into());
+            if let Ok(Some(admission)) = joined {
+                admission.conn.close(1u32.into(), &stream_proto::host_ended_reason("busy"));
             }
         }
     });
 }
 
-/// 未配对的局域网来客要怎么处理。
 #[derive(Debug, PartialEq, Eq)]
 enum UnpairedLan {
     /// 直接拒绝（给对方看的原因）
@@ -621,8 +637,8 @@ fn unpaired_lan_policy(unattended: Result<(), String>) -> UnpairedLan {
 
 /// 局域网直连：完成 QUIC 握手并核对对方身份。已配对设备直接通过；没配对的按 [`unpaired_lan_policy`]
 /// 处理（同一时刻只弹一个确认窗口，已经有窗口在等时直接拒绝）。
-/// 通过时返回待答复的连接（由主循环答复）；拒绝时已经答复并断开，返回 `None`。
-async fn admit_lan(hooks: Arc<dyn HostHooks>, confirm_gate: Arc<Semaphore>, inc: quinn::Incoming) -> Option<LanAdmitted> {
+/// 通过后在本任务中完成答复与 Hello 握手，再交回主循环。
+async fn admit_lan(hooks: Arc<dyn HostHooks>, confirm_gate: Arc<Semaphore>, inc: quinn::Incoming) -> Option<Accepted> {
     let addr = inc.remote_address();
     let conn = match tokio::time::timeout(LAN_HANDSHAKE_TIMEOUT, inc).await {
         Ok(Ok(conn)) => conn,
@@ -669,7 +685,16 @@ async fn admit_lan(hooks: Arc<dyn HostHooks>, confirm_gate: Arc<Semaphore>, inc:
         }
     };
     if ok {
-        return Some(LanAdmitted { conn, label, hs });
+        if let Err(reason) = hooks.may_accept() {
+            let _ = hs.finish(false, &reason).await;
+            return None;
+        }
+        if let Err(err) = hs.finish(true, "").await {
+            diag::warn!("host: LAN handshake with {addr} failed: {err:#}");
+            conn.close(1u32.into(), b"handshake failed");
+            return None;
+        }
+        return open_control(conn, label, None, false).await;
     }
     diag::warn!("host: LAN connection from {addr} refused: {reason}");
     let _ = tokio::time::timeout(LAN_VERDICT_TIMEOUT, hs.finish(false, &reason)).await;
@@ -685,8 +710,19 @@ mod tests {
 
     /// 关掉“临时连接要本机确认”也不能放过未配对的局域网来客：要么拒绝，要么问本机用户。
     #[test]
+    fn session_lease_is_exclusive_and_released_on_drop() {
+        let name = format!(r"Local\GGYC.Test.{}", std::process::id());
+        let guard = SessionLease::named(&name).unwrap();
+        assert!(SessionLease::named(&name).is_err());
+        drop(guard);
+        assert!(SessionLease::named(&name).is_ok());
+    }
+
+    #[test]
     fn unpaired_lan_never_admitted_without_asking() {
         assert_eq!(unpaired_lan_policy(Ok(())), UnpairedLan::Ask);
         assert_eq!(unpaired_lan_policy(Err("锁屏了".into())), UnpairedLan::Refuse("锁屏了".into()));
     }
 }
+#[cfg(test)]
+mod admission_tests;

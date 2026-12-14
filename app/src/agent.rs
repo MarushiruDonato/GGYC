@@ -17,7 +17,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -88,12 +88,76 @@ pub enum ToAgent {
 #[derive(Default)]
 struct Asks {
     next_id: AtomicU64,
-    waiting: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<bool>>>,
-    /// 连着的、能弹窗的界面个数
-    capable_uis: AtomicUsize,
+    state: Mutex<UiState>,
 }
 
-/// 代理存在数据目录里的状态。
+#[derive(Default)]
+struct UiState {
+    waiting: HashMap<u64, tokio::sync::oneshot::Sender<bool>>,
+    capable_uis: usize,
+    playback: Vec<(u64, u32)>,
+}
+
+struct PipeClient {
+    asks: Arc<Asks>,
+    id: u64,
+    capable: bool,
+    pid: u32,
+}
+
+impl PipeClient {
+    fn new(asks: Arc<Asks>, pid: u32) -> Self {
+        let id = asks.next_id.fetch_add(1, Ordering::Relaxed);
+        Self { asks, id, capable: false, pid }
+    }
+
+    fn register(&mut self) {
+        if !self.capable {
+            self.capable = true;
+            self.asks.state.lock().unwrap_or_else(|e| e.into_inner()).capable_uis += 1;
+        }
+    }
+
+    fn playback(&self, pid: u32) {
+        if pid == 0 || self.pid != pid {
+            diag::warn!("agent: ignoring playback PID that does not belong to pipe client");
+            return;
+        }
+        let mut state = self.asks.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.playback.retain(|(id, _)| *id != self.id);
+        state.playback.push((self.id, pid));
+        media_win::audio::set_playback_pid(pid);
+    }
+}
+
+impl Drop for PipeClient {
+    fn drop(&mut self) {
+        let mut state = self.asks.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.capable {
+            state.capable_uis -= 1;
+            if state.capable_uis == 0 { state.waiting.clear(); }
+        }
+        if state.playback.iter().any(|(id, _)| *id == self.id) {
+            state.playback.retain(|(id, _)| *id != self.id);
+            media_win::audio::set_playback_pid(state.playback.last().map_or(0, |(_, pid)| *pid));
+        }
+    }
+}
+
+// Cancellation of the containing handshake must also dismiss its prompt.
+struct PendingAsk {
+    asks: Arc<Asks>,
+    status: watch::Sender<AgentStatus>,
+    id: u64,
+}
+
+impl Drop for PendingAsk {
+    fn drop(&mut self) {
+        self.asks.state.lock().unwrap_or_else(|e| e.into_inner()).waiting.remove(&self.id);
+        self.status.send_modify(|s| s.asks.retain(|a| a.id != self.id));
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct AgentFile {
     #[serde(default)]
@@ -107,20 +171,17 @@ fn state_path() -> PathBuf {
 }
 
 impl AgentFile {
-    fn load() -> Self {
-        std::fs::read_to_string(state_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    fn load(path: &std::path::Path) -> Result<Self> {
+        match std::fs::read(path) {
+            Ok(data) => serde_json::from_slice(&data).with_context(|| format!("代理配置已损坏，保留原文件 {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("无法读取代理配置 {}", path.display())),
+        }
     }
 
-    fn save(&self) {
-        let path = state_path();
-        let tmp = path.with_extension("json.tmp");
-        let result = serde_json::to_vec_pretty(self)
-            .map_err(anyhow::Error::from)
-            .and_then(|data| Ok(std::fs::write(&tmp, data)?))
-            .and_then(|()| Ok(std::fs::rename(&tmp, &path)?));
-        if let Err(err) = result {
-            diag::warn!("agent: saving {} failed: {err:#}", path.display());
-        }
+    fn save(&self, store: &Store) -> Result<()> {
+        std::fs::create_dir_all(store.dir())?;
+        peerlink::store::write_atomic(&store.dir().join("host-state.json"), &serde_json::to_vec_pretty(self)?)
     }
 }
 
@@ -129,6 +190,7 @@ struct Agent {
     store: Store,
     name: String,
     file: Mutex<AgentFile>,
+    config_gate: Mutex<()>,
     status: watch::Sender<AgentStatus>,
     temp_changed: Arc<Notify>,
     signal: SignalSlot,
@@ -139,7 +201,7 @@ struct Agent {
 
 impl Agent {
     fn publish_temp_code(&self) {
-        let code = self.file.lock().unwrap().temp_code.clone();
+        let code = self.file.lock().unwrap_or_else(|e| e.into_inner()).temp_code.clone();
         self.status.send_if_modified(|s| {
             let changed = s.temp_code != code;
             s.temp_code = code;
@@ -152,26 +214,28 @@ impl Agent {
     }
 
     fn stop_host(&self) {
-        self.host.stop();
-        self.status.send_modify(|s| s.host = HostStatus::Off);
+        self.host.stop_with(|| self.status.send_modify(|s| s.host = HostStatus::Off));
     }
 
     fn apply(self: &Arc<Self>, cmd: ToAgent) {
         match cmd {
             ToAgent::Config { config } => {
+                let _serial = self.config_gate.lock().unwrap_or_else(|e| e.into_inner());
                 let old = {
-                    let mut f = self.file.lock().unwrap();
+                    let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
                     if f.config == config {
                         return;
                     }
                     let old = std::mem::replace(&mut f.config, config.clone());
-                    f.save();
+                    if let Err(err) = f.save(&self.store) {
+                        f.config = old;
+                        diag::warn!("agent: config update failed: {err:#}");
+                        return;
+                    }
                     old
                 };
                 diag::log!("agent: config updated enabled={} monitor={} port={}", config.enabled, config.monitor, config.port);
-                let restart = old.monitor != config.monitor
-                    || old.port != config.port
-                    || old.default_preset != config.default_preset;
+                let restart = old.monitor != config.monitor || old.port != config.port;
                 if !config.enabled {
                     self.stop_host();
                 } else if !old.enabled || restart {
@@ -187,21 +251,12 @@ impl Agent {
                 Ok(false) => {}
                 Err(err) => diag::warn!("agent: saving device list failed: {err:#}"),
             },
-            ToAgent::RemoveDevices { ids } => match self.store.remove_devices(&ids) {
-                Ok(0) => {}
-                Ok(n) => diag::log!("agent: {n} unpaired devices removed"),
-                Err(err) => diag::warn!("agent: saving device list failed: {err:#}"),
-            },
+            // Removal, prompt registration and playback require per-pipe identity or a reply.
+            ToAgent::RemoveDevices { .. } | ToAgent::PlaybackPid { .. } | ToAgent::PromptCapable => {}
             ToAgent::RotateTempCode => self.rotate_temp_code(),
             ToAgent::Disconnect => self.host.disconnect_peer(),
-            ToAgent::PlaybackPid { pid } => {
-                diag::log!("agent: remote sound is played by UI process {pid}, excluded from capture");
-                media_win::audio::set_playback_pid(pid);
-            }
-            // 按连接记，在 serve_pipe 里处理
-            ToAgent::PromptCapable => {}
             ToAgent::AskAnswer { id, allow } => {
-                if let Some(tx) = self.asks.waiting.lock().unwrap().remove(&id) {
+                if let Some(tx) = self.asks.state.lock().unwrap_or_else(|e| e.into_inner()).waiting.remove(&id) {
                     diag::log!("agent: UI answered temporary connection request {id}: allow={allow}");
                     let _ = tx.send(allow);
                 }
@@ -218,7 +273,7 @@ impl HostHooks for Agent {
         self.name.clone()
     }
     fn config(&self) -> HostConfig {
-        self.file.lock().unwrap().config.clone()
+        self.file.lock().unwrap_or_else(|e| e.into_inner()).config.clone()
     }
     fn set_status(&self, status: HostStatus) {
         // 循环出错结束时清句柄由 HostSlot 负责（它也挡掉了已停掉的旧循环的回调）
@@ -230,11 +285,11 @@ impl HostHooks for Agent {
     }
     fn temp_code(&self) -> ShortCode {
         let (code, fresh) = {
-            let mut f = self.file.lock().unwrap();
+            let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
             let rotation = f.config.temp_code_rotation;
             let (code, fresh) = crate::state::ensure_temp_code(&mut f.temp_code, rotation);
-            if fresh {
-                f.save();
+            if fresh && let Err(e) = f.save(&self.store) {
+                diag::warn!("agent: saving temporary code failed: {e:#}");
             }
             (code, fresh)
         };
@@ -245,9 +300,9 @@ impl HostHooks for Agent {
     }
     fn rotate_temp_code(&self) {
         {
-            let mut f = self.file.lock().unwrap();
+            let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
             crate::state::rotate_temp_code(&mut f.temp_code);
-            f.save();
+            if let Err(e) = f.save(&self.store) { diag::warn!("agent: saving temporary code failed: {e:#}"); }
         }
         self.publish_temp_code();
         self.temp_changed.notify_one();
@@ -255,8 +310,12 @@ impl HostHooks for Agent {
     fn temp_code_changed(&self) -> Arc<Notify> {
         self.temp_changed.clone()
     }
+    fn may_accept(&self) -> Result<(), String> {
+        crate::host::SessionLease::claim().map(drop)
+    }
+
     fn unattended_check(&self) -> Result<(), String> {
-        let desk = input_desktop_name();
+        let desk = media_win::desktop::input_desktop_name();
         if desk.eq_ignore_ascii_case("Default") {
             Ok(())
         } else {
@@ -268,17 +327,22 @@ impl HostHooks for Agent {
         let (asks, status) = (self.asks.clone(), self.status.clone());
         Box::pin(async move {
             let deadline = Instant::now() + Duration::from_secs(u64::from(TEMP_CONFIRM_SECS));
-            if asks.capable_uis.load(Ordering::Relaxed) > 0 {
-                let id = asks.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                asks.waiting.lock().unwrap().insert(id, tx);
-                status.send_modify(|s| {
-                    s.asks.push(AgentAsk { id, peer: name.clone(), timeout_secs: TEMP_CONFIRM_SECS })
-                });
-                diag::log!("agent: asking the UI about temporary connection request {id}");
+            let name = stream_proto::chain::display_name(&name);
+            let pending = {
+                let mut state = asks.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.capable_uis == 0 {
+                    None
+                } else {
+                    let id = asks.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    state.waiting.insert(id, tx);
+                    Some((PendingAsk { asks: asks.clone(), status: status.clone(), id }, rx))
+                }
+            };
+            if let Some((guard, rx)) = pending {
+                status.send_modify(|s| s.asks.push(AgentAsk { id: guard.id, peer: name.clone(), timeout_secs: TEMP_CONFIRM_SECS }));
                 let answer = tokio::time::timeout_at(deadline.into(), rx).await;
-                asks.waiting.lock().unwrap().remove(&id);
-                status.send_modify(|s| s.asks.retain(|a| a.id != id));
+                drop(guard);
                 match answer {
                     Ok(Ok(allow)) => return allow,
                     Err(_) => return false,
@@ -290,7 +354,7 @@ impl HostHooks for Agent {
             if left < 3 {
                 return false;
             }
-            ask_in_own_window(&name, left).await
+            tokio::time::timeout_at(deadline.into(), ask_in_own_window(&name, left)).await.unwrap_or(false)
         })
     }
     fn signal_endpoint(&self) -> BoxFuture<Result<peerlink::tunnel::Endpoint>> {
@@ -311,53 +375,42 @@ impl HostHooks for Agent {
 }
 
 /// 当前接收键鼠输入的桌面名字：平时是 `Default`，锁屏、登录界面、UAC 确认框时是 `Winlogon`。
-pub fn input_desktop_name() -> String {
-    use windows_sys::Win32::{
-        Foundation::GENERIC_ALL,
-        System::StationsAndDesktops::{CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME},
-    };
-    unsafe {
-        let h = OpenInputDesktop(0, 0, GENERIC_ALL);
-        if h.is_null() {
-            return String::new();
-        }
-        let mut buf = [0u16; 128];
-        let mut need = 0u32;
-        GetUserObjectInformationW(h as _, UOI_NAME, buf.as_mut_ptr() as *mut c_void, (buf.len() * 2) as u32, &mut need);
-        CloseDesktop(h);
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
-        String::from_utf16_lossy(&buf[..len])
-    }
-}
-
-/// 没有界面能帮忙问时，起一个只显示确认弹窗的 `ggyc.exe prompt-allow` 进程来问；
-/// 这个进程起不来或异常退出时退回系统消息框。
 async fn ask_in_own_window(peer: &str, timeout_secs: u32) -> bool {
-    let spawned = std::env::current_exe().and_then(|exe| {
-        tokio::process::Command::new(exe)
-            .args(["prompt-allow", "--peer", peer, "--timeout", &timeout_secs.to_string()])
-            .kill_on_drop(true)
-            .spawn()
-    });
-    match spawned {
-        Ok(mut child) => {
-            let waited = tokio::time::timeout(Duration::from_secs(u64::from(timeout_secs) + 5), child.wait()).await;
-            match waited {
-                Ok(Ok(st)) if st.code() == Some(crate::prompt::EXIT_ALLOW) => return true,
-                Ok(Ok(st)) if st.code() == Some(crate::prompt::EXIT_DENY) => return false,
-                // 超时：kill_on_drop 会把弹窗进程结束掉
-                Err(_) => return false,
-                Ok(other) => diag::warn!("agent: prompt window process ended unexpectedly: {other:?}"),
+    let mut child = match crate::service::start_user_prompt(peer, timeout_secs) {
+        Ok(child) => child,
+        Err(err) => {
+            diag::warn!("agent: cannot open prompt in interactive user session, declining: {err:#}");
+            return false;
+        }
+    };
+    loop {
+        match child.poll_exit() {
+            Ok(Some(code)) => return code == crate::prompt::EXIT_ALLOW as u32,
+            Ok(None) => tokio::time::sleep(Duration::from_millis(100)).await,
+            Err(err) => {
+                diag::warn!("agent: prompt failed, declining: {err:#}");
+                return false;
             }
         }
-        Err(err) => diag::warn!("agent: starting prompt window process failed: {err}"),
     }
-    let peer = peer.to_string();
-    tokio::task::spawn_blocking(move || crate::platform::ask_allow_incoming(&peer, timeout_secs)).await.unwrap_or(false)
 }
 
-/// `ggyc.exe agent`：由系统服务以 SYSTEM 身份起在控制台会话里，一直运行到服务把它结束。
-pub fn run() -> Result<()> {
+pub fn run(stop_event: Option<&str>) -> Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, Storage::FileSystem::SYNCHRONIZE, System::Threading::{OpenEventW, WaitForSingleObject}};
+    // A command-line event is only a shutdown signal. It is not proof that
+    // this process was started by the service or that its storage is secure.
+    if crate::service::debug_machine_home().is_none() {
+        crate::service::prepare_machine_dir()?;
+    }
+    let stop = if let Some(name) = stop_event {
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let handle = unsafe { OpenEventW(SYNCHRONIZE, 0, wide.as_ptr()) };
+        if handle.is_null() { return Err(std::io::Error::last_os_error().into()); }
+        Some(unsafe { OwnedHandle::from_raw_handle(handle) })
+    } else {
+        None
+    };
     if let Err(err) = diag::init(&machine_dir().join("logs"), "agent") {
         eprintln!("无法创建诊断日志（{err}）");
     }
@@ -370,7 +423,7 @@ pub fn run() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().context("启动异步运行时失败")?;
     let store = Store::at(machine_dir())?;
     let host_id = store.secret_key()?.public().to_string();
-    let file = AgentFile::load();
+    let file = AgentFile::load(&state_path())?;
     let enabled = file.config.enabled;
     let temp_changed = Arc::new(Notify::new());
     let (status, _) = watch::channel(AgentStatus {
@@ -385,6 +438,7 @@ pub fn run() -> Result<()> {
         store,
         name: peerlink::host_name(),
         file: Mutex::new(file),
+        config_gate: Mutex::new(()),
         status,
         host: HostSlot::new(),
         temp_changed,
@@ -394,7 +448,23 @@ pub fn run() -> Result<()> {
     if enabled {
         agent.start_host();
     }
-    rt.block_on(serve_pipe(agent))
+    let result = rt.block_on(async {
+        let exit = async {
+            let Some(stop) = stop else { return std::future::pending::<()>().await };
+            while unsafe { WaitForSingleObject(stop.as_raw_handle(), 0) } == WAIT_TIMEOUT {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        };
+        let result = tokio::select! {
+            result = serve_pipe(agent.clone()) => result,
+            _ = exit => Ok(()),
+        };
+        agent.stop_host();
+        let _ = tokio::time::timeout(Duration::from_secs(5), agent.host.wait_stopped()).await;
+        result
+    });
+    rt.shutdown_timeout(Duration::from_secs(1));
+    result
 }
 
 /// 管道的访问权限：只有 SYSTEM 和管理员能连（界面是以管理员权限运行的）。
@@ -405,7 +475,7 @@ fn pipe_security() -> Result<windows_sys::Win32::Security::SECURITY_ATTRIBUTES> 
     };
     // 测试时（数据目录指到别处）也让交互登录的普通用户连，方便不用管理员权限试管道协议
     let mut sddl = String::from("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
-    if std::env::var_os("GGYC_MACHINE_HOME").is_some() {
+    if crate::service::debug_machine_home().is_some() {
         sddl.push_str("(A;;GA;;;IU)");
     }
     let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
@@ -415,20 +485,99 @@ fn pipe_security() -> Result<windows_sys::Win32::Security::SECURITY_ATTRIBUTES> 
     {
         bail!("管道权限描述无效");
     }
-    // 描述符一直用到进程结束，不释放
+    // serve_pipe 在创建单个管道实例后释放描述符。
     Ok(SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 })
 }
 
+const MAX_PIPE_LINE: usize = 512 * 1024;
+const PIPE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Reply {
+    Status(AgentStatus),
+    Removed { removed: Vec<EndpointId> },
+}
+
+// fill_buf is cancellation safe. Keep the partial line outside select!.
+async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(rd: &mut R, buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
+    loop {
+        let next = rd.fill_buf().await?;
+        if next.is_empty() {
+            if buf.is_empty() { return Ok(None); }
+            bail!("管道消息不完整");
+        }
+        let end = next.iter().position(|&c| c == b'\n');
+        let n = end.unwrap_or(next.len());
+        if buf.len() + n > MAX_PIPE_LINE { bail!("管道消息过大"); }
+        buf.extend_from_slice(&next[..n]);
+        rd.consume(n + usize::from(end.is_some()));
+        if end.is_some() { return Ok(Some(std::mem::take(buf))); }
+    }
+}
+
+async fn write_line<W: tokio::io::AsyncWrite + Unpin, T: Serialize>(wr: &mut W, value: &T) -> Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    if line.len() > MAX_PIPE_LINE { bail!("管道消息过大"); }
+    line.push(b'\n');
+    tokio::time::timeout(PIPE_TIMEOUT, wr.write_all(&line)).await.context("管道写入超时")??;
+    Ok(())
+}
+
+async fn serve_client(
+    agent: Arc<Agent>,
+    server: tokio::net::windows::named_pipe::NamedPipeServer,
+) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    let mut pid = 0;
+    unsafe { windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(server.as_raw_handle(), &mut pid); }
+    let mut client = PipeClient::new(agent.asks.clone(), pid);
+    let (rd, mut wr) = tokio::io::split(server);
+    let mut rd = BufReader::new(rd);
+    let mut buf = Vec::new();
+    let mut status = agent.status.subscribe();
+    status.mark_changed();
+    loop {
+        tokio::select! {
+            changed = status.changed() => {
+                if changed.is_err() { break; }
+                let st = status.borrow_and_update().clone();
+                write_line(&mut wr, &st).await?;
+            }
+            line = read_line(&mut rd, &mut buf) => {
+                let Some(line) = line? else { break };
+                match serde_json::from_slice::<ToAgent>(&line)? {
+                    ToAgent::PromptCapable => client.register(),
+                    ToAgent::PlaybackPid { pid } => client.playback(pid),
+                    ToAgent::RemoveDevices { ids } => {
+                        let store = agent.store.clone();
+                        let removed = tokio::task::spawn_blocking(move || {
+                            store.remove_devices(&ids)?;
+                            anyhow::Ok(ids)
+                        }).await??;
+                        // Ack only after atomic persistence, including idempotent retries.
+                        write_line(&mut wr, &Reply::Removed { removed }).await?;
+                    }
+                    cmd => agent.apply(cmd),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn serve_pipe(agent: Arc<Agent>) -> Result<()> {
-    let mut sa = pipe_security()?;
     let mut first = true;
     loop {
-        let server = unsafe {
-            ServerOptions::new()
-                .first_pipe_instance(first)
-                .create_with_security_attributes_raw(PIPE_NAME, &mut sa as *mut _ as *mut c_void)
-        }
-        .with_context(|| format!("创建管道 {PIPE_NAME} 失败（已经有一个代理在运行？）"))?;
+        let server = {
+            let mut sa = pipe_security()?;
+            let result = unsafe {
+                ServerOptions::new().first_pipe_instance(first).reject_remote_clients(true)
+                    .create_with_security_attributes_raw(PIPE_NAME, &mut sa as *mut _ as *mut c_void)
+            };
+            unsafe { windows_sys::Win32::Foundation::LocalFree(sa.lpSecurityDescriptor); }
+            result.with_context(|| format!("创建管道 {PIPE_NAME} 失败（已经有一个代理在运行？）"))?
+        };
         first = false;
         if let Err(err) = server.connect().await {
             diag::warn!("agent: pipe connect failed: {err}");
@@ -437,48 +586,33 @@ async fn serve_pipe(agent: Arc<Agent>) -> Result<()> {
         }
         let agent = agent.clone();
         tokio::spawn(async move {
-            diag::log!("agent: UI connected");
-            let (rd, mut wr) = tokio::io::split(server);
-            let mut status = agent.status.subscribe();
-            let writer = tokio::spawn(async move {
-                loop {
-                    let line = {
-                        let st = status.borrow_and_update();
-                        serde_json::to_string(&*st).unwrap_or_default()
-                    };
-                    if wr.write_all(format!("{line}\n").as_bytes()).await.is_err() {
-                        break;
-                    }
-                    if status.changed().await.is_err() {
-                        break;
-                    }
-                }
-            });
-            let mut lines = BufReader::new(rd).lines();
-            let mut prompt_capable = false;
-            while let Ok(Some(line)) = lines.next_line().await {
-                match serde_json::from_str::<ToAgent>(&line) {
-                    Ok(ToAgent::PromptCapable) if !prompt_capable => {
-                        prompt_capable = true;
-                        agent.asks.capable_uis.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Ok(cmd) => agent.apply(cmd),
-                    Err(err) => diag::warn!("agent: bad message from UI: {err}"),
-                }
+            if let Err(err) = serve_client(agent, server).await {
+                diag::warn!("agent: pipe connection ended: {err:#}");
             }
-            // 最后一个能弹窗的界面走了：正在等它回答的请求改由代理自己弹窗问
-            if prompt_capable && agent.asks.capable_uis.fetch_sub(1, Ordering::Relaxed) == 1 {
-                agent.asks.waiting.lock().unwrap().clear();
-            }
-            writer.abort();
-            diag::log!("agent: UI disconnected");
         });
     }
 }
 
-// ─── 界面这边 ────────────────────────────────────────────────────────────────
+pub(crate) async fn revoke(ids: Vec<EndpointId>) -> Result<()> {
+    revoke_at(PIPE_NAME, ids).await
+}
 
-/// 界面到代理的连接。断了会自动重连；每次连上时先调 `on_connect` 取要补发的命令（设置、设备列表）。
+async fn revoke_at(pipe: &str, ids: Vec<EndpointId>) -> Result<()> {
+    tokio::time::timeout(PIPE_TIMEOUT, async {
+        let client = ClientOptions::new().open(pipe).context("无法连接系统服务，请检查服务和管理员权限")?;
+        let (rd, mut wr) = tokio::io::split(client);
+        let mut rd = BufReader::new(rd);
+        let mut buf = Vec::new();
+        write_line(&mut wr, &ToAgent::RemoveDevices { ids: ids.clone() }).await?;
+        while let Some(line) = read_line(&mut rd, &mut buf).await? {
+            if let Reply::Removed { removed } = serde_json::from_slice(&line)? && removed == ids {
+                return Ok(());
+            }
+        }
+        bail!("系统服务尚未确认解除配对")
+    }).await.context("系统服务确认解除配对超时")?
+}
+
 #[derive(Clone)]
 pub struct AgentLink {
     tx: mpsc::UnboundedSender<ToAgent>,
@@ -489,8 +623,7 @@ impl AgentLink {
         let _ = self.tx.send(cmd);
     }
 
-    /// `on_status` 收到代理的最新状态；连不上时收到 `None`。`on_delivered` 在每条命令成功写进管道后调用
-    /// （比如补发的删除已送达，就可以忘掉那些待补发的记录）。
+    /// `on_status` 报告连接状态。只有收到代理落盘后的回执才调用 `on_delivered`。
     pub fn start(
         rt: &tokio::runtime::Handle,
         on_connect: impl Fn() -> Vec<ToAgent> + Send + Sync + 'static,
@@ -501,6 +634,7 @@ impl AgentLink {
         rt.spawn(async move {
             let mut reported_down = false;
             loop {
+                if rx.is_closed() { return; }
                 let client = match ClientOptions::new().open(PIPE_NAME) {
                     Ok(c) => {
                         reported_down = false;
@@ -513,39 +647,42 @@ impl AgentLink {
                             reported_down = true;
                         }
                         // 连不上时攒着的命令没用了（连上时会补发完整的设置和设备列表）
-                        while rx.try_recv().is_ok() {}
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        if rx.is_closed() { return; }
+                        let retry = tokio::time::sleep(Duration::from_secs(1));
+                        tokio::pin!(retry);
+                        loop {
+                            tokio::select! {
+                                _ = &mut retry => break,
+                                cmd = rx.recv() => if cmd.is_none() { return; },
+                            }
+                        }
                         continue;
                     }
                 };
                 diag::log!("gui: connected to system service agent");
                 let (rd, mut wr) = tokio::io::split(client);
-                let mut lines = BufReader::new(rd).lines();
+                let mut rd = BufReader::new(rd);
+                let mut buf = Vec::new();
                 let mut ok = true;
                 for cmd in on_connect() {
                     if !ok {
                         break;
                     }
-                    ok = write_cmd(&mut wr, &cmd).await;
-                    if ok {
-                        on_delivered(&cmd);
-                    }
+                    ok = write_line(&mut wr, &cmd).await.is_ok();
                 }
                 while ok {
                     tokio::select! {
-                        line = lines.next_line() => match line {
-                            Ok(Some(line)) => match serde_json::from_str::<AgentStatus>(&line) {
-                                Ok(st) => on_status(Some(st)),
+                        line = read_line(&mut rd, &mut buf) => match line {
+                            Ok(Some(line)) => match serde_json::from_slice::<Reply>(&line) {
+                                Ok(Reply::Status(st)) => on_status(Some(st)),
+                                Ok(Reply::Removed { removed: ids }) => on_delivered(&ToAgent::RemoveDevices { ids }),
                                 Err(err) => diag::warn!("gui: bad status from agent: {err}"),
                             },
                             _ => break,
                         },
                         cmd = rx.recv() => match cmd {
                             Some(cmd) => {
-                                ok = write_cmd(&mut wr, &cmd).await;
-                                if ok {
-                                    on_delivered(&cmd);
-                                }
+                                ok = write_line(&mut wr, &cmd).await.is_ok();
                             }
                             None => return,
                         },
@@ -560,7 +697,206 @@ impl AgentLink {
     }
 }
 
-async fn write_cmd<W: tokio::io::AsyncWrite + Unpin>(wr: &mut W, cmd: &ToAgent) -> bool {
-    let line = serde_json::to_string(cmd).unwrap_or_default();
-    wr.write_all(format!("{line}\n").as_bytes()).await.is_ok()
+#[cfg(test)]
+mod review_regressions {
+    use super::*;
+
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn isolated_agent() -> (Scratch, Arc<Agent>, watch::Receiver<AgentStatus>) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("ggyc-agent-test-{}-{}-{}",
+            std::process::id(), crate::state::now_unix_secs(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir(&dir).unwrap();
+        let (status, reader) = watch::channel(AgentStatus {
+            host: HostStatus::Off,
+            host_id: String::new(),
+            temp_code: None,
+            version: String::new(),
+            asks: vec![],
+        });
+        let agent = Agent {
+            rt: tokio::runtime::Handle::current(),
+            store: Store::at(dir.clone()).unwrap(),
+            name: "local-test".into(),
+            file: Mutex::new(AgentFile::default()),
+            config_gate: Mutex::new(()),
+            status,
+            host: HostSlot::new(),
+            temp_changed: Arc::new(Notify::new()),
+            signal: Arc::new(tokio::sync::Mutex::new(None)),
+            asks: Arc::default(),
+        };
+        (Scratch(dir), Arc::new(agent), reader)
+    }
+
+    #[tokio::test]
+    async fn review_cancel_prompt_removes_pending_entry() {
+        let (_scratch, agent, mut reader) = isolated_agent();
+        let mut client = PipeClient::new(agent.asks.clone(), 0);
+        client.register();
+        let task = tokio::spawn(agent.ask_allow("peer A".into()));
+        reader.changed().await.unwrap();
+        assert_eq!(reader.borrow().asks.len(), 1);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let waiting = agent.asks.state.lock().unwrap().waiting.len();
+        let visible = reader.borrow().asks.len();
+        assert_eq!((waiting, visible), (0, 0), "cancel should remove both entries");
+    }
+
+    #[tokio::test]
+    async fn line_limits_and_partial_reads_survive_select_cancellation() {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(rx);
+        let mut buf = Vec::new();
+        tx.write_all(b"half").await.unwrap();
+        tokio::select! {
+            biased;
+            _ = read_line(&mut reader, &mut buf) => panic!("incomplete line"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(buf, b"half");
+        tx.write_all(b"-line\nnext\nend").await.unwrap();
+        drop(tx);
+        for expected in ["half-line", "next"] {
+            assert_eq!(read_line(&mut reader, &mut buf).await.unwrap().unwrap(), expected.as_bytes());
+        }
+        assert!(read_line(&mut reader, &mut buf).await.is_err());
+        let mut over = vec![b'x'; MAX_PIPE_LINE + 1];
+        assert!(read_line(&mut over.as_slice(), &mut Vec::new()).await.is_err());
+        over[MAX_PIPE_LINE] = b'\n';
+        assert_eq!(read_line(&mut over.as_slice(), &mut Vec::new()).await.unwrap().unwrap().len(), MAX_PIPE_LINE);
+        assert!(write_line(&mut tokio::io::sink(), &"a".repeat(MAX_PIPE_LINE)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn disconnect_only_drops_the_last_capable_ui_and_its_playback() {
+        let asks = Arc::new(Asks::default());
+        let mut first = PipeClient::new(asks.clone(), 123);
+        let mut second = PipeClient::new(asks.clone(), 456);
+        first.register();
+        first.register();
+        second.register();
+        first.playback(456);
+        assert!(asks.state.lock().unwrap().playback.is_empty());
+        first.playback(123);
+        second.playback(456);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        asks.state.lock().unwrap().waiting.insert(1, tx);
+        drop(second);
+        assert_eq!(asks.state.lock().unwrap().playback, vec![(first.id, 123)]);
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        drop(first);
+        assert!(rx.await.is_err());
+        let state = asks.state.lock().unwrap();
+        assert!(state.playback.is_empty());
+        assert_eq!(state.capable_uis, 0);
+    }
+
+    #[tokio::test]
+    async fn status_and_prompt_answers_survive_cancellation() {
+        let (_scratch, agent, mut reader) = isolated_agent();
+        let mut client = PipeClient::new(agent.asks.clone(), 0);
+        client.register();
+        let task = tokio::spawn(agent.ask_allow("device\nname".into()));
+        reader.changed().await.unwrap();
+        let ask = reader.borrow_and_update().asks[0].clone();
+        assert_eq!(ask.peer, "device name");
+        agent.apply(ToAgent::AskAnswer { id: ask.id + 1, allow: false });
+        assert!(!task.is_finished());
+        agent.apply(ToAgent::AskAnswer { id: ask.id, allow: true });
+        assert!(task.await.unwrap());
+        assert!(reader.borrow().asks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn corrupt_configuration_is_preserved_and_does_not_change_the_running_config() {
+        let (scratch, agent, _) = isolated_agent();
+        let path = scratch.0.join("host-state.json");
+        assert_eq!(AgentFile::load(&path).unwrap().config, HostConfig::default());
+        std::fs::write(&path, b"bad json").unwrap();
+        assert!(AgentFile::load(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"bad json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let disabled = HostConfig { enabled: false, ..Default::default() };
+        agent.apply(ToAgent::Config { config: disabled.clone() });
+        assert_eq!(agent.config(), HostConfig::default());
+        std::fs::remove_dir(&path).unwrap();
+        agent.apply(ToAgent::Config { config: disabled.clone() });
+        assert_eq!(agent.config(), disabled);
+        agent.apply(ToAgent::RotateTempCode);
+        let saved = AgentFile::load(&path).unwrap();
+        assert_eq!(saved.config, disabled);
+        assert!(saved.temp_code.is_some());
+    }
+
+    #[tokio::test]
+    async fn live_private_pipe_acknowledges_only_a_persisted_removal() {
+        let (scratch, agent, _) = isolated_agent();
+        let name = format!(r"\\.\pipe\ggyc-unit-{}", std::process::id());
+        let server = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&name).unwrap();
+        let client = ClientOptions::new().open(&name).unwrap();
+        server.connect().await.unwrap();
+        let key = agent.store.secret_key().unwrap().public();
+        agent.store.add_device("test", key).unwrap();
+        let old = agent.store.devices().unwrap();
+        let serving = tokio::spawn(serve_client(agent.clone(), server));
+        let (rd, mut wr) = tokio::io::split(client);
+        let mut rd = BufReader::new(rd);
+        let mut buf = Vec::new();
+        write_line(&mut wr, &ToAgent::RemoveDevices { ids: vec![key] }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(line) = read_line(&mut rd, &mut buf).await.unwrap() {
+                if let Reply::Removed { removed } = serde_json::from_slice(&line).unwrap() {
+                    assert_eq!(removed, vec![key]);
+                    assert!(Store::at(scratch.0.clone()).unwrap().devices().unwrap().is_empty());
+                    return;
+                }
+            }
+            panic!("missing removal receipt");
+        }).await.unwrap();
+        agent.apply(ToAgent::UpsertDevices { devices: old });
+        assert!(agent.store.devices().unwrap().is_empty());
+        drop((rd, wr));
+        tokio::time::timeout(Duration::from_secs(2), serving).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_revocation_does_not_ack_and_can_be_retried() {
+        let (scratch, agent, _) = isolated_agent();
+        let name = format!(r"\\.\pipe\ggyc-revoke-test-{}", std::process::id());
+        let key = agent.store.secret_key().unwrap().public();
+        agent.store.add_device("test", key).unwrap();
+        let block = scratch.0.join("revocations.json");
+        std::fs::create_dir(&block).unwrap();
+        // 模拟第一次落盘失败、重连成功和回执丢失后的重复投递。
+        for attempt in 0..3 {
+            let server = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&name).unwrap();
+            let agent = agent.clone();
+            let serving = tokio::spawn(async move {
+                server.connect().await?;
+                serve_client(agent, server).await
+            });
+            let result = revoke_at(&name, vec![key]).await;
+            let served = tokio::time::timeout(Duration::from_secs(5), serving).await.unwrap().unwrap();
+            let store = Store::at(scratch.0.clone()).unwrap();
+            if attempt == 0 {
+                assert!(result.is_err() && served.is_err());
+                std::fs::remove_dir(&block).unwrap();
+                assert_eq!(store.devices().unwrap().len(), 1);
+            } else {
+                result.unwrap();
+                served.unwrap();
+                assert!(store.devices().unwrap().is_empty());
+            }
+        }
+    }
 }

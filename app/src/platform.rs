@@ -241,6 +241,7 @@ mod imp {
             }
             return true;
         }
+        if !mutex.is_null() { unsafe { windows_sys::Win32::Foundation::CloseHandle(mutex); } }
         if !activate {
             return false;
         }
@@ -248,7 +249,10 @@ mod imp {
         let cls = wide(TRAY_CLASS);
         let title = wide(&tray_title());
         for _ in 0..30 {
-            let tray = unsafe { FindWindowExW(HWND_MESSAGE, null_mut(), cls.as_ptr(), title.as_ptr()) };
+            let tray = unsafe {
+                let top = FindWindowExW(null_mut(), null_mut(), cls.as_ptr(), title.as_ptr());
+                if top.is_null() { FindWindowExW(HWND_MESSAGE, null_mut(), cls.as_ptr(), title.as_ptr()) } else { top }
+            };
             if !tray.is_null() {
                 unsafe {
                     // 新进程是用户刚点出来的，有前台权限；转给已有的进程，它才能把窗口顶到最前
@@ -613,12 +617,54 @@ mod imp {
     #[allow(clippy::type_complexity)] // 仅此一处用到，不值得单独起类型别名
     static TRAY_CB: Mutex<Option<Arc<dyn Fn(TrayEvent) + Send + Sync>>> = Mutex::new(None);
 
+    fn taskbar_created() -> u32 {
+        static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) })
+    }
+
+    fn register_tray(w: HWND) -> NOTIFYICONDATAW {
+        unsafe {
+            let hinst = GetModuleHandleW(null());
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = w;
+            nid.uID = 1;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = WM_TRAY_CALLBACK;
+            let sm_w = GetSystemMetrics(SM_CXSMICON);
+            let sm_h = GetSystemMetrics(SM_CYSMICON);
+            #[allow(clippy::manual_dangling_ptr)] // 这里是 MAKEINTRESOURCE(1)：资源 ID 1，不是悬垂指针，不能换成 dangling()
+            let custom_icon = LoadImageW(
+                hinst,
+                1 as *const u16,
+                IMAGE_ICON,
+                sm_w,
+                sm_h,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            ) as HICON;
+            nid.hIcon = if !custom_icon.is_null() {
+                custom_icon
+            } else {
+                LoadIconW(null_mut(), IDI_APPLICATION)
+            };
+            let tip = wide("GG远程 · 低延迟远程桌面");
+            let len = tip.len().min(nid.szTip.len());
+            nid.szTip[..len].copy_from_slice(&tip[..len]);
+            Shell_NotifyIconW(NIM_ADD, &nid);
+            nid
+        }
+    }
+
     unsafe extern "system" fn tray_proc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg != 0 && msg == taskbar_created() {
+            register_tray(hwnd);
+            return 0;
+        }
         match msg {
             WM_TRAY_CALLBACK => {
                 let ev = (lparam & 0xFFFF) as u32;
@@ -729,8 +775,9 @@ mod imp {
                         ..std::mem::zeroed()
                     };
                     RegisterClassW(&wc);
+                    // A hidden top-level tool window receives Explorer's TaskbarCreated broadcast.
                     let w = CreateWindowExW(
-                        0,
+                        windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW,
                         cls.as_ptr(),
                         title.as_ptr(),
                         0,
@@ -738,7 +785,7 @@ mod imp {
                         0,
                         0,
                         0,
-                        HWND_MESSAGE,
+                        null_mut(),
                         null_mut(),
                         hinst,
                         null(),
@@ -754,35 +801,10 @@ mod imp {
                     }
                     // 主程序以管理员权限运行时，普通权限的进程（资源管理器的托盘回调、再次启动的本程序）
                     // 发来的消息默认会被系统拦掉，这里显式放行
-                    for m in [WM_TRAY_CALLBACK, WM_TRAY_SHOW, RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())] {
+                    for m in [WM_TRAY_CALLBACK, WM_TRAY_SHOW, taskbar_created()] {
                         ChangeWindowMessageFilterEx(w, m, MSGFLT_ALLOW, null_mut());
                     }
-                    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-                    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-                    nid.hWnd = w;
-                    nid.uID = 1;
-                    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-                    nid.uCallbackMessage = WM_TRAY_CALLBACK;
-                    let sm_w = GetSystemMetrics(SM_CXSMICON);
-                    let sm_h = GetSystemMetrics(SM_CYSMICON);
-                    #[allow(clippy::manual_dangling_ptr)] // 这里是 MAKEINTRESOURCE(1)：资源 ID 1，不是悬垂指针，不能换成 dangling()
-                    let custom_icon = LoadImageW(
-                        hinst,
-                        1 as *const u16,
-                        IMAGE_ICON,
-                        sm_w,
-                        sm_h,
-                        LR_DEFAULTCOLOR | LR_SHARED,
-                    ) as HICON;
-                    nid.hIcon = if !custom_icon.is_null() {
-                        custom_icon
-                    } else {
-                        LoadIconW(null_mut(), IDI_APPLICATION)
-                    };
-                    let tip = wide("GG远程 · 低延迟远程桌面");
-                    let len = tip.len().min(nid.szTip.len());
-                    nid.szTip[..len].copy_from_slice(&tip[..len]);
-                    Shell_NotifyIconW(NIM_ADD, &nid);
+                    let nid = register_tray(w);
 
                     let mut msg: MSG = std::mem::zeroed();
                     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -875,53 +897,6 @@ pub fn hide_own_console() {
         if GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 {
             FreeConsole();
         }
-    }
-}
-
-/// 有人用临时连接码连进来时，弹一个置顶的系统确认框问本机用户。只在系统服务的代理起不来自绘弹窗进程时兜底用
-/// （平时用和主界面同风格的自绘弹窗，见 `gui/prompt.rs`）。点“是”返回 true；
-/// `timeout_secs` 秒内没人点按拒绝处理。会阻塞调用线程，要放在阻塞线程里调用。
-pub fn ask_allow_incoming(peer: &str, timeout_secs: u32) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            // 系统自带的带超时消息框（文档里没写，但从 XP 起一直在），超时返回 32000
-            fn MessageBoxTimeoutW(
-                hwnd: *mut std::ffi::c_void,
-                text: *const u16,
-                caption: *const u16,
-                flags: u32,
-                language: u16,
-                milliseconds: u32,
-            ) -> i32;
-        }
-        fn wide(s: &str) -> Vec<u16> {
-            s.encode_utf16().chain(std::iter::once(0)).collect()
-        }
-        const MB_YESNO: u32 = 0x4;
-        const MB_ICONQUESTION: u32 = 0x20;
-        const MB_DEFBUTTON2: u32 = 0x100;
-        const MB_SYSTEMMODAL: u32 = 0x1000;
-        const MB_SETFOREGROUND: u32 = 0x1_0000;
-        const MB_TOPMOST: u32 = 0x4_0000;
-        const IDYES: i32 = 6;
-
-        let text = wide(&format!(
-            "“{peer}”正在用临时连接码请求控制本机。\n\n允许吗？{timeout_secs} 秒内不选择将自动拒绝。"
-        ));
-        let caption = wide("GG远程 · 临时连接请求");
-        // 默认按钮是“否”，免得误按回车就放行
-        let flags = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SYSTEMMODAL | MB_SETFOREGROUND | MB_TOPMOST;
-        let answer = unsafe {
-            MessageBoxTimeoutW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), flags, 0, timeout_secs * 1000)
-        };
-        answer == IDYES
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (peer, timeout_secs);
-        false
     }
 }
 

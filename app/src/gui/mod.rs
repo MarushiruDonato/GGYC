@@ -21,8 +21,6 @@ use gpui_kit::{
 };
 
 const LOGO_SQUARE_PNG: &[u8] = include_bytes!("../../../assets/logo/logo-square.png");
-const LOGO_PNG: &[u8] = include_bytes!("../../../assets/logo/logo.png");
-const LOGO_SVG: &[u8] = include_bytes!("../../../assets/logo/logo.svg");
 
 /// 组合应用内置 Logo 资源与 `gpui_kit::assets::AllAssets`。
 struct AppAssets;
@@ -31,18 +29,15 @@ impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
         match path {
             "logo/logo-square.png" => Ok(Some(Cow::Borrowed(LOGO_SQUARE_PNG))),
-            "logo/logo.png" => Ok(Some(Cow::Borrowed(LOGO_PNG))),
-            "logo/logo.svg" => Ok(Some(Cow::Borrowed(LOGO_SVG))),
             _ => AllAssets.load(path),
         }
     }
 
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
         let mut items = AllAssets.list(path)?;
-        for p in ["logo/logo-square.png", "logo/logo.png", "logo/logo.svg"] {
-            if p.starts_with(path) {
-                items.push(p.into());
-            }
+        let logo = "logo/logo-square.png";
+        if logo.starts_with(path) {
+            items.push(logo.into());
         }
         Ok(items)
     }
@@ -242,8 +237,10 @@ impl GgycApp {
 
         let tray_action = Arc::new(std::sync::Mutex::new(None::<TrayEvent>));
         let tray_cb_slot = tray_action.clone();
+        let tray_wake = backend.changed.clone();
         let tray = Some(TrayHandle::start(Arc::new(move |ev| {
-            *tray_cb_slot.lock().unwrap() = Some(ev);
+            *tray_cb_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ev);
+            tray_wake.notify_one();
         })));
 
         crate::platform::remember_main_window(&*window);
@@ -252,16 +249,18 @@ impl GgycApp {
         let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
-                let pending_tray = tray_poll.lock().unwrap().take();
+                tokio::select! {
+                    _ = backend_poll.changed.notified() => {}
+                    _ = cx.background_executor().timer(Duration::from_secs(1)) => {}
+                }
+                let pending_tray = tray_poll.lock().unwrap_or_else(|e| e.into_inner()).take();
                 // 要问用户的事：弹在主窗口所在的屏幕上（主窗口藏在托盘里时也是它所在的那块屏幕）
                 let prompts = backend_poll.take_prompts();
                 if !prompts.is_empty() {
                     let display = win_handle.update(cx, |_, window, cx| window.display(cx).map(|d| d.id())).ok().flatten();
                     cx.update(|cx| {
                         for req in prompts {
+                            if req.reply.is_closed() { continue; }
                             prompt::open_prompt_window(req, display, cx);
                         }
                     });
@@ -325,8 +324,8 @@ impl GgycApp {
                             view.backend.scan_lan();
                         }
                         // 配对码显示中：每秒刷新一次倒计时
-                        if view.show_pair_modal
-                            && matches!(view.snap.pair_listen, crate::backend::PairListenStatus::Waiting { .. })
+                        if matches!(view.snap.host_status, HostStatus::Controlled { .. })
+                            || (view.show_pair_modal && matches!(view.snap.pair_listen, crate::backend::PairListenStatus::Waiting { .. }))
                         {
                             let sec = crate::state::now_unix_secs();
                             if sec != view.last_tick_sec {
@@ -1340,7 +1339,7 @@ pub fn run_gui(start_in_tray: bool) -> Result<()> {
             };
 
             let backend_close = backend_for_app.clone();
-            let _ = gpui_kit::open_window(options, cx, move |window, cx| {
+            if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
                 let b_should_close = backend_close.clone();
                 window.on_window_should_close(cx, move |window, cx| {
                     if b_should_close.snapshot().ui_state.settings.minimize_to_tray
@@ -1355,9 +1354,12 @@ pub fn run_gui(start_in_tray: bool) -> Result<()> {
                     true
                 });
                 cx.new(|cx| GgycApp::new(backend_for_app, window, cx))
-            });
+            }) {
+                diag::warn!("gui: cannot open main window: {err:#}");
+                cx.quit();
+            }
         });
 
     backend.stop_host();
-    Ok(())
+    backend.flush_settings()
 }

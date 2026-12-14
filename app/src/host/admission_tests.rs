@@ -1,0 +1,175 @@
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use stream_proto::{ChainHop, ControlMessage, LanServer, connect_lan, control::PROTOCOL_VERSION, write_control};
+
+struct Hooks {
+    store: Store,
+    prompts: AtomicUsize,
+    status: Mutex<HostStatus>,
+    locked: bool,
+}
+
+impl Hooks {
+    fn new(locked: bool) -> Arc<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ggyc-accept-{}-{}-{}", std::process::id(), now_unix_secs(), NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        Arc::new(Self { store: Store::at(dir).unwrap(), prompts: AtomicUsize::new(0), status: Mutex::new(HostStatus::Off), locked })
+    }
+}
+
+impl Drop for Hooks {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.store.dir());
+    }
+}
+
+impl HostHooks for Hooks {
+    fn store(&self) -> &Store { &self.store }
+    fn local_name(&self) -> String { "host".into() }
+    fn config(&self) -> HostConfig {
+        HostConfig { temp_require_confirm: false, ..Default::default() }
+    }
+    fn set_status(&self, status: HostStatus) { *self.status.lock().unwrap() = status; }
+    fn temp_code(&self) -> ShortCode { ShortCode::generate() }
+    fn rotate_temp_code(&self) {}
+    fn temp_code_changed(&self) -> Arc<Notify> { Arc::default() }
+    fn unattended_check(&self) -> Result<(), String> {
+        if self.locked { Err("locked".into()) } else { Ok(()) }
+    }
+    fn ask_allow(&self, _: String) -> BoxFuture<bool> {
+        self.prompts.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { true })
+    }
+    fn signal_endpoint(&self) -> BoxFuture<Result<peerlink::tunnel::Endpoint>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+fn hello(version: u16, role: &str, chain: Vec<ChainHop>, allow_loop: bool) -> ControlMessage {
+    ControlMessage::Hello {
+        protocol_version: version, role: role.into(), capabilities: Default::default(), chain, allow_loop,
+    }
+}
+
+#[test]
+fn loop_requires_an_explicit_confirmation_for_the_current_host() {
+    let hooks = Hooks::new(false);
+    let hop = ChainHop {
+        name: "local".into(),
+        ids: vec![hooks.store.secret_key().unwrap().public().to_string()],
+    };
+    let check = |chain, allow| loop_to_refuse(&hello(PROTOCOL_VERSION, "client", chain, allow), &*hooks);
+    assert!(check(vec![hop.clone()], false).unwrap().is_self());
+    assert!(check(vec![hop], true).is_none());
+    assert!(check(vec![], false).is_none());
+}
+
+async fn admission(locked: bool, slots: usize, paired: bool, cli: Option<bool>, version: u16) -> (bool, bool, usize) {
+    let hooks = Hooks::new(locked);
+    let client = Hooks::new(false);
+    let key = client.store.secret_key().unwrap();
+    if paired {
+        hooks.store.add_device("paired", key.public()).unwrap();
+    }
+    let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = server.local_addr();
+    let gate = Arc::new(Semaphore::new(slots));
+    let host = async {
+        let incoming = server.accept().await.unwrap();
+        if let Some(allow) = cli {
+            crate::cli_admit_lan(incoming, allow, hooks.store.clone()).await
+        } else {
+            admit_lan(hooks.clone(), gate, incoming).await
+        }
+    };
+    let controller = async {
+        let (endpoint, conn) = connect_lan(addr).await.unwrap();
+        let auth = peerlink::lan_auth::prove(&conn, &key, "client").await;
+        let mut streams = None;
+        if auth.is_ok() {
+            let (mut tx, rx) = conn.open_bi().await.unwrap();
+            write_control(&mut tx, &hello(version, stream_proto::probe::PROBE_ROLE, vec![], false)).await.unwrap();
+            streams = Some((tx, rx));
+        }
+        (auth.is_ok(), endpoint, conn, streams)
+    };
+    let (result, (ok, _ep, conn, _streams)) = tokio::time::timeout(
+        Duration::from_secs(8), async { tokio::join!(host, controller) }
+    ).await.unwrap();
+    conn.close(0u32.into(), b"done");
+    if let Some(accepted) = &result { assert!(accepted.opened.is_probe()); }
+    (ok, result.is_some(), hooks.prompts.load(Ordering::Relaxed))
+}
+
+#[tokio::test]
+async fn direct_lan_prompts_even_with_temp_confirmation_disabled() {
+    assert_eq!(admission(false, 1, false, None, PROTOCOL_VERSION).await, (true, true, 1));
+    assert_eq!(admission(true, 1, false, None, PROTOCOL_VERSION).await, (false, false, 0));
+    assert_eq!(admission(false, 0, false, None, PROTOCOL_VERSION).await, (false, false, 0));
+    assert_eq!(admission(true, 0, true, None, PROTOCOL_VERSION).await, (true, true, 0));
+}
+
+#[tokio::test]
+async fn cli_unpaired_requires_opt_in_and_probe_checks_protocol() {
+    assert_eq!(admission(false, 1, false, Some(false), PROTOCOL_VERSION).await, (false, false, 0));
+    assert_eq!(admission(false, 1, false, Some(true), PROTOCOL_VERSION).await, (true, true, 0));
+    assert_eq!(admission(false, 1, true, Some(false), PROTOCOL_VERSION + 1).await, (true, false, 0));
+}
+
+#[tokio::test]
+async fn interleaved_events_preserve_a_partly_polled_accept() {
+    let (tx, rx) = tokio::sync::oneshot::channel::<i32>();
+    let mut slot: Option<BoxFuture<i32>> = Some(Box::pin(async { rx.await.unwrap() }));
+    for _ in 0..12 {
+        tokio::select! {
+            biased;
+            _ = poll_slot(&mut slot) => panic!("completed before signal"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+    tx.send(42).unwrap();
+    assert_eq!(poll_slot(&mut slot).await, 42);
+}
+
+#[tokio::test]
+async fn busy_host_refuses_new_handshakes_and_cancels_old_ones() {
+    let mut pending = JoinSet::new();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    pending.spawn(async move {
+        let _ = rx.await;
+        None
+    });
+    refuse_pending_lan(&mut pending);
+    assert!(pending.is_empty());
+    let mut tx = tx;
+    tokio::time::timeout(Duration::from_secs(1), tx.closed()).await.unwrap();
+    let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    tokio::select! {
+        _ = refuse_while_busy(Some(&server)) => unreachable!(),
+        res = tokio::time::timeout(Duration::from_secs(3), connect_lan(server.local_addr())) => {
+            assert!(res.unwrap().is_err());
+        }
+    }
+}
+#[tokio::test]
+async fn stopping_a_waiting_restart_preserves_the_first_exit_barrier() {
+    let hooks = Hooks::new(false);
+    let (tx, rx) = watch::channel(false);
+    let slot = crate::backend::HostSlot::with_previous_exit(HostExit(rx));
+    for _ in 0..5 {
+        slot.start(&tokio::runtime::Handle::current(), hooks.clone());
+        assert_eq!(*hooks.status.lock().unwrap(), HostStatus::Starting);
+        assert!(slot.is_running());
+        slot.stop_with(|| hooks.set_status(HostStatus::Off));
+        assert!(!slot.is_running());
+        assert!(tokio::time::timeout(Duration::from_millis(5), slot.wait_stopped()).await.is_err());
+    }
+    tx.send(true).unwrap();
+    slot.wait_stopped().await;
+    tokio::task::yield_now().await;
+    assert_eq!(*hooks.status.lock().unwrap(), HostStatus::Off);
+    assert!(!slot.is_running());
+}
