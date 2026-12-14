@@ -1550,7 +1550,7 @@ again:
 
   base_time = GST_ELEMENT_CAST (self)->base_time;
   next_capture_ts = gst_clock_get_time (clock);
-  next_capture_ts -= base_time;
+  next_capture_ts = next_capture_ts >= base_time ? next_capture_ts - base_time : 0;
 
   next_frame_no = gst_util_uint64_scale (next_capture_ts,
       fps_n, GST_SECOND * fps_d);
@@ -1566,7 +1566,7 @@ again:
     next_capture_ts = gst_util_uint64_scale (next_frame_no,
         fps_d * GST_SECOND, fps_n);
 
-    id = gst_clock_new_single_shot_id (GST_ELEMENT_CLOCK (self),
+    id = gst_clock_new_single_shot_id (clock,
         next_capture_ts + base_time);
     self->clock_id = id;
 
@@ -1762,7 +1762,8 @@ gst_lan_screen_capture_src_sleep_until (GstLanScreenCaptureSrc * self,
   if (due.QuadPart == 0)
     return TRUE;
 
-  SetWaitableTimer (self->timer, &due, 0, nullptr, nullptr, FALSE);
+  if (!SetWaitableTimer (self->timer, &due, 0, nullptr, nullptr, FALSE))
+    return FALSE;
   handles[0] = self->timer;
   handles[1] = self->wake_event;
 
@@ -1785,7 +1786,8 @@ gst_lan_screen_capture_src_is_flushing (GstLanScreenCaptureSrc * self)
  * backends' retry / renegotiation return codes like the stock element. */
 static GstFlowReturn
 gst_lan_screen_capture_src_grab (GstLanScreenCaptureSrc * self,
-    guint64 offset, guint size, GstBuffer ** out, GstLanCaptureInfo * cap_info)
+    guint64 offset, guint size, GstBuffer ** out, GstLanCaptureInfo * cap_info,
+    GstClock * clock)
 {
   GstBaseSrc *bsrc = GST_BASE_SRC_CAST (self);
   GstBuffer *buffer = nullptr;
@@ -1870,7 +1872,7 @@ gst_lan_screen_capture_src_grab (GstLanScreenCaptureSrc * self,
       case GST_LAN_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR:
         GST_WARNING_OBJECT (self, "Got expected error, try again");
         if (!gst_lan_screen_capture_src_sleep_until (self,
-                GST_ELEMENT_CLOCK (self), gst_clock_get_time (GST_ELEMENT_CLOCK (self)) + 5 * GST_MSECOND)) {
+                clock, gst_clock_get_time (clock) + 5 * GST_MSECOND)) {
           ret = GST_FLOW_FLUSHING;
           goto out;
         }
@@ -1882,7 +1884,7 @@ gst_lan_screen_capture_src_grab (GstLanScreenCaptureSrc * self,
           goto out;
         }
         if (!gst_lan_screen_capture_src_sleep_until (self,
-                GST_ELEMENT_CLOCK (self), gst_clock_get_time (GST_ELEMENT_CLOCK (self)) + 10 * GST_MSECOND)) {
+                clock, gst_clock_get_time (clock) + 10 * GST_MSECOND)) {
           ret = GST_FLOW_FLUSHING;
           goto out;
         }
@@ -1980,7 +1982,7 @@ gst_lan_screen_capture_src_create_event (GstBaseSrc * bsrc, guint64 offset,
     return GST_FLOW_ERROR;
   }
 
-  base_time = GST_ELEMENT_CAST (self)->base_time;
+  base_time = gst_element_get_base_time (GST_ELEMENT_CAST (self));
   interval = gst_util_uint64_scale_int (GST_SECOND, fps_d, fps_n);
   tolerance = (GstClockTime) self->rate_tolerance_us * GST_USECOND;
   min_gap = MIN ((GstClockTime) self->min_gap_us * GST_USECOND, interval / 2);
@@ -2063,7 +2065,7 @@ gst_lan_screen_capture_src_create_event (GstBaseSrc * bsrc, guint64 offset,
   acquire = gst_clock_get_time (clock);
   acquire_qpc = gst_lan_qpc_now ();
 
-  ret = gst_lan_screen_capture_src_grab (self, offset, size, &buffer, &cap_info);
+  ret = gst_lan_screen_capture_src_grab (self, offset, size, &buffer, &cap_info, clock);
   if (ret != GST_FLOW_OK)
     goto out;
 
@@ -2075,7 +2077,7 @@ gst_lan_screen_capture_src_create_event (GstBaseSrc * bsrc, guint64 offset,
 
   GST_BUFFER_DTS (buffer) = GST_CLOCK_TIME_NONE;
   {
-    GstClockTime pts = acquire - base_time;
+    GstClockTime pts = acquire >= base_time ? acquire - base_time : 0;
     if (GST_CLOCK_TIME_IS_VALID (self->last_pts) && pts <= self->last_pts)
       pts = self->last_pts + 1;
     self->last_pts = pts;

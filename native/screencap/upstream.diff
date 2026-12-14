@@ -381,7 +381,7 @@
 +++ src/lancapturesrc.cpp
 @@ -19,38 +19,43 @@
   */
- 
+
  /**
 - * SECTION:element-d3d11screencapturesrc
 - * @title: d3d11screencapturesrc
@@ -402,11 +402,11 @@
 - *
 - * Since: 1.20
   */
- 
+
  #ifdef HAVE_CONFIG_H
  #include "config.h"
  #endif
- 
+
 -#include "gstd3d11screencapturesrc.h"
 -#include "gstd3d11dxgicapture.h"
 +#include "lancapturesrc.h"
@@ -423,29 +423,30 @@
 +#ifdef HAVE_WINMM
 +#include <mmsystem.h>
 +#endif
- 
+
  /* *INDENT-OFF* */
  using namespace Microsoft::WRL;
  /* *INDENT-ON* */
- 
+
 -GST_DEBUG_CATEGORY_EXTERN (gst_d3d11_screen_capture_debug);
 -#define GST_CAT_DEFAULT gst_d3d11_screen_capture_debug
 +GST_DEBUG_CATEGORY_EXTERN (gst_lan_screen_capture_debug);
 +#define GST_CAT_DEFAULT gst_lan_screen_capture_debug
- 
+
  enum
  {
-@@ -67,87 +72,128 @@
+@@ -67,87 +72,130 @@
    PROP_CAPTURE_API,
    PROP_ADAPTER,
    PROP_WINDOW_CAPTURE_MODE,
 +  PROP_CAPTURE_MODE,
 +  PROP_IDLE_REPEAT,
 +  PROP_RATE_TOLERANCE,
++  PROP_MIN_GAP,
 +  PROP_STATS,
 +  PROP_AGE_LOG,
  };
- 
+
  typedef enum
  {
 -  GST_D3D11_SCREEN_CAPTURE_API_DXGI,
@@ -482,24 +483,25 @@
 +{
 +  gint32 age_us;                /* now - content time at emission, -1 unknown */
 +  gint32 gap_us;                /* time since previous emission */
++  gint32 wait_us;               /* emission time - content time (fresh), -1 unknown */
 +  guint8 repeat;
 +} GstLanFrameRecord;
-+
-+typedef enum
-+{
-+  GST_LAN_SCREEN_CAPTURE_API_DXGI,
-+  GST_LAN_SCREEN_CAPTURE_API_WGC,
-+} GstLanScreenCaptureAPI;
- 
+
  typedef enum
  {
 -  GST_D3D11_WINDOW_CAPTURE_DEFAULT,
 -  GST_D3D11_WINDOW_CAPTURE_CLIENT,
 -} GstD3D11WindowCaptureMode;
++  GST_LAN_SCREEN_CAPTURE_API_DXGI,
++  GST_LAN_SCREEN_CAPTURE_API_WGC,
++} GstLanScreenCaptureAPI;
++
++typedef enum
++{
 +  GST_LAN_WINDOW_CAPTURE_DEFAULT,
 +  GST_LAN_WINDOW_CAPTURE_CLIENT,
 +} GstLanWindowCaptureMode;
- 
+
  #ifdef HAVE_WINRT_CAPTURE
  /**
 - * GstD3D11ScreenCaptureAPI:
@@ -514,7 +516,7 @@
 +gst_lan_screen_capture_api_get_type (void)
  {
    static GType api_type = 0;
- 
+
    GST_D3D11_CALL_ONCE_BEGIN {
      static const GEnumValue api_types[] = {
        /**
@@ -525,7 +527,7 @@
         */
 -      {GST_D3D11_SCREEN_CAPTURE_API_DXGI, "DXGI Desktop Duplication", "dxgi"},
 +      {GST_LAN_SCREEN_CAPTURE_API_DXGI, "DXGI Desktop Duplication", "dxgi"},
- 
+
        /**
 -       * GstD3D11ScreenCaptureAPI::wgc:
 +       * GstLanScreenCaptureAPI::wgc:
@@ -536,14 +538,14 @@
 +      {GST_LAN_SCREEN_CAPTURE_API_WGC, "Windows Graphics Capture", "wgc"},
        {0, nullptr, nullptr},
      };
- 
+
 -    api_type = g_enum_register_static ("GstD3D11ScreenCaptureAPI", api_types);
 +    api_type = g_enum_register_static ("GstLanScreenCaptureAPI", api_types);
    } GST_D3D11_CALL_ONCE_END;
- 
+
    return api_type;
  }
- 
+
  /**
 - * GstD3D11WindowCaptureMode:
 + * GstLanWindowCaptureMode:
@@ -557,7 +559,7 @@
 +gst_lan_window_capture_mode_get_type (void)
  {
    static GType type = 0;
- 
+
    GST_D3D11_CALL_ONCE_BEGIN {
      static const GEnumValue hwnd_modes[] = {
        /**
@@ -569,7 +571,7 @@
 -      {GST_D3D11_WINDOW_CAPTURE_DEFAULT,
 +      {GST_LAN_WINDOW_CAPTURE_DEFAULT,
            "Capture entire window area", "default"},
- 
+
        /**
 -       * GstD3D11WindowCaptureMode::client:
 +       * GstLanWindowCaptureMode::client:
@@ -580,13 +582,13 @@
 +      {GST_LAN_WINDOW_CAPTURE_CLIENT, "Capture client area", "client"},
        {0, nullptr, nullptr},
      };
- 
+
 -    type = g_enum_register_static ("GstD3D11WindowCaptureMode", hwnd_modes);
 +    type = g_enum_register_static ("GstLanWindowCaptureMode", hwnd_modes);
    } GST_D3D11_CALL_ONCE_END;
- 
+
    return type;
-@@ -157,9 +203,12 @@
+@@ -157,9 +205,13 @@
  #define DEFAULT_MONITOR_INDEX -1
  #define DEFAULT_SHOW_CURSOR FALSE
  #define DEFAULT_SHOW_BORDER FALSE
@@ -598,28 +600,29 @@
 +#define DEFAULT_CAPTURE_MODE GST_LAN_CAPTURE_MODE_EVENT
 +#define DEFAULT_IDLE_REPEAT TRUE
 +#define DEFAULT_RATE_TOLERANCE 500
- 
++#define DEFAULT_MIN_GAP 2000
+
  static GstStaticCaps template_caps =
      GST_STATIC_CAPS (GST_VIDEO_CAPS_MAKE_WITH_FEATURES
-@@ -168,7 +217,7 @@
+@@ -168,7 +220,7 @@
      GST_VIDEO_CAPS_MAKE ("BGRA") ", pixel-aspect-ratio = 1/1, "
      "colorimetry = (string) sRGB");
- 
+
 -struct _GstD3D11ScreenCaptureSrc
 +struct _GstLanScreenCaptureSrc
  {
    GstBaseSrc src;
- 
-@@ -177,7 +226,7 @@
+
+@@ -177,7 +229,7 @@
    GstVideoInfo video_info;
- 
+
    GstD3D11Device *device;
 -  GstD3D11ScreenCapture *capture;
 +  GstLanScreenCapture *capture;
- 
+
    GstBufferPool *pool;
- 
-@@ -187,8 +236,8 @@
+
+@@ -187,8 +239,8 @@
    HWND window_handle;
    gboolean show_cursor;
    gboolean show_border;
@@ -628,23 +631,29 @@
 +  GstLanScreenCaptureAPI capture_api;
 +  GstLanWindowCaptureMode hwnd_capture_mode;
    gint adapter;
- 
+
    guint crop_x;
-@@ -206,52 +255,77 @@
+@@ -206,52 +258,84 @@
    ShaderResource resource;
- 
+
    CRITICAL_SECTION lock;
 +
 +  /* ---- lan-stream additions ---- */
 +  GstLanCaptureMode capture_mode;
 +  gboolean idle_repeat;
 +  guint rate_tolerance_us;
++  guint min_gap_us;
 +
 +  /* event mode scheduling (pipeline clock, ns) */
 +  gboolean have_emitted;
-+  GstClockTime last_slot;
++  GstClockTime last_fresh_emit;
++  GstClockTime last_sched;      /* intended time of the last emission */
++  gboolean last_was_repeat;
 +  GstClockTime last_emit;
 +  GstClockTime last_pts;
++  /* GGYC: earliest "on schedule" time of the next frame, used to keep the
++   * rate at the configured framerate (see create_event) */
++  GstClockTime rate_tat;
 +  HANDLE timer;                 /* high resolution waitable timer */
 +  HANDLE wake_event;            /* signalled by unlock() */
 +  gboolean winmm_period;
@@ -656,11 +665,12 @@
 +  guint64 n_repeat;
 +  gint64 last_age_us;
 +  gboolean last_repeat;
++  gint64 last_wait_us;
 +  GstClockTime last_stat_emit;
 +  GstLanFrameRecord *log;
 +  guint log_pos;
  };
- 
+
 -static void gst_d3d11_screen_capture_src_dispose (GObject * object);
 -static void gst_d3d11_screen_capture_src_finalize (GObject * object);
 -static void gst_d3d11_screen_capture_src_set_property (GObject * object,
@@ -671,11 +681,11 @@
 -static void gst_d3d11_screen_capture_src_get_property (GObject * object,
 +static void gst_lan_screen_capture_src_get_property (GObject * object,
      guint prop_id, GValue * value, GParamSpec * pspec);
- 
+
 -static void gst_d3d11_screen_capture_src_set_context (GstElement * element,
 +static void gst_lan_screen_capture_src_set_context (GstElement * element,
      GstContext * context);
- 
+
 -static GstCaps *gst_d3d11_screen_capture_src_get_caps (GstBaseSrc * bsrc,
 +static GstCaps *gst_lan_screen_capture_src_get_caps (GstBaseSrc * bsrc,
      GstCaps * filter);
@@ -699,17 +709,17 @@
  static gboolean
 -gst_d3d11_screen_capture_src_src_query (GstBaseSrc * bsrc, GstQuery * query);
 +gst_lan_screen_capture_src_src_query (GstBaseSrc * bsrc, GstQuery * query);
- 
+
 -static GstFlowReturn gst_d3d11_screen_capture_src_create (GstBaseSrc * bsrc,
 +static GstFlowReturn gst_lan_screen_capture_src_create (GstBaseSrc * bsrc,
      guint64 offset, guint size, GstBuffer ** buf);
- 
+
 -#define gst_d3d11_screen_capture_src_parent_class parent_class
 -G_DEFINE_TYPE (GstD3D11ScreenCaptureSrc, gst_d3d11_screen_capture_src,
 +#define gst_lan_screen_capture_src_parent_class parent_class
 +G_DEFINE_TYPE (GstLanScreenCaptureSrc, gst_lan_screen_capture_src,
      GST_TYPE_BASE_SRC);
- 
+
  static void
 -gst_d3d11_screen_capture_src_class_init (GstD3D11ScreenCaptureSrcClass * klass)
 +gst_lan_screen_capture_src_class_init (GstLanScreenCaptureSrcClass * klass)
@@ -718,7 +728,7 @@
    GstElementClass *element_class = GST_ELEMENT_CLASS (klass);
    GstBaseSrcClass *basesrc_class = GST_BASE_SRC_CLASS (klass);
    GstCaps *caps;
- 
+
 -  gobject_class->dispose = gst_d3d11_screen_capture_src_dispose;
 -  gobject_class->finalize = gst_d3d11_screen_capture_src_finalize;
 -  gobject_class->set_property = gst_d3d11_screen_capture_src_set_property;
@@ -727,48 +737,48 @@
 +  gobject_class->finalize = gst_lan_screen_capture_src_finalize;
 +  gobject_class->set_property = gst_lan_screen_capture_src_set_property;
 +  gobject_class->get_property = gst_lan_screen_capture_src_get_property;
- 
+
    g_object_class_install_property (gobject_class, PROP_MONITOR_INDEX,
        g_param_spec_int ("monitor-index", "Monitor Index",
-@@ -274,7 +348,7 @@
+@@ -274,7 +358,7 @@
            (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
- 
+
    /**
 -   * GstD3D11ScreenCaptureSrc:crop-x:
 +   * GstLanScreenCaptureSrc:crop-x:
     *
     * Horizontal coordinate of top left corner for the screen capture area
     *
-@@ -287,7 +361,7 @@
+@@ -287,7 +371,7 @@
            (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
- 
+
    /**
 -   * GstD3D11ScreenCaptureSrc:crop-y:
 +   * GstLanScreenCaptureSrc:crop-y:
     *
     * Vertical coordinate of top left corner for the screen capture area
     *
-@@ -300,7 +374,7 @@
+@@ -300,7 +384,7 @@
            (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
- 
+
    /**
 -   * GstD3D11ScreenCaptureSrc:crop-width:
 +   * GstLanScreenCaptureSrc:crop-width:
     *
     * Width of screen capture area (0 = maximum)
     *
-@@ -313,7 +387,7 @@
+@@ -313,7 +397,7 @@
            (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
- 
+
    /**
 -   * GstD3D11ScreenCaptureSrc:crop-height:
 +   * GstLanScreenCaptureSrc:crop-height:
     *
     * Height of screen capture area (0 = maximum)
     *
-@@ -326,9 +400,9 @@
+@@ -326,9 +410,9 @@
            (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
- 
+
  #ifdef HAVE_WINRT_CAPTURE
 -  if (gst_d3d11_winrt_capture_load_library ()) {
 +  if (gst_lan_winrt_capture_load_library ()) {
@@ -778,25 +788,25 @@
       *
       * HWND window handle to capture
       *
-@@ -342,7 +416,7 @@
+@@ -342,7 +426,7 @@
                  GST_PARAM_CONDITIONALLY_AVAILABLE | G_PARAM_STATIC_STRINGS)));
- 
+
      /**
 -     * GstD3D11ScreenCaptureSrc:show-border:
 +     * GstLanScreenCaptureSrc:show-border:
       *
       * Show border lines to capture area when WGC mode is selected.
       * This feature requires Windows11 or newer
-@@ -357,7 +431,7 @@
+@@ -357,7 +441,7 @@
                  | G_PARAM_STATIC_STRINGS)));
- 
+
      /**
 -     * GstD3D11ScreenCaptureSrc:capture-api:
 +     * GstLanScreenCaptureSrc:capture-api:
       *
       * Capture API to use
       *
-@@ -365,15 +439,15 @@
+@@ -365,15 +449,15 @@
       */
      g_object_class_install_property (gobject_class, PROP_CAPTURE_API,
          g_param_spec_enum ("capture-api", "Capture API", "Capture API to use",
@@ -808,23 +818,23 @@
 -    gst_type_mark_as_plugin_api (GST_TYPE_D3D11_SCREEN_CAPTURE_API,
 +    gst_type_mark_as_plugin_api (GST_TYPE_LAN_SCREEN_CAPTURE_API,
          (GstPluginAPIFlags) 0);
- 
+
      /**
 -     * GstD3D11ScreenCaptureSrc:adapter:
 +     * GstLanScreenCaptureSrc:adapter:
       *
       * DXGI Adapter index for creating device when WGC mode is selected
       *
-@@ -388,7 +462,7 @@
+@@ -388,7 +472,7 @@
                  GST_PARAM_CONDITIONALLY_AVAILABLE | G_PARAM_STATIC_STRINGS)));
- 
+
      /**
 -     * GstD3D11ScreenCaptureSrc:window-capture-mode:
 +     * GstLanScreenCaptureSrc:window-capture-mode:
       *
       * Window capture mode to use
       *
-@@ -397,48 +471,98 @@
+@@ -397,48 +481,107 @@
      g_object_class_install_property (gobject_class, PROP_WINDOW_CAPTURE_MODE,
          g_param_spec_enum ("window-capture-mode", "Window Capture Mode",
              "Window capture mode to use if \"window-handle\" is set",
@@ -837,7 +847,7 @@
          (GstPluginAPIFlags) 0);
    }
  #endif
- 
+
 +  g_object_class_install_property (gobject_class, PROP_CAPTURE_MODE,
 +      g_param_spec_enum ("capture-mode", "Capture Mode",
 +          "tick: wait for the next framerate tick like d3d11screencapturesrc; "
@@ -854,10 +864,17 @@
 +          (GParamFlags) (G_PARAM_READWRITE | GST_PARAM_MUTABLE_READY |
 +              G_PARAM_STATIC_STRINGS)));
 +
++  g_object_class_install_property (gobject_class, PROP_MIN_GAP,
++      g_param_spec_uint ("min-gap-us", "Min Gap",
++          "Event mode: hard floor in microseconds between two emissions "
++          "(avoids bursts)", 0, 10000, DEFAULT_MIN_GAP,
++          (GParamFlags) (G_PARAM_READWRITE | GST_PARAM_MUTABLE_READY |
++              G_PARAM_STATIC_STRINGS)));
++
 +  g_object_class_install_property (gobject_class, PROP_RATE_TOLERANCE,
 +      g_param_spec_uint ("rate-tolerance", "Rate Tolerance",
-+          "Event mode: frames may be emitted this many microseconds earlier "
-+          "than 1/framerate after the previous one",
++          "Event mode: a fresh frame following a fresh frame may be emitted "
++          "this many microseconds earlier than 1/framerate",
 +          0, 5000, DEFAULT_RATE_TOLERANCE,
 +          (GParamFlags) (G_PARAM_READWRITE | GST_PARAM_MUTABLE_READY |
 +              G_PARAM_STATIC_STRINGS)));
@@ -877,10 +894,12 @@
 +  /**
 +   * GstLanScreenCaptureSrc:age-log:
 +   *
-+   * The last 4096 emitted frames as space separated "age_us:F|R:gap_us"
-+   * records, oldest first (F fresh content, R repeat of the previous frame;
-+   * age_us is now minus DXGI LastPresentTime / WGC SystemRelativeTime,
-+   * gap_us the time since the previous emission).
++   * The last 4096 emitted frames as space separated
++   * "age_us:F|R:gap_us:wait_us" records, oldest first (F fresh content, R
++   * repeat of the previous frame; age_us is now (after the copy) minus DXGI
++   * LastPresentTime / WGC SystemRelativeTime, gap_us the time since the
++   * previous emission, wait_us the time from content presentation to the
++   * moment the frame was acquired/stamped, -1 for repeats / unknown).
 +   */
 +  g_object_class_install_property (gobject_class, PROP_AGE_LOG,
 +      g_param_spec_string ("age-log", "Age Log",
@@ -890,20 +909,20 @@
    element_class->set_context =
 -      GST_DEBUG_FUNCPTR (gst_d3d11_screen_capture_src_set_context);
 +      GST_DEBUG_FUNCPTR (gst_lan_screen_capture_src_set_context);
- 
+
    gst_element_class_set_static_metadata (element_class,
 -      "Direct3D11 Screen Capture Source", "Source/Video",
 -      "Captures desktop screen", "Seungha Yang <seungha@centricular.com>");
 +      "lan-stream Direct3D11 Screen Capture Source", "Source/Video",
 +      "Captures desktop screen (tick or event driven)",
 +      "Seungha Yang <seungha@centricular.com>, lan-stream");
- 
+
 -  caps = gst_d3d11_get_updated_template_caps (&template_caps);
 +  caps = gst_lan_get_updated_template_caps (&template_caps);
    gst_element_class_add_pad_template (element_class,
        gst_pad_template_new ("src", GST_PAD_SRC, GST_PAD_ALWAYS, caps));
    gst_caps_unref (caps);
- 
+
    basesrc_class->get_caps =
 -      GST_DEBUG_FUNCPTR (gst_d3d11_screen_capture_src_get_caps);
 +      GST_DEBUG_FUNCPTR (gst_lan_screen_capture_src_get_caps);
@@ -933,20 +952,21 @@
 -      GST_DEBUG_FUNCPTR (gst_d3d11_screen_capture_src_create);
 +      GST_DEBUG_FUNCPTR (gst_lan_screen_capture_src_create);
  }
- 
+
  static void
 -gst_d3d11_screen_capture_src_init (GstD3D11ScreenCaptureSrc * self)
 +gst_lan_screen_capture_src_init (GstLanScreenCaptureSrc * self)
  {
    gst_base_src_set_live (GST_BASE_SRC (self), TRUE);
    gst_base_src_set_format (GST_BASE_SRC (self), GST_FORMAT_TIME);
-@@ -452,13 +576,26 @@
+@@ -452,13 +595,27 @@
    self->min_latency = GST_CLOCK_TIME_NONE;
    self->max_latency = GST_CLOCK_TIME_NONE;
- 
+
 +  self->capture_mode = DEFAULT_CAPTURE_MODE;
 +  self->idle_repeat = DEFAULT_IDLE_REPEAT;
 +  self->rate_tolerance_us = DEFAULT_RATE_TOLERANCE;
++  self->min_gap_us = DEFAULT_MIN_GAP;
 +  self->last_pts = GST_CLOCK_TIME_NONE;
 +  self->timer = CreateWaitableTimerExW (nullptr, nullptr,
 +      0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */ ,
@@ -959,26 +979,26 @@
 +
    InitializeCriticalSection (&self->lock);
  }
- 
+
  static void
 -gst_d3d11_screen_capture_src_dispose (GObject * object)
 +gst_lan_screen_capture_src_dispose (GObject * object)
  {
 -  GstD3D11ScreenCaptureSrc *self = GST_D3D11_SCREEN_CAPTURE_SRC (object);
 +  GstLanScreenCaptureSrc *self = GST_LAN_SCREEN_CAPTURE_SRC (object);
- 
+
    gst_clear_object (&self->capture);
    gst_clear_object (&self->device);
-@@ -467,20 +604,26 @@
+@@ -467,20 +624,26 @@
  }
- 
+
  static void
 -gst_d3d11_screen_capture_src_finalize (GObject * object)
 +gst_lan_screen_capture_src_finalize (GObject * object)
  {
 -  GstD3D11ScreenCaptureSrc *self = GST_D3D11_SCREEN_CAPTURE_SRC (object);
 +  GstLanScreenCaptureSrc *self = GST_LAN_SCREEN_CAPTURE_SRC (object);
- 
+
    DeleteCriticalSection (&self->lock);
 +  if (self->timer)
 +    CloseHandle (self->timer);
@@ -986,10 +1006,10 @@
 +    CloseHandle (self->wake_event);
 +  g_mutex_clear (&self->stats_lock);
 +  g_free (self->log);
- 
+
    G_OBJECT_CLASS (parent_class)->finalize (object);
  }
- 
+
  static void
 -gst_d3d11_screen_capture_src_set_property (GObject * object, guint prop_id,
 +gst_lan_screen_capture_src_set_property (GObject * object, guint prop_id,
@@ -998,9 +1018,9 @@
 -  GstD3D11ScreenCaptureSrc *self = GST_D3D11_SCREEN_CAPTURE_SRC (object);
 +  GstLanScreenCaptureSrc *self = GST_LAN_SCREEN_CAPTURE_SRC (object);
    GstD3D11CSLockGuard lk (&self->lock);
- 
+
    switch (prop_id) {
-@@ -511,17 +654,26 @@
+@@ -511,17 +674,29 @@
      case PROP_SHOW_BORDER:
        self->show_border = g_value_get_boolean (value);
        if (self->capture)
@@ -1027,12 +1047,15 @@
 +      break;
 +    case PROP_RATE_TOLERANCE:
 +      self->rate_tolerance_us = g_value_get_uint (value);
++      break;
++    case PROP_MIN_GAP:
++      self->min_gap_us = g_value_get_uint (value);
        break;
      default:
        G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
-@@ -530,10 +682,10 @@
+@@ -530,10 +705,10 @@
  }
- 
+
  static void
 -gst_d3d11_screen_capture_src_get_property (GObject * object, guint prop_id,
 +gst_lan_screen_capture_src_get_property (GObject * object, guint prop_id,
@@ -1040,10 +1063,10 @@
  {
 -  GstD3D11ScreenCaptureSrc *self = GST_D3D11_SCREEN_CAPTURE_SRC (object);
 +  GstLanScreenCaptureSrc *self = GST_LAN_SCREEN_CAPTURE_SRC (object);
- 
+
    switch (prop_id) {
      case PROP_MONITOR_INDEX:
-@@ -572,6 +724,46 @@
+@@ -572,6 +747,50 @@
      case PROP_WINDOW_CAPTURE_MODE:
        g_value_set_enum (value, self->hwnd_capture_mode);
        break;
@@ -1056,6 +1079,9 @@
 +    case PROP_RATE_TOLERANCE:
 +      g_value_set_uint (value, self->rate_tolerance_us);
 +      break;
++    case PROP_MIN_GAP:
++      g_value_set_uint (value, self->min_gap_us);
++      break;
 +    case PROP_STATS:{
 +      GstStructure *st;
 +
@@ -1065,6 +1091,7 @@
 +          "fresh", G_TYPE_UINT64, self->n_fresh,
 +          "repeats", G_TYPE_UINT64, self->n_repeat,
 +          "last-age-us", G_TYPE_INT64, self->last_age_us,
++          "last-wait-us", G_TYPE_INT64, self->last_wait_us,
 +          "last-repeat", G_TYPE_BOOLEAN, self->last_repeat, nullptr);
 +      g_mutex_unlock (&self->stats_lock);
 +      g_value_take_boxed (value, st);
@@ -1080,8 +1107,8 @@
 +      start = (self->log_pos + LAN_LOG_SIZE - (guint) n) % LAN_LOG_SIZE;
 +      for (guint64 i = 0; i < n; i++) {
 +        const GstLanFrameRecord *r = &self->log[(start + i) % LAN_LOG_SIZE];
-+        g_string_append_printf (str, "%s%d:%c:%d", i ? " " : "", r->age_us,
-+            r->repeat ? 'R' : 'F', r->gap_us);
++        g_string_append_printf (str, "%s%d:%c:%d:%d", i ? " " : "", r->age_us,
++            r->repeat ? 'R' : 'F', r->gap_us, r->wait_us);
 +      }
 +      g_mutex_unlock (&self->stats_lock);
 +      g_value_take_string (value, g_string_free (str, FALSE));
@@ -1090,9 +1117,9 @@
      default:
        G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
        break;
-@@ -579,13 +771,13 @@
+@@ -579,13 +798,13 @@
  }
- 
+
  static void
 -gst_d3d11_screen_capture_src_set_context (GstElement * element,
 +gst_lan_screen_capture_src_set_context (GstElement * element,
@@ -1101,33 +1128,33 @@
 -  GstD3D11ScreenCaptureSrc *self = GST_D3D11_SCREEN_CAPTURE_SRC (element);
 +  GstLanScreenCaptureSrc *self = GST_LAN_SCREEN_CAPTURE_SRC (element);
    GstD3D11CSLockGuard lk (&self->lock);
- 
+
 -  if (self->capture_api == GST_D3D11_SCREEN_CAPTURE_API_DXGI) {
 +  if (self->capture_api == GST_LAN_SCREEN_CAPTURE_API_DXGI) {
      gst_d3d11_handle_set_context_for_adapter_luid (element,
          context, self->adapter_luid, &self->device);
    } else {
-@@ -597,7 +789,7 @@
+@@ -597,7 +816,7 @@
  }
- 
+
  static D3D11_BOX
 -gst_d3d11_screen_capture_src_get_crop_box (GstD3D11ScreenCaptureSrc * self)
 +gst_lan_screen_capture_src_get_crop_box (GstLanScreenCaptureSrc * self)
  {
    D3D11_BOX box;
    guint screen_width, screen_height;
-@@ -605,7 +797,7 @@
+@@ -605,7 +824,7 @@
    box.front = 0;
    box.back = 1;
- 
+
 -  gst_d3d11_screen_capture_get_size (self->capture, &screen_width,
 +  gst_lan_screen_capture_get_size (self->capture, &screen_width,
        &screen_height);
- 
+
    if ((self->crop_x + self->crop_w) > screen_width ||
-@@ -627,9 +819,9 @@
+@@ -627,9 +846,9 @@
  }
- 
+
  static GstCaps *
 -gst_d3d11_screen_capture_src_get_caps (GstBaseSrc * bsrc, GstCaps * filter)
 +gst_lan_screen_capture_src_get_caps (GstBaseSrc * bsrc, GstCaps * filter)
@@ -1136,28 +1163,28 @@
 +  GstLanScreenCaptureSrc *self = GST_LAN_SCREEN_CAPTURE_SRC (bsrc);
    GstCaps *caps = NULL;
    guint width, height;
- 
-@@ -638,7 +830,7 @@
+
+@@ -638,7 +857,7 @@
      return gst_pad_get_pad_template_caps (GST_BASE_SRC_PAD (bsrc));
    }
- 
+
 -  self->crop_box = gst_d3d11_screen_capture_src_get_crop_box (self);
 +  self->crop_box = gst_lan_screen_capture_src_get_crop_box (self);
    width = self->crop_box.right - self->crop_box.left;
    height = self->crop_box.bottom - self->crop_box.top;
- 
-@@ -660,7 +852,7 @@
+
+@@ -660,7 +879,7 @@
  }
- 
+
  static GstCaps *
 -gst_d3d11_screen_capture_src_fixate (GstBaseSrc * bsrc, GstCaps * caps)
 +gst_lan_screen_capture_src_fixate (GstBaseSrc * bsrc, GstCaps * caps)
  {
    guint size;
    GstCaps *d3d11_caps = nullptr;
-@@ -702,9 +894,9 @@
+@@ -702,9 +921,9 @@
  }
- 
+
  static gboolean
 -gst_d3d11_screen_capture_src_set_caps (GstBaseSrc * bsrc, GstCaps * caps)
 +gst_lan_screen_capture_src_set_caps (GstBaseSrc * bsrc, GstCaps * caps)
@@ -1165,11 +1192,11 @@
 -  GstD3D11ScreenCaptureSrc *self = GST_D3D11_SCREEN_CAPTURE_SRC (bsrc);
 +  GstLanScreenCaptureSrc *self = GST_LAN_SCREEN_CAPTURE_SRC (bsrc);
    GstCapsFeatures *features;
- 
+
    GST_DEBUG_OBJECT (self, "Set caps %" GST_PTR_FORMAT, caps);
-@@ -724,10 +916,10 @@
+@@ -724,10 +943,10 @@
  }
- 
+
  static gboolean
 -gst_d3d11_screen_capture_src_decide_allocation (GstBaseSrc * bsrc,
 +gst_lan_screen_capture_src_decide_allocation (GstBaseSrc * bsrc,
@@ -1180,34 +1207,34 @@
    GstBufferPool *pool = NULL;
    GstStructure *config;
    GstD3D11AllocationParams *d3d11_params;
-@@ -857,7 +1049,7 @@
+@@ -857,7 +1076,7 @@
  }
- 
+
  static gboolean
 -gst_d3d11_screen_capture_prepare_shader (GstD3D11ScreenCaptureSrc * self)
 +gst_lan_screen_capture_prepare_shader (GstLanScreenCaptureSrc * self)
  {
    ComPtr < ID3D11VertexShader > vs;
    ComPtr < ID3D11InputLayout > layout;
-@@ -872,13 +1064,13 @@
- 
+@@ -872,13 +1091,13 @@
+
    device_handle = gst_d3d11_device_get_device_handle (self->device);
- 
+
 -  hr = gst_d3d11_get_vertex_shader_coord (self->device, &vs, &layout);
 +  hr = gst_lan_get_vertex_shader_coord (self->device, &vs, &layout);
    if (!gst_d3d11_result (hr, self->device)) {
      GST_ERROR_OBJECT (self, "Failed to create vertex shader");
      return FALSE;
    }
- 
+
 -  hr = gst_d3d11_get_pixel_shader_sample (self->device, &ps);
 +  hr = gst_lan_get_pixel_shader_sample (self->device, &ps);
    if (!gst_d3d11_result (hr, self->device)) {
      GST_ERROR_OBJECT (self, "Failed to create pixel shader");
      return FALSE;
-@@ -928,29 +1120,29 @@
+@@ -928,29 +1147,29 @@
  }
- 
+
  static gboolean
 -gst_d3d11_screen_capture_src_start (GstBaseSrc * bsrc)
 +gst_lan_screen_capture_src_start (GstBaseSrc * bsrc)
@@ -1223,7 +1250,7 @@
 -  GstD3D11ScreenCaptureAPI capture_api = self->capture_api;
 +  GstLanScreenCapture *capture = nullptr;
 +  GstLanScreenCaptureAPI capture_api = self->capture_api;
- 
+
    EnterCriticalSection (&self->lock);
    if (self->window_handle) {
 -    self->capture_api = GST_D3D11_SCREEN_CAPTURE_API_WGC;
@@ -1242,18 +1269,18 @@
 +      hr = gst_lan_screen_capture_find_nth_monitor (self->monitor_index,
            &monitor, &adapter, nullptr);
      }
- 
-@@ -958,7 +1150,7 @@
+
+@@ -958,7 +1177,7 @@
        goto error;
    }
- 
+
 -  if (self->capture_api == GST_D3D11_SCREEN_CAPTURE_API_DXGI) {
 +  if (self->capture_api == GST_LAN_SCREEN_CAPTURE_API_DXGI) {
      hr = adapter->GetDesc (&desc);
      if (FAILED (hr))
        goto error;
-@@ -979,38 +1171,40 @@
- 
+@@ -979,38 +1198,40 @@
+
  #ifdef HAVE_WINRT_CAPTURE
    if (self->window_handle) {
 -    capture = gst_d3d11_winrt_capture_new (self->device, nullptr,
@@ -1270,14 +1297,14 @@
 +        monitor, nullptr, FALSE, self->capture_mode == GST_LAN_CAPTURE_MODE_EVENT);
    }
  #endif
- 
+
    if (!capture)
 -    capture = gst_d3d11_dxgi_capture_new (self->device, monitor);
 +    capture = gst_lan_dxgi_capture_new (self->device, monitor);
- 
+
    if (!capture)
      goto error;
- 
+
    /* Check if we can open device */
 -  ret = gst_d3d11_screen_capture_prepare (capture);
 +  ret = gst_lan_screen_capture_prepare (capture);
@@ -1307,28 +1334,31 @@
            GST_INFO_OBJECT (self, "Fallback to Windows Graphics Capture");
            break;
          }
-@@ -1021,15 +1215,33 @@
+@@ -1021,15 +1242,36 @@
        goto error;
    }
- 
+
 -  if (self->capture_api == GST_D3D11_SCREEN_CAPTURE_API_DXGI &&
 -      !gst_d3d11_screen_capture_prepare_shader (self)) {
 +  if (self->capture_api == GST_LAN_SCREEN_CAPTURE_API_DXGI &&
 +      !gst_lan_screen_capture_prepare_shader (self)) {
      goto error;
    }
- 
+
    self->last_frame_no = -1;
    self->min_latency = self->max_latency = GST_CLOCK_TIME_NONE;
- 
+
 -  gst_d3d11_screen_capture_show_border (capture, self->show_border);
 +  self->have_emitted = FALSE;
-+  self->last_slot = self->last_emit = GST_CLOCK_TIME_NONE;
++  self->rate_tat = GST_CLOCK_TIME_NONE;
++  self->last_fresh_emit = self->last_emit = self->last_sched = GST_CLOCK_TIME_NONE;
++  self->last_was_repeat = FALSE;
 +  self->last_pts = GST_CLOCK_TIME_NONE;
 +  g_mutex_lock (&self->stats_lock);
 +  self->n_frames = self->n_fresh = self->n_repeat = 0;
 +  self->last_age_us = -1;
 +  self->last_repeat = FALSE;
++  self->last_wait_us = -1;
 +  self->last_stat_emit = GST_CLOCK_TIME_NONE;
 +  self->log_pos = 0;
 +  g_mutex_unlock (&self->stats_lock);
@@ -1342,11 +1372,11 @@
 +
 +  gst_lan_screen_capture_show_border (capture, self->show_border);
    self->capture = capture;
- 
+
    LeaveCriticalSection (&self->lock);
-@@ -1074,9 +1286,9 @@
+@@ -1074,9 +1316,9 @@
  }
- 
+
  static gboolean
 -gst_d3d11_screen_capture_src_stop (GstBaseSrc * bsrc)
 +gst_lan_screen_capture_src_stop (GstBaseSrc * bsrc)
@@ -1355,11 +1385,11 @@
 +  GstLanScreenCaptureSrc *self = GST_LAN_SCREEN_CAPTURE_SRC (bsrc);
    ShaderResource *resource = &self->resource;
    GstD3D11CSLockGuard lk (&self->lock);
- 
-@@ -1095,47 +1307,58 @@
+
+@@ -1095,47 +1337,58 @@
    gst_clear_object (&self->capture);
    gst_clear_object (&self->device);
- 
+
 +#ifdef HAVE_WINMM
 +  if (self->winmm_period) {
 +    timeEndPeriod (1);
@@ -1369,19 +1399,19 @@
 +
    return TRUE;
  }
- 
+
  static gboolean
 -gst_d3d11_screen_capture_src_unlock (GstBaseSrc * bsrc)
 +gst_lan_screen_capture_src_unlock (GstBaseSrc * bsrc)
  {
 -  GstD3D11ScreenCaptureSrc *self = GST_D3D11_SCREEN_CAPTURE_SRC (bsrc);
 +  GstLanScreenCaptureSrc *self = GST_LAN_SCREEN_CAPTURE_SRC (bsrc);
- 
+
    GST_OBJECT_LOCK (self);
    if (self->capture)
 -    gst_d3d11_screen_capture_unlock (self->capture);
 +    gst_lan_screen_capture_unlock (self->capture);
- 
+
    if (self->clock_id) {
      GST_DEBUG_OBJECT (self, "Waking up waiting clock");
      gst_clock_id_unschedule (self->clock_id);
@@ -1390,51 +1420,53 @@
 +  if (self->wake_event)
 +    SetEvent (self->wake_event);
    GST_OBJECT_UNLOCK (self);
- 
+
    return TRUE;
  }
- 
+
  static gboolean
 -gst_d3d11_screen_capture_src_unlock_stop (GstBaseSrc * bsrc)
 +gst_lan_screen_capture_src_unlock_stop (GstBaseSrc * bsrc)
  {
 -  GstD3D11ScreenCaptureSrc *self = GST_D3D11_SCREEN_CAPTURE_SRC (bsrc);
 +  GstLanScreenCaptureSrc *self = GST_LAN_SCREEN_CAPTURE_SRC (bsrc);
- 
+
    GST_OBJECT_LOCK (self);
    if (self->capture)
 -    gst_d3d11_screen_capture_unlock_stop (self->capture);
 +    gst_lan_screen_capture_unlock_stop (self->capture);
- 
+
    self->flushing = FALSE;
 +  if (self->wake_event)
 +    ResetEvent (self->wake_event);
    GST_OBJECT_UNLOCK (self);
- 
+
    return TRUE;
  }
- 
+
  static gboolean
 -gst_d3d11_screen_capture_src_src_query (GstBaseSrc * bsrc, GstQuery * query)
 +gst_lan_screen_capture_src_src_query (GstBaseSrc * bsrc, GstQuery * query)
  {
 -  GstD3D11ScreenCaptureSrc *self = GST_D3D11_SCREEN_CAPTURE_SRC (bsrc);
 +  GstLanScreenCaptureSrc *self = GST_LAN_SCREEN_CAPTURE_SRC (bsrc);
- 
+
    switch (GST_QUERY_TYPE (query)) {
      case GST_QUERY_CONTEXT:
-@@ -1158,11 +1381,68 @@
+@@ -1158,11 +1411,79 @@
    return GST_BASE_SRC_CLASS (parent_class)->query (bsrc, query);
  }
- 
+
 +static GstFlowReturn gst_lan_screen_capture_src_create_event (GstBaseSrc * bsrc,
 +    guint64 offset, guint size, GstBuffer ** buf);
 +
 +static void
 +gst_lan_screen_capture_src_record (GstLanScreenCaptureSrc * self,
-+    const GstLanCaptureInfo * info, GstClockTime emit_time)
++    const GstLanCaptureInfo * info, GstClockTime emit_time,
++    gint64 acquire_qpc)
 +{
 +  gint64 age_us = -1;
++  gint64 wait_us = -1;
 +  gint64 gap_us = 0;
 +  gboolean repeat = !info->fresh;
 +
@@ -1443,6 +1475,12 @@
 +    age_us = d * 1000000 / gst_lan_qpc_freq ();
 +    if (age_us < 0)
 +      age_us = 0;
++    if (!repeat && acquire_qpc > 0) {
++      wait_us = (acquire_qpc - info->content_qpc) * 1000000 /
++          gst_lan_qpc_freq ();
++      if (wait_us < 0)
++        wait_us = 0;
++    }
 +  }
 +
 +  g_mutex_lock (&self->stats_lock);
@@ -1453,6 +1491,7 @@
 +  GstLanFrameRecord *r = &self->log[self->log_pos];
 +  r->age_us = (gint32) MIN (age_us, (gint64) G_MAXINT32);
 +  r->gap_us = (gint32) MIN (gap_us, (gint64) G_MAXINT32);
++  r->wait_us = (gint32) MIN (wait_us, (gint64) G_MAXINT32);
 +  r->repeat = repeat;
 +  self->log_pos = (self->log_pos + 1) % LAN_LOG_SIZE;
 +  self->n_frames++;
@@ -1462,6 +1501,7 @@
 +    self->n_fresh++;
 +  self->last_age_us = age_us;
 +  self->last_repeat = repeat;
++  self->last_wait_us = wait_us;
 +  g_mutex_unlock (&self->stats_lock);
 +}
 +
@@ -1469,12 +1509,10 @@
 +gst_lan_screen_capture_src_create_tick (GstBaseSrc * bsrc, guint64 offset,
 +    guint size, GstBuffer ** buf);
 +
- static GstFlowReturn
--gst_d3d11_screen_capture_src_create (GstBaseSrc * bsrc, guint64 offset,
++static GstFlowReturn
 +gst_lan_screen_capture_src_create (GstBaseSrc * bsrc, guint64 offset,
-     guint size, GstBuffer ** buf)
- {
--  GstD3D11ScreenCaptureSrc *self = GST_D3D11_SCREEN_CAPTURE_SRC (bsrc);
++    guint size, GstBuffer ** buf)
++{
 +  GstLanScreenCaptureSrc *self = GST_LAN_SCREEN_CAPTURE_SRC (bsrc);
 +
 +  if (self->capture_mode == GST_LAN_CAPTURE_MODE_EVENT)
@@ -1485,34 +1523,56 @@
 +
 +/* Stock d3d11screencapturesrc create(): waits for the next framerate tick on
 + * the pipeline clock and grabs whatever frame is current. */
-+static GstFlowReturn
+ static GstFlowReturn
+-gst_d3d11_screen_capture_src_create (GstBaseSrc * bsrc, guint64 offset,
 +gst_lan_screen_capture_src_create_tick (GstBaseSrc * bsrc, guint64 offset,
-+    guint size, GstBuffer ** buf)
-+{
+     guint size, GstBuffer ** buf)
+ {
+-  GstD3D11ScreenCaptureSrc *self = GST_D3D11_SCREEN_CAPTURE_SRC (bsrc);
 +  GstLanScreenCaptureSrc *self = GST_LAN_SCREEN_CAPTURE_SRC (bsrc);
 +  GstLanCaptureInfo cap_info = { FALSE, 0 };
++  gint64 tick_acquire_qpc = 0;
    ID3D11Texture2D *texture;
    ID3D11RenderTargetView *rtv = NULL;
    gint fps_n, fps_d;
-@@ -1198,7 +1478,7 @@
+@@ -1198,7 +1519,7 @@
    if (fps_n <= 0 || fps_d <= 0)
      return GST_FLOW_NOT_NEGOTIATED;
- 
+
 -  crop_box = gst_d3d11_screen_capture_src_get_crop_box (self);
 +  crop_box = gst_lan_screen_capture_src_get_crop_box (self);
    if (crop_box.left != self->crop_box.left ||
        crop_box.right != self->crop_box.right ||
        crop_box.top != self->crop_box.top ||
-@@ -1324,16 +1604,16 @@
- 
+@@ -1229,7 +1550,7 @@
+
+   base_time = GST_ELEMENT_CAST (self)->base_time;
+   next_capture_ts = gst_clock_get_time (clock);
+-  next_capture_ts -= base_time;
++  next_capture_ts = next_capture_ts >= base_time ? next_capture_ts - base_time : 0;
+
+   next_frame_no = gst_util_uint64_scale (next_capture_ts,
+       fps_n, GST_SECOND * fps_d);
+@@ -1245,7 +1566,7 @@
+     next_capture_ts = gst_util_uint64_scale (next_frame_no,
+         fps_d * GST_SECOND, fps_n);
+
+-    id = gst_clock_new_single_shot_id (GST_ELEMENT_CLOCK (self),
++    id = gst_clock_new_single_shot_id (clock,
+         next_capture_ts + base_time);
+     self->clock_id = id;
+
+@@ -1324,16 +1645,17 @@
+
    texture = (ID3D11Texture2D *) info.data;
    before_capture = gst_clock_get_time (clock);
 -  ret = gst_d3d11_screen_capture_do_capture (self->capture, self->device,
 -      texture, rtv, &self->resource, &self->crop_box, draw_mouse);
++  tick_acquire_qpc = gst_lan_qpc_now ();
 +  ret = gst_lan_screen_capture_do_capture (self->capture, self->device,
 +      texture, rtv, &self->resource, &self->crop_box, draw_mouse, &cap_info);
    gst_memory_unmap (mem, &info);
- 
+
    switch (ret) {
 -    case GST_D3D11_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR:
 +    case GST_LAN_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR:
@@ -1523,9 +1583,9 @@
 +    case GST_LAN_SCREEN_CAPTURE_FLOW_UNSUPPORTED:
        GST_WARNING_OBJECT (self, "Got DXGI_ERROR_UNSUPPORTED error");
        unsupported_retry_count--;
- 
-@@ -1342,7 +1622,7 @@
- 
+
+@@ -1342,7 +1664,7 @@
+
        gst_clear_object (&clock);
        goto again;
 -    case GST_D3D11_SCREEN_CAPTURE_FLOW_SIZE_CHANGED:
@@ -1533,25 +1593,25 @@
        GST_INFO_OBJECT (self, "Size was changed, need negotiation");
        gst_clear_buffer (&buffer);
        gst_clear_object (&clock);
-@@ -1368,7 +1648,7 @@
+@@ -1368,7 +1690,7 @@
        goto out;
      }
- 
+
 -    if (!gst_d3d11_buffer_copy_into (sysmem_buf, buffer, &self->video_info)) {
 +    if (!gst_lan_buffer_copy_into (sysmem_buf, buffer, &self->video_info)) {
        GST_ERROR_OBJECT (self, "Failed to copy frame");
        goto error;
      }
-@@ -1383,6 +1663,7 @@
+@@ -1383,6 +1705,7 @@
    GST_BUFFER_DURATION (buffer) = dur;
- 
+
    after_capture = gst_clock_get_time (clock);
-+  gst_lan_screen_capture_src_record (self, &cap_info, after_capture);
++  gst_lan_screen_capture_src_record (self, &cap_info, after_capture, tick_acquire_qpc);
    latency = after_capture - before_capture;
    if (!GST_CLOCK_TIME_IS_VALID (self->min_latency)) {
      self->min_latency = self->max_latency = latency;
-@@ -1416,3 +1697,371 @@
- 
+@@ -1416,3 +1739,391 @@
+
    return GST_FLOW_ERROR;
  }
 +
@@ -1577,7 +1637,8 @@
 +  if (due.QuadPart == 0)
 +    return TRUE;
 +
-+  SetWaitableTimer (self->timer, &due, 0, nullptr, nullptr, FALSE);
++  if (!SetWaitableTimer (self->timer, &due, 0, nullptr, nullptr, FALSE))
++    return FALSE;
 +  handles[0] = self->timer;
 +  handles[1] = self->wake_event;
 +
@@ -1600,7 +1661,8 @@
 + * backends' retry / renegotiation return codes like the stock element. */
 +static GstFlowReturn
 +gst_lan_screen_capture_src_grab (GstLanScreenCaptureSrc * self,
-+    guint64 offset, guint size, GstBuffer ** out, GstLanCaptureInfo * cap_info)
++    guint64 offset, guint size, GstBuffer ** out, GstLanCaptureInfo * cap_info,
++    GstClock * clock)
 +{
 +  GstBaseSrc *bsrc = GST_BASE_SRC_CAST (self);
 +  GstBuffer *buffer = nullptr;
@@ -1685,7 +1747,7 @@
 +      case GST_LAN_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR:
 +        GST_WARNING_OBJECT (self, "Got expected error, try again");
 +        if (!gst_lan_screen_capture_src_sleep_until (self,
-+                GST_ELEMENT_CLOCK (self), gst_clock_get_time (GST_ELEMENT_CLOCK (self)) + 5 * GST_MSECOND)) {
++                clock, gst_clock_get_time (clock) + 5 * GST_MSECOND)) {
 +          ret = GST_FLOW_FLUSHING;
 +          goto out;
 +        }
@@ -1697,7 +1759,7 @@
 +          goto out;
 +        }
 +        if (!gst_lan_screen_capture_src_sleep_until (self,
-+                GST_ELEMENT_CLOCK (self), gst_clock_get_time (GST_ELEMENT_CLOCK (self)) + 10 * GST_MSECOND)) {
++                clock, gst_clock_get_time (clock) + 10 * GST_MSECOND)) {
 +          ret = GST_FLOW_FLUSHING;
 +          goto out;
 +        }
@@ -1750,15 +1812,16 @@
 +
 +/* Event mode create():
 + *
-+ *  - T is the earliest time the next frame may be emitted: previous slot + 1/fps
-+ *    (never earlier than previous emission + 1/fps - tolerance).
-+ *  - Until T the desktop is polled with blocking waits (DXGI AcquireNextFrame /
-+ *    WGC FrameArrived) so new content is noticed as soon as DWM presents it,
-+ *    without ever holding the D3D11 device lock while blocked.
-+ *  - At T the *newest* desktop content is copied.  If nothing changed since the
-+ *    last emission and idle-repeat is on, the previous content is emitted again
-+ *    (steady output rate); with idle-repeat off we keep waiting for new content.
-+ *  - PTS is the pipeline running time at which the frame was acquired.
++ *  - Fresh desktop content is emitted as soon as the backend delivers it
++ *    (DXGI polled every ~250 us, WGC FrameArrived) when the previous emission
++ *    was a repeat, or when 1/fps (minus rate-tolerance) has passed since the
++ *    previous fresh emission.  Only back-to-back fresh frames are rate capped:
++ *    they wait until the earliest allowed time and then take the newest content.
++ *  - With nothing new, the last content is repeated 1/fps after the previous
++ *    emission of any kind (idle-repeat).  There is no global grid.
++ *  - min-gap-us is a hard floor between two emissions.
++ *  - PTS is the pipeline running time at which the frame was acquired; the
++ *    duration is the time to the next scheduled (repeat) emission.
 + */
 +static GstFlowReturn
 +gst_lan_screen_capture_src_create_event (GstBaseSrc * bsrc, guint64 offset,
@@ -1766,13 +1829,15 @@
 +{
 +  GstLanScreenCaptureSrc *self = GST_LAN_SCREEN_CAPTURE_SRC (bsrc);
 +  GstClock *clock;
-+  GstClockTime base_time, interval, tolerance, target, now, acquire, after;
++  GstClockTime base_time, interval, tolerance, min_gap, now, acquire, after;
 +  GstClockTime latency;
 +  GstFlowReturn ret;
 +  GstBuffer *buffer = nullptr;
 +  GstLanCaptureInfo cap_info = { FALSE, 0 };
 +  gint fps_n, fps_d;
++  gint64 acquire_qpc;
 +  gboolean update_latency = FALSE;
++  GstClockTime sched = GST_CLOCK_TIME_NONE;
 +
 +  if (!self->capture) {
 +    GST_ELEMENT_ERROR (self, RESOURCE, OPEN_READ,
@@ -1792,10 +1857,10 @@
 +    return GST_FLOW_ERROR;
 +  }
 +
-+  base_time = GST_ELEMENT_CAST (self)->base_time;
++  base_time = gst_element_get_base_time (GST_ELEMENT_CAST (self));
 +  interval = gst_util_uint64_scale_int (GST_SECOND, fps_d, fps_n);
 +  tolerance = (GstClockTime) self->rate_tolerance_us * GST_USECOND;
-+  now = gst_clock_get_time (clock);
++  min_gap = MIN ((GstClockTime) self->min_gap_us * GST_USECOND, interval / 2);
 +
 +  if (!self->have_emitted) {
 +    /* First frame: wait (bounded) for the initial desktop image */
@@ -1805,29 +1870,30 @@
 +        && ret != GST_LAN_SCREEN_CAPTURE_FLOW_UNSUPPORTED
 +        && ret != GST_LAN_SCREEN_CAPTURE_FLOW_SIZE_CHANGED)
 +      goto out;
-+    target = now;
 +  } else {
-+    target = self->last_slot + interval;
-+    if (self->last_emit + interval > tolerance &&
-+        target < self->last_emit + interval - tolerance)
-+      target = self->last_emit + interval - tolerance;
++    GstClockTime floor_time = self->last_emit + min_gap;
++    /* repeats chain off the intended time of the previous emission so the
++     * copy overhead does not accumulate into a lower rate */
++    GstClockTime repeat_time = MAX (self->last_sched + interval, floor_time);
++    GstClockTime fresh_time = floor_time;
++    GstClockTime target;
++    gboolean fresh_seen = FALSE;
 +
-+    /* Phase A: wait for new desktop content until just before the target
-+     * (the last ~1.5 ms are slept precisely, see below) */
++    if (!self->last_was_repeat && self->last_fresh_emit + interval > tolerance)
++      fresh_time = MAX (floor_time, self->last_fresh_emit + interval - tolerance);
++
++    /* Phase A: wait for new content until shortly before the repeat time */
 +    for (;;) {
 +      GstLanCaptureInfo wi;
-+      GstClockTime guard = 1500 * GST_USECOND;
-+      GstClockTime limit;
++      const GstClockTime guard = 1500 * GST_USECOND;
++      GstClockTime limit = repeat_time > guard ? repeat_time - guard : 0;
 +      gint64 timeout_us;
 +
 +      now = gst_clock_get_time (clock);
-+      limit = target > guard ? target - guard : 0;
-+
 +      if (now >= limit) {
 +        if (self->idle_repeat)
 +          break;
-+        /* no idle repeat: block until content arrives, in short slices */
-+        timeout_us = 4000;
++        timeout_us = 4000;      /* no idle repeat: keep waiting */
 +      } else {
 +        timeout_us = (gint64) ((limit - now) / 1000);
 +      }
@@ -1835,16 +1901,11 @@
 +      ret = gst_lan_screen_capture_wait_frame (self->capture, timeout_us, &wi);
 +      if (ret == GST_FLOW_FLUSHING)
 +        goto out;
-+      if (ret != GST_FLOW_OK) {
-+        /* let grab() deal with expected errors / size changes / failures */
-+        break;
-+      }
++      if (ret != GST_FLOW_OK)
++        break;                  /* grab() handles errors / size changes */
 +
 +      if (wi.fresh) {
-+        if (now >= limit || gst_clock_get_time (clock) >= limit)
-+          break;
-+        /* content arrived before the target time: sleep until the target
-+         * and take the newest content then */
++        fresh_seen = TRUE;
 +        break;
 +      }
 +
@@ -1854,7 +1915,22 @@
 +      }
 +    }
 +
-+    /* Phase B: precise wait for the target time */
++    /* Phase B: precise wait.  Fresh content goes out at fresh_time (which is
++     * "now" after an idle period), otherwise at the repeat time. */
++    target = fresh_seen ? fresh_time : repeat_time;
++    /* GGYC: hard cap on the rate.  A fresh frame right after a repeat goes
++     * out immediately (low latency), and fresh frames may come `tolerance`
++     * early; with a busy high refresh rate desktop that added up to 63..87
++     * fps for a 60 fps stream, more than a 60 Hz viewer can show.
++     * Rule (GCRA): every frame moves the schedule one interval forward, and
++     * a frame may be at most one interval ahead of the schedule.  So one
++     * early frame after an idle period is still allowed, credit does not
++     * pile up during a stall, and the sustained rate is exactly the
++     * configured framerate. */
++    if (GST_CLOCK_TIME_IS_VALID (self->rate_tat) &&
++        self->rate_tat > interval && target < self->rate_tat - interval)
++      target = self->rate_tat - interval;
++    sched = target;
 +    if (!gst_lan_screen_capture_src_sleep_until (self, clock, target)) {
 +      ret = GST_FLOW_FLUSHING;
 +      goto out;
@@ -1862,8 +1938,9 @@
 +  }
 +
 +  acquire = gst_clock_get_time (clock);
++  acquire_qpc = gst_lan_qpc_now ();
 +
-+  ret = gst_lan_screen_capture_src_grab (self, offset, size, &buffer, &cap_info);
++  ret = gst_lan_screen_capture_src_grab (self, offset, size, &buffer, &cap_info, clock);
 +  if (ret != GST_FLOW_OK)
 +    goto out;
 +
@@ -1873,31 +1950,34 @@
 +  if (!self->have_emitted)
 +    cap_info.fresh = TRUE;
 +
-+  /* No idle repeat and no new content yet (can only happen when the backend
-+   * could not report freshness): emit anyway. */
-+
 +  GST_BUFFER_DTS (buffer) = GST_CLOCK_TIME_NONE;
 +  {
-+    GstClockTime pts = acquire - base_time;
++    GstClockTime pts = acquire >= base_time ? acquire - base_time : 0;
 +    if (GST_CLOCK_TIME_IS_VALID (self->last_pts) && pts <= self->last_pts)
 +      pts = self->last_pts + 1;
 +    self->last_pts = pts;
 +    GST_BUFFER_PTS (buffer) = pts;
 +  }
++  /* time to the next scheduled (repeat) emission */
 +  GST_BUFFER_DURATION (buffer) = interval;
 +
-+  /* Slot bookkeeping: stay on the nominal grid unless we fell behind */
-+  if (!self->have_emitted || acquire > target + interval / 2)
-+    self->last_slot = acquire;
-+  else
-+    self->last_slot = target;
 +  self->last_emit = acquire;
++  self->rate_tat = (GST_CLOCK_TIME_IS_VALID (self->rate_tat) &&
++      self->rate_tat > acquire ? self->rate_tat : acquire) + interval;
++  self->last_sched = (!cap_info.fresh && GST_CLOCK_TIME_IS_VALID (sched) &&
++      acquire <= sched + interval / 2) ? sched : acquire;
++  if (cap_info.fresh) {
++    self->last_fresh_emit = acquire;
++    self->last_was_repeat = FALSE;
++  } else {
++    self->last_was_repeat = TRUE;
++  }
 +  self->have_emitted = TRUE;
 +
-+  gst_lan_screen_capture_src_record (self, &cap_info, after);
++  gst_lan_screen_capture_src_record (self, &cap_info, after, acquire_qpc);
 +
 +  /* The frame is stamped when acquired, the copy completes `latency` later;
-+   * the content itself can be up to one interval older than the stamp. */
++   * repeated content can be up to one interval older than the stamp. */
 +  latency = after - acquire;
 +  if (!GST_CLOCK_TIME_IS_VALID (self->min_latency)) {
 +    self->min_latency = latency;
@@ -1942,35 +2022,35 @@
 @@ -46,8 +46,8 @@
  #include "config.h"
  #endif
- 
+
 -#include "gstd3d11dxgicapture.h"
 -#include "gstd3d11pluginutils.h"
 +#include "landxgicapture.h"
 +#include "lanutils.h"
  #include <string.h>
  #include <mutex>
- 
+
 @@ -56,14 +56,14 @@
  #define _XM_NO_INTRINSICS_
  #include <DirectXMath.h>
- 
+
 -GST_DEBUG_CATEGORY_EXTERN (gst_d3d11_screen_capture_debug);
 -#define GST_CAT_DEFAULT gst_d3d11_screen_capture_debug
 +GST_DEBUG_CATEGORY_EXTERN (gst_lan_screen_capture_debug);
 +#define GST_CAT_DEFAULT gst_lan_screen_capture_debug
- 
+
  /* *INDENT-OFF* */
  using namespace Microsoft::WRL;
  using namespace DirectX;
- 
+
 -/* List of GstD3D11DxgiCapture weakref */
 +/* List of GstLanDxgiCapture weakref */
  static std::mutex dupl_list_lock;
  static GList *dupl_list = nullptr;
- 
+
 @@ -106,7 +106,7 @@
  };
- 
+
  static GstFlowReturn
 -gst_d3d11_dxgi_capture_return_from_hr (ID3D11Device * device,
 +gst_lan_dxgi_capture_return_from_hr (ID3D11Device * device,
@@ -1978,18 +2058,18 @@
  {
    HRESULT translated_hr = hr;
 @@ -140,7 +140,7 @@
- 
+
      while (*rst != S_OK) {
        if (*rst == translated_hr)
 -        return GST_D3D11_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR;
 +        return GST_LAN_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR;
- 
+
        rst++;
      }
 @@ -274,9 +274,17 @@
      return GST_FLOW_OK;
    }
- 
+
 +  /* lan-stream: timeout_ms is passed to AcquireNextFrame.  The D3D11 device
 +   * lock is only taken once a frame was acquired (ProcessFrame needs the
 +   * immediate context), so a blocking acquire never starves other users of
@@ -2005,48 +2085,65 @@
      GstFlowReturn ret;
      bool timeout = false;
      ComPtr<ID3D11Texture2D> texture;
-@@ -284,7 +292,8 @@
+@@ -284,44 +292,78 @@
      DXGI_OUTDUPL_FRAME_INFO frame_info;
- 
+
      GST_TRACE ("Capturing");
 -    ret = GetFrame (&texture, &move_count, &dirty_count, &frame_info, &timeout);
+-    if (ret != GST_FLOW_OK)
++    /* a non-blocking poll keeps the stock behaviour of holding the device
++     * lock for the whole call; only a blocking acquire runs unlocked */
++    const bool hold = timeout_ms == 0;
++    if (hold)
++      gst_d3d11_device_lock (device_);
 +    ret = GetFrame (&texture, &move_count, &dirty_count, &frame_info, &timeout,
 +        timeout_ms);
-     if (ret != GST_FLOW_OK)
++    if (ret != GST_FLOW_OK || timeout) {
++      if (hold)
++        gst_d3d11_device_unlock (device_);
        return ret;
- 
-@@ -294,6 +303,8 @@
-       return GST_FLOW_OK;
+-
+-    /* Nothing updated */
+-    if (timeout) {
+-      GST_TRACE ("timeout");
+-      return GST_FLOW_OK;
      }
- 
+
 +    gint64 acquired_qpc = gst_lan_qpc_now ();
 +
      GST_TRACE ("Getting mouse pointer info");
      ret = GetMouse (&ptr_info_, &frame_info);
      if (ret != GST_FLOW_OK) {
-@@ -302,26 +313,49 @@
+       GST_WARNING ("Couldn't get mouse pointer info");
+       dupl_->ReleaseFrame ();
++      if (hold)
++        gst_d3d11_device_unlock (device_);
        return ret;
      }
- 
+
 +    gst_d3d11_device_lock (device_);
      ret = ProcessFrame (texture.Get(), shared_texture_.Get(),
          &output_desc_, move_count, dirty_count, &frame_info);
- 
+
      if (ret != GST_FLOW_OK) {
        dupl_->ReleaseFrame ();
 +      gst_d3d11_device_unlock (device_);
++      if (hold)
++        gst_d3d11_device_unlock (device_);
        GST_WARNING ("Couldn't process frame");
        return ret;
      }
- 
+
      HRESULT hr = dupl_->ReleaseFrame ();
 +    gst_d3d11_device_unlock (device_);
++    if (hold)
++      gst_d3d11_device_unlock (device_);
      if (!gst_d3d11_result (hr, device_)) {
        GST_WARNING ("Couldn't release frame");
 -      return gst_d3d11_dxgi_capture_return_from_hr (nullptr, hr, FrameInfoExpectedErrors);
 +      return gst_lan_dxgi_capture_return_from_hr (nullptr, hr, FrameInfoExpectedErrors);
      }
- 
+
 +    if (got)
 +      *got = true;
 +    fresh_ = true;
@@ -2057,10 +2154,10 @@
 +         frame_info.LastMouseUpdateTime.QuadPart : acquired_qpc);
 +
      GST_TRACE ("Capture done");
- 
+
      return GST_FLOW_OK;
    }
- 
+
 +  void
 +  TakeFreshness (GstLanCaptureInfo * info, bool consume = true)
 +  {
@@ -2075,55 +2172,55 @@
    bool
    DrawMouse (GstD3D11Device * device, ID3D11RenderTargetView * rtv,
        ShaderResource * resource, D3D11_BOX * cropBox)
-@@ -589,13 +623,13 @@
+@@ -589,13 +631,13 @@
      ComPtr<ID3D11RasterizerState> rs;
      HRESULT hr;
- 
+
 -    hr = gst_d3d11_get_vertex_shader_coord (device, &vs, &layout);
 +    hr = gst_lan_get_vertex_shader_coord (device, &vs, &layout);
      if (!gst_d3d11_result (hr, device)) {
        GST_ERROR ("Failed to create vertex shader");
        return false;
      }
- 
+
 -    hr = gst_d3d11_get_pixel_shader_sample (device, &ps);
 +    hr = gst_lan_get_pixel_shader_sample (device, &ps);
      if (!gst_d3d11_result (hr, device)) {
        GST_ERROR ("Failed to create pixel shader");
        return false;
-@@ -636,7 +670,7 @@
- 
+@@ -636,7 +678,7 @@
+
      d3d11_device = gst_d3d11_device_get_device_handle (device);
- 
+
 -    HRESULT hr = gst_d3d11_screen_capture_find_output_for_monitor (monitor,
 +    HRESULT hr = gst_lan_screen_capture_find_output_for_monitor (monitor,
          &adapter, &output);
      if (!gst_d3d11_result (hr, device)) {
        GST_ERROR ("Couldn't get adapter and output for monitor");
-@@ -676,10 +710,10 @@
+@@ -676,10 +718,10 @@
          GST_WARNING ("IDXGIOutput1::DuplicateOutput returned "
              "DXGI_ERROR_UNSUPPORTED, possiblely application is run against a "
              "discrete GPU");
 -        return GST_D3D11_SCREEN_CAPTURE_FLOW_UNSUPPORTED;
 +        return GST_LAN_SCREEN_CAPTURE_FLOW_UNSUPPORTED;
        }
- 
+
 -      return gst_d3d11_dxgi_capture_return_from_hr (d3d11_device.Get(), hr,
 +      return gst_lan_dxgi_capture_return_from_hr (d3d11_device.Get(), hr,
            CreateDuplicationExpectedErrors);
      }
- 
-@@ -719,7 +753,7 @@
+
+@@ -719,7 +761,7 @@
        ID3D11Device *device_handle =
            gst_d3d11_device_get_device_handle (device_);
- 
+
 -      return gst_d3d11_dxgi_capture_return_from_hr(device_handle, hr,
 +      return gst_lan_dxgi_capture_return_from_hr(device_handle, hr,
            FrameInfoExpectedErrors);
      }
- 
-@@ -741,14 +775,14 @@
- 
+
+@@ -741,14 +783,14 @@
+
    GstFlowReturn
    GetFrame (ID3D11Texture2D ** texture, UINT * move_count, UINT * dirty_count,
 -      DXGI_OUTDUPL_FRAME_INFO * frame_info, bool* timeout)
@@ -2132,41 +2229,41 @@
      ComPtr<IDXGIResource> resource;
      ComPtr<ID3D11Texture2D> acquired_texture;
      ID3D11Device *device_handle = gst_d3d11_device_get_device_handle (device_);
- 
+
      /* Get new frame */
 -    HRESULT hr = dupl_->AcquireNextFrame(0, frame_info, &resource);
 +    HRESULT hr = dupl_->AcquireNextFrame(timeout_ms, frame_info, &resource);
      if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
        GST_TRACE ("Timeout");
- 
-@@ -761,7 +795,7 @@
+
+@@ -761,7 +803,7 @@
      *dirty_count = 0;
- 
+
      if (!gst_d3d11_result (hr, device_)) {
 -      return gst_d3d11_dxgi_capture_return_from_hr(device_handle, hr,
 +      return gst_lan_dxgi_capture_return_from_hr(device_handle, hr,
            FrameInfoExpectedErrors);
      }
- 
-@@ -804,7 +838,7 @@
+
+@@ -804,7 +846,7 @@
        if (!gst_d3d11_result (hr, device_)) {
          GST_ERROR ("Couldn't get move rect, hr 0x%x", (guint) hr);
- 
+
 -        return gst_d3d11_dxgi_capture_return_from_hr(nullptr, hr,
 +        return gst_lan_dxgi_capture_return_from_hr(nullptr, hr,
              FrameInfoExpectedErrors);
        }
- 
-@@ -835,7 +869,7 @@
+
+@@ -835,7 +877,7 @@
          *move_count = 0;
          *dirty_count = 0;
- 
+
 -        return gst_d3d11_dxgi_capture_return_from_hr(nullptr,
 +        return gst_lan_dxgi_capture_return_from_hr(nullptr,
              hr, FrameInfoExpectedErrors);
        }
- 
-@@ -1142,7 +1176,7 @@
+
+@@ -1142,7 +1184,7 @@
      hr = device_handle->CreateShaderResourceView(SrcSurface,
          &ShaderDesc, &ShaderResource);
      if (!gst_d3d11_result (hr, device_)) {
@@ -2174,38 +2271,39 @@
 +      return gst_lan_dxgi_capture_return_from_hr(device_handle, hr,
            SystemTransitionsExpectedErrors);
      }
- 
-@@ -1417,6 +1451,9 @@
+
+@@ -1417,6 +1459,9 @@
    BYTE *metadata_buffer_;
    UINT metadata_buffer_size_;
- 
+
 +  bool fresh_ = false;
 +  gint64 content_qpc_ = 0;
 +
    /* vertex buffers */
    BYTE *vertex_buffer_;
    UINT vertex_buffer_size_;
-@@ -1430,9 +1467,9 @@
+@@ -1430,9 +1475,9 @@
    PROP_MONITOR_HANDLE,
  };
- 
+
 -struct _GstD3D11DxgiCapture
 +struct _GstLanDxgiCapture
  {
 -  GstD3D11ScreenCapture parent;
 +  GstLanScreenCapture parent;
- 
+
    GstD3D11Device *device;
    guint cached_width;
-@@ -1445,41 +1482,48 @@
+@@ -1445,41 +1490,49 @@
    RECT desktop_coordinates;
    gboolean prepared;
    gint64 adapter_luid;
 +  gint flushing;
- 
++  HANDLE poll_timer;
+
    CRITICAL_SECTION lock;
  };
- 
+
 -static void gst_d3d11_dxgi_capture_constructed (GObject * object);
 -static void gst_d3d11_dxgi_capture_dispose (GObject * object);
 -static void gst_d3d11_dxgi_capture_finalize (GObject * object);
@@ -2235,14 +2333,14 @@
 +static gboolean gst_lan_dxgi_capture_unlock (GstLanScreenCapture * capture);
 +static gboolean
 +gst_lan_dxgi_capture_unlock_stop (GstLanScreenCapture * capture);
- 
+
 -#define gst_d3d11_dxgi_capture_parent_class parent_class
 -G_DEFINE_TYPE (GstD3D11DxgiCapture, gst_d3d11_dxgi_capture,
 -    GST_TYPE_D3D11_SCREEN_CAPTURE);
 +#define gst_lan_dxgi_capture_parent_class parent_class
 +G_DEFINE_TYPE (GstLanDxgiCapture, gst_lan_dxgi_capture,
 +    GST_TYPE_LAN_SCREEN_CAPTURE);
- 
+
  static void
 -gst_d3d11_dxgi_capture_class_init (GstD3D11DxgiCaptureClass * klass)
 +gst_lan_dxgi_capture_class_init (GstLanDxgiCaptureClass * klass)
@@ -2252,7 +2350,7 @@
 -      GST_D3D11_SCREEN_CAPTURE_CLASS (klass);
 +  GstLanScreenCaptureClass *capture_class =
 +      GST_LAN_SCREEN_CAPTURE_CLASS (klass);
- 
+
 -  gobject_class->constructed = gst_d3d11_dxgi_capture_constructed;
 -  gobject_class->dispose = gst_d3d11_dxgi_capture_dispose;
 -  gobject_class->finalize = gst_d3d11_dxgi_capture_finalize;
@@ -2261,13 +2359,13 @@
 +  gobject_class->dispose = gst_lan_dxgi_capture_dispose;
 +  gobject_class->finalize = gst_lan_dxgi_capture_finalize;
 +  gobject_class->set_property = gst_lan_dxgi_capture_set_property;
- 
+
    g_object_class_install_property (gobject_class, PROP_D3D11_DEVICE,
        g_param_spec_object ("d3d11device", "D3D11 Device",
-@@ -1493,14 +1537,19 @@
+@@ -1493,24 +1546,33 @@
            (G_PARAM_WRITABLE | G_PARAM_CONSTRUCT_ONLY |
                G_PARAM_STATIC_STRINGS)));
- 
+
 -  capture_class->prepare = GST_DEBUG_FUNCPTR (gst_d3d11_dxgi_capture_prepare);
 -  capture_class->get_size = GST_DEBUG_FUNCPTR (gst_d3d11_dxgi_capture_get_size);
 +  capture_class->prepare = GST_DEBUG_FUNCPTR (gst_lan_dxgi_capture_prepare);
@@ -2281,16 +2379,20 @@
 +  capture_class->unlock_stop =
 +      GST_DEBUG_FUNCPTR (gst_lan_dxgi_capture_unlock_stop);
  }
- 
+
  static void
 -gst_d3d11_dxgi_capture_init (GstD3D11DxgiCapture * self)
 +gst_lan_dxgi_capture_init (GstLanDxgiCapture * self)
  {
    InitializeCriticalSection (&self->lock);
- 
-@@ -1508,9 +1557,9 @@
+
+   memset (&self->desktop_coordinates, 0, sizeof (RECT));
++  self->poll_timer = CreateWaitableTimerExW (nullptr, nullptr,
++      0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */ , TIMER_ALL_ACCESS);
++  if (!self->poll_timer)
++    self->poll_timer = CreateWaitableTimerW (nullptr, FALSE, nullptr);
  }
- 
+
  static void
 -gst_d3d11_dxgi_capture_constructed (GObject * object)
 +gst_lan_dxgi_capture_constructed (GObject * object)
@@ -2300,18 +2402,18 @@
    /* *INDENT-OFF* */
    ComPtr<IDXGIDevice> dxgi_device;
    ComPtr<IDXGIAdapter1> adapter;
-@@ -1533,7 +1582,7 @@
+@@ -1533,7 +1595,7 @@
      goto out;
    }
- 
+
 -  hr = gst_d3d11_screen_capture_find_output_for_monitor (self->monitor_handle,
 +  hr = gst_lan_screen_capture_find_output_for_monitor (self->monitor_handle,
        &adapter, &output);
    if (!gst_d3d11_result (hr, self->device)) {
      GST_WARNING_OBJECT (self,
-@@ -1620,10 +1669,10 @@
+@@ -1620,10 +1682,10 @@
  }
- 
+
  static void
 -gst_d3d11_dxgi_capture_set_property (GObject * object, guint prop_id,
 +gst_lan_dxgi_capture_set_property (GObject * object, guint prop_id,
@@ -2319,36 +2421,38 @@
  {
 -  GstD3D11DxgiCapture *self = GST_D3D11_DXGI_CAPTURE (object);
 +  GstLanDxgiCapture *self = GST_LAN_DXGI_CAPTURE (object);
- 
+
    switch (prop_id) {
      case PROP_D3D11_DEVICE:
-@@ -1640,9 +1689,9 @@
+@@ -1640,9 +1702,9 @@
  }
- 
+
  static void
 -gst_d3d11_dxgi_capture_dispose (GObject * object)
 +gst_lan_dxgi_capture_dispose (GObject * object)
  {
 -  GstD3D11DxgiCapture *self = GST_D3D11_DXGI_CAPTURE (object);
 +  GstLanDxgiCapture *self = GST_LAN_DXGI_CAPTURE (object);
- 
+
    GST_D3D11_CLEAR_COM (self->output);
- 
-@@ -1657,9 +1706,9 @@
+
+@@ -1657,27 +1719,29 @@
  }
- 
+
  static void
 -gst_d3d11_dxgi_capture_finalize (GObject * object)
 +gst_lan_dxgi_capture_finalize (GObject * object)
  {
 -  GstD3D11DxgiCapture *self = GST_D3D11_DXGI_CAPTURE (object);
 +  GstLanDxgiCapture *self = GST_LAN_DXGI_CAPTURE (object);
- 
+
    DeleteCriticalSection (&self->lock);
- 
-@@ -1667,17 +1716,17 @@
++  if (self->poll_timer)
++    CloseHandle (self->poll_timer);
+
+   G_OBJECT_CLASS (parent_class)->finalize (object);
  }
- 
+
  static void
 -gst_d3d11_dxgi_capture_weak_ref_notify (gpointer data,
 -    GstD3D11DxgiCapture * dupl)
@@ -2358,7 +2462,7 @@
    std::lock_guard < std::mutex > lk (dupl_list_lock);
    dupl_list = g_list_remove (dupl_list, dupl);
  }
- 
+
 -GstD3D11ScreenCapture *
 -gst_d3d11_dxgi_capture_new (GstD3D11Device * device, HMONITOR monitor_handle)
 +GstLanScreenCapture *
@@ -2367,15 +2471,15 @@
 -  GstD3D11DxgiCapture *self = nullptr;
 +  GstLanDxgiCapture *self = nullptr;
    GList *iter;
- 
+
    g_return_val_if_fail (GST_IS_D3D11_DEVICE (device), nullptr);
-@@ -1691,17 +1740,17 @@
+@@ -1691,17 +1755,17 @@
     */
    std::lock_guard < std::mutex > lk (dupl_list_lock);
    for (iter = dupl_list; iter; iter = g_list_next (iter)) {
 -    GstD3D11DxgiCapture *dupl = (GstD3D11DxgiCapture *) iter->data;
 +    GstLanDxgiCapture *dupl = (GstLanDxgiCapture *) iter->data;
- 
+
      if (dupl->monitor_handle == monitor_handle) {
        GST_DEBUG ("Found configured desktop dup object for monitor handle %p",
            monitor_handle);
@@ -2384,24 +2488,24 @@
 +      return GST_LAN_SCREEN_CAPTURE_CAST (dupl);
      }
    }
- 
+
 -  self = (GstD3D11DxgiCapture *) g_object_new (GST_TYPE_D3D11_DXGI_CAPTURE,
 +  self = (GstLanDxgiCapture *) g_object_new (GST_TYPE_LAN_DXGI_CAPTURE,
        "d3d11device", device, "monitor-handle", monitor_handle, nullptr);
- 
+
    if (!self->device) {
-@@ -1712,16 +1761,16 @@
+@@ -1712,16 +1776,16 @@
    }
- 
+
    g_object_weak_ref (G_OBJECT (self),
 -      (GWeakNotify) gst_d3d11_dxgi_capture_weak_ref_notify, nullptr);
 +      (GWeakNotify) gst_lan_dxgi_capture_weak_ref_notify, nullptr);
    dupl_list = g_list_append (dupl_list, self);
- 
+
 -  return GST_D3D11_SCREEN_CAPTURE_CAST (self);
 +  return GST_LAN_SCREEN_CAPTURE_CAST (self);
  }
- 
+
  static GstFlowReturn
 -gst_d3d11_dxgi_capture_prepare (GstD3D11ScreenCapture * capture)
 +gst_lan_dxgi_capture_prepare (GstLanScreenCapture * capture)
@@ -2409,29 +2513,29 @@
 -  GstD3D11DxgiCapture *self = GST_D3D11_DXGI_CAPTURE (capture);
 +  GstLanDxgiCapture *self = GST_LAN_DXGI_CAPTURE (capture);
    GstFlowReturn ret;
- 
+
    GstD3D11CSLockGuard lk (&self->lock);
-@@ -1736,7 +1785,7 @@
+@@ -1736,7 +1800,7 @@
    if (ret != GST_FLOW_OK) {
      GST_WARNING_OBJECT (capture,
          "Couldn't prepare capturing, %sexpected failure",
 -        ret == GST_D3D11_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR ? "" : "un");
 +        ret == GST_LAN_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR ? "" : "un");
- 
+
      delete self->dupl_obj;
      self->dupl_obj = nullptr;
-@@ -1750,7 +1799,7 @@
+@@ -1750,7 +1814,7 @@
  }
- 
+
  static gboolean
 -gst_d3d11_dxgi_capture_get_size_unlocked (GstD3D11DxgiCapture * self,
 +gst_lan_dxgi_capture_get_size_unlocked (GstLanDxgiCapture * self,
      guint * width, guint * height)
  {
    *width = 0;
-@@ -1768,22 +1817,22 @@
- 
- 
+@@ -1768,22 +1832,22 @@
+
+
  static gboolean
 -gst_d3d11_dxgi_capture_get_size (GstD3D11ScreenCapture * capture,
 +gst_lan_dxgi_capture_get_size (GstLanScreenCapture * capture,
@@ -2440,11 +2544,11 @@
 -  GstD3D11DxgiCapture *self = GST_D3D11_DXGI_CAPTURE (capture);
 +  GstLanDxgiCapture *self = GST_LAN_DXGI_CAPTURE (capture);
    GstD3D11CSLockGuard lk (&self->lock);
- 
+
 -  return gst_d3d11_dxgi_capture_get_size_unlocked (self, width, height);
 +  return gst_lan_dxgi_capture_get_size_unlocked (self, width, height);
  }
- 
+
  static GstFlowReturn
 -gst_d3d11_dxgi_capture_do_capture (GstD3D11ScreenCapture * capture,
 +gst_lan_dxgi_capture_do_capture (GstLanScreenCapture * capture,
@@ -2458,31 +2562,31 @@
    GstFlowReturn ret = GST_FLOW_OK;
    gboolean shared_device = FALSE;
    guint width, height;
-@@ -1804,14 +1853,14 @@
- 
+@@ -1804,14 +1868,14 @@
+
    GstD3D11CSLockGuard lk (&self->lock);
    if (!self->prepared)
 -    ret = gst_d3d11_dxgi_capture_prepare (capture);
 +    ret = gst_lan_dxgi_capture_prepare (capture);
- 
+
    if (ret != GST_FLOW_OK) {
      GST_WARNING_OBJECT (self, "We are not prepared");
      return ret;
    }
- 
+
 -  gst_d3d11_dxgi_capture_get_size_unlocked (self, &width, &height);
 +  gst_lan_dxgi_capture_get_size_unlocked (self, &width, &height);
- 
+
    if (crop_box->left > width || crop_box->right > width ||
        crop_box->top > height || crop_box->bottom > height) {
-@@ -1820,19 +1869,18 @@
+@@ -1820,19 +1884,18 @@
          crop_box->left, crop_box->right, crop_box->top,
          crop_box->bottom, width, height);
- 
+
 -    return GST_D3D11_SCREEN_CAPTURE_FLOW_SIZE_CHANGED;
 +    return GST_LAN_SCREEN_CAPTURE_FLOW_SIZE_CHANGED;
    }
- 
+
 -  gst_d3d11_device_lock (self->device);
 +  /* Non-blocking: picks up the newest desktop frame if one is pending.  The
 +   * device lock is taken inside Capture() only while the frame is processed */
@@ -2493,24 +2597,24 @@
      delete self->dupl_obj;
      self->dupl_obj = nullptr;
      self->prepared = FALSE;
- 
+
 -    if (ret == GST_D3D11_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR) {
 +    if (ret == GST_LAN_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR) {
        GST_WARNING_OBJECT (self, "Couldn't capture frame, but expected failure");
      } else {
        GST_ERROR_OBJECT (self, "Unexpected failure during capture");
-@@ -1842,6 +1890,9 @@
+@@ -1842,6 +1905,9 @@
    }
- 
+
    GST_LOG_OBJECT (self, "Capture done");
 +  self->dupl_obj->TakeFreshness (info);
 +
 +  gst_d3d11_device_lock (self->device);
    if (shared_device)
      gst_d3d11_device_lock (device);
- 
-@@ -1860,3 +1911,90 @@
- 
+
+@@ -1860,3 +1926,103 @@
+
    return ret;
  }
 +
@@ -2527,8 +2631,9 @@
 +    info->content_qpc = 0;
 +  }
 +
-+  /* Block in short slices of AcquireNextFrame so unlock() is honoured
-+   * promptly; a slice returns immediately when DWM presents a new frame. */
++  /* Keep low latency while active, back off on a static desktop. Always
++   * wait outside the D3D11 lock, respecting the caller's deadline. */
++  gint64 poll_us = 250;
 +  for (;;) {
 +    GstFlowReturn ret = GST_FLOW_OK;
 +    gint64 remaining_us;
@@ -2538,11 +2643,11 @@
 +    if (g_atomic_int_get (&self->flushing))
 +      return GST_FLOW_FLUSHING;
 +
++    /* Poll with AcquireNextFrame(0) under the device lock (like the stock
++     * element) at adaptive intervals: a blocking AcquireNextFrame concurrent with
++     * other threads' use of the D3D11 device corrupted the heap with PyroWave. */
 +    remaining_us = (deadline - gst_lan_qpc_now ()) * 1000000 / freq;
-+    if (remaining_us <= 0)
-+      slice_ms = 0;
-+    else
-+      slice_ms = (UINT) MIN ((remaining_us + 999) / 1000, 4);
++    slice_ms = 0;
 +
 +    {
 +      GstD3D11CSLockGuard lk (&self->lock);
@@ -2576,8 +2681,20 @@
 +      }
 +    }
 +
-+    if (slice_ms == 0)
++    if (remaining_us <= 0)
 +      return GST_FLOW_OK;
++
++    if (self->poll_timer) {
++      LARGE_INTEGER due;
++      due.QuadPart = -10 * MIN (remaining_us, poll_us);
++      poll_us = MIN (poll_us * 2, 2000);
++      if (SetWaitableTimer (self->poll_timer, &due, 0, nullptr, nullptr, FALSE))
++        WaitForSingleObject (self->poll_timer, 5);
++      else
++        Sleep (1);
++    } else {
++      Sleep (1);
++    }
 +  }
 +}
 +
@@ -2625,10 +2742,10 @@
  G_END_DECLS
 --- upstream/lanwinrtcapture.cpp
 +++ src/lanwinrtcapture.cpp
-@@ -28,15 +28,31 @@
- 
+@@ -28,8 +28,8 @@
+
  #define WINAPI_PARTITION_APP 1
- 
+
 -#include "gstd3d11winrtcapture.h"
 -#include "gstd3d11pluginutils.h"
 +#include "lanwinrtcapture.h"
@@ -2636,117 +2753,144 @@
  #include <gmodule.h>
  #include <winstring.h>
  #include <roapi.h>
- #include <windows.graphics.capture.h>
- #include <windows.graphics.capture.interop.h>
- #include <windows.graphics.directx.direct3d11.h>
--#include <windows.graphics.directx.direct3d11.interop.h>
-+/* MinGW-w64 lacks windows.graphics.directx.direct3d11.interop.h */
-+extern "C++" {
-+  namespace Windows {
-+    namespace Graphics {
-+      namespace DirectX {
-+        namespace Direct3D11 {
-+          struct IDirect3DDxgiInterfaceAccess : public ::IUnknown {
-+            virtual HRESULT STDMETHODCALLTYPE GetInterface (REFIID iid,
-+                void **p) = 0;
-+          };
-+        }
-+      }
-+    }
-+  }
-+}
-+__CRT_UUID_DECL (Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess,
-+    0xA9B3D012, 0x3DF2, 0x4EE3, 0xB8, 0xD1, 0x86, 0x95, 0xF4, 0x57, 0xD3, 0xC1)
- #include <string.h>
- #include <dwmapi.h>
- 
-@@ -46,8 +62,8 @@
+@@ -46,8 +46,8 @@
  #include <mmsystem.h>
  #endif
- 
+
 -GST_DEBUG_CATEGORY_EXTERN (gst_d3d11_screen_capture_debug);
 -#define GST_CAT_DEFAULT gst_d3d11_screen_capture_debug
 +GST_DEBUG_CATEGORY_EXTERN (gst_lan_screen_capture_debug);
 +#define GST_CAT_DEFAULT gst_lan_screen_capture_debug
- 
+
  /* *INDENT-OFF* */
  using namespace Microsoft::WRL;
-@@ -61,8 +77,8 @@
+@@ -61,8 +61,8 @@
  static SRWLOCK capture_list_lock = SRWLOCK_INIT;
  static GList *capture_list = nullptr;
- 
+
 -#define D3D11_WINRT_CAPTURE_PROP_NAME "gst-d3d11-winrt-capture"
 -#define WM_GST_D3D11_WINRT_CAPTURE_CLOSED (WM_USER + 1)
 +#define LAN_WINRT_CAPTURE_PROP_NAME "lan-winrt-capture"
 +#define WM_GST_LAN_WINRT_CAPTURE_CLOSED (WM_USER + 1)
- 
+
  typedef struct
  {
-@@ -89,7 +105,7 @@
+@@ -89,7 +89,7 @@
  static HRESULT
  GstGetActivationFactory (InterfaceType ** factory)
  {
 -  if (!gst_d3d11_winrt_capture_load_library ())
 +  if (!gst_lan_winrt_capture_load_library ())
      return E_NOINTERFACE;
- 
+
    HSTRING class_id_hstring;
-@@ -120,10 +136,14 @@
+@@ -120,10 +120,64 @@
    } \
  } G_STMT_END
- 
+
 -struct GstD3D11WinRTCaptureInner
-+struct GstLanWinRTCaptureInner
++/* FrameArrived 回调与采集对象之间的共享状态（引用计数）。回调在 lock 的
++ * 共享模式下访问 self；注销时以独占模式把 self 置空，从而等待正在执行的
++ * 回调结束，之后回调再也不会触碰（可能已释放的）采集对象。
++ * 注意：执行 detach 的线程不得持有 self->lock，否则与回调内取 self->lock
++ * 构成 AB-BA 死锁。 */
++struct GstLanFrameArrivedState
++{
++  LONG ref;
++  SRWLOCK lock;
++  GstLanWinRTCapture *self;
++};
++
++static GstLanFrameArrivedState *
++gst_lan_frame_arrived_state_new (GstLanWinRTCapture * self)
++{
++  GstLanFrameArrivedState *state = new GstLanFrameArrivedState;
++  state->ref = 1;
++  InitializeSRWLock (&state->lock);
++  state->self = self;
++  return state;
++}
++
++static void
++gst_lan_frame_arrived_state_ref (GstLanFrameArrivedState * state)
  {
 -  ~GstD3D11WinRTCaptureInner()
++  InterlockedIncrement (&state->ref);
++}
++
++static void
++gst_lan_frame_arrived_state_unref (GstLanFrameArrivedState * state)
++{
++  if (InterlockedDecrement (&state->ref) == 0)
++    delete state;
++}
++
++static void
++gst_lan_frame_arrived_state_detach (GstLanFrameArrivedState * state)
++{
++  /* 独占获取：等待所有持有共享锁的回调返回 */
++  AcquireSRWLockExclusive (&state->lock);
++  state->self = nullptr;
++  ReleaseSRWLockExclusive (&state->lock);
++}
++
++struct GstLanWinRTCaptureInner
++{
 +  ~GstLanWinRTCaptureInner()
    {
++    /* 调用方不得持有 self->lock（见 GstLanFrameArrivedState 说明） */
 +    if (pool && frame_arrived_token.value) {
 +      pool->remove_FrameArrived (frame_arrived_token);
 +      frame_arrived_token.value = 0;
 +    }
++    if (frame_state) {
++      gst_lan_frame_arrived_state_detach (frame_state);
++      gst_lan_frame_arrived_state_unref (frame_state);
++      frame_state = nullptr;
++    }
      CLOSE_COM (session);
      CLOSE_COM (pool);
      CLOSE_COM (item);
-@@ -144,6 +164,7 @@
+@@ -144,6 +198,8 @@
    ComPtr < IDirect3D11CaptureFramePool > pool;
    ComPtr < IGraphicsCaptureSession > session;
- 
+
 +  EventRegistrationToken frame_arrived_token = { 0, };
++  GstLanFrameArrivedState *frame_state = nullptr;
    bool closed = false;
  };
  /* *INDENT-ON* */
-@@ -162,7 +183,7 @@
+@@ -162,7 +218,7 @@
  } G_STMT_END
- 
+
  gboolean
 -gst_d3d11_winrt_capture_load_library (void)
 +gst_lan_winrt_capture_load_library (void)
  {
    static GModule *d3d11_module = nullptr;
    static GModule *combase_module = nullptr;
-@@ -212,14 +233,15 @@
+@@ -212,14 +268,15 @@
    PROP_MONITOR_HANDLE,
    PROP_WINDOW_HANDLE,
    PROP_CLIENT_ONLY,
 +  PROP_EVENT_MODE,
  };
- 
+
 -struct _GstD3D11WinRTCapture
 +struct _GstLanWinRTCapture
  {
 -  GstD3D11ScreenCapture parent;
 +  GstLanScreenCapture parent;
- 
+
    GstD3D11Device *device;
 -  GstD3D11WinRTCaptureInner *inner;
 +  GstLanWinRTCaptureInner *inner;
    /* Reported by WGC API */
    SizeInt32 pool_size;
    /* Actual texture resolution */
-@@ -245,49 +267,67 @@
+@@ -245,49 +302,72 @@
    gboolean client_only;
- 
+
    HWND hidden_window;
 +
 +  /* lan-stream: event mode.  FrameArrived keeps only the newest frame in
@@ -2758,8 +2902,13 @@
 +  gint64 pending_qpc;
 +  gint64 current_qpc;
 +  gboolean fresh;
++  /* 采集线程开始拆除时置位（持 lock），FrameArrived 回调见到后不再写入
++   * pending_frame */
++  gboolean stopping;
++  /* Even while stable, odd during Recreate. Protected by lock. */
++  guint64 pool_epoch;
  };
- 
+
 -static void gst_d3d11_winrt_capture_constructed (GObject * object);
 -static void gst_d3d11_winrt_capture_dispose (GObject * object);
 -static void gst_d3d11_winrt_capture_finalize (GObject * object);
@@ -2769,7 +2918,7 @@
 +static void gst_lan_winrt_capture_finalize (GObject * object);
 +static void gst_lan_winrt_capture_set_property (GObject * object,
      guint prop_id, const GValue * value, GParamSpec * pspec);
- 
+
  static GstFlowReturn
 -gst_d3d11_winrt_capture_prepare (GstD3D11ScreenCapture * capture);
 +gst_lan_winrt_capture_prepare (GstLanScreenCapture * capture);
@@ -2790,14 +2939,14 @@
  static GstFlowReturn
 -gst_d3d11_winrt_capture_do_capture (GstD3D11ScreenCapture * capture,
 +gst_lan_winrt_capture_do_capture (GstLanScreenCapture * capture,
-+    GstD3D11Device * device, ID3D11Texture2D * texture,
-+    ID3D11RenderTargetView * rtv, ShaderResource * resource,
-+    D3D11_BOX * crop_box, gboolean draw_mouse, GstLanCaptureInfo * info);
-+static GstFlowReturn
-+gst_lan_winrt_capture_do_capture_event (GstLanScreenCapture * capture,
      GstD3D11Device * device, ID3D11Texture2D * texture,
      ID3D11RenderTargetView * rtv, ShaderResource * resource,
 -    D3D11_BOX * crop_box, gboolean draw_mouse);
++    D3D11_BOX * crop_box, gboolean draw_mouse, GstLanCaptureInfo * info);
++static GstFlowReturn
++gst_lan_winrt_capture_do_capture_event (GstLanScreenCapture * capture,
++    GstD3D11Device * device, ID3D11Texture2D * texture,
++    ID3D11RenderTargetView * rtv, ShaderResource * resource,
 +    D3D11_BOX * crop_box, gboolean draw_mouse, GstLanCaptureInfo * info);
 +static GstFlowReturn
 +gst_lan_winrt_capture_wait_frame (GstLanScreenCapture * capture,
@@ -2805,14 +2954,14 @@
  static gpointer
 -gst_d3d11_winrt_capture_thread_func (GstD3D11WinRTCapture * self);
 +gst_lan_winrt_capture_thread_func (GstLanWinRTCapture * self);
- 
+
 -#define gst_d3d11_winrt_capture_parent_class parent_class
 -G_DEFINE_TYPE (GstD3D11WinRTCapture, gst_d3d11_winrt_capture,
 -    GST_TYPE_D3D11_SCREEN_CAPTURE);
 +#define gst_lan_winrt_capture_parent_class parent_class
 +G_DEFINE_TYPE (GstLanWinRTCapture, gst_lan_winrt_capture,
 +    GST_TYPE_LAN_SCREEN_CAPTURE);
- 
+
  static void
 -gst_d3d11_winrt_capture_class_init (GstD3D11WinRTCaptureClass * klass)
 +gst_lan_winrt_capture_class_init (GstLanWinRTCaptureClass * klass)
@@ -2822,7 +2971,7 @@
 -      GST_D3D11_SCREEN_CAPTURE_CLASS (klass);
 +  GstLanScreenCaptureClass *capture_class =
 +      GST_LAN_SCREEN_CAPTURE_CLASS (klass);
- 
+
 -  gobject_class->constructed = gst_d3d11_winrt_capture_constructed;
 -  gobject_class->dispose = gst_d3d11_winrt_capture_dispose;
 -  gobject_class->finalize = gst_d3d11_winrt_capture_finalize;
@@ -2831,10 +2980,10 @@
 +  gobject_class->dispose = gst_lan_winrt_capture_dispose;
 +  gobject_class->finalize = gst_lan_winrt_capture_finalize;
 +  gobject_class->set_property = gst_lan_winrt_capture_set_property;
- 
+
    g_object_class_install_property (gobject_class, PROP_D3D11_DEVICE,
        g_param_spec_object ("d3d11device", "D3D11 Device",
-@@ -305,40 +345,50 @@
+@@ -305,40 +385,50 @@
            "A HWND handle of window to capture", (GParamFlags)
            (G_PARAM_WRITABLE | G_PARAM_CONSTRUCT_ONLY |
                G_PARAM_STATIC_STRINGS)));
@@ -2849,7 +2998,7 @@
            "Client Only", "Captures only client area", FALSE,
            (GParamFlags) (G_PARAM_WRITABLE | G_PARAM_CONSTRUCT_ONLY |
                G_PARAM_STATIC_STRINGS)));
- 
+
 -  capture_class->prepare = GST_DEBUG_FUNCPTR (gst_d3d11_winrt_capture_prepare);
 +  capture_class->prepare = GST_DEBUG_FUNCPTR (gst_lan_winrt_capture_prepare);
    capture_class->get_size =
@@ -2869,7 +3018,7 @@
 +  capture_class->wait_frame =
 +      GST_DEBUG_FUNCPTR (gst_lan_winrt_capture_wait_frame);
  }
- 
+
  static void
 -gst_d3d11_winrt_capture_init (GstD3D11WinRTCapture * self)
 +gst_lan_winrt_capture_init (GstLanWinRTCapture * self)
@@ -2878,7 +3027,7 @@
 +  self->pending_frame = new ComPtr < IDirect3D11CaptureFrame > ();
 +  self->current_frame = new ComPtr < IDirect3D11CaptureFrame > ();
  }
- 
+
  static void
 -gst_d3d11_winrt_capture_constructed (GObject * object)
 +gst_lan_winrt_capture_constructed (GObject * object)
@@ -2886,7 +3035,7 @@
 -  GstD3D11WinRTCapture *self = GST_D3D11_WINRT_CAPTURE (object);
 +  GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (object);
    GstD3D11CSLockGuard lk (&self->lock);
- 
+
    self->context = g_main_context_new ();
    self->loop = g_main_loop_new (self->context, FALSE);
 -  self->thread = g_thread_new ("GstD3D11WinRTCapture",
@@ -2895,36 +3044,36 @@
 +      (GThreadFunc) gst_lan_winrt_capture_thread_func, self);
    while (!g_main_loop_is_running (self->loop))
      SleepConditionVariableCS (&self->cond, &self->lock, INFINITE);
- 
-@@ -346,9 +396,9 @@
+
+@@ -346,9 +436,9 @@
  }
- 
+
  static void
 -gst_d3d11_winrt_capture_dispose (GObject * object)
 +gst_lan_winrt_capture_dispose (GObject * object)
  {
 -  GstD3D11WinRTCapture *self = GST_D3D11_WINRT_CAPTURE (object);
 +  GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (object);
- 
+
    if (self->loop)
      g_main_loop_quit (self->loop);
-@@ -363,20 +413,22 @@
+@@ -363,20 +453,22 @@
  }
- 
+
  static void
 -gst_d3d11_winrt_capture_finalize (GObject * object)
 +gst_lan_winrt_capture_finalize (GObject * object)
  {
 -  GstD3D11WinRTCapture *self = GST_D3D11_WINRT_CAPTURE (object);
 +  GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (object);
- 
+
 +  delete self->pending_frame;
 +  delete self->current_frame;
    DeleteCriticalSection (&self->lock);
- 
+
    G_OBJECT_CLASS (parent_class)->finalize (object);
  }
- 
+
  static void
 -gst_d3d11_winrt_capture_set_property (GObject * object, guint prop_id,
 +gst_lan_winrt_capture_set_property (GObject * object, guint prop_id,
@@ -2932,10 +3081,10 @@
  {
 -  GstD3D11WinRTCapture *self = GST_D3D11_WINRT_CAPTURE (object);
 +  GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (object);
- 
+
    switch (prop_id) {
      case PROP_D3D11_DEVICE:
-@@ -392,6 +444,9 @@
+@@ -392,6 +484,9 @@
      case PROP_CLIENT_ONLY:
        self->client_only = g_value_get_boolean (value);
        break;
@@ -2945,18 +3094,18 @@
      default:
        G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
        break;
-@@ -399,7 +454,7 @@
+@@ -399,7 +494,7 @@
  }
- 
+
  static gboolean
 -gst_d3d11_winrt_capture_running_cb (GstD3D11WinRTCapture * self)
 +gst_lan_winrt_capture_running_cb (GstLanWinRTCapture * self)
  {
    GstD3D11CSLockGuard lk (&self->lock);
    WakeAllConditionVariable (&self->cond);
-@@ -408,7 +463,66 @@
+@@ -408,7 +503,79 @@
  }
- 
+
  static void
 -gst_d3d11_winrt_configure (GstD3D11WinRTCapture * self)
 +gst_lan_winrt_capture_on_frame_arrived (GstLanWinRTCapture * self,
@@ -2971,7 +3120,15 @@
 +    public ITypedEventHandler < Direct3D11CaptureFramePool *, IInspectable * >
 +{
 +public:
-+  explicit FrameArrivedHandler (GstLanWinRTCapture * self) : self_ (self) { }
++  explicit FrameArrivedHandler (GstLanFrameArrivedState * state) : state_ (state)
++  {
++    gst_lan_frame_arrived_state_ref (state_);
++  }
++
++  ~FrameArrivedHandler ()
++  {
++    gst_lan_frame_arrived_state_unref (state_);
++  }
 +
 +  STDMETHODIMP QueryInterface (REFIID riid, void **ppv) override
 +  {
@@ -2981,7 +3138,8 @@
 +    if (IsEqualIID (riid, IID_IUnknown) ||
 +        IsEqualIID (riid, lan_iid_agile_object) ||
 +        IsEqualIID (riid,
-+            IID___FITypedEventHandler_2_Windows__CGraphics__CCapture__CDirect3D11CaptureFramePool_IInspectable)) {
++            __uuidof (ITypedEventHandler < Direct3D11CaptureFramePool *,
++                IInspectable * >))) {
 +      *ppv = static_cast < ITypedEventHandler < Direct3D11CaptureFramePool *,
 +          IInspectable * > *>(this);
 +      AddRef ();
@@ -3008,12 +3166,16 @@
 +  STDMETHODIMP Invoke (IDirect3D11CaptureFramePool * pool,
 +      IInspectable * args) override
 +  {
-+    gst_lan_winrt_capture_on_frame_arrived (self_, pool);
++    /* 共享锁期间 self 保证有效；已注销（self 为空）则直接返回 */
++    AcquireSRWLockShared (&state_->lock);
++    if (state_->self)
++      gst_lan_winrt_capture_on_frame_arrived (state_->self, pool);
++    ReleaseSRWLockShared (&state_->lock);
 +    return S_OK;
 +  }
 +
 +private:
-+  GstLanWinRTCapture *self_;
++  GstLanFrameArrivedState *state_;
 +  LONG ref_ = 1;
 +};
 +
@@ -3022,28 +3184,28 @@
  {
    HRESULT hr;
    GstD3D11Device *device = self->device;
-@@ -421,7 +535,7 @@
+@@ -421,7 +588,7 @@
    ComPtr < IDirect3D11CaptureFramePoolStatics2 > pool_statics2;
    ComPtr < IGraphicsCaptureSession2 > session2;
    ComPtr < IGraphicsCaptureSession3 > session3;
 -  GstD3D11WinRTCaptureInner *inner = nullptr;
 +  GstLanWinRTCaptureInner *inner = nullptr;
- 
+
    device_handle = gst_d3d11_device_get_device_handle (device);
    hr = device_handle->QueryInterface (IID_PPV_ARGS (&multi_thread));
-@@ -439,7 +553,7 @@
+@@ -439,7 +606,7 @@
      return;
    }
- 
+
 -  inner = new GstD3D11WinRTCaptureInner ();
 +  inner = new GstLanWinRTCaptureInner ();
- 
+
    if (self->monitor_handle) {
      hr = interop->CreateForMonitor (self->monitor_handle,
-@@ -519,14 +633,29 @@
+@@ -519,14 +686,30 @@
          self->width, self->height);
    }
- 
+
 +  /* Event mode: one buffer held as the current frame, one pending, one free
 +   * for DWM, so DWM is never starved and the pending frame is always the
 +   * newest one. */
@@ -3055,11 +3217,12 @@
      GST_ERROR_OBJECT (self, "Could not setup pool");
      goto error;
    }
- 
+
 +  if (self->event_mode) {
 +    ComPtr < ITypedEventHandler < Direct3D11CaptureFramePool *,
 +        IInspectable * > > handler;
-+    handler.Attach (new FrameArrivedHandler (self));
++    inner->frame_state = gst_lan_frame_arrived_state_new (self);
++    handler.Attach (new FrameArrivedHandler (inner->frame_state));
 +    hr = inner->pool->add_FrameArrived (handler.Get (),
 +        &inner->frame_arrived_token);
 +    if (!gst_d3d11_result (hr, self->device)) {
@@ -3071,20 +3234,20 @@
    hr = inner->pool->CreateCaptureSession (inner->item.Get (), &inner->session);
    if (!gst_d3d11_result (hr, self->device)) {
      GST_ERROR_OBJECT (self, "Could not create session");
-@@ -557,24 +686,24 @@
+@@ -557,24 +740,24 @@
  }
- 
+
  static LRESULT CALLBACK
 -gst_d3d11_winrt_capture_proc (HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 +gst_lan_winrt_capture_proc (HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
  {
 -  GstD3D11WinRTCapture *self;
 +  GstLanWinRTCapture *self;
- 
+
    if (msg == WM_CREATE) {
 -    self = GST_D3D11_WINRT_CAPTURE (((LPCREATESTRUCTA) lparam)->lpCreateParams);
 +    self = GST_LAN_WINRT_CAPTURE (((LPCREATESTRUCTA) lparam)->lpCreateParams);
- 
+
 -    SetPropA (hwnd, D3D11_WINRT_CAPTURE_PROP_NAME, self);
 -  } else if (GetPropA (hwnd, D3D11_WINRT_CAPTURE_PROP_NAME) &&
 -      msg == WM_GST_D3D11_WINRT_CAPTURE_CLOSED) {
@@ -3093,36 +3256,36 @@
 +  } else if (GetPropA (hwnd, LAN_WINRT_CAPTURE_PROP_NAME) &&
 +      msg == WM_GST_LAN_WINRT_CAPTURE_CLOSED) {
 +    HANDLE handle = GetPropA (hwnd, LAN_WINRT_CAPTURE_PROP_NAME);
- 
+
 -    if (!GST_IS_D3D11_WINRT_CAPTURE (handle)) {
 +    if (!GST_IS_LAN_WINRT_CAPTURE (handle)) {
        GST_WARNING ("%p is not d3d11window object", handle);
        return DefWindowProcA (hwnd, msg, wparam, lparam);
      }
- 
+
 -    self = GST_D3D11_WINRT_CAPTURE (handle);
 +    self = GST_LAN_WINRT_CAPTURE (handle);
      GST_INFO_OBJECT (self, "Target window got closed");
      GstD3D11CSLockGuard lk (&self->lock);
      if (self->inner)
-@@ -588,7 +717,7 @@
+@@ -588,7 +771,7 @@
  }
- 
+
  static HWND
 -gst_d3d11_winrt_create_hidden_window (GstD3D11WinRTCapture * self)
 +gst_lan_winrt_create_hidden_window (GstLanWinRTCapture * self)
  {
    static SRWLOCK lock = SRWLOCK_INIT;
    WNDCLASSEXA wc;
-@@ -596,15 +725,15 @@
+@@ -596,15 +779,15 @@
    HINSTANCE inst = GetModuleHandle (nullptr);
- 
+
    AcquireSRWLockExclusive (&lock);
 -  atom = GetClassInfoExA (inst, "GstD3D11WinRTCapture", &wc);
 +  atom = GetClassInfoExA (inst, "GstLanWinRTCapture", &wc);
    if (atom == 0) {
      ZeroMemory (&wc, sizeof (WNDCLASSEXA));
- 
+
      wc.cbSize = sizeof (WNDCLASSEXA);
 -    wc.lpfnWndProc = gst_d3d11_winrt_capture_proc;
 +    wc.lpfnWndProc = gst_lan_winrt_capture_proc;
@@ -3130,44 +3293,44 @@
      wc.style = CS_OWNDC;
 -    wc.lpszClassName = "GstD3D11WinRTCapture";
 +    wc.lpszClassName = "GstLanWinRTCapture";
- 
+
      atom = RegisterClassExA (&wc);
      ReleaseSRWLockExclusive (&lock);
-@@ -618,7 +747,7 @@
+@@ -618,7 +801,7 @@
      ReleaseSRWLockExclusive (&lock);
    }
- 
+
 -  return CreateWindowExA (0, "GstD3D11WinRTCapture", "GstD3D11WinRTCapture",
 +  return CreateWindowExA (0, "GstLanWinRTCapture", "GstLanWinRTCapture",
        WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, inst, self);
  }
- 
-@@ -635,11 +764,11 @@
+
+@@ -635,11 +818,11 @@
    GList *iter;
- 
+
    for (iter = capture_list; iter; iter = g_list_next (iter)) {
 -    GstD3D11WinRTCapture *capture = GST_D3D11_WINRT_CAPTURE (iter->data);
 +    GstLanWinRTCapture *capture = GST_LAN_WINRT_CAPTURE (iter->data);
      GstD3D11CSLockGuard capture_lk (&capture->lock);
- 
+
      if (capture->hidden_window && capture->window_handle == hwnd) {
 -      PostMessageA (capture->hidden_window, WM_GST_D3D11_WINRT_CAPTURE_CLOSED,
 +      PostMessageA (capture->hidden_window, WM_GST_LAN_WINRT_CAPTURE_CLOSED,
            0, 0);
        return;
      }
-@@ -647,7 +776,7 @@
+@@ -647,7 +830,7 @@
  }
- 
+
  static gboolean
 -gst_d3d11_winrt_capture_msg_cb (GIOChannel * source, GIOCondition condition,
 +gst_lan_winrt_capture_msg_cb (GIOChannel * source, GIOCondition condition,
      gpointer data)
  {
    MSG msg;
-@@ -662,15 +791,15 @@
+@@ -662,15 +845,15 @@
  }
- 
+
  static void
 -gst_d3d11_winrt_capture_weak_ref_notify (gpointer data,
 -    GstD3D11WinRTCapture * self)
@@ -3177,22 +3340,31 @@
    GstD3D11SRWLockGuard lk (&capture_list_lock);
    capture_list = g_list_remove (capture_list, self);
  }
- 
+
  static gpointer
 -gst_d3d11_winrt_capture_thread_func (GstD3D11WinRTCapture * self)
 +gst_lan_winrt_capture_thread_func (GstLanWinRTCapture * self)
  {
    GSource *source;
    GSource *msg_source = nullptr;
-@@ -700,20 +829,20 @@
- 
+@@ -685,7 +868,7 @@
+
+     resolution = MIN (MAX (time_caps.wPeriodMin, 1), time_caps.wPeriodMax);
+
+-    if (timeBeginPeriod (resolution) != TIMERR_NOERROR)
++    if (timeBeginPeriod (resolution) == TIMERR_NOERROR)
+       timer_res = resolution;
+   }
+ #endif
+@@ -700,20 +883,20 @@
+
    source = g_idle_source_new ();
    g_source_set_callback (source,
 -      (GSourceFunc) gst_d3d11_winrt_capture_running_cb, self, nullptr);
 +      (GSourceFunc) gst_lan_winrt_capture_running_cb, self, nullptr);
    g_source_attach (source, self->context);
    g_source_unref (source);
- 
+
 -  gst_d3d11_winrt_configure (self);
 +  gst_lan_winrt_configure (self);
    if (self->inner && self->window_handle) {
@@ -3203,13 +3375,13 @@
 +        (GWeakNotify) gst_lan_winrt_capture_weak_ref_notify, nullptr);
      capture_list = g_list_append (capture_list, self);
      ReleaseSRWLockExclusive (&capture_list_lock);
- 
+
 -    self->hidden_window = gst_d3d11_winrt_create_hidden_window (self);
 +    self->hidden_window = gst_lan_winrt_create_hidden_window (self);
      if (self->hidden_window) {
        DWORD process_id, thread_id;
- 
-@@ -728,7 +857,7 @@
+
+@@ -728,7 +911,7 @@
            g_io_channel_win32_new_messages ((guintptr) self->hidden_window);
        msg_source = g_io_create_watch (msg_io_channel, G_IO_IN);
        g_source_set_callback (msg_source,
@@ -3218,8 +3390,8 @@
        g_source_attach (msg_source, self->context);
      }
    }
-@@ -740,7 +869,7 @@
- 
+@@ -740,7 +923,7 @@
+
    EnterCriticalSection (&self->lock);
    if (self->hidden_window) {
 -    RemovePropA (self->hidden_window, D3D11_WINRT_CAPTURE_PROP_NAME);
@@ -3227,39 +3399,53 @@
      DestroyWindow (self->hidden_window);
      self->hidden_window = nullptr;
    }
-@@ -754,6 +883,17 @@
+@@ -754,9 +937,25 @@
    if (msg_io_channel)
      g_io_channel_unref (msg_io_channel);
- 
-+  /* frames must be released before the pool / device are closed */
+
+-  if (self->inner)
+-    delete self->inner;
+-  self->inner = nullptr;
++  /* frames must be released before the pool / device are closed.
++   * 锁内只置停止标志、取出 inner 并释放帧；remove_FrameArrived / Close 在
++   * 锁外进行（~GstLanWinRTCaptureInner），避免与正在等 self->lock 的
++   * FrameArrived 回调形成 AB-BA 死锁。 */
++  GstLanWinRTCaptureInner *inner = nullptr;
 +  {
 +    GstD3D11CSLockGuard lk (&self->lock);
-+    if (self->inner && self->inner->pool && self->inner->frame_arrived_token.value) {
-+      self->inner->pool->remove_FrameArrived (self->inner->frame_arrived_token);
-+      self->inner->frame_arrived_token.value = 0;
-+    }
++    self->stopping = TRUE;
++    WakeAllConditionVariable (&self->cond);
++    while (self->pool_epoch & 1)
++      SleepConditionVariableCS (&self->cond, &self->lock, INFINITE);
++    inner = self->inner;
++    self->inner = nullptr;
 +    self->pending_frame->Reset ();
 +    self->current_frame->Reset ();
 +  }
 +
-   if (self->inner)
-     delete self->inner;
-   self->inner = nullptr;
-@@ -770,9 +910,9 @@
++  if (inner)
++    delete inner;
+
+   g_main_context_pop_thread_default (self->context);
+   winrt_vtable.RoUninitialize ();
+@@ -770,21 +969,24 @@
  }
- 
+
  static GstFlowReturn
 -gst_d3d11_winrt_capture_prepare (GstD3D11ScreenCapture * capture)
 +gst_lan_winrt_capture_prepare (GstLanScreenCapture * capture)
  {
 -  GstD3D11WinRTCapture *self = GST_D3D11_WINRT_CAPTURE (capture);
 +  GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (capture);
- 
-   g_assert (self->inner != nullptr);
- 
-@@ -780,10 +920,10 @@
+
+-  g_assert (self->inner != nullptr);
++  GstD3D11CSLockGuard lk (&self->lock);
++  if (!self->inner || self->stopping)
++    return GST_FLOW_FLUSHING;
+
+   return GST_FLOW_OK;
  }
- 
+
  static gboolean
 -gst_d3d11_winrt_capture_get_size (GstD3D11ScreenCapture * capture,
 +gst_lan_winrt_capture_get_size (GstLanScreenCapture * capture,
@@ -3267,12 +3453,14 @@
  {
 -  GstD3D11WinRTCapture *self = GST_D3D11_WINRT_CAPTURE (capture);
 +  GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (capture);
- 
+
++  GstD3D11CSLockGuard lk (&self->lock);
    *width = self->capture_width;
    *height = self->capture_height;
-@@ -792,9 +932,9 @@
+
+@@ -792,9 +994,9 @@
  }
- 
+
  static gboolean
 -gst_d3d11_winrt_capture_unlock (GstD3D11ScreenCapture * capture)
 +gst_lan_winrt_capture_unlock (GstLanScreenCapture * capture)
@@ -3280,11 +3468,11 @@
 -  GstD3D11WinRTCapture *self = GST_D3D11_WINRT_CAPTURE (capture);
 +  GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (capture);
    GstD3D11CSLockGuard lk (&self->lock);
- 
+
    self->flushing = TRUE;
-@@ -804,9 +944,9 @@
+@@ -804,9 +1006,9 @@
  }
- 
+
  static gboolean
 -gst_d3d11_winrt_capture_unlock_stop (GstD3D11ScreenCapture * capture)
 +gst_lan_winrt_capture_unlock_stop (GstLanScreenCapture * capture)
@@ -3292,11 +3480,11 @@
 -  GstD3D11WinRTCapture *self = GST_D3D11_WINRT_CAPTURE (capture);
 +  GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (capture);
    GstD3D11CSLockGuard lk (&self->lock);
- 
+
    self->flushing = FALSE;
-@@ -816,10 +956,10 @@
+@@ -816,14 +1018,14 @@
  }
- 
+
  static void
 -gst_d3d11_winrt_capture_show_border (GstD3D11ScreenCapture * capture,
 +gst_lan_winrt_capture_show_border (GstLanScreenCapture * capture,
@@ -3305,13 +3493,72 @@
 -  GstD3D11WinRTCapture *self = GST_D3D11_WINRT_CAPTURE (capture);
 +  GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (capture);
    GstD3D11CSLockGuard lk (&self->lock);
- 
+
    self->show_border = show;
-@@ -833,13 +973,18 @@
+-  if (self->inner->session) {
++  if (self->inner && self->inner->session) {
+     ComPtr < IGraphicsCaptureSession3 > session3;
+     self->inner->session.As (&session3);
+
+@@ -832,14 +1034,70 @@
+   }
  }
- 
+
++/* Called with self->lock held once. No callback or COM call may be
++ * awaited under that lock. Shutdown observes the odd epoch before detaching
++ * inner. The local COM references protect both objects across the unlock. */
  static GstFlowReturn
 -gst_d3d11_winrt_capture_do_capture (GstD3D11ScreenCapture * capture,
++gst_lan_winrt_capture_resize (GstLanWinRTCapture * self, SizeInt32 size)
++{
++  if (size.Width <= 0 || size.Height <= 0)
++    return GST_LAN_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR;
++  if (self->stopping || !self->inner || (self->pool_epoch & 1))
++    return GST_FLOW_FLUSHING;
++  auto pool = self->inner->pool;
++  auto device = self->inner->d3d_device;
++  auto state = self->inner->frame_state;
++  const int buffers = self->event_mode ? 3 : 1;
++  ++self->pool_epoch;
++  LeaveCriticalSection (&self->lock);
++  /* No pre-resize callback may still be draining the pool when Recreate
++   * starts. New callbacks see the odd epoch. Do not hold either lock
++   * across Recreate, which may itself dispatch or wait on callbacks. */
++  if (state) {
++    AcquireSRWLockExclusive (&state->lock);
++    ReleaseSRWLockExclusive (&state->lock);
++  }
++  HRESULT hr = pool->Recreate (device.Get (),
++      DirectXPixelFormat::DirectXPixelFormat_B8G8R8A8UIntNormalized,
++      buffers, size);
++  EnterCriticalSection (&self->lock);
++  ++self->pool_epoch;
++  WakeAllConditionVariable (&self->cond);
++  if (self->stopping || self->flushing)
++    return GST_FLOW_FLUSHING;
++  if (!gst_d3d11_result (hr, self->device)) {
++    GST_ERROR_OBJECT (self, "Could not recreate capture pool");
++    return GST_FLOW_ERROR;
++  }
++  self->pool_size = size;
++  if (state) {
++    /* A notification during Recreate may be the last one for a static
++     * desktop. Drain once after publishing the new generation. */
++    gst_lan_frame_arrived_state_ref (state);
++    LeaveCriticalSection (&self->lock);
++    AcquireSRWLockShared (&state->lock);
++    if (state->self)
++      gst_lan_winrt_capture_on_frame_arrived (state->self, pool.Get ());
++    ReleaseSRWLockShared (&state->lock);
++    gst_lan_frame_arrived_state_unref (state);
++    EnterCriticalSection (&self->lock);
++    if (self->stopping || self->flushing)
++      return GST_FLOW_FLUSHING;
++  }
++  return GST_FLOW_OK;
++}
++
++static GstFlowReturn
 +gst_lan_winrt_capture_do_capture (GstLanScreenCapture * capture,
      GstD3D11Device * device, ID3D11Texture2D * texture,
      ID3D11RenderTargetView * rtv, ShaderResource * resource,
@@ -3321,8 +3568,6 @@
 -  GstD3D11WinRTCapture *self = GST_D3D11_WINRT_CAPTURE (capture);
 -  GstD3D11WinRTCaptureInner *inner = self->inner;
 +  GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (capture);
-+  GstLanWinRTCaptureInner *inner = self->inner;
-+
 +  if (self->event_mode)
 +    return gst_lan_winrt_capture_do_capture_event (capture, device, texture,
 +        rtv, resource, crop_box, draw_mouse, info);
@@ -3330,146 +3575,48 @@
    ComPtr < IDirect3D11CaptureFrame > frame;
    ComPtr < IDirect3DSurface > surface;
    ComPtr < IDirect3DDxgiInterfaceAccess > access;
-@@ -914,7 +1059,7 @@
- 
+@@ -854,6 +1112,9 @@
+   D3D11_BOX box = *crop_box;
+
+   GstD3D11CSLockGuard lk (&self->lock);
++  GstLanWinRTCaptureInner *inner = self->inner;
++  if (self->stopping || !inner)
++    return GST_FLOW_FLUSHING;
+ again:
+   frame = nullptr;
+   surface = nullptr;
+@@ -899,6 +1160,8 @@
+     }
+
+     SleepConditionVariableCS (&self->cond, &self->lock, 1);
++    if (self->stopping || self->inner != inner)
++      return GST_FLOW_FLUSHING;
+     QueryPerformanceCounter (&now);
+   } while (!inner->closed && !self->flushing && now.QuadPart < timeout);
+
+@@ -914,7 +1177,7 @@
+
    if (!frame) {
      GST_WARNING_OBJECT (self, "No frame available");
 -    return GST_D3D11_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR;
 +    return GST_LAN_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR;
    }
- 
+
    hr = frame->get_ContentSize (&size);
-@@ -1040,34 +1185,350 @@
-   }
- 
-   if (size_changed)
--    return GST_D3D11_SCREEN_CAPTURE_FLOW_SIZE_CHANGED;
-+    return GST_LAN_SCREEN_CAPTURE_FLOW_SIZE_CHANGED;
- 
-   context_handle = gst_d3d11_device_get_device_context_handle (self->device);
-   GstD3D11DeviceLockGuard device_lk (self->device);
-   context_handle->CopySubresourceRegion (texture, 0, 0, 0, 0,
-       captured_texture.Get (), 0, &box);
- 
-+  if (info) {
-+    info->fresh = TRUE;
-+    info->content_qpc = 0;
-+  }
-+
-   return GST_FLOW_OK;
- }
- 
--GstD3D11ScreenCapture *
--gst_d3d11_winrt_capture_new (GstD3D11Device * device, HMONITOR monitor_handle,
--    HWND window_handle, gboolean client_only)
-+/* lan-stream: event mode do_capture.  Never waits for new content once a
-+ * frame exists: the newest pending frame (if any) becomes the current frame,
-+ * otherwise the current frame is copied again (idle repeat). */
-+static GstFlowReturn
-+gst_lan_winrt_capture_do_capture_event (GstLanScreenCapture * capture,
-+    GstD3D11Device * device, ID3D11Texture2D * texture,
-+    ID3D11RenderTargetView * rtv, ShaderResource * resource,
-+    D3D11_BOX * crop_box, gboolean draw_mouse, GstLanCaptureInfo * info)
-+{
-+  GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (capture);
-+  GstLanWinRTCaptureInner *inner = self->inner;
-+  ComPtr < IDirect3D11CaptureFrame > frame;
-+  ComPtr < IDirect3DSurface > surface;
-+  ComPtr < IDirect3DDxgiInterfaceAccess > access;
-+  ComPtr < ID3D11Texture2D > captured_texture;
-+  ID3D11DeviceContext *context_handle;
-+  SizeInt32 size;
-+  HRESULT hr;
-+  LARGE_INTEGER now;
-+  LONGLONG timeout;
-+  D3D11_TEXTURE2D_DESC desc;
-+  gboolean size_changed = FALSE;
-+  D3D11_BOX box = *crop_box;
-+
-+  GstD3D11CSLockGuard lk (&self->lock);
-+again:
-+  frame = nullptr;
-+  surface = nullptr;
-+  access = nullptr;
-+  captured_texture = nullptr;
-+
-+  if (inner->closed) {
-+    GST_ERROR_OBJECT (self, "Item was closed");
-+    return GST_FLOW_ERROR;
-+  }
-+
-+  if (self->flushing) {
-+    GST_INFO_OBJECT (self, "We are flushing");
-+    return GST_FLOW_FLUSHING;
-+  }
-+
-+  if ((draw_mouse && !self->show_mouse) || (!draw_mouse && self->show_mouse)) {
-+    ComPtr < IGraphicsCaptureSession2 > session2;
-+    self->show_mouse = draw_mouse;
-+
-+    inner->session.As (&session2);
-+    if (session2) {
-+      hr = session2->put_IsCursorCaptureEnabled (draw_mouse);
-+      if (!gst_d3d11_result (hr, self->device))
-+        GST_DEBUG_OBJECT (self, "Could not set IsCursorCaptureEnabled");
-+    }
-+  }
-+
-+  /* Wait only for the very first frame (or after a size change) */
-+  QueryPerformanceCounter (&now);
-+  timeout = now.QuadPart + 5 * self->frequency.QuadPart;
-+  while (!*self->pending_frame && !*self->current_frame && !inner->closed &&
-+      !self->flushing && now.QuadPart < timeout) {
-+    SleepConditionVariableCS (&self->cond, &self->lock, 5);
-+    QueryPerformanceCounter (&now);
-+  }
-+
-+  if (self->flushing) {
-+    GST_INFO_OBJECT (self, "We are flushing");
-+    return GST_FLOW_FLUSHING;
-+  }
-+
-+  if (inner->closed) {
-+    GST_WARNING_OBJECT (self, "Capture item was closed");
-+    return GST_FLOW_ERROR;
-+  }
-+
-+  if (*self->pending_frame) {
-+    *self->current_frame = *self->pending_frame;
-+    self->pending_frame->Reset ();
-+    self->current_qpc = self->pending_qpc;
-+    self->fresh = TRUE;
-+  }
-+
-+  frame = *self->current_frame;
-+  if (!frame) {
-+    GST_WARNING_OBJECT (self, "No frame available");
-+    return GST_LAN_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR;
-+  }
-+
-+  hr = frame->get_ContentSize (&size);
-+  if (!gst_d3d11_result (hr, self->device)) {
-+    GST_ERROR_OBJECT (self, "Could not get content size");
-+    return GST_FLOW_ERROR;
-+  }
-+
-+  if (size.Width != self->pool_size.Width ||
-+      size.Height != self->pool_size.Height) {
-+    GST_DEBUG_OBJECT (self, "Size changed %dx%d -> %dx%d",
-+        self->pool_size.Width, self->pool_size.Height, size.Width, size.Height);
-+    self->pool_size = size;
-+    frame = nullptr;
-+    self->current_frame->Reset ();
-+    self->pending_frame->Reset ();
-+    self->fresh = FALSE;
-+    hr = inner->pool->Recreate (inner->d3d_device.Get (),
-+        DirectXPixelFormat::DirectXPixelFormat_B8G8R8A8UIntNormalized,
-+        1, self->pool_size);
-+    if (!gst_d3d11_result (hr, self->device)) {
-+      GST_ERROR_OBJECT (self, "Could not recreate");
-+      return GST_FLOW_ERROR;
-+    }
-+
+@@ -927,16 +1190,236 @@
+       size.Height != self->pool_size.Height) {
+     GST_DEBUG_OBJECT (self, "Size changed %dx%d -> %dx%d",
+         self->pool_size.Width, self->pool_size.Height, size.Width, size.Height);
+-    self->pool_size = size;
+     frame = nullptr;
+-    hr = inner->pool->Recreate (inner->d3d_device.Get (),
+-        DirectXPixelFormat::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+-        1, self->pool_size);
+-    if (!gst_d3d11_result (hr, self->device)) {
+-      GST_ERROR_OBJECT (self, "Could not recreate");
++    GstFlowReturn resize_ret = gst_lan_winrt_capture_resize (self, size);
++    if (resize_ret != GST_FLOW_OK)
++      return resize_ret;
 +    size_changed = TRUE;
 +    goto again;
 +  }
@@ -3526,9 +3673,9 @@
 +
 +    if (!ret) {
 +      GST_ERROR_OBJECT (self, "Could not get client rect");
-+      return GST_FLOW_ERROR;
-+    }
-+
+       return GST_FLOW_ERROR;
+     }
+
 +    width = client_rect.right - client_rect.left;
 +    height = client_rect.bottom - client_rect.top;
 +
@@ -3581,14 +3728,148 @@
 +      captured_texture.Get (), 0, &box);
 +
 +  if (info) {
++    info->fresh = TRUE;
++    info->content_qpc = 0;
++  }
++
++  return GST_FLOW_OK;
++}
++
++/* lan-stream: event mode do_capture.  Never waits for new content once a
++ * frame exists: the newest pending frame (if any) becomes the current frame,
++ * otherwise the current frame is copied again (idle repeat). */
++static GstFlowReturn
++gst_lan_winrt_capture_do_capture_event (GstLanScreenCapture * capture,
++    GstD3D11Device * device, ID3D11Texture2D * texture,
++    ID3D11RenderTargetView * rtv, ShaderResource * resource,
++    D3D11_BOX * crop_box, gboolean draw_mouse, GstLanCaptureInfo * info)
++{
++  GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (capture);
++  ComPtr < IDirect3D11CaptureFrame > frame;
++  ComPtr < IDirect3DSurface > surface;
++  ComPtr < IDirect3DDxgiInterfaceAccess > access;
++  ComPtr < ID3D11Texture2D > captured_texture;
++  ID3D11DeviceContext *context_handle;
++  SizeInt32 size;
++  HRESULT hr;
++  LARGE_INTEGER now;
++  LONGLONG timeout;
++  D3D11_TEXTURE2D_DESC desc;
++  gboolean size_changed = FALSE;
++  D3D11_BOX box = *crop_box;
++
++  GstD3D11CSLockGuard lk (&self->lock);
++  GstLanWinRTCaptureInner *inner = self->inner;
++  if (self->stopping || !inner)
++    return GST_FLOW_FLUSHING;
++again:
++  frame = nullptr;
++  surface = nullptr;
++  access = nullptr;
++  captured_texture = nullptr;
++
++  if (inner->closed) {
++    GST_ERROR_OBJECT (self, "Item was closed");
++    return GST_FLOW_ERROR;
++  }
++
++  if (self->flushing) {
++    GST_INFO_OBJECT (self, "We are flushing");
++    return GST_FLOW_FLUSHING;
++  }
++
++  if ((draw_mouse && !self->show_mouse) || (!draw_mouse && self->show_mouse)) {
++    ComPtr < IGraphicsCaptureSession2 > session2;
++    self->show_mouse = draw_mouse;
++
++    inner->session.As (&session2);
++    if (session2) {
++      hr = session2->put_IsCursorCaptureEnabled (draw_mouse);
++      if (!gst_d3d11_result (hr, self->device))
++        GST_DEBUG_OBJECT (self, "Could not set IsCursorCaptureEnabled");
++    }
++  }
++
++  /* Wait only for the very first frame (or after a size change) */
++  QueryPerformanceCounter (&now);
++  timeout = now.QuadPart + 5 * self->frequency.QuadPart;
++  while (!*self->pending_frame && !*self->current_frame && !inner->closed &&
++      !self->flushing && now.QuadPart < timeout) {
++    SleepConditionVariableCS (&self->cond, &self->lock, 5);
++    if (self->stopping || self->inner != inner)
++      return GST_FLOW_FLUSHING;
++    QueryPerformanceCounter (&now);
++  }
++
++  if (self->flushing) {
++    GST_INFO_OBJECT (self, "We are flushing");
++    return GST_FLOW_FLUSHING;
++  }
++
++  if (inner->closed) {
++    GST_WARNING_OBJECT (self, "Capture item was closed");
++    return GST_FLOW_ERROR;
++  }
++
++  if (*self->pending_frame) {
++    *self->current_frame = *self->pending_frame;
++    self->pending_frame->Reset ();
++    self->current_qpc = self->pending_qpc;
++    self->fresh = TRUE;
++  }
++
++  frame = *self->current_frame;
++  if (!frame) {
++    GST_WARNING_OBJECT (self, "No frame available");
++    return GST_LAN_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR;
++  }
++
++  hr = frame->get_ContentSize (&size);
++  if (!gst_d3d11_result (hr, self->device)) {
++    GST_ERROR_OBJECT (self, "Could not get content size");
++    return GST_FLOW_ERROR;
++  }
++
++  if (size.Width != self->pool_size.Width ||
++      size.Height != self->pool_size.Height) {
++    GST_DEBUG_OBJECT (self, "Size changed %dx%d -> %dx%d",
++        self->pool_size.Width, self->pool_size.Height, size.Width, size.Height);
++    frame = nullptr;
++    self->current_frame->Reset ();
++    self->pending_frame->Reset ();
++    self->fresh = FALSE;
++    /* 必须与 configure 中事件模式的缓冲数一致（3）：若缩为 1，该缓冲被
++     * current_frame 持有后 DWM 无空闲缓冲，FrameArrived 将永不再触发 */
++    GstFlowReturn resize_ret = gst_lan_winrt_capture_resize (self, size);
++    if (resize_ret != GST_FLOW_OK)
++      return resize_ret;
+     size_changed = TRUE;
+     goto again;
+   }
+@@ -1040,34 +1523,138 @@
+   }
+
+   if (size_changed)
+-    return GST_D3D11_SCREEN_CAPTURE_FLOW_SIZE_CHANGED;
++    return GST_LAN_SCREEN_CAPTURE_FLOW_SIZE_CHANGED;
+
+   context_handle = gst_d3d11_device_get_device_context_handle (self->device);
+   GstD3D11DeviceLockGuard device_lk (self->device);
+   context_handle->CopySubresourceRegion (texture, 0, 0, 0, 0,
+       captured_texture.Get (), 0, &box);
+
++  if (info) {
 +    info->fresh = self->fresh;
 +    info->content_qpc = self->current_qpc;
 +  }
 +  self->fresh = FALSE;
 +
-+  return GST_FLOW_OK;
-+}
-+
+   return GST_FLOW_OK;
+ }
+
+-GstD3D11ScreenCapture *
+-gst_d3d11_winrt_capture_new (GstD3D11Device * device, HMONITOR monitor_handle,
+-    HWND window_handle, gboolean client_only)
 +static void
 +gst_lan_winrt_capture_on_frame_arrived (GstLanWinRTCapture * self,
 +    IDirect3D11CaptureFramePool * pool)
@@ -3596,6 +3877,14 @@
 +  ComPtr < IDirect3D11CaptureFrame > newest;
 +  TimeSpan rel = { 0, };
 +  gint64 qpc = 0;
++
++  guint64 epoch;
++  {
++    GstD3D11CSLockGuard lk (&self->lock);
++    if (self->stopping || (self->pool_epoch & 1))
++      return;
++    epoch = self->pool_epoch;
++  }
 +
 +  /* Drain: only the newest frame is of interest, older ones go straight back
 +   * to the pool */
@@ -3622,6 +3911,10 @@
 +
 +  {
 +    GstD3D11CSLockGuard lk (&self->lock);
++    /* 正在拆除：不再写入 pending_frame，newest 在锁外随作用域释放 */
++    if (self->stopping || self->pool_epoch != epoch ||
++        qpc < self->current_qpc || (*self->pending_frame && qpc < self->pending_qpc))
++      return;
 +    std::swap (*self->pending_frame, newest);
 +    self->pending_qpc = qpc;
 +    WakeAllConditionVariable (&self->cond);
@@ -3642,13 +3935,15 @@
 +    info->content_qpc = 0;
 +  }
 +
-+  if (!self->event_mode || !self->inner)
++  if (!self->event_mode)
 +    return GST_FLOW_OK;
 +
 +  GstD3D11CSLockGuard lk (&self->lock);
 +  for (;;) {
 +    gint64 remaining_us;
 +
++    if (self->stopping || !self->inner)
++      return GST_FLOW_FLUSHING;
 +    if (self->inner->closed)
 +      return GST_FLOW_ERROR;
 +
@@ -3679,29 +3974,29 @@
  {
 -  GstD3D11WinRTCapture *self;
 +  GstLanWinRTCapture *self;
- 
+
    if (window_handle && !IsWindow (window_handle)) {
      GST_WARNING_OBJECT (device, "Not a valid window handle");
      return nullptr;
    }
- 
+
 -  if (!gst_d3d11_winrt_capture_load_library ())
 +  if (!gst_lan_winrt_capture_load_library ())
      return nullptr;
- 
+
 -  self = (GstD3D11WinRTCapture *) g_object_new (GST_TYPE_D3D11_WINRT_CAPTURE,
 +  self = (GstLanWinRTCapture *) g_object_new (GST_TYPE_LAN_WINRT_CAPTURE,
        "d3d11device", device, "monitor-handle", (gpointer) monitor_handle,
        "window-handle", (gpointer) window_handle, "client-only", client_only,
 -      nullptr);
 +      "event-mode", event_mode, nullptr);
- 
+
    if (!self->inner) {
      gst_clear_object (&self);
-@@ -1076,5 +1537,5 @@
- 
+@@ -1076,5 +1663,5 @@
+
    gst_object_ref_sink (self);
- 
+
 -  return GST_D3D11_SCREEN_CAPTURE_CAST (self);
 +  return GST_LAN_SCREEN_CAPTURE_CAST (self);
  }

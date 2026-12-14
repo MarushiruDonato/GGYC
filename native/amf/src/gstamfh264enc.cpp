@@ -410,6 +410,23 @@ static gboolean gst_amf_h264_enc_check_reconfigure (GstAmfEncoder * encoder);
 static void gst_amf_h264_enc_apply_dynamic_props (GstAmfEncoder * encoder,
     gpointer component);
 
+/* H.264 Annex A, Table A-1. Report the negotiated adapter's throughput
+ * to the host so that it can choose a representable streaming preset. */
+static constexpr struct {
+  int idc;
+  guint max_fs;
+  guint max_mbps;
+  guint max_br;
+} ggyc_avc_levels[] = {
+  { 42, 8704, 522240, 50000 },
+  { 50, 22080, 589824, 135000 },
+  { 51, 36864, 983040, 240000 },
+  { 52, 36864, 2073600, 240000 },
+  { 60, 139264, 4177920, 240000 },
+  { 61, 139264, 8355840, 480000 },
+  { 62, 139264, 16711680, 800000 },
+};
+
 static void
 gst_amf_h264_enc_class_init (GstAmfH264EncClass * klass, gpointer data)
 {
@@ -860,6 +877,15 @@ gst_amf_h264_enc_class_init (GstAmfH264EncClass * klass, gpointer data)
   amf_class->apply_dynamic_props =
       GST_DEBUG_FUNCPTR (gst_amf_h264_enc_apply_dynamic_props);
 
+  for (const auto &level : ggyc_avc_levels) {
+    if (level.idc == dev_caps->max_level) {
+      gchar *value = g_strdup_printf ("%u", level.max_mbps);
+      gst_element_class_add_metadata (element_class,
+          "ggyc-h264-max-macroblocks-per-second", value);
+      g_free (value);
+      break;
+    }
+  }
   klass->dev_caps = cdata->dev_caps;
   klass->adapter_luid = cdata->adapter_luid;
 
@@ -1357,6 +1383,33 @@ gst_amf_h264_enc_getcaps (GstVideoEncoder * encoder, GstCaps * filter)
   return supported_caps;
 }
 
+/* AMF defaults can advertise a level chosen at 30 fps even when the VUI
+ * signals 144 fps. Use Annex A, Table A-1 for GGYC progressive video. Keep
+ * the driver's choice for streams within the default level 4.2 limits. */
+static amf_int64
+gst_amf_h264_enc_required_level (const GstVideoInfo * info, guint kbps,
+    amf_int64 max_level)
+{
+  if (info->fps_n <= 0 || info->fps_d <= 0 ||
+      GST_VIDEO_INFO_IS_INTERLACED (info))
+    return 0;
+
+  const guint64 mbs = ((guint64 (info->width) + 15) / 16) *
+      ((guint64 (info->height) + 15) / 16);
+  for (const auto &level : ggyc_avc_levels) {
+    /* GStreamer 1.28 h264parse uses the 4.1 luma limit for level 4.2 and
+     * discards VUI timing above twice that limit (e.g. 720p144). Prefer
+     * level 5.0 in that narrow range when the driver supports it. */
+    if (level.idc == AMF_H264_LEVEL__4_2 && max_level >= AMF_H264_LEVEL__5 &&
+        mbs <= level.max_fs && mbs * info->fps_n > guint64 (491520) * info->fps_d)
+      continue;
+    if (mbs <= level.max_fs && kbps <= level.max_br &&
+        mbs * info->fps_n <= guint64 (level.max_mbps) * info->fps_d)
+      return level.idc;
+  }
+  return 0;
+}
+
 static gboolean
 gst_amf_h264_enc_set_format (GstAmfEncoder * encoder,
     GstVideoCodecState * state, gpointer component, guint * num_reorder_frames)
@@ -1599,6 +1652,27 @@ gst_amf_h264_enc_set_format (GstAmfEncoder * encoder,
           &dev_caps->pa_supported);
       if (result != AMF_OK)
         goto error;
+    }
+  }
+  {
+    const amf_int64 level = gst_amf_h264_enc_required_level (info,
+        MAX (self->bitrate, self->max_bitrate), dev_caps->max_level);
+    if (level > AMF_H264_LEVEL__4_2) {
+      if (dev_caps->max_level > 0 && level > dev_caps->max_level) {
+        GST_ERROR_OBJECT (self, "Requested H.264 level %" G_GINT64_FORMAT
+            " exceeds encoder maximum %" G_GINT64_FORMAT,
+            level, dev_caps->max_level);
+        goto error;
+      }
+      result = comp->SetProperty (AMF_VIDEO_ENCODER_PROFILE_LEVEL, level);
+      GST_INFO_OBJECT (self, "Requested H.264 level %" G_GINT64_FORMAT
+          ", device maximum %" G_GINT64_FORMAT ", result %d",
+          level, dev_caps->max_level, result);
+      if (result != AMF_OK) {
+        GST_ERROR_OBJECT (self, "Driver declined H.264 level %" G_GINT64_FORMAT,
+            level);
+        goto error;
+      }
     }
   }
   result = comp->Init (AMF_SURFACE_NV12, info->width, info->height);

@@ -315,6 +315,8 @@ struct _GstLanWinRTCapture
   /* 采集线程开始拆除时置位（持 lock），FrameArrived 回调见到后不再写入
    * pending_frame */
   gboolean stopping;
+  /* Even while stable, odd during Recreate. Protected by lock. */
+  guint64 pool_epoch;
 };
 
 static void gst_lan_winrt_capture_constructed (GObject * object);
@@ -866,7 +868,7 @@ gst_lan_winrt_capture_thread_func (GstLanWinRTCapture * self)
 
     resolution = MIN (MAX (time_caps.wPeriodMin, 1), time_caps.wPeriodMax);
 
-    if (timeBeginPeriod (resolution) != TIMERR_NOERROR)
+    if (timeBeginPeriod (resolution) == TIMERR_NOERROR)
       timer_res = resolution;
   }
 #endif
@@ -943,6 +945,9 @@ gst_lan_winrt_capture_thread_func (GstLanWinRTCapture * self)
   {
     GstD3D11CSLockGuard lk (&self->lock);
     self->stopping = TRUE;
+    WakeAllConditionVariable (&self->cond);
+    while (self->pool_epoch & 1)
+      SleepConditionVariableCS (&self->cond, &self->lock, INFINITE);
     inner = self->inner;
     self->inner = nullptr;
     self->pending_frame->Reset ();
@@ -968,7 +973,9 @@ gst_lan_winrt_capture_prepare (GstLanScreenCapture * capture)
 {
   GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (capture);
 
-  g_assert (self->inner != nullptr);
+  GstD3D11CSLockGuard lk (&self->lock);
+  if (!self->inner || self->stopping)
+    return GST_FLOW_FLUSHING;
 
   return GST_FLOW_OK;
 }
@@ -979,6 +986,7 @@ gst_lan_winrt_capture_get_size (GstLanScreenCapture * capture,
 {
   GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (capture);
 
+  GstD3D11CSLockGuard lk (&self->lock);
   *width = self->capture_width;
   *height = self->capture_height;
 
@@ -1017,13 +1025,66 @@ gst_lan_winrt_capture_show_border (GstLanScreenCapture * capture,
   GstD3D11CSLockGuard lk (&self->lock);
 
   self->show_border = show;
-  if (self->inner->session) {
+  if (self->inner && self->inner->session) {
     ComPtr < IGraphicsCaptureSession3 > session3;
     self->inner->session.As (&session3);
 
     if (session3)
       session3->put_IsBorderRequired (self->show_border);
   }
+}
+
+/* Called with self->lock held once. No callback or COM call may be
+ * awaited under that lock. Shutdown observes the odd epoch before detaching
+ * inner. The local COM references protect both objects across the unlock. */
+static GstFlowReturn
+gst_lan_winrt_capture_resize (GstLanWinRTCapture * self, SizeInt32 size)
+{
+  if (size.Width <= 0 || size.Height <= 0)
+    return GST_LAN_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR;
+  if (self->stopping || !self->inner || (self->pool_epoch & 1))
+    return GST_FLOW_FLUSHING;
+  auto pool = self->inner->pool;
+  auto device = self->inner->d3d_device;
+  auto state = self->inner->frame_state;
+  const int buffers = self->event_mode ? 3 : 1;
+  ++self->pool_epoch;
+  LeaveCriticalSection (&self->lock);
+  /* No pre-resize callback may still be draining the pool when Recreate
+   * starts. New callbacks see the odd epoch. Do not hold either lock
+   * across Recreate, which may itself dispatch or wait on callbacks. */
+  if (state) {
+    AcquireSRWLockExclusive (&state->lock);
+    ReleaseSRWLockExclusive (&state->lock);
+  }
+  HRESULT hr = pool->Recreate (device.Get (),
+      DirectXPixelFormat::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+      buffers, size);
+  EnterCriticalSection (&self->lock);
+  ++self->pool_epoch;
+  WakeAllConditionVariable (&self->cond);
+  if (self->stopping || self->flushing)
+    return GST_FLOW_FLUSHING;
+  if (!gst_d3d11_result (hr, self->device)) {
+    GST_ERROR_OBJECT (self, "Could not recreate capture pool");
+    return GST_FLOW_ERROR;
+  }
+  self->pool_size = size;
+  if (state) {
+    /* A notification during Recreate may be the last one for a static
+     * desktop. Drain once after publishing the new generation. */
+    gst_lan_frame_arrived_state_ref (state);
+    LeaveCriticalSection (&self->lock);
+    AcquireSRWLockShared (&state->lock);
+    if (state->self)
+      gst_lan_winrt_capture_on_frame_arrived (state->self, pool.Get ());
+    ReleaseSRWLockShared (&state->lock);
+    gst_lan_frame_arrived_state_unref (state);
+    EnterCriticalSection (&self->lock);
+    if (self->stopping || self->flushing)
+      return GST_FLOW_FLUSHING;
+  }
+  return GST_FLOW_OK;
 }
 
 static GstFlowReturn
@@ -1033,8 +1094,6 @@ gst_lan_winrt_capture_do_capture (GstLanScreenCapture * capture,
     D3D11_BOX * crop_box, gboolean draw_mouse, GstLanCaptureInfo * info)
 {
   GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (capture);
-  GstLanWinRTCaptureInner *inner = self->inner;
-
   if (self->event_mode)
     return gst_lan_winrt_capture_do_capture_event (capture, device, texture,
         rtv, resource, crop_box, draw_mouse, info);
@@ -1053,6 +1112,9 @@ gst_lan_winrt_capture_do_capture (GstLanScreenCapture * capture,
   D3D11_BOX box = *crop_box;
 
   GstD3D11CSLockGuard lk (&self->lock);
+  GstLanWinRTCaptureInner *inner = self->inner;
+  if (self->stopping || !inner)
+    return GST_FLOW_FLUSHING;
 again:
   frame = nullptr;
   surface = nullptr;
@@ -1098,6 +1160,8 @@ again:
     }
 
     SleepConditionVariableCS (&self->cond, &self->lock, 1);
+    if (self->stopping || self->inner != inner)
+      return GST_FLOW_FLUSHING;
     QueryPerformanceCounter (&now);
   } while (!inner->closed && !self->flushing && now.QuadPart < timeout);
 
@@ -1126,16 +1190,10 @@ again:
       size.Height != self->pool_size.Height) {
     GST_DEBUG_OBJECT (self, "Size changed %dx%d -> %dx%d",
         self->pool_size.Width, self->pool_size.Height, size.Width, size.Height);
-    self->pool_size = size;
     frame = nullptr;
-    hr = inner->pool->Recreate (inner->d3d_device.Get (),
-        DirectXPixelFormat::DirectXPixelFormat_B8G8R8A8UIntNormalized,
-        1, self->pool_size);
-    if (!gst_d3d11_result (hr, self->device)) {
-      GST_ERROR_OBJECT (self, "Could not recreate");
-      return GST_FLOW_ERROR;
-    }
-
+    GstFlowReturn resize_ret = gst_lan_winrt_capture_resize (self, size);
+    if (resize_ret != GST_FLOW_OK)
+      return resize_ret;
     size_changed = TRUE;
     goto again;
   }
@@ -1264,7 +1322,6 @@ gst_lan_winrt_capture_do_capture_event (GstLanScreenCapture * capture,
     D3D11_BOX * crop_box, gboolean draw_mouse, GstLanCaptureInfo * info)
 {
   GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (capture);
-  GstLanWinRTCaptureInner *inner = self->inner;
   ComPtr < IDirect3D11CaptureFrame > frame;
   ComPtr < IDirect3DSurface > surface;
   ComPtr < IDirect3DDxgiInterfaceAccess > access;
@@ -1279,6 +1336,9 @@ gst_lan_winrt_capture_do_capture_event (GstLanScreenCapture * capture,
   D3D11_BOX box = *crop_box;
 
   GstD3D11CSLockGuard lk (&self->lock);
+  GstLanWinRTCaptureInner *inner = self->inner;
+  if (self->stopping || !inner)
+    return GST_FLOW_FLUSHING;
 again:
   frame = nullptr;
   surface = nullptr;
@@ -1313,6 +1373,8 @@ again:
   while (!*self->pending_frame && !*self->current_frame && !inner->closed &&
       !self->flushing && now.QuadPart < timeout) {
     SleepConditionVariableCS (&self->cond, &self->lock, 5);
+    if (self->stopping || self->inner != inner)
+      return GST_FLOW_FLUSHING;
     QueryPerformanceCounter (&now);
   }
 
@@ -1349,21 +1411,15 @@ again:
       size.Height != self->pool_size.Height) {
     GST_DEBUG_OBJECT (self, "Size changed %dx%d -> %dx%d",
         self->pool_size.Width, self->pool_size.Height, size.Width, size.Height);
-    self->pool_size = size;
     frame = nullptr;
     self->current_frame->Reset ();
     self->pending_frame->Reset ();
     self->fresh = FALSE;
     /* 必须与 configure 中事件模式的缓冲数一致（3）：若缩为 1，该缓冲被
      * current_frame 持有后 DWM 无空闲缓冲，FrameArrived 将永不再触发 */
-    hr = inner->pool->Recreate (inner->d3d_device.Get (),
-        DirectXPixelFormat::DirectXPixelFormat_B8G8R8A8UIntNormalized,
-        3, self->pool_size);
-    if (!gst_d3d11_result (hr, self->device)) {
-      GST_ERROR_OBJECT (self, "Could not recreate");
-      return GST_FLOW_ERROR;
-    }
-
+    GstFlowReturn resize_ret = gst_lan_winrt_capture_resize (self, size);
+    if (resize_ret != GST_FLOW_OK)
+      return resize_ret;
     size_changed = TRUE;
     goto again;
   }
@@ -1491,6 +1547,14 @@ gst_lan_winrt_capture_on_frame_arrived (GstLanWinRTCapture * self,
   TimeSpan rel = { 0, };
   gint64 qpc = 0;
 
+  guint64 epoch;
+  {
+    GstD3D11CSLockGuard lk (&self->lock);
+    if (self->stopping || (self->pool_epoch & 1))
+      return;
+    epoch = self->pool_epoch;
+  }
+
   /* Drain: only the newest frame is of interest, older ones go straight back
    * to the pool */
   for (;;) {
@@ -1517,7 +1581,8 @@ gst_lan_winrt_capture_on_frame_arrived (GstLanWinRTCapture * self,
   {
     GstD3D11CSLockGuard lk (&self->lock);
     /* 正在拆除：不再写入 pending_frame，newest 在锁外随作用域释放 */
-    if (self->stopping)
+    if (self->stopping || self->pool_epoch != epoch ||
+        qpc < self->current_qpc || (*self->pending_frame && qpc < self->pending_qpc))
       return;
     std::swap (*self->pending_frame, newest);
     self->pending_qpc = qpc;
@@ -1539,13 +1604,15 @@ gst_lan_winrt_capture_wait_frame (GstLanScreenCapture * capture,
     info->content_qpc = 0;
   }
 
-  if (!self->event_mode || !self->inner)
+  if (!self->event_mode)
     return GST_FLOW_OK;
 
   GstD3D11CSLockGuard lk (&self->lock);
   for (;;) {
     gint64 remaining_us;
 
+    if (self->stopping || !self->inner)
+      return GST_FLOW_FLUSHING;
     if (self->inner->closed)
       return GST_FLOW_ERROR;
 

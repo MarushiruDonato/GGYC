@@ -1940,8 +1940,9 @@ gst_lan_dxgi_capture_wait_frame (GstLanScreenCapture * capture,
     info->content_qpc = 0;
   }
 
-  /* Block in short slices of AcquireNextFrame so unlock() is honoured
-   * promptly; a slice returns immediately when DWM presents a new frame. */
+  /* Keep low latency while active, back off on a static desktop. Always
+   * wait outside the D3D11 lock, respecting the caller's deadline. */
+  gint64 poll_us = 250;
   for (;;) {
     GstFlowReturn ret = GST_FLOW_OK;
     gint64 remaining_us;
@@ -1952,7 +1953,7 @@ gst_lan_dxgi_capture_wait_frame (GstLanScreenCapture * capture,
       return GST_FLOW_FLUSHING;
 
     /* Poll with AcquireNextFrame(0) under the device lock (like the stock
-     * element) every ~250 us: a blocking AcquireNextFrame concurrent with
+     * element) at adaptive intervals: a blocking AcquireNextFrame concurrent with
      * other threads' use of the D3D11 device corrupted the heap with PyroWave. */
     remaining_us = (deadline - gst_lan_qpc_now ()) * 1000000 / freq;
     slice_ms = 0;
@@ -1994,9 +1995,12 @@ gst_lan_dxgi_capture_wait_frame (GstLanScreenCapture * capture,
 
     if (self->poll_timer) {
       LARGE_INTEGER due;
-      due.QuadPart = -2500;     /* 250 us */
-      SetWaitableTimer (self->poll_timer, &due, 0, nullptr, nullptr, FALSE);
-      WaitForSingleObject (self->poll_timer, 5);
+      due.QuadPart = -10 * MIN (remaining_us, poll_us);
+      poll_us = MIN (poll_us * 2, 2000);
+      if (SetWaitableTimer (self->poll_timer, &due, 0, nullptr, nullptr, FALSE))
+        WaitForSingleObject (self->poll_timer, 5);
+      else
+        Sleep (1);
     } else {
       Sleep (1);
     }
