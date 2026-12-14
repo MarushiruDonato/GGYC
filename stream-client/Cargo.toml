@@ -11,3 +11,7 @@ quinn.workspace = true
 serde.workspace = true
 stream-proto = { path = "../stream-proto" }
 tokio.workspace = true
+tokio-util.workspace = true
+[features]
+# Win32 和 Metal 都有原生叠加层。纯软件输出供独立诊断与测试使用。
+software-hud = []

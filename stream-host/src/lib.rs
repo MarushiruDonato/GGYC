@@ -108,6 +108,11 @@ pub trait VideoPipeline: Send + Sync {
 
     fn current_bitrate_kbps(&self) -> u32;
 
+    /// 实际协商的管线帧率。后端受硬件编码级别限制时可能比请求的低。
+    fn effective_fps(&self) -> Option<u8> {
+        None
+    }
+
     /// 实际在用的编码器 id（[`VideoPipelineFactory::encoders`] 里的），不知道时为 `None`。
     fn encoder_id(&self) -> Option<String> {
         None
@@ -138,6 +143,9 @@ pub trait VideoPipelineFactory: Send + Sync {
     /// 这个编码器连续几次启动都没出帧、被放弃了（平台可以借机清理缓存之类的）。
     fn encoder_gave_up(&self, _id: &str) {}
 
+    /// Changes when the process excluded from loopback audio changes.
+    fn audio_generation(&self) -> u64 { 0 }
+
     fn create(
         &self,
         config: &CaptureConfig,
@@ -157,17 +165,10 @@ pub trait VideoPipelineFactory: Send + Sync {
 
     /// 开始监视光标：立刻发送当前形状与显隐，之后只在变化时发送。丢弃返回值即停止。
     /// 返回 None 表示这个后端不支持单独下发光标（控制端只能看画进视频里的光标）。
-    fn watch_cursor(&self, _tx: mpsc::UnboundedSender<CursorUpdate>) -> Option<Box<dyn Send>> {
+    fn watch_cursor(&self, _tx: mpsc::Sender<CursorUpdate>) -> Option<Box<dyn Send>> {
         None
     }
 }
-
-/// 屏幕采集抽象（M2/后续扩展细化）。
-pub trait ScreenCapture: Send {}
-
-/// 视频编码抽象（M2/后续扩展细化）。
-pub trait VideoEncoder: Send {}
-
 
 /// 键鼠事件要作用到的画面：正在串流的显示器，以及视频帧的尺寸
 /// （显示器比例和视频不一致时画面带黑边，注入端据此换算坐标）。

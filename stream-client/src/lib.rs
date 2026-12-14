@@ -7,13 +7,15 @@ use std::{
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use stream_proto::{Codec, CompletedFrame, CursorShape, InputEvent, LatencyMode, MonitorInfo, VideoProfile};
-use tokio::sync::mpsc;
+use stream_proto::{Codec, CompletedFrame, CursorShape, LatencyMode, MonitorInfo, VideoProfile};
+pub use session::{input_channel, LocalInputReceiver, LocalInputSender};
 
+#[cfg(any(test, feature = "software-hud"))]
 pub mod hud;
 pub mod playout;
 pub mod session;
 
+#[cfg(any(test, feature = "software-hud"))]
 pub use hud::render_hud_bgra;
 pub use session::{ClientOptions, ClientSessionSummary, follow_host_height, run_client_session};
 
@@ -175,6 +177,7 @@ pub struct HudSnapshot {
     pub audio_offset_ms: i32,
 }
 
+#[cfg(any(test, feature = "software-hud"))]
 #[derive(Debug, Clone, Serialize)]
 pub struct HudRow {
     pub label: String,
@@ -191,6 +194,15 @@ pub trait VideoSink: Send {
     fn push_encoded_at(&mut self, frame: &CompletedFrame, due: Option<Instant>) -> Result<()> {
         let _ = due;
         self.push_encoded(frame)
+    }
+
+    /// 在会话线程提交延迟帧的后端可以提供下一次唤醒时刻，避免阻塞收包。
+    fn next_decode_deadline(&self) -> Option<Instant> {
+        None
+    }
+
+    fn submit_due_frames(&mut self, _now: Instant) -> Result<()> {
+        Ok(())
     }
 
     /// 播放缓冲变了（None 是不缓冲）：声音也要攒同样多，不然声音比画面早。
@@ -228,7 +240,7 @@ pub trait VideoSink: Send {
     fn set_remote_cursor_visible(&mut self, _visible: bool) {}
 
     /// 键鼠事件来源，会话开始时取一次。返回 None 表示这个后端不采集键鼠（会话就不开输入流）。
-    fn take_input_events(&mut self) -> Option<mpsc::UnboundedReceiver<InputEvent>> {
+    fn take_input_events(&mut self) -> Option<LocalInputReceiver> {
         None
     }
 
@@ -242,12 +254,6 @@ pub trait VideoSink: Send {
         Ok(())
     }
 }
-
-/// 视频解码抽象（平台后端细化）。
-pub trait VideoDecoder: Send {}
-
-/// 视频上屏展示抽象（平台后端细化）。
-pub trait Presenter: Send {}
 
 #[cfg(test)]
 mod tests {

@@ -59,7 +59,7 @@ const LIMITED_SETTLE: Duration = Duration::from_secs(15);
 const CAPACITY_EXPIRY: Duration = Duration::from_secs(60);
 /// 视频码率最多用到线路容量的这个比例：余下的留给编码器超出目标的部分（AMF 实测满画面变化时约 20%）、
 /// 冗余包、包头、声音、重传和关键帧的突发。
-pub const CAPACITY_SHARE: f64 = 0.7;
+pub use stream_proto::profile::CAPACITY_SHARE;
 /// 收到的速率（含冗余包）不到码率的这个比例，就是画面没用满码率。
 const BUSY_SHARE: f64 = 0.6;
 
@@ -189,6 +189,8 @@ impl RateController {
         self.last_change = now;
         self.clean_since = None;
         self.last_increase = None;
+        self.no_increase_until = None;
+        self.revert_streak = 0;
         // 换了档位（比如刚降了分辨率）：之前的“带不动”不算数了
         self.cuts.clear();
         self.low_since = None;
@@ -278,12 +280,22 @@ impl RateController {
             self.last_change = now;
             return Some(RateChange::BurstDecrease);
         }
-        self.last_loss = if link_reliable { loss } else { 0.0 };
+        // 样本不足时不能靠局部的高接收速率推断链路干净，更不能清掉重丢包保护。
+        if !link_reliable {
+            if loss >= CLEAN_LOSS || own_share >= CONGESTED_LOSS {
+                self.clean_since = None;
+                self.last_loss = self.last_loss.max(loss);
+            } else if total == 0 {
+                self.last_loss = 0.0;
+            }
+            return None;
+        }
+        self.last_loss = loss;
         let busy = f64::from(rx_kbps) >= f64::from(self.current) * BUSY_SHARE;
         // 收到的速率和发送节奏差不多：是主机自己摊得慢，收到的速率说明不了线路能过多少
         let pace_bound = f64::from(pace_kbps) <= f64::from(rx_kbps) * 1.15;
 
-        if link_reliable && loss >= CONGESTED_LOSS {
+        if loss >= CONGESTED_LOSS {
             self.clean_since = None;
             self.last_increase = None;
             let sustained = !pace_bound && (busy || loss >= HEAVY_LOSS);
@@ -313,7 +325,7 @@ impl RateController {
             }
             return Some(change);
         }
-        if link_reliable && loss >= CLEAN_LOSS {
+        if loss >= CLEAN_LOSS {
             self.clean_since = None;
             // 刚往上加过就开始丢：这一档超过线路了，退回去，过一阵再试
             if let Some((at, prev)) = self.last_increase
@@ -666,4 +678,20 @@ mod tests {
         assert!(!rc.bandwidth_limited(now));
         assert_eq!(rc.current_kbps(), 24_000);
     }
+
+    #[test]
+    fn tiny_on_wire_sample_cannot_trigger_increase() {
+        let t = Instant::now();
+        let mut r = RateController::new(12_000, t);
+        r.current = 6_000;
+        r.clean_since = Some(t);
+        r.on_report(t + Duration::from_secs(25), 10, 1000, 990, 6000, 18000);
+        assert!(r.current_kbps() <= 6000);
+        assert!(r.clean_since.is_none());
+        assert!(r.last_loss() >= HEAVY_LOSS);
+        r.no_increase_until = Some(t + Duration::from_secs(240));
+        r.set_ceiling(9000, t);
+        assert!(r.no_increase_until.is_none());
+    }
+
 }

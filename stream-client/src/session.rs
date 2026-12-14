@@ -1,8 +1,8 @@
 //! 控制端 QUIC 会话：握手、时钟同步、重组/FEC/NACK、解码调度与统计汇总。
 
+use tokio_util::task::AbortOnDropHandle;
 use std::{
     collections::VecDeque,
-    net::IpAddr,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -15,7 +15,6 @@ use stream_proto::{
     MonitorInfo, VideoProfile, choose_codec,
     clock::MonotonicClock,
     control::{PROTOCOL_VERSION, read_control, write_control},
-    datagram::ClockPing,
     input::{INPUT_EVENT_LEN, STREAM_TAG_INPUT},
 };
 use tokio::sync::{Notify, mpsc};
@@ -164,27 +163,10 @@ fn source_width_px(monitors: &[MonitorInfo], active_monitor: i32) -> u32 {
         .map_or(0, |m| m.width)
 }
 
-/// 对方地址是不是局域网地址（私有、链路本地或回环）。编码协商按这个区分局域网和公网。
-fn is_lan_addr(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
-            // fc00::/7 唯一本地地址、fe80::/10 链路本地地址
-            None => {
-                v6.is_loopback()
-                    || (v6.segments()[0] & 0xfe00) == 0xfc00
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
-            }
-        },
-    }
-}
-
 fn codec_list(codecs: &[Codec]) -> String {
     codecs.iter().map(|c| c.label()).collect::<Vec<_>>().join(" / ")
 }
 
-/// 把收齐的帧交给后端：均衡、流畅模式下按播放缓冲算出的时刻准点送（见 [`PlayoutClock`]）。
 /// 告诉界面用户改了要记住的设置。
 fn notify_user_settings(opts: &ClientOptions, follow_host: bool, profile: VideoProfile, audio_offset_ms: i32) {
     if let Some(cb) = &opts.on_user_settings {
@@ -198,6 +180,7 @@ fn notify_user_settings(opts: &ClientOptions, follow_host: bool, profile: VideoP
     }
 }
 
+/// 把收齐的帧交给后端：均衡、流畅模式下按播放缓冲算出的时刻准点送（见 [`PlayoutClock`]）。
 fn deliver(
     sink: &mut dyn VideoSink,
     playout: &mut PlayoutClock,
@@ -222,23 +205,23 @@ fn jitter_timeout(base_ms: u64, playout: &PlayoutClock) -> Duration {
 /// 测试用的模拟抖动：一个任务收数据报、记下到达时刻，另一个任务按“到达 + 随机 0..max 毫秒”
 /// 放行（不早于上一个，所以不乱序，相当于一条忽长忽短的排队）。
 fn spawn_jitter_sim(conn: quinn::Connection, max_ms: u32) -> JitterSim {
-    let (arrive_tx, mut arrive_rx) = mpsc::unbounded_channel::<(Instant, bytes::Bytes)>();
-    let (out_tx, out_rx) = mpsc::unbounded_channel::<bytes::Bytes>();
-    let reader = AbortOnDrop(tokio::spawn(async move {
+    let (arrive_tx, mut arrive_rx) = mpsc::channel::<(Instant, bytes::Bytes)>(4096);
+    let (out_tx, out_rx) = mpsc::channel::<bytes::Bytes>(4096);
+    let reader = AbortOnDropHandle::new(tokio::spawn(async move {
         while let Ok(dg) = conn.read_datagram().await {
-            if arrive_tx.send((Instant::now(), dg)).is_err() {
+            if arrive_tx.send((Instant::now(), dg)).await.is_err() {
                 break;
             }
         }
     }));
-    let releaser = AbortOnDrop(tokio::spawn(async move {
+    let releaser = AbortOnDropHandle::new(tokio::spawn(async move {
         let mut prng = SplitMix64(0x5eed_0f71_77e5);
         let mut last = Instant::now();
         while let Some((at, dg)) = arrive_rx.recv().await {
             let release = (at + Duration::from_secs_f64(prng.next_f64() * f64::from(max_ms) / 1000.0)).max(last);
             last = release;
             tokio::time::sleep_until(release.into()).await;
-            if out_tx.send(dg).is_err() {
+            if out_tx.send(dg).await.is_err() {
                 break;
             }
         }
@@ -248,8 +231,8 @@ fn spawn_jitter_sim(conn: quinn::Connection, max_ms: u32) -> JitterSim {
 
 /// 模拟抖动的出口和它的两个后台任务（会话结束时一起取消，不再占着连接读数据报）。
 struct JitterSim {
-    rx: mpsc::UnboundedReceiver<bytes::Bytes>,
-    _tasks: [AbortOnDrop; 2],
+    rx: mpsc::Receiver<bytes::Bytes>,
+    _tasks: [AbortOnDropHandle<()>; 2],
 }
 
 /// 收下一个数据报：开了模拟抖动时从模拟器里取。
@@ -260,21 +243,11 @@ async fn next_datagram(conn: &quinn::Connection, sim: &mut Option<JitterSim>) ->
     }
 }
 
-/// 后台任务的句柄：丢掉时取消任务。会话退出（包括出错提前返回）时这些任务跟着结束，
-/// 不会比会话活得久（以前控制流读任务、模拟抖动任务要等连接关掉才退出）。
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 /// 键鼠发送队列最多攒这么多个事件（主机那边不读了时，控制端不能因此卡住）。
 const INPUT_QUEUE_CAP: usize = 1024;
 
 /// 主循环和键鼠发送任务之间的有界队列。主循环只往里放、从不等待；发送任务把攒下的一次写出去。
-/// 连续的鼠标移动只留最后一个；满了先丢最早的鼠标移动，没有可丢的移动才丢新来的事件，都计数。
+/// 连续的鼠标移动只留最后一个；满了先丢最早的鼠标移动，满队列无法容纳释放事件时清掉待发输入，优先释放所有键鼠。
 #[derive(Debug, Default)]
 struct InputQueue {
     events: VecDeque<InputEvent>,
@@ -300,7 +273,14 @@ impl InputQueue {
                     self.events.remove(i);
                 }
                 None => {
-                    self.dropped += 1;
+                    if matches!(ev, InputEvent::ReleaseAll | InputEvent::Key { down: false, .. }
+                        | InputEvent::MouseButton { down: false, .. }) {
+                        self.dropped += self.events.len() as u64;
+                        self.events.clear();
+                        self.events.push_back(InputEvent::ReleaseAll);
+                    } else {
+                        self.dropped += 1;
+                    }
                     return;
                 }
             }
@@ -324,7 +304,7 @@ fn lock_queue(q: &Mutex<InputQueue>) -> MutexGuard<'_, InputQueue> {
 struct InputSender {
     queue: Arc<Mutex<InputQueue>>,
     notify: Arc<Notify>,
-    _task: AbortOnDrop,
+    _task: AbortOnDropHandle<()>,
 }
 
 impl InputSender {
@@ -350,7 +330,7 @@ impl InputSender {
                 lock_queue(&q).sent += batch.len() as u64;
             }
         });
-        Self { queue, notify, _task: AbortOnDrop(task) }
+        Self { queue, notify, _task: AbortOnDropHandle::new(task) }
     }
 
     /// 放进发送队列；输入流已经关了时返回 false。
@@ -563,7 +543,43 @@ struct LatencyStats {
 }
 
 /// 没有键鼠来源时永远挂起，让 select! 的这个分支不触发。
-async fn recv_input(rx: &mut Option<mpsc::UnboundedReceiver<InputEvent>>) -> Option<InputEvent> {
+/// Bounded event storage shared by both native presenters. A single wakeup
+/// represents the whole batch, so the UI thread never blocks on a full pipe.
+pub struct LocalInputSender {
+    queue: Arc<Mutex<InputQueue>>,
+    wake: mpsc::Sender<()>,
+}
+
+pub struct LocalInputReceiver {
+    queue: Arc<Mutex<InputQueue>>,
+    wake: mpsc::Receiver<()>,
+}
+
+pub fn input_channel() -> (LocalInputSender, LocalInputReceiver) {
+    let (tx, rx) = mpsc::channel(1);
+    let queue = Arc::new(Mutex::new(InputQueue::default()));
+    (LocalInputSender { queue: queue.clone(), wake: tx }, LocalInputReceiver { queue, wake: rx })
+}
+
+impl LocalInputSender {
+    pub fn send(&self, event: InputEvent) {
+        if self.wake.is_closed() { return; }
+        lock_queue(&self.queue).push(event);
+        let _ = self.wake.try_send(());
+    }
+}
+
+impl LocalInputReceiver {
+    async fn recv(&mut self) -> Option<Vec<InputEvent>> {
+        loop {
+            self.wake.recv().await?;
+            let events = lock_queue(&self.queue).take();
+            if !events.is_empty() { return Some(events); }
+        }
+    }
+}
+
+async fn recv_input(rx: &mut Option<LocalInputReceiver>) -> Option<Vec<InputEvent>> {
     match rx {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -680,7 +696,7 @@ pub async fn run_client_session(
     }
     // 编码协商：用户指定的优先，否则局域网用 H.264、公网优先 HEVC
     let route_kind = RouteKind::from_ip(conn.remote_address().ip());
-    let is_lan = is_lan_addr(conn.remote_address().ip());
+    let is_lan = route_kind == RouteKind::Lan;
     let available_codecs: Vec<Codec> = host_caps
         .codecs
         .iter()
@@ -731,12 +747,19 @@ pub async fn run_client_session(
     // （NV_ENC_ERR_INVALID_DEVICE / DXGI_ERROR_DEVICE_HUNG），等驱动恢复黑屏约 3.5 秒；
     // 之后重建的管线一开始就不画光标，从没出过事。其余排好的动作开流后照常处理。
     let mut early_actions: std::collections::VecDeque<UiAction> = std::iter::from_fn(|| sink.poll_ui_action()).collect();
+    if early_actions.contains(&UiAction::Quit) {
+        sink.finish()?;
+        return Ok(ClientSessionSummary {
+            user_closed: true, route_kind, active_profile_label: active_profile.display_label(), ..Default::default()
+        });
+    }
     if let Some(on) = early_actions.iter().rev().find_map(|a| match a {
         UiAction::SetControl(on) => Some(*on),
         _ => None,
     }) {
         write_control(&mut ctrl_tx, &ControlMessage::SetCursorMode { embedded: !on }).await?;
     }
+    early_actions.retain(|a| !matches!(a, UiAction::SetControl(_)));
     write_control(
         &mut ctrl_tx,
         &ControlMessage::StartStream {
@@ -766,7 +789,7 @@ pub async fn run_client_session(
 
     // 独立控制流读任务（会话退出时取消）
     let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Result<ControlMessage>>(64);
-    let _ctrl_reader = AbortOnDrop(tokio::spawn(async move {
+    let _ctrl_reader = AbortOnDropHandle::new(tokio::spawn(async move {
         loop {
             let msg = read_control(&mut ctrl_rx).await;
             let is_err = msg.is_err();
@@ -778,14 +801,9 @@ pub async fn run_client_session(
 
     let clock = MonotonicClock::new();
     let mut clock_sync = ClockSync::default();
-    let mut ping_seq = 1u64;
     // 启动时连续发 3 次 ClockPing 加速初始时钟锁定
     for _ in 0..3 {
-        let ping = ClockPing {
-            seq: ping_seq,
-            client_tx_us: clock.now_us(),
-        };
-        ping_seq += 1;
+        let ping = clock_sync.ping(clock.now_us(), Instant::now());
         let _ = conn.send_datagram(ping.encode());
     }
 
@@ -826,6 +844,9 @@ pub async fn run_client_session(
     let mut encoder_switch_at: Option<Instant> = chosen_encoder.as_ref().map(|_| Instant::now());
 
     let mut hb_seq = 1u64;
+    // 同一可靠控制流按序处理。收到切档后的首个心跳答复前，不接受旧档位覆盖。
+    let mut profile_barrier = Some(hb_seq);
+    let mut user_closed = false;
     let mut tick_10ms = tokio::time::interval(Duration::from_millis(10));
     let mut tick_500ms = tokio::time::interval(HEARTBEAT_INTERVAL);
     let mut tick_hud = tokio::time::interval(HUD_INTERVAL);
@@ -842,6 +863,7 @@ pub async fn run_client_session(
     let mut latest_cap_to_dec_ms: Option<f64> = None;
     let mut latest_present_ms: Option<f64> = None;
 
+    let mut recent_bytes = 0usize;
     let mut bytes_window: VecDeque<(Instant, usize)> = VecDeque::new();
     let mut decoded_window: VecDeque<Instant> = VecDeque::new();
     let mut total_rx_bytes = 0u64;
@@ -853,6 +875,8 @@ pub async fn run_client_session(
 
     let mut keyframe_requests_sent = 0u64;
     let mut kf_pacer = KeyframePacer::new();
+    let mut request_watermark: Option<u32> = None;
+    let mut recovery_decode: Option<Instant> = None;
     let mut next_switch_idx = 0usize;
     let mut sorted_switches = opts.switch_schedule.clone();
     sorted_switches.sort_by_key(|(f, _)| *f);
@@ -861,8 +885,24 @@ pub async fn run_client_session(
     // 最近一次收到的远端光标形状：切屏后要按新显示器的尺寸重新缩放
     let mut remote_cursor: Option<CursorShape> = None;
 
-    loop {
+    // Reuse one timer across incoming datagrams. Windows has its own pacing
+    // thread and never arms this timer.
+    let decode_timer = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(decode_timer);
+    let mut armed_for = None;
+    'session: loop {
+        let deadline = sink.next_decode_deadline();
+        if deadline != armed_for {
+            if let Some(at) = deadline {
+                decode_timer.as_mut().reset(at.into());
+            }
+            armed_for = deadline;
+        }
         tokio::select! {
+            _ = &mut decode_timer, if armed_for.is_some() => {
+                armed_for = None;
+                sink.submit_due_frames(Instant::now())?;
+            }
             ctrl_msg = ctrl_in_rx.recv() => {
                 match ctrl_msg {
                     Some(Ok(ControlMessage::HostStats { capture_us, encode_us, bitrate_kbps, profile, encoder, selected_encoder, bandwidth_limited: limited })) => {
@@ -888,14 +928,29 @@ pub async fn run_client_session(
                         latest_encode_ms = Some(enc_ms);
                         lat.capture.record(cap_ms);
                         lat.encode.record(enc_ms);
-                        active_profile = profile;
-                        jitter_base_ms = if profile.height >= 2160 { opts.jitter_ms.max(45) } else { opts.jitter_ms };
+                        if profile_barrier.is_none() && profile.is_valid() {
+                            active_profile = profile;
+                        }
+                        jitter_base_ms = if active_profile.height >= 2160 { opts.jitter_ms.max(45) } else { opts.jitter_ms };
                         reassembler.set_jitter_timeout(jitter_timeout(jitter_base_ms, &playout));
+                    }
+                    Some(Ok(ControlMessage::HeartbeatAck { seq })) => {
+                        if profile_barrier.is_some_and(|barrier| seq >= barrier) {
+                            profile_barrier = None;
+                        }
                     }
                     // 主机在显示器插拔后推送最新列表，刷新菜单
                     Some(Ok(ControlMessage::HostState { monitors, active_monitor: am, .. })) => {
                         monitors_list = monitors;
                         active_monitor = am;
+                        if follow_host {
+                            let height = follow_host_height(&monitors_list, active_monitor);
+                            if height != active_profile.height {
+                                active_profile.height = height;
+                                profile_barrier = Some(hb_seq);
+                                write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile: active_profile }).await?;
+                            }
+                        }
                         if let Some(shape) = &remote_cursor {
                             sink.set_remote_cursor(shape, source_width_px(&monitors_list, active_monitor));
                         }
@@ -919,17 +974,10 @@ pub async fn run_client_session(
             }
 
             ev = recv_input(&mut input_rx) => {
-                let Some(first) = ev else {
+                let Some(batch) = ev else {
                     input_rx = None;
                     continue;
                 };
-                // 一次取完已排队的事件放进发送队列（连续的鼠标移动只留最后一个），从不在这里等写流
-                let mut batch = vec![first];
-                if let Some(rx) = input_rx.as_mut() {
-                    while let Ok(more) = rx.try_recv() {
-                        batch.push(more);
-                    }
-                }
                 if let Some(tx) = input_tx.as_ref()
                     && !tx.send(batch)
                 {
@@ -943,23 +991,23 @@ pub async fn run_client_session(
             dg = next_datagram(&conn, &mut jitter_sim) => {
                 let Some(bytes) = dg else { break };
                 let now = Instant::now();
-                let Ok(msg) = Datagram::decode(&bytes) else { continue };
+                let pkt_len = bytes.len();
+                let Ok(msg) = Datagram::decode_bytes(bytes) else { continue };
                 match msg {
                     Datagram::ClockPong(pong) => {
-                        clock_sync.on_pong(pong, clock.now_us(), now);
-                        if let Some(rtt) = clock_sync.latest_rtt_ms() {
+                        if let Some(rtt) = clock_sync.on_pong(pong, clock.now_us(), now) {
                             lat.rtt.record(rtt);
                             reassembler.set_rtt(Duration::from_secs_f64(rtt / 1000.0));
                         }
                     }
                     Datagram::VideoShard(shard) => {
-                        if prng.should_drop(opts.simulated_loss) || !limiter_admits(&mut limiter, bytes.len(), now) {
+                        if prng.should_drop(opts.simulated_loss) || !limiter_admits(&mut limiter, pkt_len, now) {
                             continue;
                         }
-                        let pkt_len = bytes.len();
                         total_rx_bytes += pkt_len as u64;
                         report_at.get_or_insert(now);
                         report_bytes += pkt_len as u64;
+                        recent_bytes += pkt_len;
                         bytes_window.push_back((now, pkt_len));
                         let (frames, nacks) = reassembler.push_shard(shard, now);
                         for nack in nacks {
@@ -968,13 +1016,13 @@ pub async fn run_client_session(
                         deliver(sink.as_mut(), &mut playout, &clock_sync, &clock, frames)?;
                     }
                     Datagram::VideoFec(fec) => {
-                        if prng.should_drop(opts.simulated_loss) || !limiter_admits(&mut limiter, bytes.len(), now) {
+                        if prng.should_drop(opts.simulated_loss) || !limiter_admits(&mut limiter, pkt_len, now) {
                             continue;
                         }
-                        let pkt_len = bytes.len();
                         total_rx_bytes += pkt_len as u64;
                         report_at.get_or_insert(now);
                         report_bytes += pkt_len as u64;
+                        recent_bytes += pkt_len;
                         bytes_window.push_back((now, pkt_len));
                         let (frames, nacks) = reassembler.push_fec(fec, now);
                         for nack in nacks {
@@ -983,7 +1031,7 @@ pub async fn run_client_session(
                         deliver(sink.as_mut(), &mut playout, &clock_sync, &clock, frames)?;
                     }
                     Datagram::Audio(pkt) => {
-                        if !limiter_admits(&mut limiter, bytes.len(), now) {
+                        if !limiter_admits(&mut limiter, pkt_len, now) {
                             continue;
                         }
                         // 只统计向前的跳号；乱序晚到的包照样交给后端，由它决定播不播
@@ -1018,6 +1066,9 @@ pub async fn run_client_session(
                         if gap > Duration::from_millis(100) {
                             freeze_over_100ms += 1;
                         }
+                    }
+                    if request_watermark.is_none_or(|id| (ds.frame_id.wrapping_sub(id) as i32) > 0) {
+                        recovery_decode = Some(ds.decoded_at);
                     }
                     last_decoded_at = Some(ds.decoded_at);
                     decoded_window.push_back(ds.decoded_at);
@@ -1061,16 +1112,18 @@ pub async fn run_client_session(
                 // 画面卡了 10 秒。所以关键帧没到时必须等，不能因为又丢了帧就马上再要。
                 // 均衡、流畅模式（和负的声音偏移）下收齐的关键帧还要合法地等一会儿才解码，
                 // 判断“卡住”时扣掉这段等待，退避也要等真正解码出帧才清零（见 KeyframePacer）。
-                kf_pacer.observe(reassembler.awaiting_keyframe_since(), last_decoded_at);
+                kf_pacer.observe(reassembler.awaiting_keyframe_since(), recovery_decode);
                 // 已经有一个关键帧在路上（收到了一部分，正在补缺的分片）时不再要新的
                 if !reassembler.keyframe_in_progress(now) && kf_pacer.ready(now) {
                     let mut req_kf = reassembler.take_keyframe_request();
                     let hold = video_hold(playout.delay(), audio_offset_ms);
-                    if kf_pacer.stalled(now, reassembler.awaiting_keyframe_since(), last_decoded_at, hold) {
+                    if kf_pacer.stalled(now, reassembler.awaiting_keyframe_since(), recovery_decode, hold) {
                         req_kf = true;
                     }
                     if req_kf {
                         kf_pacer.on_sent(now);
+                        request_watermark = reassembler.frame_watermark();
+                        recovery_decode = None;
                         keyframe_requests_sent += 1;
                         diag::log!("client: requesting keyframe kf_req={keyframe_requests_sent} decoded={frames_decoded}");
                         let _ = write_control(&mut ctrl_tx, &ControlMessage::RequestKeyframe).await;
@@ -1082,6 +1135,7 @@ pub async fn run_client_session(
                     if frames_decoded >= trigger_frame {
                         next_switch_idx += 1;
                         active_profile = next_prof;
+                        profile_barrier = Some(hb_seq);
                         let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile: next_prof }).await;
                     } else {
                         break;
@@ -1092,16 +1146,15 @@ pub async fn run_client_session(
                 while let Some(action) = early_actions.pop_front().or_else(|| sink.poll_ui_action()) {
                     match action {
                         UiAction::SetProfile(mut profile) => {
-                            // 界面切分辨率/帧率/画质时，若编码未指定或不支持则沿用当前编码
-                            if !available_codecs.contains(&profile.codec) {
-                                profile.codec = active_profile.codec;
-                            }
+                            // 菜单是前一次 HUD 的快照。只有 SetCodec 才允许切编码。
+                            profile.codec = active_profile.codec;
                             if profile.height != active_profile.height {
                                 follow_host = false;
                             }
                             profile.fps = stream_proto::fps_within(profile.fps, host_max_fps);
                             if profile != active_profile && profile.is_valid() {
                                 active_profile = profile;
+                                profile_barrier = Some(hb_seq);
                                 let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile }).await;
                                 notify_user_settings(&opts, follow_host, active_profile, audio_offset_ms);
                             }
@@ -1109,6 +1162,7 @@ pub async fn run_client_session(
                         UiAction::SetCodec(codec) => {
                             if available_codecs.contains(&codec) && active_profile.codec != codec {
                                 active_profile.codec = codec;
+                                profile_barrier = Some(hb_seq);
                                 let _ = write_control(
                                     &mut ctrl_tx,
                                     &ControlMessage::SetProfile { profile: active_profile },
@@ -1123,6 +1177,7 @@ pub async fn run_client_session(
                                 let target_h = follow_host_height(&monitors_list, active_monitor);
                                 if active_profile.height != target_h {
                                     active_profile.height = target_h;
+                                    profile_barrier = Some(hb_seq);
                                     let _ = write_control(
                                         &mut ctrl_tx,
                                         &ControlMessage::SetProfile { profile: active_profile },
@@ -1139,6 +1194,7 @@ pub async fn run_client_session(
                                     let target_h = follow_host_height(&monitors_list, active_monitor);
                                     if active_profile.height != target_h {
                                         active_profile.height = target_h;
+                                        profile_barrier = Some(hb_seq);
                                         let _ = write_control(
                                             &mut ctrl_tx,
                                             &ControlMessage::SetProfile { profile: active_profile },
@@ -1197,24 +1253,8 @@ pub async fn run_client_session(
                             }
                         }
                         UiAction::Quit => {
-                            let _ = write_control(&mut ctrl_tx, &ControlMessage::StopStream).await;
-                            sink.finish()?;
-                            return Ok(finalize_summary(
-                                &mut reassembler,
-                                now,
-                                total_rx_bytes,
-                                session_start.elapsed(),
-                                frames_decoded,
-                                &lat,
-                                longest_decoded_gap,
-                                freeze_over_100ms,
-                                keyframe_requests_sent,
-                                input_tx.as_ref().map_or(input_counts_closed, InputSender::counts),
-                                (audio_loss.received, audio_loss.lost),
-                                route_kind,
-                                active_profile.display_label(),
-                                true,
-                            ));
+                            user_closed = true;
+                            break 'session;
                         }
                     }
                 }
@@ -1254,18 +1294,15 @@ pub async fn run_client_session(
                 let _ = write_control(&mut ctrl_tx, &ControlMessage::Heartbeat { seq: hb_seq }).await;
                 hb_seq += 1;
                 // 对时探测与心跳同一节拍（每 500ms），不再额外判断间隔，避免定时器抖动跳过一次
-                let ping = ClockPing {
-                    seq: ping_seq,
-                    client_tx_us: clock.now_us(),
-                };
-                ping_seq += 1;
+                let ping = clock_sync.ping(clock.now_us(), Instant::now());
                 let _ = conn.send_datagram(ping.encode());
             }
 
             _ = tick_hud.tick() => {
                 let now = Instant::now();
-                while let Some(&(t, _)) = bytes_window.front() {
+                while let Some(&(t, bytes)) = bytes_window.front() {
                     if now.saturating_duration_since(t) > Duration::from_secs(1) {
+                        recent_bytes -= bytes;
                         bytes_window.pop_front();
                     } else {
                         break;
@@ -1279,7 +1316,6 @@ pub async fn run_client_session(
                     }
                 }
                 let fps = decoded_window.len() as f64;
-                let recent_bytes: usize = bytes_window.iter().map(|(_, b)| *b).sum();
                 let rx_mbps = (recent_bytes as f64 * 8.0) / 1_000_000.0;
                 let loss = reassembler.stats(now);
                 let hud = HudSnapshot {
@@ -1409,7 +1445,7 @@ pub async fn run_client_session(
         (audio_loss.received, audio_loss.lost),
         route_kind,
         active_profile.display_label(),
-        false,
+        user_closed,
     );
     // 主机带着“主动结束”的理由关掉连接：告诉上层别自动重连
     if let Some(quinn::ConnectionError::ApplicationClosed(close)) = conn.close_reason()
@@ -1765,12 +1801,120 @@ mod tests {
     #[tokio::test]
     async fn abort_on_drop_cancels_the_task() {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let guard = AbortOnDrop(tokio::spawn(async move {
+        let guard = AbortOnDropHandle::new(tokio::spawn(async move {
             // 任务被取消时 tx 被丢掉
             let _tx = tx;
             std::future::pending::<()>().await;
         }));
         drop(guard);
         assert!(tokio::time::timeout(Duration::from_secs(5), rx).await.expect("任务没被取消").is_err());
+    }
+}
+
+#[cfg(test)]
+mod review_regressions {
+    use super::*;
+
+    #[test]
+    fn review_full_queue_preserves_release() {
+        let mut q = InputQueue::default();
+        for _ in 0..INPUT_QUEUE_CAP {
+            q.push(InputEvent::Wheel { dx: 0, dy: 120 });
+        }
+        q.push(InputEvent::Key {
+            hid: 0xe0,
+            down: false,
+        });
+        q.push(InputEvent::ReleaseAll);
+        let dropped = q.dropped;
+        let events = q.take();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                InputEvent::ReleaseAll
+                    | InputEvent::Key {
+                        hid: 0xe0,
+                        down: false
+                    }
+            )),
+            "queue returned {} events, dropped {dropped}, neither release survived",
+            events.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn review_follow_host_after_layout_change() {
+        struct Sink;
+        impl VideoSink for Sink {
+            fn push_encoded(&mut self, _: &CompletedFrame) -> Result<()> {
+                Ok(())
+            }
+            fn drain_decode_samples(&mut self) -> Vec<crate::DecodeSample> {
+                vec![]
+            }
+        }
+        let server = stream_proto::LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr();
+        let host = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
+            let _ = read_control(&mut rx).await.unwrap();
+            let state = |h| ControlMessage::HostState {
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "M1".into(),
+                    width: h * 16 / 9,
+                    height: h,
+                    is_primary: true,
+                }],
+                active_monitor: 0,
+                active_profile: VideoProfile {
+                    height: 2160,
+                    ..Default::default()
+                },
+                capabilities: Default::default(),
+            };
+            write_control(&mut tx, &state(2160)).await.unwrap();
+            loop {
+                if let ControlMessage::StartStream { profile, .. } = read_control(&mut rx).await.unwrap() {
+                    assert_eq!(profile.height, 2160);
+                    break;
+                }
+            }
+            write_control(&mut tx, &state(1080)).await.unwrap();
+            let mut heartbeats = 0;
+            let mut requested = None;
+            while heartbeats < 3 {
+                match read_control(&mut rx).await.unwrap() {
+                    ControlMessage::SetProfile { profile } => {
+                        requested = Some(profile.height);
+                        break;
+                    }
+                    ControlMessage::Heartbeat { .. } => heartbeats += 1,
+                    _ => {}
+                }
+            }
+            conn.close(0u32.into(), b"done");
+            requested
+        });
+        let (_ep, conn) = stream_proto::connect_lan(addr).await.unwrap();
+        let client = tokio::spawn(run_client_session(
+            conn,
+            Box::new(Sink),
+            ClientOptions {
+                follow_host_resolution: true,
+                ..Default::default()
+            },
+        ));
+        let actual = tokio::time::timeout(Duration::from_secs(5), host)
+            .await
+            .unwrap()
+            .unwrap();
+        client.await.unwrap().unwrap();
+        assert_eq!(
+            actual,
+            Some(1080),
+            "no profile update after 2160p to 1080p change"
+        );
     }
 }

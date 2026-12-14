@@ -1,5 +1,6 @@
 //! 主机端 QUIC 会话状态机：握手、启停流、动态切档/切屏、自恢复、统计与 NACK 重传。
 
+use tokio_util::task::AbortOnDropHandle;
 use std::{
     sync::{
         Arc, Mutex,
@@ -15,7 +16,7 @@ use stream_proto::{
     clock::MonotonicClock,
     control::{PROTOCOL_VERSION, read_control, write_control},
     datagram::{ClockPong, VIDEO_HEADER_LEN},
-    fec::packetize_frame,
+    fec::packetize_bytes,
     input::{INPUT_EVENT_LEN, STREAM_TAG_INPUT},
     LatencyMode,
 };
@@ -51,7 +52,8 @@ const PACE_MAX_QUEUE_AGE: Duration = Duration::from_millis(250);
 
 /// 视频数据报的发送节奏：一次最多连着发这么多字节（且不超过 10 ms 的量），超出的部分按限定的速率匀着发。
 /// 线路很窄时（比如 10 Mbps）一口气发 64 KB 也会超过运营商限速的余量。
-const PACE_BURST_BYTES: f64 = 64.0 * 1024.0;
+const PACE_BURST_BYTES: f64 = 384.0 * 1024.0;
+const PACE_QUEUE_PACKETS: usize = 16_384;
 const PACE_BURST_MIN_BYTES: f64 = 8.0 * 1024.0;
 /// 限速至少这么高（字节每秒）。
 ///
@@ -183,14 +185,14 @@ fn spawn_pacer<S: DatagramSink>(
     sink: S,
     rate: Arc<AtomicU64>,
     counters: PacerCounters,
-) -> (mpsc::UnboundedSender<PacedPacket>, JoinHandle<PacerExit>) {
-    let (tx, rx) = mpsc::unbounded_channel::<PacedPacket>();
+) -> (mpsc::Sender<PacedPacket>, JoinHandle<PacerExit>) {
+    let (tx, rx) = mpsc::channel::<PacedPacket>(PACE_QUEUE_PACKETS);
     (tx, tokio::spawn(run_pacer(sink, rx, rate, counters)))
 }
 
 async fn run_pacer<S: DatagramSink>(
     sink: S,
-    mut rx: mpsc::UnboundedReceiver<PacedPacket>,
+    mut rx: mpsc::Receiver<PacedPacket>,
     rate: Arc<AtomicU64>,
     counters: PacerCounters,
 ) -> PacerExit {
@@ -209,8 +211,10 @@ async fn run_pacer<S: DatagramSink>(
         let need = packet.len() as f64;
         loop {
             let per_sec = rate.load(Ordering::Relaxed).max(PACE_MIN_RATE) as f64;
-            let burst = (per_sec * 0.01).clamp(PACE_BURST_MIN_BYTES, PACE_BURST_BYTES);
             let now = Instant::now();
+            // Carry one delayed timer tick, but never accumulate an unbounded burst.
+            let tick = now.saturating_duration_since(last).as_secs_f64().clamp(0.010, 0.020);
+            let burst = (per_sec * tick).clamp(PACE_BURST_MIN_BYTES, PACE_BURST_BYTES);
             tokens = (tokens + now.saturating_duration_since(last).as_secs_f64() * per_sec).min(burst);
             last = now;
             if tokens >= need {
@@ -249,7 +253,7 @@ async fn run_pacer<S: DatagramSink>(
 
 /// 视频包负载的分片大小上限。
 const MAX_VIDEO_PAYLOAD: usize = 1120;
-/// 分片负载至少这么大（[`packetize_frame`] 不会切得更小）。
+/// 分片负载至少这么大（[`packetize_bytes`] 不会切得更小）。
 const MIN_VIDEO_PAYLOAD: usize = 64;
 
 /// 按连接当前允许的数据报大小算视频分片的负载大小：减掉包头，最多 [`MAX_VIDEO_PAYLOAD`]。
@@ -284,6 +288,7 @@ pub struct HostSessionConfig {
     pub keyframe_interval_secs: u32,
     pub max_frames: Option<u64>,
     pub heartbeat_timeout: Duration,
+    pub idle_timeout: Option<Duration>,
     pub stall_timeout: Duration,
     pub layout_settle_delay: Duration,
     /// 把收到的键鼠事件（鼠标移动只计数）追加写到这个文件，用于排查按键问题。
@@ -304,6 +309,7 @@ impl Default for HostSessionConfig {
             keyframe_interval_secs: 0,
             max_frames: None,
             heartbeat_timeout: HEARTBEAT_TIMEOUT,
+            idle_timeout: None,
             stall_timeout: STALL_TIMEOUT,
             layout_settle_delay: LAYOUT_SETTLE_DELAY,
             input_log: None,
@@ -351,27 +357,28 @@ impl Drop for ReleaseOnDrop {
     }
 }
 
-/// 会话退出（包括会话本身被取消、中途出错返回）时中止后台任务，不让它们拿着连接一直挂着。
-struct AbortOnDrop(tokio::task::AbortHandle);
+/// 仅有实际输入才刷新空闲超时。
+struct InputActivity {
+    start: Instant,
+    last_ms: AtomicU64,
+}
 
-impl<T> From<&JoinHandle<T>> for AbortOnDrop {
-    fn from(handle: &JoinHandle<T>) -> Self {
-        Self(handle.abort_handle())
+impl InputActivity {
+    fn mark(&self) {
+        self.last_ms.store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn idle(&self) -> Duration {
+        self.start.elapsed().saturating_sub(Duration::from_millis(self.last_ms.load(Ordering::Relaxed)))
     }
 }
 
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// 接收控制端的键鼠输入流（单向流，首字节为类型标记）并逐个注入。
 async fn run_input_task(
     conn: quinn::Connection,
     injector: Box<dyn InputInjector>,
     target: Arc<AtomicU64>,
     count: Arc<AtomicU64>,
+    activity: Arc<InputActivity>,
     log_path: Option<std::path::PathBuf>,
 ) {
     use std::io::Write;
@@ -409,9 +416,10 @@ async fn run_input_task(
             }
             match InputEvent::decode(&buf) {
                 Ok(InputEvent::ReleaseAll) => injector.0.release_all(),
-                Ok(ev) => injector
-                    .0
-                    .inject(ev, unpack_input_target(target.load(Ordering::Relaxed))),
+                Ok(ev) => {
+                    activity.mark();
+                    injector.0.inject(ev, unpack_input_target(target.load(Ordering::Relaxed)));
+                }
                 Err(err) => {
                     diag::warn!("host: input stream error, closing stream: {err:#}");
                     break;
@@ -498,8 +506,15 @@ impl OpenedControl {
 
 /// 等控制端打开控制流并读出第一条消息。
 pub async fn accept_control(conn: &quinn::Connection) -> Result<OpenedControl> {
-    let (tx, mut rx) = conn.accept_bi().await.context("等待控制端打开控制流失败")?;
-    let hello = read_control(&mut rx).await?;
+    let (tx, rx, hello) = tokio::time::timeout(Duration::from_secs(10), async {
+        let (tx, mut rx) = conn.accept_bi().await.context("等待控制端打开控制流失败")?;
+        let hello = read_control(&mut rx).await?;
+        match &hello {
+            ControlMessage::Hello { protocol_version: PROTOCOL_VERSION, .. } => Ok((tx, rx, hello)),
+            ControlMessage::Hello { protocol_version, .. } => anyhow::bail!("协议版本不匹配: {protocol_version}"),
+            _ => anyhow::bail!("首条消息不是 Hello"),
+        }
+    }).await.context("等待控制端握手超时")??;
     Ok(OpenedControl { tx, rx, hello })
 }
 
@@ -509,6 +524,10 @@ pub async fn run_host_session(
     config: HostSessionConfig,
 ) -> Result<HostSessionSummary> {
     let opened = accept_control(&conn).await?;
+    if opened.is_probe() {
+        stream_proto::probe::serve(conn, opened.tx, opened.rx).await?;
+        return Ok(HostSessionSummary::default());
+    }
     run_host_session_with(conn, opened, factory, config).await
 }
 
@@ -574,7 +593,7 @@ pub async fn run_host_session_with(
     let last_hb_ms = Arc::new(AtomicU64::new(0));
     let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Result<ControlMessage>>(64);
     let reader_hb = last_hb_ms.clone();
-    let _ctrl_reader = AbortOnDrop::from(&tokio::spawn(async move {
+    let _ctrl_reader = AbortOnDropHandle::new(tokio::spawn(async move {
         loop {
             let msg = read_control(&mut ctrl_rx).await;
             if matches!(msg, Ok(ControlMessage::Heartbeat { .. } | ControlMessage::StartStream { .. })) {
@@ -601,7 +620,7 @@ pub async fn run_host_session_with(
     let heavy_loss = Arc::new(AtomicBool::new(false));
     let dgram_heavy = heavy_loss.clone();
     let pace_rate = Arc::new(AtomicU64::new(pace_rate_for(
-        VideoProfile::default().target_bitrate_kbps(config.bitrate_override_kbps),
+        active_profile.target_bitrate_kbps(config.bitrate_override_kbps),
     )));
     // 交给限速器的字节数和它已经发出去的字节数，差值就是正在排队的量
     let pace_queued = Arc::new(AtomicU64::new(0));
@@ -614,8 +633,8 @@ pub async fn run_host_session_with(
     let pace_stale_primary = pacer_counters.stale_primary.clone();
     let pace_too_large = pacer_counters.too_large.clone();
     let pace_keyframe_needed = pacer_counters.keyframe_needed.clone();
-    let (pacer, mut pacer_task) = spawn_pacer(conn.clone(), pace_rate.clone(), pacer_counters);
-    let _pacer_guard = AbortOnDrop::from(&pacer_task);
+    let (pacer, pacer_task) = spawn_pacer(conn.clone(), pace_rate.clone(), pacer_counters);
+    let mut pacer_task = AbortOnDropHandle::new(pacer_task);
     // 节拍器任务已经结束（发送失败）：不能再 await 它的句柄
     let mut pacer_done = false;
     let mut stale_primary_at_report = 0u64;
@@ -625,7 +644,7 @@ pub async fn run_host_session_with(
     let dgram_pace_rate = pace_rate.clone();
     let dgram_task = tokio::spawn(async move {
         while let Ok(bytes) = dgram_conn.read_datagram().await {
-            let Ok(msg) = Datagram::decode(&bytes) else {
+            let Ok(msg) = Datagram::decode_bytes(bytes) else {
                 continue;
             };
             match msg {
@@ -641,51 +660,52 @@ pub async fn run_host_session_with(
                 }
                 Datagram::VideoNack(nack) => {
                     // 丢包很重，或发送队列已经排了不少：补发只会更堵（每个补发的包又可能被丢、再被要一次）
-                    let backlog = dgram_queued
-                        .load(Ordering::Relaxed)
-                        .saturating_sub(dgram_sent.load(Ordering::Relaxed));
-                    let backlog_secs = backlog as f64 / dgram_pace_rate.load(Ordering::Relaxed).max(1) as f64;
-                    if dgram_heavy.load(Ordering::Relaxed) || backlog_secs > RTX_MAX_BACKLOG.as_secs_f64() {
-                        continue;
-                    }
-                    let shards = dgram_cache.lock().unwrap().handle_nack(&nack);
-                    // 重传的包也走限速：线路已经在丢包了，更不能一口气补
-                    for shard in shards {
-                        let packet = shard.encode();
+                    if dgram_heavy.load(Ordering::Relaxed) { continue; }
+                    let mut cache = dgram_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.retransmit(&nack, |shard| {
+                        let backlog = dgram_queued.load(Ordering::Relaxed)
+                            .saturating_sub(dgram_sent.load(Ordering::Relaxed));
+                        let max = dgram_pace_rate.load(Ordering::Relaxed) * RTX_MAX_BACKLOG.as_millis() as u64 / 1000;
+                        let size = (VIDEO_HEADER_LEN + shard.payload.len()) as u64;
+                        if backlog.saturating_add(size) > max { return false; }
+                        let Ok(permit) = dgram_pacer.try_reserve() else { return false };
+                        let Ok(packet) = shard.encode() else { return false };
                         dgram_queued.fetch_add(packet.len() as u64, Ordering::Relaxed);
-                        if dgram_pacer.send((Instant::now(), packet, false)).is_ok() {
-                            dgram_rtx.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
+                        permit.send((Instant::now(), packet, false));
+                        dgram_rtx.fetch_add(1, Ordering::Relaxed);
+                        true
+                    });
                 }
                 _ => {}
             }
         }
     });
 
-    let _dgram_guard = AbortOnDrop::from(&dgram_task);
+    let dgram_task = AbortOnDropHandle::new(dgram_task);
 
     // 键鼠输入任务：独立于会话循环，采集管线重建期间也不耽误输入
     let input_target = Arc::new(AtomicU64::new(pack_input_target(active_monitor, active_profile)));
     let input_count = Arc::new(AtomicU64::new(0));
+    let activity = Arc::new(InputActivity { start: Instant::now(), last_ms: AtomicU64::new(0) });
     let _input_task = factory.create_input_injector().map(|injector| {
-        AbortOnDrop::from(&tokio::spawn(run_input_task(
+        AbortOnDropHandle::new(tokio::spawn(run_input_task(
             conn.clone(),
             injector,
             input_target.clone(),
             input_count.clone(),
+            activity.clone(),
             config.input_log.clone(),
         )))
     });
 
-    // 光标：默认画进视频；控制端要求本地绘制后，改为监视光标并单独下发形状
+    let mut cursor_requested = false;
     let mut cursor_embedded = true;
-    let mut cursor_watch: Option<Box<dyn Send>> = None;
-    let (cursor_tx, mut cursor_rx) = mpsc::unbounded_channel::<CursorUpdate>();
-
-    // 系统声音：控制端要求后才开始采集
-    let mut audio_capture: Option<Box<dyn Send>> = None;
-    let (audio_tx, mut audio_rx) = mpsc::channel::<bytes::Bytes>(32);
+    let mut cursor_watch = None;
+    let mut cursor_rx = mpsc::channel::<CursorUpdate>(1).1;
+    let mut audio_requested = false;
+    let mut audio_generation = None;
+    let mut audio_capture = None;
+    let mut audio_rx = mpsc::channel::<bytes::Bytes>(1).1;
     let mut audio_seq = 0u32;
 
     let mut summary = HostSessionSummary::default();
@@ -723,7 +743,7 @@ pub async fn run_host_session_with(
     let mut failures: u32 = 0;
     let mut last_frame_at = Instant::now();
     let mut started_at = Instant::now();
-    let mut last_keyframe_at = Instant::now() - KEYFRAME_COOLDOWN;
+    let mut last_keyframe_at = Instant::now().checked_sub(KEYFRAME_COOLDOWN).unwrap_or_else(Instant::now);
     // 只统计应控制端请求而强制的关键帧；管线启动、切档位自带的关键帧不算
     let mut keyframe_streak = 0u32;
     let mut last_forced_at: Option<Instant> = None;
@@ -734,6 +754,7 @@ pub async fn run_host_session_with(
         None
     };
 
+    let mut oversized_idrs = 0;
     let mut frame_id: u32 = 0;
     let mut seq: u32 = 1;
     let mut timing_samples: Vec<(u32, u32)> = Vec::new();
@@ -749,9 +770,50 @@ pub async fn run_host_session_with(
     loop {
         input_target.store(pack_input_target(active_monitor, active_profile), Ordering::Relaxed);
 
+        // A fresh channel per capture prevents stale producer callbacks leaking across restarts.
+        let desired_audio = (streaming && audio_requested).then(|| factory.audio_generation());
+        if desired_audio != audio_generation {
+            audio_generation = desired_audio;
+            let old = audio_capture.take();
+            audio_rx.close();
+            let (tx, rx) = mpsc::channel(32);
+            audio_rx = rx;
+            let f = factory.clone();
+            audio_capture = tokio::task::spawn_blocking(move || {
+                drop(old);
+                desired_audio.and_then(|_| f.start_audio_capture(tx))
+            }).await.ok().flatten();
+            if desired_audio.is_some() && audio_capture.is_none() {
+                diag::warn!("host: cannot capture system audio, session has no sound");
+            }
+        }
+        if streaming && cursor_requested && cursor_watch.is_none() {
+            let (tx, rx) = mpsc::channel(8);
+            cursor_rx = rx;
+            cursor_watch = factory.watch_cursor(tx);
+            if cursor_watch.is_none() { cursor_requested = false; }
+        } else if !streaming || !cursor_requested {
+            cursor_rx.close();
+            cursor_watch = None;
+        }
+        if cursor_embedded != cursor_watch.is_none() {
+            cursor_embedded = cursor_watch.is_none();
+            if let Some(p) = slot.pipeline.as_ref()
+                && let Err(err) = p.set_cursor_embedded(cursor_embedded)
+            {
+                diag::warn!("host: switching embedded cursor failed: {err:#}");
+            }
+        }
+
         // 如需创建/重建采集编码管线（在阻塞线程池里创建，不占用 tokio 工作线程）
         if streaming && !slot.is_running() && rebuild_at.is_none_or(|t| Instant::now() >= t) {
             slot.wait_teardowns().await;
+            if active_encoder.is_none()
+                && let Some(default) = host_caps.encoders.iter().find(|e| e.codecs.contains(&active_profile.codec))
+                && given_up_encoders.contains(&default.id)
+            {
+                active_encoder = next_encoder(&given_up_encoders, &host_caps.encoders, active_profile.codec);
+            }
             let cap_cfg = CaptureConfig {
                 source: config.source,
                 capture_api: active_api,
@@ -773,6 +835,13 @@ pub async fn run_host_session_with(
                 .and_then(|r| r);
             match created {
                 Ok(p) => {
+                    if let Some(fps) = p.effective_fps()
+                        && fps < active_profile.fps && stream_proto::profile::SUPPORTED_FPS.contains(&fps)
+                    {
+                        diag::warn!("host: encoder level limits {}p{} to {fps} fps", active_profile.height, active_profile.fps);
+                        active_profile.fps = fps;
+                        rate.set_ceiling(active_profile.target_bitrate_kbps(config.bitrate_override_kbps), Instant::now());
+                    }
                     if rate.current_kbps() < p.current_bitrate_kbps() {
                         let _ = p.set_bitrate_kbps(rate.current_kbps());
                     }
@@ -781,6 +850,9 @@ pub async fn run_host_session_with(
                     slot.install(p, ev_rx);
                     rebuild_at = None;
                     started_at = Instant::now();
+                    input_rate = 0.0;
+                    input_mark = (started_at, video_queued.load(Ordering::Relaxed));
+                    pace_rate.store(pace_rate_limited(rate.current_kbps(), &rate, input_rate, latency_mode), Ordering::Relaxed);
                     last_frame_at = Instant::now();
                     // 新管线第一帧就是 IDR
                     last_keyframe_at = Instant::now();
@@ -847,12 +919,13 @@ pub async fn run_host_session_with(
                             active_profile = fix_codec(profile);
                         }
                         rate.set_ceiling(active_profile.target_bitrate_kbps(config.bitrate_override_kbps), Instant::now());
+                        pace_rate.store(pace_rate_limited(rate.current_kbps(), &rate, 0.0, latency_mode), Ordering::Relaxed);
                         active_monitor = resolve_monitor(factory.as_ref(), monitor_index);
                         streaming = true;
                         paused_by_timeout = false;
                         slot.stop();
                         rebuild_at = Some(Instant::now());
-                        send_cache.lock().unwrap().clear();
+                        send_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     }
                     Some(Ok(ControlMessage::StopStream)) => {
                         streaming = false;
@@ -860,7 +933,7 @@ pub async fn run_host_session_with(
                         slot.stop();
                         rebuild_at = None;
                         failures = 0;
-                        send_cache.lock().unwrap().clear();
+                        send_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     }
                     Some(Ok(ControlMessage::SetProfile { profile })) => {
                         let profile = fix_codec(profile);
@@ -870,6 +943,9 @@ pub async fn run_host_session_with(
                                 || profile.fps != active_profile.fps;
                             active_profile = profile;
                             rate.set_ceiling(profile.target_bitrate_kbps(config.bitrate_override_kbps), Instant::now());
+                            input_rate = 0.0;
+                            input_mark = (Instant::now(), video_queued.load(Ordering::Relaxed));
+                            pace_rate.store(pace_rate_limited(rate.current_kbps(), &rate, input_rate, latency_mode), Ordering::Relaxed);
                             if streaming {
                                 let mut rebuild = needs_rebuild || !slot.is_running();
                                 if !rebuild && let Some(p) = slot.pipeline.as_ref() {
@@ -953,38 +1029,10 @@ pub async fn run_host_session_with(
                         }
                     }
                     Some(Ok(ControlMessage::SetAudio { enabled })) => {
-                        if !enabled {
-                            audio_capture = None;
-                        } else if audio_capture.is_none() {
-                            // 打开声卡可能要上百毫秒，放到阻塞线程池里，不卡住会话循环
-                            let (f, tx) = (factory.clone(), audio_tx.clone());
-                            audio_capture = tokio::task::spawn_blocking(move || f.start_audio_capture(tx))
-                                .await
-                                .ok()
-                                .flatten();
-                            if audio_capture.is_none() {
-                                diag::warn!("host: cannot capture system audio, session has no sound");
-                            }
-                        }
+                        audio_requested = enabled;
                     }
                     Some(Ok(ControlMessage::SetCursorMode { embedded })) => {
-                        // 后端不支持单独下发光标时保持内嵌，否则控制端会看不到光标
-                        let mut want_embedded = embedded;
-                        if !want_embedded && cursor_watch.is_none() {
-                            cursor_watch = factory.watch_cursor(cursor_tx.clone());
-                            want_embedded = cursor_watch.is_none();
-                        }
-                        if want_embedded {
-                            cursor_watch = None;
-                        }
-                        if want_embedded != cursor_embedded {
-                            cursor_embedded = want_embedded;
-                            if let Some(p) = slot.pipeline.as_ref()
-                                && let Err(err) = p.set_cursor_embedded(cursor_embedded)
-                            {
-                                diag::warn!("host: switching embedded cursor failed: {err:#}");
-                            }
-                        }
+                        cursor_requested = !embedded;
                     }
                     Some(Ok(ControlMessage::RequestKeyframe)) => {
                         stat_kf_requests += 1;
@@ -1062,29 +1110,61 @@ pub async fn run_host_session_with(
                         // 每帧都按连接当前允许的大小切：路径 MTU 变小后下一帧就跟着变小
                         if let Some(max_payload) = video_payload_size(conn.max_datagram_size()) {
                             // 统一按主机当前单调时钟标定采集时间戳，供时钟同步计算单程延迟
-                            let host_capture_ts_us = clock.now_us().saturating_sub(u64::from(frame.capture_us + frame.encode_us));
-                            let (shards, fecs) = packetize_frame(
+                            let host_capture_ts_us = clock.now_us().saturating_sub(u64::from(frame.capture_us) + u64::from(frame.encode_us));
+                            let packets = packetize_bytes(
                                 frame_id,
                                 host_capture_ts_us,
                                 active_profile.codec,
                                 frame.is_keyframe,
-                                &frame.data,
+                                frame.data.clone(),
                                 max_payload,
                                 &mut seq,
                             );
-                            send_cache.lock().unwrap().insert(frame_id, shards.clone(), now);
-                            for packet in shards.iter().map(|s| s.encode()).chain(fecs.iter().map(|f| f.encode())) {
+                            let (shards, fecs) = match packets {
+                                Ok(packets) => packets,
+                                Err(err) => {
+                                    diag::warn!("host: cannot packetize frame {frame_id}: {err:#}");
+                                    if frame.is_keyframe {
+                                        oversized_idrs += 1;
+                                        if oversized_idrs >= 2 {
+                                            oversized_idrs = 0;
+                                            let Some(&height) = stream_proto::profile::SUPPORTED_HEIGHTS.iter().rev()
+                                                .find(|&&h| h < active_profile.height) else {
+                                                conn.close(0u32.into(), &stream_proto::host_ended_reason("video-frame-too-large"));
+                                                break;
+                                            };
+                                            active_profile.height = height;
+                                            rate.set_ceiling(active_profile.target_bitrate_kbps(config.bitrate_override_kbps), now);
+                                            slot.stop();
+                                            summary.rebuild_count += 1;
+                                            rebuild_at = Some(now);
+                                            diag::warn!("host: reducing video to {height}p for current datagram limit");
+                                        }
+                                    }
+                                    keyframe_pending = true;
+                                    continue;
+                                }
+                            };
+                            if frame.is_keyframe { oversized_idrs = 0; }
+                            let count = shards.len() + fecs.len();
+                            let Ok(permits) = pacer.try_reserve_many(count) else {
+                                pace_stale.fetch_add(count as u64, Ordering::Relaxed);
+                                pace_stale_primary.fetch_add(count as u64, Ordering::Relaxed);
+                                keyframe_pending = true;
+                                continue;
+                            };
+                            let mut cache = send_cache.lock().unwrap_or_else(|e| e.into_inner());
+                            let packets = shards.iter().filter_map(|s| s.encode().ok()).chain(fecs.iter().map(|f| f.encode()));
+                            for (permit, packet) in permits.zip(packets) {
                                 pace_queued.fetch_add(packet.len() as u64, Ordering::Relaxed);
                                 video_queued.fetch_add(packet.len() as u64, Ordering::Relaxed);
-                                // 失败说明节拍器已经退出，下一轮循环会看到它的结果并结束会话
-                                if pacer.send((now, packet, true)).is_err() {
-                                    break;
-                                }
+                                permit.send((now, packet, true));
                             }
+                            cache.insert(frame_id, shards, now);
                         } else {
-                            // 连接允许的大小连最小的分片都放不下：这一帧不发，等能发了要一个关键帧
-                            diag::warn!("host: connection datagram limit {:?} too small for video, frame dropped", conn.max_datagram_size());
-                            keyframe_pending = true;
+                            diag::warn!("host: connection datagram limit {:?} too small for video", conn.max_datagram_size());
+                            conn.close(0u32.into(), &stream_proto::host_ended_reason("video-mtu-too-small"));
+                            break;
                         }
                         summary.frames_sent += 1;
                         stat_frames += 1;
@@ -1165,6 +1245,11 @@ pub async fn run_host_session_with(
             }
 
             _ = tick_100ms.tick() => {
+                if config.idle_timeout.is_some_and(|limit| activity.idle() >= limit) {
+                    diag::log!("host: disconnecting idle controller after {:?}", activity.idle());
+                    conn.close(0u32.into(), &stream_proto::host_ended_reason("idle-timeout"));
+                    break;
+                }
                 let hb_age = heartbeat_age();
                 if streaming && hb_age >= config.heartbeat_timeout {
                     diag::warn!("host: no heartbeat for {:?}, pausing stream", hb_age);
@@ -1173,7 +1258,7 @@ pub async fn run_host_session_with(
                     summary.heartbeat_pauses += 1;
                     slot.stop();
                     rebuild_at = None;
-                    send_cache.lock().unwrap().clear();
+                    send_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     continue;
                 }
                 if !streaming && paused_by_timeout && hb_age < config.heartbeat_timeout {
@@ -1192,8 +1277,24 @@ pub async fn run_host_session_with(
                     if config.source == CaptureSource::Desktop && last_frame_at.elapsed() >= config.stall_timeout {
                         diag::warn!("host: desktop capture stalled for {:?}, rebuilding pipeline", config.stall_timeout);
                         slot.stop();
-                        failures += 1;
                         summary.rebuild_count += 1;
+                        if !frame_since_start && config.capture_api == CaptureApi::Auto && active_api == CaptureApi::Wgc {
+                            active_api = CaptureApi::Dxgi;
+                            summary.fell_back_to_dxgi = true;
+                            failures = 0;
+                            rebuild_at = Some(Instant::now());
+                            continue;
+                        }
+                        if !frame_since_start
+                            && let Some(next) = note_dead_start(&mut dead_starts, &running_encoder, &mut given_up_encoders, &host_caps.encoders, active_profile.codec)
+                        {
+                            if let Some(dead) = running_encoder.as_deref() { factory.encoder_gave_up(dead); }
+                            active_encoder = Some(next);
+                            failures = 0;
+                            rebuild_at = Some(Instant::now());
+                            continue;
+                        }
+                        failures += 1;
                         let delay_ms = (500u64 << (failures - 1).min(4)).min(5000);
                         rebuild_at = Some(Instant::now() + Duration::from_millis(delay_ms));
                         continue;
@@ -1241,7 +1342,7 @@ pub async fn run_host_session_with(
                 }
             }
 
-            Some(frame) = audio_rx.recv() => {
+            Some(frame) = audio_rx.recv(), if streaming && audio_capture.is_some() => {
                 // 关掉声音后，通道里可能还有残留的帧，丢掉
                 if audio_capture.is_some() {
                     let pkt = AudioPacket { seq: audio_seq, payload: frame };
@@ -1252,7 +1353,7 @@ pub async fn run_host_session_with(
                 }
             }
 
-            Some(update) = cursor_rx.recv() => {
+            Some(update) = cursor_rx.recv(), if streaming && cursor_watch.is_some() => {
                 // 切回内嵌模式后，监视线程可能还有残留的更新，丢掉
                 if !cursor_embedded {
                     let msg = match update {
@@ -1376,7 +1477,7 @@ mod tests {
     }
 
     #[allow(clippy::type_complexity)] // 仅此一处用到，不值得单独起类型别名
-    fn fake_pacer(limit: usize, lost: bool) -> (mpsc::UnboundedSender<PacedPacket>, JoinHandle<PacerExit>, PacerCounters, Arc<Mutex<Vec<usize>>>) {
+    fn fake_pacer(limit: usize, lost: bool) -> (mpsc::Sender<PacedPacket>, JoinHandle<PacerExit>, PacerCounters, Arc<Mutex<Vec<usize>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let counters = PacerCounters::default();
         let rate = Arc::new(AtomicU64::new(100_000_000));
@@ -1388,14 +1489,14 @@ mod tests {
     async fn pacer_drops_too_large_packet_and_keeps_sending() {
         let (tx, task, counters, sent) = fake_pacer(1000, false);
         let pkt = |len: usize| (Instant::now(), Bytes::from(vec![0u8; len]), true);
-        tx.send(pkt(500)).unwrap();
+        tx.try_send(pkt(500)).unwrap();
         // 路径 MTU 变小了：这个包超限
-        tx.send(pkt(1200)).unwrap();
-        tx.send(pkt(600)).unwrap();
+        tx.try_send(pkt(1200)).unwrap();
+        tx.try_send(pkt(600)).unwrap();
         // 以前遇到 TooLarge 任务就退出，之后的包全发不出去
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!task.is_finished(), "pacer must survive TooLarge");
-        tx.send(pkt(700)).unwrap();
+        tx.try_send(pkt(700)).unwrap();
         drop(tx);
         let exit = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
         assert!(matches!(exit, PacerExit::Closed));
@@ -1409,12 +1510,12 @@ mod tests {
     #[tokio::test]
     async fn pacer_reports_fatal_send_errors() {
         let (tx, task, _, sent) = fake_pacer(1000, true);
-        tx.send((Instant::now(), Bytes::from_static(b"x"), true)).unwrap();
+        tx.try_send((Instant::now(), Bytes::from_static(b"x"), true)).unwrap();
         // 发送端还在，任务也要自己结束并报告原因，会话循环据此结束会话
         let exit = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
         assert!(matches!(exit, PacerExit::Failed(quinn::SendDatagramError::ConnectionLost(_))));
         assert!(sent.lock().unwrap().is_empty());
-        assert!(tx.send((Instant::now(), Bytes::from_static(b"x"), true)).is_err());
+        assert!(tx.try_send((Instant::now(), Bytes::from_static(b"x"), true)).is_err());
     }
 
     #[test]
@@ -1515,6 +1616,8 @@ mod tests {
         cursor_embedded: Arc<Mutex<Vec<bool>>>,
         created_cursor_embedded: Arc<Mutex<Vec<bool>>>,
         cursor_watchers: Arc<AtomicUsize>,
+        audio_generation: AtomicU64,
+        audio_starts: AtomicUsize,
         fail_wgc: bool,
         created: Arc<Mutex<Vec<(CaptureApi, i32, VideoProfile)>>>,
         layout_version: Arc<AtomicUsize>,
@@ -1609,6 +1712,11 @@ mod tests {
                 });
                 return Ok(pipeline(encoder_id));
             }
+            if !self.emit_frames.load(Ordering::Relaxed) {
+                // A stalled producer keeps its output channel alive until teardown.
+                tokio::spawn(async move { tx.closed().await });
+                return Ok(pipeline(encoder_id));
+            }
             let emit = self.emit_frames.clone();
             tokio::spawn(async move {
                 let mut i = 0u64;
@@ -1637,7 +1745,12 @@ mod tests {
             Some(Box::new(MockInjector { log: self.injected.clone() }))
         }
 
+        fn audio_generation(&self) -> u64 {
+            self.audio_generation.load(Ordering::Relaxed)
+        }
+
         fn start_audio_capture(&self, tx: mpsc::Sender<Bytes>) -> Option<Box<dyn Send>> {
+            self.audio_starts.fetch_add(1, Ordering::Relaxed);
             // 每 10 ms 一帧，直到会话把接收端关掉或句柄被丢弃
             let stop = Arc::new(AtomicBool::new(false));
             struct Guard(Arc<AtomicBool>);
@@ -1660,7 +1773,7 @@ mod tests {
             Some(Box::new(Guard(stop)))
         }
 
-        fn watch_cursor(&self, tx: mpsc::UnboundedSender<CursorUpdate>) -> Option<Box<dyn Send>> {
+        fn watch_cursor(&self, tx: mpsc::Sender<CursorUpdate>) -> Option<Box<dyn Send>> {
             struct Guard(Arc<AtomicUsize>);
             impl Drop for Guard {
                 fn drop(&mut self) {
@@ -1677,8 +1790,8 @@ mod tests {
                 rgba: vec![1, 2, 3, 255, 4, 5, 6, 0],
                 system: None,
             };
-            let _ = tx.send(CursorUpdate::Shape(shape));
-            let _ = tx.send(CursorUpdate::Visible(true));
+            let _ = tx.try_send(CursorUpdate::Shape(shape));
+            let _ = tx.try_send(CursorUpdate::Visible(true));
             Some(Box::new(Guard(self.cursor_watchers.clone())))
         }
     }
@@ -1775,7 +1888,7 @@ mod tests {
         let first_ok = created.iter().position(|e| e == "oktest:0").expect("never switched");
         assert_eq!(dead(&created[..first_ok]), 3, "first session tries the dead encoder 3 times: {created:?}");
         // 第二次连接：自动选到它时直接换，最多再建一次
-        assert!(dead(&created[first_ok..]) <= 1, "second session skips the dead encoder: {created:?}");
+        assert!(dead(&created[first_ok..]) == 0, "second session skips the dead encoder: {created:?}");
     }
 
     /// 2026-12-11 GUOSHUCHENG：NVENC 一帧不出，换到 Quick Sync 后 WGC 采集又起不来。
@@ -2260,5 +2373,76 @@ mod tests {
         let _ = host_task.await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!pong_within(&c.conn, Duration::from_millis(500)).await, "datagram task leaked after cancel");
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_follows_real_input_even_before_video_starts() {
+        let (c, task) = start(Arc::new(MockFactory::default()), HostSessionConfig {
+            idle_timeout: Some(Duration::from_millis(500)), ..Default::default()
+        }).await;
+        let mut input = c.conn.open_uni().await.unwrap();
+        input.write_all(&[STREAM_TAG_INPUT]).await.unwrap();
+        for x in 0..6 {
+            input.write_all(&InputEvent::MouseMove { x, y: 1 }.encode()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        assert!(!task.is_finished());
+        let summary = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        assert_eq!(summary.input_events, 6);
+    }
+
+    #[tokio::test]
+    async fn stalled_first_frame_switches_wgc_to_dxgi() {
+        let factory = Arc::new(MockFactory::default());
+        let (mut c, task) = start(factory.clone(), HostSessionConfig {
+            stall_timeout: Duration::from_millis(120), ..Default::default()
+        }).await;
+        write_control(&mut c.tx, &ControlMessage::StartStream {
+            profile: VideoProfile::default(), monitor_index: -1,
+        }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while factory.created.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(factory.created.lock().unwrap()[1].0, CaptureApi::Dxgi);
+        c.conn.close(0u32.into(), b"done");
+        assert!(task.await.unwrap().fell_back_to_dxgi);
+    }
+
+    #[tokio::test]
+    async fn stop_and_resume_manage_auxiliary_streams_and_refresh_audio_source() {
+        async fn wait_for(counter: &AtomicUsize, value: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while counter.load(Ordering::Relaxed) != value {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+        }
+        let f = Arc::new(MockFactory::default());
+        let (mut c, _task) = start(f.clone(), HostSessionConfig::default()).await;
+        let start = ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 };
+        write_control(&mut c.tx, &ControlMessage::SetAudio { enabled: true }).await.unwrap();
+        write_control(&mut c.tx, &ControlMessage::SetCursorMode { embedded: false }).await.unwrap();
+        write_control(&mut c.tx, &start).await.unwrap();
+        wait_for(&f.cursor_watchers, 1).await;
+        wait_for(&f.audio_starts, 1).await;
+        f.audio_generation.store(1, Ordering::Relaxed);
+        wait_for(&f.audio_starts, 2).await;
+        write_control(&mut c.tx, &ControlMessage::StopStream).await.unwrap();
+        wait_for(&f.cursor_watchers, 0).await;
+        drain_datagrams(&c.conn).await;
+        assert!(tokio::time::timeout(Duration::from_millis(100), c.conn.read_datagram()).await.is_err());
+        write_control(&mut c.tx, &start).await.unwrap();
+        wait_for(&f.cursor_watchers, 1).await;
+        wait_for(&f.audio_starts, 3).await;
+    }
+
+    #[test]
+    fn small_mtu_rejects_unrepresentable_keyframe_before_advancing_seq() {
+        let mut seq = 9;
+        let payload = video_payload_size(Some(VIDEO_HEADER_LEN + 64)).unwrap();
+        assert!(packetize_bytes(1, 0, Codec::H264, true, Bytes::from(vec![1; 8192 * 64 + 1]), payload, &mut seq).is_err());
+        assert_eq!(seq, 9);
     }
 }

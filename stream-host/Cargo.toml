@@ -11,3 +11,4 @@ quinn.workspace = true
 serde.workspace = true
 stream-proto = { path = "../stream-proto" }
 tokio.workspace = true
+tokio-util.workspace = true

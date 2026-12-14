@@ -40,6 +40,7 @@ pub struct PlayoutClock {
     mode: LatencyMode,
     /// (收齐时刻, 传输时间 ms)
     samples: VecDeque<(Instant, f64)>,
+    scratch: Vec<f64>,
     delay_ms: f64,
     last_step_down: Instant,
     last_due: Option<Instant>,
@@ -50,6 +51,7 @@ impl PlayoutClock {
         let mut clock = Self {
             mode,
             samples: VecDeque::new(),
+            scratch: Vec::new(),
             delay_ms: 0.0,
             last_step_down: Instant::now(),
             last_due: None,
@@ -86,9 +88,10 @@ impl PlayoutClock {
                 self.samples.pop_front();
             }
             let base = self.samples.iter().map(|(_, t)| *t).fold(f64::INFINITY, f64::min);
-            let mut extra: Vec<f64> = self.samples.iter().map(|(_, t)| t - base).collect();
-            extra.sort_by(f64::total_cmp);
-            let p95 = extra[(extra.len() * 95 / 100).min(extra.len() - 1)];
+            self.scratch.clear();
+            self.scratch.extend(self.samples.iter().map(|(_, t)| t - base));
+            let index = self.scratch.len() * 95 / 100;
+            let p95 = *self.scratch.select_nth_unstable_by(index, f64::total_cmp).1;
             let target = (p95 + MARGIN_MS).clamp(min, max);
             if target > self.delay_ms {
                 self.delay_ms = (self.delay_ms + STEP_UP_MS).min(target);
