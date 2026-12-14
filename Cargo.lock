@@ -252,6 +252,7 @@ dependencies = [
  "gpui-kit",
  "media-mac",
  "media-win",
+ "parking_lot",
  "peerlink",
  "quinn",
  "raw-window-handle",
@@ -4659,6 +4660,7 @@ dependencies = [
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",
+ "parking_lot",
  "stream-client",
  "stream-host",
  "stream-proto",
@@ -5943,6 +5945,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -7636,6 +7639,7 @@ dependencies = [
  "serde",
  "stream-proto",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -7649,6 +7653,7 @@ dependencies = [
  "serde",
  "stream-proto",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -7666,6 +7671,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

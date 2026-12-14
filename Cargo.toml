@@ -27,3 +27,5 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "io-util", "signal", "sync", "time"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+parking_lot = "0.12.5"

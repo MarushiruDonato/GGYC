@@ -23,11 +23,38 @@ const MAX_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// 运行中隔这么久清理一次。
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
+/// 每个常驻进程每小时最多两份日志，其中最后 1 MiB 留给警告。
+const HOURLY_BYTES: u64 = 2 * MAX_FILE_BYTES;
+const WARN_RESERVE: u64 = 1024 * 1024;
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+struct Budget {
+    hour: u64,
+    bytes: u64,
+}
+
+impl Budget {
+    fn allow(&mut self, elapsed: Duration, level: Level, bytes: u64) -> bool {
+        let hour = elapsed.as_secs() / 3600;
+        if hour > self.hour {
+            self.hour = hour;
+            self.bytes = 0;
+        }
+        let limit = if level == Level::Warn { HOURLY_BYTES } else { HOURLY_BYTES - WARN_RESERVE };
+        if self.bytes.saturating_add(bytes) > limit {
+            return false;
+        }
+        self.bytes += bytes;
+        true
+    }
+}
 
 struct Current {
     file: File,
     path: PathBuf,
     written: u64,
+    budget: Budget,
 }
 
 struct Log {
@@ -41,7 +68,10 @@ static LOG: OnceLock<Log> = OnceLock::new();
 
 /// (年, 月, 日, 时, 分, 秒, 毫秒)，UTC。
 fn utc_now() -> (i64, u32, u32, u32, u32, u32, u32) {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    utc_parts(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default())
+}
+
+fn utc_parts(since: Duration) -> (i64, u32, u32, u32, u32, u32, u32) {
     let secs = since.as_secs() as i64;
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400) as u32);
     // 公历换算（Howard Hinnant 的 civil_from_days）
@@ -62,7 +92,7 @@ pub fn init(dir: &Path, role: &str) -> io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let (path, file) = create_file(dir, role)?;
     let log = Log {
-        current: Mutex::new(Current { file, path: path.clone(), written: 0 }),
+        current: Mutex::new(Current { file, path: path.clone(), written: 0, budget: Budget::default() }),
         started: Instant::now(),
         dir: dir.to_path_buf(),
         role: role.to_string(),
@@ -75,9 +105,8 @@ pub fn init(dir: &Path, role: &str) -> io::Result<PathBuf> {
     // 常驻进程定时清理；短命令（connect、probe 等）进程退出时这个线程跟着结束
     let _ = std::thread::Builder::new().name("ggyc-log-prune".into()).spawn(|| loop {
         std::thread::sleep(PRUNE_EVERY);
-        if let Some(log) = LOG.get() {
-            let current = log.current.lock().map(|c| c.path.clone()).unwrap_or_default();
-            prune(&log.dir, &current, SystemTime::now());
+        if let Some(log) = LOG.get() && let Ok(current) = log.current.lock() {
+            prune(&log.dir, &current.path, SystemTime::now());
         }
     });
     Ok(path)
@@ -85,15 +114,29 @@ pub fn init(dir: &Path, role: &str) -> io::Result<PathBuf> {
 
 fn create_file(dir: &Path, role: &str) -> io::Result<(PathBuf, File)> {
     let (y, mo, d, h, mi, s, _) = utc_now();
-    let mut path = dir.join(format!("{role}-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}Z.log"));
-    // 同一秒里换文件时（极少见）别覆盖刚写完的那个
-    let mut n = 1;
-    while path.exists() {
-        path = dir.join(format!("{role}-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}Z-{n}.log"));
-        n += 1;
+    let stem = format!("{role}-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}Z");
+    create_unique(dir, &stem)
+}
+
+fn create_unique(dir: &Path, stem: &str) -> io::Result<(PathBuf, File)> {
+    for n in 0..10_000 {
+        let name = if n == 0 { format!("{stem}.log") } else { format!("{stem}-{n}.log") };
+        let path = dir.join(name);
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // 禁止另一进程轮换时删掉当前仍在写的文件，允许诊断工具读取。
+            options.share_mode(1);
+        }
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
     }
-    let file = File::create(&path)?;
-    Ok((path, file))
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "too many log file collisions"))
 }
 
 /// 当前日志文件的路径；还没开始写日志时为 None。
@@ -129,7 +172,7 @@ fn pick_for_removal(logs: &mut Vec<(PathBuf, u64, SystemTime)>, now: SystemTime,
     let (mut count, mut total) = (1usize, kept_bytes);
     for (path, len, modified) in logs.drain(..) {
         let old = now.duration_since(modified).is_ok_and(|age| age > KEEP_AGE);
-        if old || count >= KEEP_FILES || total + len > MAX_TOTAL_BYTES {
+        if old || count >= KEEP_FILES || total.saturating_add(len) > MAX_TOTAL_BYTES {
             remove.push(path);
         } else {
             count += 1;
@@ -189,6 +232,11 @@ fn format_line(date: (i64, u32, u32, u32, u32, u32, u32), elapsed: f64, level: L
         out.push_str(if i == 0 { &prefix } else { &indent });
         out.push_str(line.trim_start_matches([' ']).trim_end());
         out.push('\n');
+        if out.len() > MAX_LINE_BYTES {
+            out.truncate(out.floor_char_boundary(MAX_LINE_BYTES - 4));
+            out.push_str("…\n");
+            break;
+        }
     }
     if body.is_empty() {
         out.push_str(prefix.trim_end());
@@ -200,23 +248,26 @@ fn format_line(date: (i64, u32, u32, u32, u32, u32, u32), elapsed: f64, level: L
 /// 写一条（可以是多行）。一般用 [`log!`] / [`warn!`] 宏。
 pub fn write_at(level: Level, args: fmt::Arguments<'_>) {
     let Some(log) = LOG.get() else { return };
-    let elapsed = log.started.elapsed().as_secs_f64();
-    let line = format_line(utc_now(), elapsed, level, &args.to_string());
-    let Ok(mut cur) = log.current.lock() else { return };
-    if cur.written >= MAX_FILE_BYTES
-        && let Ok((path, file)) = create_file(&log.dir, &log.role)
-    {
-        let _ = writeln!(cur.file, "(continued in {})", path.file_name().unwrap_or_default().to_string_lossy());
-        *cur = Current { file, path, written: 0 };
-    }
-    if cur.file.write_all(line.as_bytes()).is_ok() {
-        cur.written += line.len() as u64;
-    }
+    let line = format_line(utc_now(), log.started.elapsed().as_secs_f64(), level, &args.to_string());
+    append_line(log, level, &line);
 }
 
-/// 按普通级别写一条。
-pub fn write(args: fmt::Arguments<'_>) {
-    write_at(Level::Info, args);
+fn append_line(log: &Log, level: Level, line: &str) {
+    let Ok(mut cur) = log.current.lock() else { return };
+    let len = line.len() as u64;
+    if !cur.budget.allow(log.started.elapsed(), level, len) {
+        return;
+    }
+    if cur.written.saturating_add(len) > MAX_FILE_BYTES {
+        let Ok((path, file)) = create_file(&log.dir, &log.role) else { return };
+        cur.file = file;
+        cur.path = path;
+        cur.written = 0;
+        prune(&log.dir, &cur.path, SystemTime::now());
+    }
+    if cur.file.write_all(line.as_bytes()).is_ok() {
+        cur.written += len;
+    }
 }
 
 /// 只写进日志文件（INFO）。
@@ -291,17 +342,49 @@ mod tests {
 
     #[test]
     fn date_conversion_matches_known_values() {
-        // 只检查换算公式本身：1970-01-01 之后第 20_000 天是 2024-10-04
-        let days = 20_000i64;
-        let z = days + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z.rem_euclid(146_097);
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let day = doy - (153 * mp + 2) / 5 + 1;
-        let month = if mp < 10 { mp + 3 } else { mp - 9 };
-        let year = yoe + era * 400 + i64::from(month <= 2);
-        assert_eq!((year, month, day), (2024, 10, 4));
+        assert_eq!(utc_parts(Duration::ZERO), (1970, 1, 1, 0, 0, 0, 0));
+        assert_eq!(utc_parts(Duration::from_secs(20_000 * 86400)), (2024, 10, 4, 0, 0, 0, 0));
+        assert_eq!(utc_parts(Duration::from_millis(951_868_799_999)), (2000, 2, 29, 23, 59, 59, 999));
+    }
+
+    #[test]
+    fn log_budget_survives_rotation_and_reserves_warnings() {
+        let mut budget = Budget::default();
+        assert!(budget.allow(Duration::ZERO, Level::Info, HOURLY_BYTES - WARN_RESERVE));
+        assert!(!budget.allow(Duration::ZERO, Level::Info, 1));
+        assert!(budget.allow(Duration::ZERO, Level::Warn, WARN_RESERVE));
+        assert!(!budget.allow(Duration::from_secs(3599), Level::Warn, 1));
+        assert!(budget.allow(Duration::from_secs(3600), Level::Info, 1));
+    }
+
+    #[test]
+    fn multiline_records_are_bounded_at_utf8_boundaries() {
+        let line = format_line(AT, 0.0, Level::Warn, &"测试\n".repeat(5000));
+        assert!(line.len() <= MAX_LINE_BYTES);
+        assert!(line.ends_with("…\n"));
+    }
+
+    #[test]
+    fn exclusive_creation_and_rotation_keep_existing_content_and_prune_immediately() {
+        let dir = std::env::temp_dir().join(format!("ggyc-log-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let old = dir.join("first.log");
+        std::fs::write(&old, b"keep").unwrap();
+        let (path, file) = create_unique(&dir, "first").unwrap();
+        assert_eq!(path, dir.join("first-1.log"));
+        assert_eq!(std::fs::read(old).unwrap(), b"keep");
+        for i in 0..KEEP_FILES {
+            std::fs::write(dir.join(format!("old{i}.log")), b"x").unwrap();
+        }
+        let log = Log {
+            dir: dir.clone(), role: "test".to_owned(), started: Instant::now(),
+            current: Mutex::new(Current { file, path, written: MAX_FILE_BYTES, budget: Budget::default() }),
+        };
+        append_line(&log, Level::Info, "next");
+        assert_eq!(std::fs::read(&log.current.lock().unwrap().path).unwrap(), b"next");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEEP_FILES);
+        drop(log);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
