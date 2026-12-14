@@ -1,0 +1,90 @@
+name: Release
+
+# 推送版本标签（vX.Y.Z，要和工作区 Cargo.toml 的版本号一致）时构建安装包，并创建草稿 Release；
+# 确认安装包没问题后在 GitHub 上手动点发布。
+# 手动触发只构建，安装包存为构建产物，不创建 Release。
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 读取版本号并核对标签
+        id: version
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "标签 $env:GITHUB_REF_NAME 和 Cargo.toml 的版本号 $version 对不上"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: 准备 Rust 工具链
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --no-self-update
+          rustup override set stable-x86_64-pc-windows-msvc
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 准备打包工具（Inno Setup、objdump）
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if (-not (Test-Path $iscc)) { throw "Inno Setup 安装失败" }
+          }
+          if (-not (Get-Command objdump -ErrorAction SilentlyContinue) -and -not (Test-Path C:\msys64\mingw64\bin\objdump.exe)) {
+            C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed mingw-w64-x86_64-binutils
+            if (-not (Test-Path C:\msys64\mingw64\bin\objdump.exe)) { throw "objdump 安装失败" }
+          }
+
+      - name: 拉取 GStreamer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .\scripts\fetch-gstreamer.ps1
+
+      - name: 编译自建 GStreamer 插件
+        run: .\native\build.ps1
+
+      - name: 编译并制作安装包
+        run: .\scripts\build-installer.ps1
+
+      - name: 计算安装包的 SHA-256
+        id: installer
+        run: |
+          $file = Get-Item "target\installer\GGYC-Setup-${{ steps.version.outputs.version }}.exe"
+          $sha = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLower()
+          "$sha  $($file.Name)" | Set-Content "$($file.FullName).sha256" -Encoding ascii
+          "path=$($file.FullName)" >> $env:GITHUB_OUTPUT
+          "sha256=$sha" >> $env:GITHUB_OUTPUT
+          Write-Host "$($file.Name)  $([math]::Round($file.Length / 1MB, 1)) MB  $sha"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GGYC-Setup-${{ steps.version.outputs.version }}
+          path: |
+            ${{ steps.installer.outputs.path }}
+            ${{ steps.installer.outputs.path }}.sha256
+          if-no-files-found: error
+
+      - name: 创建草稿 Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = "安装包 SHA-256：``${{ steps.installer.outputs.sha256 }}```n`n安装包没有代码签名，Windows SmartScreen 可能会弹出提示。"
+          gh release create $env:GITHUB_REF_NAME "${{ steps.installer.outputs.path }}" "${{ steps.installer.outputs.path }}.sha256" `
+            --repo $env:GITHUB_REPOSITORY --title "GG远程 ${{ steps.version.outputs.version }}" --notes $notes --generate-notes --draft
+          if ($LASTEXITCODE -ne 0) { throw "创建 Release 失败" }
