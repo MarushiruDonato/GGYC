@@ -59,8 +59,19 @@ SYSTEM_RUNTIME = ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"]
 
 
 def imports(path):
-    text = subprocess.run([OBJDUMP, "-p", path], capture_output=True, text=True, errors="replace").stdout
-    return {m.lower() for m in re.findall(r"DLL Name: (\S+)", text)}
+    try:
+        result = subprocess.run(
+            [OBJDUMP, "-p", path], capture_output=True, text=True, errors="replace",
+            check=True, timeout=60,
+        )
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f"objdump 无法读取 {path}（退出码 {exc.returncode}）: {exc.stderr.strip()}")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        sys.exit(f"无法执行 {OBJDUMP} 检查 {path}: {exc}")
+    names = {name.lower() for name in re.findall(r"DLL Name:\s+(\S+)", result.stdout)}
+    if not names:
+        sys.exit(f"objdump 未从 {path} 读到任何 DLL 依赖，请检查工具和文件格式")
+    return names
 
 
 def main():
@@ -71,7 +82,7 @@ def main():
     if missing:
         sys.exit(f"找不到插件: {missing}")
 
-    seen, queue = set(), [EXE, *plugins, *custom]
+    seen, queue = set(), [EXE, CLI_EXE, *plugins, *custom]
     while queue:
         for name in imports(queue.pop()):
             if name in available and name not in seen:
@@ -81,7 +92,10 @@ def main():
     if not os.path.isfile(NOTICES):
         sys.exit("找不到 THIRD-PARTY-NOTICES.txt，先运行 python scripts/gen-third-party-notices.py")
 
-    shutil.rmtree(OUT, ignore_errors=True)
+    if os.path.lexists(OUT):
+        if os.path.islink(OUT) or (hasattr(os.path, "isjunction") and os.path.isjunction(OUT)):
+            sys.exit(f"暂存目录不能是链接: {OUT}")
+        shutil.rmtree(OUT)
     os.makedirs(os.path.join(OUT, "gst-plugins"))
     os.makedirs(os.path.join(OUT, "plugins"))
     for plugin in custom:

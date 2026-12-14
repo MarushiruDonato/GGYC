@@ -38,6 +38,6 @@ export PKG_CONFIG="$GGYC_PKG_CONFIG"
 export PKG_CONFIG_LIBDIR="$GGYC_PC_DIR"
 export PKG_CONFIG_PATH="$GGYC_PC_DIR"
 export GSTREAMER_1_0_ROOT_MSVC_X86_64=""
-# framework 的 dylib 用 @rpath 安装名，运行时需要 rpath（见 media-mac/build.rs）
+# framework 的 dylib 用 @rpath 安装名，运行时需要 rpath（见 app/build.rs）
 export GGYC_GST_LIB_DIR="$GGYC_GST_LIB"
 export DYLD_FALLBACK_LIBRARY_PATH="$GGYC_GST_LIB${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"

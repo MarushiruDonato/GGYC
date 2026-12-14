@@ -23,6 +23,7 @@
 
 #define AppName "GG远程"
 #define AppExe "ggyc.exe"
+#define CliExe "ggyc-cli.exe"
 #define FirewallRule "GG远程"
 
 [Setup]
@@ -64,6 +65,9 @@ zh.UninstallTitle=卸载 GG远程
 zh.UninstallPrompt=即将从这台电脑上卸载 GG远程。
 zh.DeleteData=同时删除本机的设备身份、配对记录和设置（包括系统服务的）
 zh.DeleteDataHint=删除后，这台电脑再装上 GG远程就是一台新设备，需要和其他设备重新配对。不勾选则保留，以后重装可以直接接着用。
+zh.DeleteMachineData=仅删除 GG远程 系统服务的设备身份与配对记录
+zh.KeepOtherUserHint=当前提权账户与桌面用户不同或无法核对。将保留所有用户的设置和开机自启项。
+zh.StopFailed=无法确认 GG远程 已正常停止，请稍后重试。为保护服务和正在运行的程序，已取消本次操作。
 zh.UninstallButton=卸载
 zh.CancelButton=取消
 
@@ -81,6 +85,7 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 ; 防火墙：按程序放行（打洞时端口是临时分配的，按端口放行不全），先删旧规则免得重复
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#FirewallRule}"""; Flags: runhidden; StatusMsg: "正在设置防火墙…"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#FirewallRule}"" dir=in action=allow program=""{app}\{#AppExe}"" enable=yes profile=any"; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#FirewallRule}"" dir=in action=allow program=""{app}\{#CliExe}"" enable=yes profile=any"; Flags: runhidden
 ; 登记“以管理员权限启动”的计划任务：程序普通权限启动时经它换成管理员进程（不弹 UAC），
 ; 否则远程时任务管理器这类管理员窗口收不到键鼠
 Filename: "{app}\{#AppExe}"; Parameters: "elevation-task install"; Flags: runhidden; StatusMsg: "正在设置启动方式…"
@@ -96,39 +101,168 @@ Filename: "{app}\{#AppExe}"; Parameters: "elevation-task remove"; Flags: runhidd
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#FirewallRule}"""; Flags: runhidden; RunOnceId: "DelFirewall"
 
 [Code]
-var
-  DeleteUserData: Boolean;
-  { 安装前 GG远程 的界面程序是否开着（不算系统服务和它拉起的代理进程） }
-  AppWasRunning: Boolean;
-
-{ 结束正在运行的 GG远程（关窗口只会缩到托盘，所以直接结束进程）。
-  系统服务要先正常停掉：服务进程也是 ggyc.exe，直接结束会被服务管理器当成崩溃，几秒后又拉起来。
-  停服务用 sc.exe 而不是程序自己：旧版本还不认识 service 命令。 }
-procedure StopRunningApp;
-var
-  ResultCode, I: Integer;
-begin
-  if Exec(ExpandConstant('{sys}\sc.exe'), 'stop GGYC', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
-  begin
-    { sc stop 只发出停止请求；服务停下（代理进程也结束）一般不到一秒，最多等 10 秒 }
-    for I := 1 to 20 do
-    begin
-      Sleep(500);
-      Exec(ExpandConstant('{cmd}'), '/c sc.exe query GGYC | find "STOPPED"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      if ResultCode = 0 then
-        break;
-    end;
+type
+  TServiceStatus = record
+    ServiceType, State, ControlsAccepted, Win32ExitCode, ServiceExitCode, CheckPoint, WaitHint: LongWord;
   end;
-  { 服务停下后还在的 ggyc.exe 就是界面程序（服务没停下来时可能把代理进程也算进去，最多是多拉起一次界面程序） }
-  AppWasRunning := Exec(ExpandConstant('{cmd}'), '/c tasklist.exe /FI "IMAGENAME eq {#AppExe}" /NH | find /I "{#AppExe}"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExe} /IM ggyc-cli.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(500);
+
+function OpenSCManager(Machine, Database, Access: LongWord): THandle;
+  external 'OpenSCManagerW@advapi32.dll stdcall';
+function OpenService(Manager: THandle; Name: String; Access: LongWord): THandle;
+  external 'OpenServiceW@advapi32.dll stdcall';
+function QueryServiceStatus(Service: THandle; var Status: TServiceStatus): Boolean;
+  external 'QueryServiceStatus@advapi32.dll stdcall';
+function ControlService(Service: THandle; Control: LongWord; var Status: TServiceStatus): Boolean;
+  external 'ControlService@advapi32.dll stdcall';
+function CloseServiceHandle(Handle: THandle): Boolean;
+  external 'CloseServiceHandle@advapi32.dll stdcall';
+function GetShellWindow: HWND;
+  external 'GetShellWindow@user32.dll stdcall';
+function GetWindowThreadProcessId(Window: HWND; var Pid: LongWord): LongWord;
+  external 'GetWindowThreadProcessId@user32.dll stdcall';
+function GetCurrentProcessId: LongWord;
+  external 'GetCurrentProcessId@kernel32.dll stdcall';
+
+var
+  DeleteUserData, SameUser, AppWasRunning: Boolean;
+
+{ 直接检查 SCM 数字状态，不依赖系统语言。停止超时或权限不足时中止，
+  绝不强杀服务，避免 SCM 在升级途中自动重启它。 }
+function StopServiceAndWait: Boolean;
+var
+  Manager, Service: THandle;
+  Status: TServiceStatus;
+  I: Integer;
+  Sent: Boolean;
+begin
+  Result := False;
+  Manager := OpenSCManager(0, 0, 1); { SC_MANAGER_CONNECT }
+  if Manager = 0 then exit;
+  try
+    Service := OpenService(Manager, 'GGYC', $24); { QUERY_STATUS | STOP }
+    if Service = 0 then
+    begin
+      Result := DLLGetLastError = 1060; { ERROR_SERVICE_DOES_NOT_EXIST }
+      exit;
+    end;
+    try
+      Sent := False;
+      for I := 0 to 120 do
+      begin
+        if not QueryServiceStatus(Service, Status) then exit;
+        if Status.State = 1 then  { SERVICE_STOPPED }
+        begin
+          Result := True;
+          exit;
+        end;
+        if not Sent and (Status.State <> 2) and (Status.State <> 3) then
+        begin
+          if not ControlService(Service, 1, Status) then
+            if DLLGetLastError <> 1062 then exit;
+          Sent := True;
+        end;
+        Sleep(250);
+      end;
+    finally
+      CloseServiceHandle(Service);
+    end;
+  finally
+    CloseServiceHandle(Manager);
+  end;
+end;
+
+function WmiService: Variant;
+var
+  Locator: Variant;
+begin
+  Locator := CreateOleObject('WbemScripting.SWbemLocator');
+  Result := Locator.ConnectServer('.', 'root\cimv2');
+end;
+
+function OwnerSid(Wmi: Variant; Pid: LongWord): String;
+var
+  Process, Owner: Variant;
+begin
+  Result := '';
+  Process := Wmi.Get('Win32_Process.Handle="' + IntToStr(Pid) + '"');
+  Owner := Process.ExecMethod_('GetOwnerSid');
+  if Owner.ReturnValue = 0 then Result := Owner.Sid;
+end;
+
+{ 从其他用户账户提权后 HKCU 和 LocalAppData 指向管理员。仅在桌面 Shell 和
+  卸载进程的所有者 SID 一致时才操作用户数据。无 Shell 的静默卸载也保留。 }
+function IsDesktopUser: Boolean;
+var
+  ShellPid: LongWord;
+  Wmi: Variant;
+  Sid: String;
+begin
+  Result := False;
+  try
+    ShellPid := 0;
+    GetWindowThreadProcessId(GetShellWindow, ShellPid);
+    if ShellPid = 0 then exit;
+    Wmi := WmiService;
+    Sid := OwnerSid(Wmi, ShellPid);
+    Result := (Sid <> '') and (Sid = OwnerSid(Wmi, GetCurrentProcessId));
+  except
+    Log('Cannot verify the desktop user. Keeping per-user data. ' + GetExceptionMessage);
+  end;
+end;
+
+{ 仅关闭当前安装目录下的进程，不碰开发目录的同名程序。 }
+function StopRunningApp: Boolean;
+var
+  Wmi, Processes, Process: Variant;
+  I, Attempt: Integer;
+  Path, Gui, Cli: String;
+  Found: Boolean;
+begin
+  Result := False;
+  if not StopServiceAndWait then exit;
+  Gui := ExpandConstant('{app}\{#AppExe}');
+  Cli := ExpandConstant('{app}\{#CliExe}');
+  if not FileExists(Gui) and not FileExists(Cli) then
+  begin
+    Result := True;
+    exit;
+  end;
+  try
+    Wmi := WmiService;
+    for Attempt := 0 to 20 do
+    begin
+      Found := False;
+      Processes := Wmi.ExecQuery('SELECT * FROM Win32_Process WHERE Name="{#AppExe}" OR Name="{#CliExe}"');
+      for I := 0 to Processes.Count - 1 do
+      begin
+        Process := Processes.ItemIndex(I);
+        if not VarIsNull(Process.ExecutablePath) then
+        begin
+          Path := Process.ExecutablePath;
+          if (CompareText(Path, Gui) = 0) or (CompareText(Path, Cli) = 0) then
+          begin
+            Found := True;
+            if CompareText(Path, Gui) = 0 then AppWasRunning := True;
+            if Attempt = 0 then Process.Terminate(0);
+          end;
+        end;
+      end;
+      if not Found then
+      begin
+        Result := True;
+        exit;
+      end;
+      Sleep(250);
+    end;
+  except
+    Log('Cannot close GGYC. ' + GetExceptionMessage);
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  StopRunningApp;
   Result := '';
+  if not StopRunningApp then Result := CustomMessage('StopFailed');
 end;
 
 { 完成页上“启动 GG远程”的勾选项：升级前程序开着的话已经自动拉起了，不再给 }
@@ -161,9 +295,11 @@ var
   OkButton, CancelButton: TNewButton;
 begin
   DeleteUserData := False;
+  SameUser := IsDesktopUser;
   if UninstallSilent then
   begin
-    Result := True;
+    Result := StopRunningApp;
+    if not Result then Log(CustomMessage('StopFailed'));
     exit;
   end;
 
@@ -184,7 +320,8 @@ begin
     Check.Top := ScaleY(50);
     Check.Width := Form.ClientWidth - ScaleX(40);
     Check.Height := ScaleY(20);
-    Check.Caption := CustomMessage('DeleteData');
+    if SameUser then Check.Caption := CustomMessage('DeleteData')
+    else Check.Caption := CustomMessage('DeleteMachineData');
     Check.Checked := False;
 
     Hint := TNewStaticText.Create(Form);
@@ -195,7 +332,8 @@ begin
     Hint.AutoSize := False;
     Hint.WordWrap := True;
     Hint.Height := ScaleY(48);
-    Hint.Caption := CustomMessage('DeleteDataHint');
+    if SameUser then Hint.Caption := CustomMessage('DeleteDataHint')
+    else Hint.Caption := CustomMessage('KeepOtherUserHint');
 
     OkButton := TNewButton.Create(Form);
     OkButton.Parent := Form;
@@ -224,19 +362,23 @@ begin
   end;
 
   if Result then
-    StopRunningApp;
+  begin
+    Result := StopRunningApp;
+    if not Result then MsgBox(CustomMessage('StopFailed'), mbError, MB_OK);
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
   begin
-    { 程序自己写的开机自启项 }
-    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'GGYC');
-    if DeleteUserData then
+    if SameUser and IsDesktopUser then
     begin
-      DelTree(ExpandConstant('{localappdata}\GGYC'), True, True, True);
-      DelTree(ExpandConstant('{commonappdata}\GGYC'), True, True, True);
+      RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'GGYC');
+      if DeleteUserData then
+        DelTree(ExpandConstant('{localappdata}\GGYC'), True, True, True);
     end;
+    if DeleteUserData then
+      DelTree(ExpandConstant('{commonappdata}\GGYC'), True, True, True);
   end;
 end;
