@@ -51,26 +51,18 @@ pub fn init_dpi_awareness() {
 /// 控制端用的 GStreamer 初始化：只用官方插件（解析、D3D11 解码和上屏、Opus、WASAPI），不需要自建插件。
 ///
 /// 程序旁边有 `gst-plugins` 目录时（免安装包），只从那里加载插件，这样目标机器不用安装 GStreamer。
-/// 可以重复调用、从多个线程调用：环境变量只在第一次设置（见 [`prepare_gstreamer_env`]），`gst::init` 本身幂等。
+/// 可重复调用。安装包的插件路径已由入口在起线程前设置，后续不更改环境。
 pub fn init_gstreamer_client() -> Result<()> {
-    use_bundled_plugins();
     gstreamer::init().context("GStreamer 初始化失败")
 }
 
 /// 准备 GStreamer 要用的环境变量（免安装包的插件目录、插件注册表缓存位置），整个进程只做一次。
 ///
-/// 里面要改环境变量（`std::env::set_var`）：别的线程同时读环境变量是未定义行为（Rust 2024 起是 `unsafe`）。
-/// 请在 `main` 一开始、起 Tokio 运行时和其他线程之前调用一次；之后再调用（包括
-/// [`init_gstreamer_client`]、[`init_gstreamer`] 内部的调用）什么也不做。
-pub fn prepare_gstreamer_env() {
+/// # Safety
+/// 只应在进程入口、启动其他线程和 GStreamer 之前调用，避免任何线程看到只配置了部分路径的环境。
+pub unsafe fn prepare_gstreamer_env() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(use_bundled_plugins_once);
-}
-
-/// 程序旁边有 `gst-plugins` 目录时（免安装包），让 GStreamer 只从那里找官方插件。要在 GStreamer 初始化之前调用。
-/// 只做一次（见 [`prepare_gstreamer_env`]）。
-fn use_bundled_plugins() {
-    prepare_gstreamer_env();
 }
 
 fn use_bundled_plugins_once() {
@@ -140,8 +132,11 @@ fn scan_plugins_in_child() {
 }
 
 /// `scan-gst-plugins` 子命令：只初始化 GStreamer（扫描插件并写注册表缓存）就退出。
-pub fn scan_gst_plugins() -> Result<()> {
-    use_bundled_plugins();
+///
+/// # Safety
+/// 与 [`prepare_gstreamer_env`] 要求相同，仅在扫描子进程入口调用。
+pub unsafe fn scan_gst_plugins() -> Result<()> {
+    unsafe { prepare_gstreamer_env() };
     gstreamer::init().context("GStreamer 初始化失败")
 }
 
@@ -238,6 +233,8 @@ pub fn forward_gst_warnings() {
     ONCE.call_once(|| {
         static WINDOW: AtomicU64 = AtomicU64::new(0);
         static LINES: AtomicU32 = AtomicU32::new(0);
+        static WARNINGS: AtomicU32 = AtomicU32::new(0);
+        static ERRORS: AtomicU32 = AtomicU32::new(0);
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         gstreamer::log::set_active(true);
         gstreamer::log::set_default_threshold(gstreamer::DebugLevel::Warning);
@@ -251,10 +248,17 @@ pub fn forward_gst_warnings() {
             let window = start.elapsed().as_secs() / GST_LOG_WINDOW_SECS;
             if WINDOW.swap(window, Ordering::Relaxed) != window {
                 LINES.store(0, Ordering::Relaxed);
+                WARNINGS.store(0, Ordering::Relaxed);
+                ERRORS.store(0, Ordering::Relaxed);
             }
-            let n = LINES.fetch_add(1, Ordering::Relaxed);
+            let budget = match level {
+                gstreamer::DebugLevel::Error => &ERRORS,
+                gstreamer::DebugLevel::Warning => &WARNINGS,
+                _ => &LINES,
+            };
+            let n = budget.fetch_add(1, Ordering::Relaxed);
             if n == GST_LOG_LINES_PER_WINDOW {
-                diag::warn!("gst: too many GStreamer log lines, muting until the next {GST_LOG_WINDOW_SECS} s window");
+                diag::warn!("gst: too many GStreamer {level:?} log lines, muting until the next {GST_LOG_WINDOW_SECS} s window");
             }
             if n >= GST_LOG_LINES_PER_WINDOW {
                 return;
@@ -292,7 +296,6 @@ pub fn init_gstreamer(plugin_dir: &Path) -> Result<()> {
         .with_context(|| format!("找不到插件目录 {}", plugin_dir.display()))?;
 
     // 免安装包里官方插件在程序旁边的 gst-plugins 目录，目标机器不用安装 GStreamer
-    use_bundled_plugins();
     gstreamer::init().context("GStreamer 初始化失败")?;
 
     let registry = gstreamer::Registry::get();
@@ -382,6 +385,22 @@ fn plugin_filename_for_factory(factory_name: &str) -> Result<PathBuf> {
         .filename()
         .with_context(|| format!("插件 {} 没有文件路径", plugin.name()))?;
     Ok(filename)
+}
+
+fn start_pipeline(pipeline: &gstreamer::Pipeline) -> anyhow::Result<()> {
+    use gstreamer::{State, prelude::*};
+    if let Err(err) = pipeline.set_state(State::Playing) {
+        let _ = pipeline.set_state(State::Null);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn test_plugin_dir() -> PathBuf {
+    std::env::var_os("GGYC_GST_PLUGIN_DIR").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../native/build/plugins")
+    })
 }
 
 #[cfg(test)]

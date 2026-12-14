@@ -56,6 +56,7 @@ impl VideoPipelineFactory for WinPipelineFactory {
     fn encoder_gave_up(&self, id: &str) {
         // NVENC 打不开会话多半是插件缓存里登记的数据坏了（见 `crate::scan_plugins_in_child`），
         // 删掉缓存，下次启动重新扫；这次运行已经换到别的编码器了
+        fallback_table().lock().unwrap_or_else(|e| e.into_inner()).retain(|_, cached| cached != id);
         if id.starts_with(EncoderVendor::Nvidia.id_prefix()) {
             crate::invalidate_registry_cache();
         }
@@ -74,6 +75,10 @@ impl VideoPipelineFactory for WinPipelineFactory {
         Some(Box::new(crate::input::WinInputInjector::new()))
     }
 
+    fn audio_generation(&self) -> u64 {
+        u64::from(crate::audio::playback_pid())
+    }
+
     fn start_audio_capture(
         &self,
         tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
@@ -81,7 +86,7 @@ impl VideoPipelineFactory for WinPipelineFactory {
         match crate::audio::WinAudioCapture::start(tx) {
             Ok(capture) => Some(Box::new(capture)),
             Err(err) => {
-                eprintln!("host: 启动系统声音采集失败: {err:#}");
+                diag::warn!("host: 启动系统声音采集失败: {err:#}");
                 None
             }
         }
@@ -89,7 +94,7 @@ impl VideoPipelineFactory for WinPipelineFactory {
 
     fn watch_cursor(
         &self,
-        tx: tokio::sync::mpsc::UnboundedSender<stream_host::CursorUpdate>,
+        tx: tokio::sync::mpsc::Sender<stream_host::CursorUpdate>,
     ) -> Option<Box<dyn Send>> {
         Some(Box::new(crate::cursor::watch_cursor(tx)))
     }
@@ -110,6 +115,7 @@ impl VideoPipelineFactory for WinPipelineFactory {
             if let Ok(pipe) = WinCapturePipeline::start(&cfg, tx.clone()) {
                 return Ok(Box::new(pipe));
             }
+            remember_fallback(config.monitor_index, config.profile.codec, None);
         }
         match WinCapturePipeline::start(config, tx.clone()) {
             Ok(pipe) => Ok(Box::new(pipe)),
@@ -124,11 +130,11 @@ impl VideoPipelineFactory for WinPipelineFactory {
                 let cfg = CaptureConfig { encoder_id: Some(id.clone()), ..config.clone() };
                 match WinCapturePipeline::start(&cfg, tx) {
                     Ok(pipe) => {
-                        remember_fallback(config.monitor_index, Some(id));
+                        remember_fallback(config.monitor_index, config.profile.codec, Some(id));
                         Ok(Box::new(pipe))
                     }
                     Err(retry_err) => {
-                        remember_fallback(config.monitor_index, None);
+                        remember_fallback(config.monitor_index, config.profile.codec, None);
                         Err(err.context(format!("换用同显卡的编码器 {id} 也失败: {retry_err:#}")))
                     }
                 }
@@ -138,9 +144,10 @@ impl VideoPipelineFactory for WinPipelineFactory {
 }
 
 /// 自动选编码器时，各显示器（按 HMONITOR）改用的同显卡编码器 id。
-fn fallback_table() -> &'static std::sync::Mutex<std::collections::HashMap<u64, String>> {
-    static TABLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, String>>> =
-        std::sync::OnceLock::new();
+type FallbackTable = std::collections::HashMap<(u64, Codec), String>;
+
+fn fallback_table() -> &'static std::sync::Mutex<FallbackTable> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<FallbackTable>> = std::sync::OnceLock::new();
     TABLE.get_or_init(Default::default)
 }
 
@@ -158,21 +165,21 @@ fn same_adapter_fallback(config: &CaptureConfig, probe: bool) -> Option<String> 
     }
     let hmonitor = target_monitor(config.monitor_index)?;
     if !probe {
-        return fallback_table().lock().unwrap().get(&hmonitor).cloned();
+        return fallback_table().lock().unwrap_or_else(|e| e.into_inner()).get(&(hmonitor, config.profile.codec)).cloned();
     }
     let alt = crate::gpus::encoder_on_monitor(hmonitor, config.profile.codec)?.id();
     (EncoderChoice::auto().map(|a| a.id()) != Some(alt.clone())).then_some(alt)
 }
 
-fn remember_fallback(monitor_index: i32, id: Option<String>) {
+fn remember_fallback(monitor_index: i32, codec: Codec, id: Option<String>) {
     let Some(hmonitor) = target_monitor(monitor_index) else { return };
-    let mut table = fallback_table().lock().unwrap();
+    let mut table = fallback_table().lock().unwrap_or_else(|e| e.into_inner());
     match id {
         Some(id) => {
-            table.insert(hmonitor, id);
+            table.insert((hmonitor, codec), id);
         }
         None => {
-            table.remove(&hmonitor);
+            table.remove(&(hmonitor, codec));
         }
     }
 }
@@ -449,6 +456,7 @@ pub struct WinCapturePipeline {
     encoder: gst::Element,
     vendor: EncoderVendor,
     encoder_id: String,
+    max_mbs_per_second: Option<u32>,
     codec: Codec,
     format_filter: gst::Element,
     current_bitrate_kbps: Arc<AtomicU32>,
@@ -471,6 +479,20 @@ fn gop_size_for(fps: u8, interval_secs: u32) -> i32 {
     }
 }
 
+/// Limit only adapters that publish a specific H.264 level. A macroblock covers
+/// 16 × 16 pixels, including the padding at the lower edge of a 1080p picture.
+fn encoder_fps(profile: VideoProfile, max_mbs_per_second: Option<u32>) -> Result<u8> {
+    let Some(limit) = max_mbs_per_second.filter(|_| profile.codec == Codec::H264) else {
+        return Ok(profile.fps);
+    };
+    let width = u32::from(profile.width().context("不支持的分辨率")?);
+    let mbs = width.div_ceil(16) * u32::from(profile.height).div_ceil(16);
+    let max = limit / mbs;
+    stream_proto::profile::SUPPORTED_FPS.iter().copied()
+        .filter(|&fps| fps <= profile.fps && u32::from(fps) <= max)
+        .max().context("当前 H.264 编码器不支持这个分辨率，请降低分辨率或切换编码器")
+}
+
 impl WinCapturePipeline {
     pub fn start(config: &CaptureConfig, tx: mpsc::Sender<PipelineEvent>) -> Result<Self> {
         if !config.profile.is_valid() {
@@ -481,13 +503,6 @@ impl WinCapturePipeline {
             .width()
             .context("无法解析视频宽度")?;
         let height = config.profile.height;
-        let fps = config.profile.fps;
-        let bitrate_kbps = config
-            .profile
-            .target_bitrate_kbps(config.bitrate_override_kbps);
-        let max_qp = config.profile.max_qp(config.max_qp_override);
-        let gop_size = gop_size_for(fps, config.keyframe_interval_secs);
-
         let source_desc = match config.source {
             CaptureSource::Desktop => {
                 let api = match config.capture_api {
@@ -536,6 +551,18 @@ impl WinCapturePipeline {
         }
         let vendor = choice.vendor;
         let enc_element = choice.element(codec).with_context(|| format!("Windows 主机不支持 {codec} 编码"))?;
+        let max_mbs_per_second = if vendor == EncoderVendor::Amf && codec == Codec::H264 {
+            gst::ElementFactory::find(&enc_element).and_then(|f| {
+                f.metadata("ggyc-h264-max-macroblocks-per-second")?.parse().ok()
+            })
+        } else {
+            None
+        };
+        let fps = encoder_fps(config.profile, max_mbs_per_second)?;
+        let effective = VideoProfile { fps, ..config.profile };
+        let bitrate_kbps = effective.target_bitrate_kbps(config.bitrate_override_kbps);
+        let max_qp = effective.max_qp(config.max_qp_override);
+        let gop_size = gop_size_for(fps, config.keyframe_interval_secs);
         let (media, parser) = match codec {
             Codec::H264 => ("video/x-h264", "h264parse"),
             _ => ("video/x-h265", "h265parse"),
@@ -790,6 +817,7 @@ impl WinCapturePipeline {
             encoder,
             vendor,
             encoder_id: choice.id(),
+            max_mbs_per_second,
             codec,
             format_filter,
             current_bitrate_kbps: Arc::new(AtomicU32::new(bitrate_kbps)),
@@ -810,7 +838,10 @@ impl VideoPipeline for WinCapturePipeline {
     ) -> Result<()> {
         let width = profile.width().context("不支持的分辨率")?;
         let height = profile.height;
-        let fps = profile.fps;
+        let fps = encoder_fps(profile, self.max_mbs_per_second)?;
+        if fps != profile.fps {
+            bail!("目标档位超过编码器级别，需要按 {fps} fps 重建管线");
+        }
         let bitrate = profile.target_bitrate_kbps(bitrate_override_kbps);
         let max_qp = profile.max_qp(max_qp_override);
         let gop_size = gop_size_for(fps, keyframe_interval_secs);
@@ -868,6 +899,10 @@ impl VideoPipeline for WinCapturePipeline {
         }
         self.current_bitrate_kbps.store(kbps, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn effective_fps(&self) -> Option<u8> {
+        Some(self.fps.load(Ordering::Relaxed) as u8)
     }
 
     fn encoder_id(&self) -> Option<String> {
@@ -967,24 +1002,32 @@ fn error_text(e: &gst::message::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::PathBuf, time::Duration};
+    use std::time::Duration;
 
     use super::*;
     use crate::{WinVideoDecoder, init_gstreamer};
     use stream_client::VideoSink;
     use stream_proto::{CompletedFrame, Quality};
 
-    fn plugin_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("native/build/plugins")
+    #[test]
+    fn amf_level_only_limits_unrepresentable_h264_profiles() {
+        let mut p = VideoProfile { height: 2160, fps: 144, ..Default::default() };
+        assert_eq!(encoder_fps(p, Some(2_073_600)).unwrap(), 60);
+        assert_eq!(encoder_fps(p, Some(8_355_840)).unwrap(), 144);
+        assert_eq!(encoder_fps(p, None).unwrap(), 144);
+        assert!(encoder_fps(p, Some(522_240)).is_err());
+        p.codec = Codec::Hevc;
+        assert_eq!(encoder_fps(p, Some(522_240)).unwrap(), 144);
+        p.codec = Codec::H264;
+        p.height = 1080;
+        assert_eq!(encoder_fps(p, Some(2_073_600)).unwrap(), 144);
+        assert_eq!(encoder_fps(p, Some(522_240)).unwrap(), 60);
     }
 
     /// 按名字设编码器属性：有的设上，没有的、值不对的跳过，都不能崩。
     #[test]
     fn encoder_options_are_set_when_present_and_skipped_otherwise() {
-        init_gstreamer(&plugin_dir()).unwrap();
+        init_gstreamer(&crate::test_plugin_dir()).unwrap();
         let encoder = gst::ElementFactory::make("amfh265enc").build().unwrap();
         set_encoder_option(&encoder, "bitrate", "4321");
         assert_eq!(encoder.property::<u32>("bitrate"), 4321);
@@ -1002,13 +1045,13 @@ mod tests {
 
     #[tokio::test]
     async fn videotestsrc_amf_hevc_encode_and_d3d11_decode_and_switch() {
-        init_gstreamer(&plugin_dir()).unwrap();
+        init_gstreamer(&crate::test_plugin_dir()).unwrap();
         assert!(WinPipelineFactory.supported_codecs().contains(&Codec::Hevc));
         encode_decode_and_switch(Codec::Hevc).await;
     }
 
     async fn encode_decode_and_switch(codec: Codec) {
-        init_gstreamer(&plugin_dir()).unwrap();
+        init_gstreamer(&crate::test_plugin_dir()).unwrap();
         let factory = WinPipelineFactory;
         let cfg = CaptureConfig {
             source: CaptureSource::Test,
@@ -1040,8 +1083,6 @@ mod tests {
                             codec,
                             is_keyframe: f.is_keyframe,
                             payload: f.data,
-                            first_packet_at: Instant::now(),
-                            completed_at: Instant::now(),
                         })
                         .unwrap();
                     if !switched && encoded_total == 8 {
@@ -1078,4 +1119,15 @@ mod tests {
         assert!(saw_nonzero_encode, "encode_us remained zero for all frames");
         assert!(decoded_total >= 15, "only decoded {decoded_total} (encoded {encoded_total})");
     }
+}
+
+#[test]
+fn fallback_is_codec_specific_and_failure_clears_it() {
+    let monitor = u64::MAX;
+    let key = (monitor, Codec::H264);
+    let table = fallback_table();
+    table.lock().unwrap().insert(key, "test-only".into());
+    assert!(!table.lock().unwrap().contains_key(&(monitor, Codec::Hevc)));
+    WinPipelineFactory.encoder_gave_up("test-only");
+    assert!(!table.lock().unwrap().contains_key(&key));
 }

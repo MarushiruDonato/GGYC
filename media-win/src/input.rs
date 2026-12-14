@@ -9,7 +9,7 @@
 use std::{
     collections::HashSet,
     mem::size_of,
-    sync::mpsc,
+    sync::{Arc, Mutex, Condvar},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -90,27 +90,74 @@ enum Command {
 }
 
 /// 起一个专用线程按顺序处理命令；发送端全部丢掉后，处理完已投递的命令就退出。
+const MAX_PENDING: usize = 512;
+
+#[derive(Default)]
+struct Commands {
+    pending: std::collections::VecDeque<Command>,
+    stopped: bool,
+}
+
+#[derive(Clone, Default)]
+struct WorkerQueue(Arc<(Mutex<Commands>, Condvar)>);
+
+impl WorkerQueue {
+    fn send(&self, cmd: Command) {
+        let (state, wake) = &*self.0;
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped { return; }
+        let pending = &mut state.pending;
+        if matches!(cmd, Command::Inject(InputEvent::MouseMove { .. }, _))
+            && let Some(last @ Command::Inject(InputEvent::MouseMove { .. }, _)) = pending.back_mut()
+        {
+            *last = cmd;
+            return;
+        }
+        if pending.len() >= MAX_PENDING {
+            // Never discard the only key-up or button-up in a saturated queue.
+            pending.clear();
+            pending.push_back(Command::ReleaseAll);
+        }
+        pending.push_back(cmd);
+        wake.notify_one();
+    }
+
+    fn stop(&self) {
+        let (state, wake) = &*self.0;
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        state.stopped = true;
+        state.pending.clear();
+        wake.notify_one();
+    }
+
+    fn recv(&self) -> Option<Command> {
+        let (state, wake) = &*self.0;
+        let state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = wake.wait_while(state, |s| !s.stopped && s.pending.is_empty())
+            .unwrap_or_else(|e| e.into_inner());
+        state.pending.pop_front()
+    }
+}
+
 fn spawn_worker(
     name: &str,
     mut handle: impl FnMut(Command) + Send + 'static,
-) -> std::io::Result<(mpsc::Sender<Command>, JoinHandle<()>)> {
-    let (tx, rx) = mpsc::channel::<Command>();
+) -> std::io::Result<(WorkerQueue, JoinHandle<()>)> {
+    let tx = WorkerQueue::default();
+    let rx = tx.clone();
     let thread = std::thread::Builder::new().name(name.into()).spawn(move || {
-        while let Ok(cmd) = rx.recv() {
-            handle(cmd);
-        }
+        while let Some(cmd) = rx.recv() { handle(cmd); }
+        handle(Command::ReleaseAll);
     })?;
     Ok((tx, thread))
 }
 
-/// 键鼠注入器。对外接口和以前一样（[`InputInjector`]），事件经通道交给专用的注入线程执行：
-/// 只有那个线程会切换桌面（锁屏、UAC 确认框时切到安全桌面），线程退出时切回原桌面并关掉句柄。
 pub struct WinInputInjector {
     backend: Backend,
 }
 
 enum Backend {
-    Thread { tx: Option<mpsc::Sender<Command>>, thread: Option<JoinHandle<()>> },
+    Thread { tx: WorkerQueue, thread: Option<JoinHandle<()>> },
     /// 注入线程起不来时退回到在调用线程上直接注入（不跟随输入桌面）
     Inline(Injector),
 }
@@ -125,7 +172,7 @@ impl WinInputInjector {
     pub fn new() -> Self {
         let mut injector = Injector::new(true);
         match spawn_worker("ggyc-input-inject", move |cmd| injector.run(cmd)) {
-            Ok((tx, thread)) => Self { backend: Backend::Thread { tx: Some(tx), thread: Some(thread) } },
+            Ok((tx, thread)) => Self { backend: Backend::Thread { tx, thread: Some(thread) } },
             Err(err) => {
                 diag::warn!("input: cannot start injection thread, injecting inline: {err}");
                 Self { backend: Backend::Inline(Injector::new(false)) }
@@ -135,12 +182,7 @@ impl WinInputInjector {
 
     fn submit(&mut self, cmd: Command) {
         match &mut self.backend {
-            Backend::Thread { tx, .. } => {
-                // 注入线程只会在发送端丢掉后退出，这里发失败说明它 panic 了：没法再注入，丢掉即可
-                if let Some(tx) = tx {
-                    let _ = tx.send(cmd);
-                }
-            }
+            Backend::Thread { tx, .. } => tx.send(cmd),
             Backend::Inline(injector) => injector.run(cmd),
         }
     }
@@ -159,30 +201,24 @@ impl InputInjector for WinInputInjector {
 }
 
 /// 丢掉注入器时最多等注入线程这么久，让排着的事件（通常是最后的“抬起所有键”）注入完。
-const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
-
 impl Drop for WinInputInjector {
     fn drop(&mut self) {
-        if let Backend::Thread { tx, thread } = &mut self.backend {
-            // 关掉发送端：线程处理完排着的命令就退出（退出时切回原桌面、关掉桌面句柄）
-            drop(tx.take());
-            if let Some(thread) = thread.take() {
-                // 调用方在 Tokio 线程上，不无限等：注入卡住时让线程自己收尾
-                let deadline = Instant::now() + DRAIN_TIMEOUT;
-                while !thread.is_finished() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                if thread.is_finished() {
-                    let _ = thread.join();
-                } else {
-                    diag::warn!("input: injection thread still busy after {} ms, detaching", DRAIN_TIMEOUT.as_millis());
+        match &mut self.backend {
+            Backend::Thread { tx, thread } => {
+                tx.stop();
+                if let Some(worker) = thread.take() {
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        rt.spawn_blocking(move || { let _ = worker.join(); });
+                    } else {
+                        let _ = worker.join();
+                    }
                 }
             }
+            Backend::Inline(injector) => injector.release_all(),
         }
     }
 }
 
-/// 键盘事件处理后要做的事。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyAction {
     /// 注入一个按键（HID 键码）
@@ -216,7 +252,8 @@ impl KeyState {
             }
             return Vec::new();
         }
-        if down && hid == HID_L {
+        if down && hid == HID_L && !self.pressed.contains(&HID_L)
+            && !self.pressed.iter().any(|h| matches!(*h, 0xe0..=0xe2 | 0xe4..=0xe6)) {
             let wins: Vec<u16> =
                 [HID_LEFT_GUI, HID_RIGHT_GUI].into_iter().filter(|k| self.pressed.contains(k)).collect();
             if !wins.is_empty() {
@@ -225,6 +262,10 @@ impl KeyState {
                     self.pressed.remove(&win);
                     self.swallowed.insert(win);
                     actions.push(KeyAction::Send(win, false));
+                }
+                for other in self.pressed.drain() {
+                    self.swallowed.insert(other);
+                    actions.push(KeyAction::Send(other, false));
                 }
                 self.swallowed.insert(HID_L);
                 actions.push(KeyAction::Lock);
@@ -426,7 +467,7 @@ impl Injector {
         }
     }
 
-    fn apply_keys(&self, actions: &[KeyAction]) {
+    fn apply_keys(&mut self, actions: &[KeyAction]) {
         for action in actions {
             match *action {
                 KeyAction::Send(hid, down) => self.send_key(hid, down),
@@ -435,6 +476,9 @@ impl Injector {
                     self.send_vk(VK_MASK, false);
                 }
                 KeyAction::Lock => {
+                    for button in std::mem::take(&mut self.pressed_buttons) {
+                        self.send_button(button, false);
+                    }
                     if unsafe { LockWorkStation() } != 0 {
                         diag::log!("input: Win+L, locked the workstation");
                     } else {
@@ -492,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn both_win_keys_are_released_and_other_keys_untouched() {
+    fn releases_all_held_keys_before_switching_desktops() {
         let mut k = KeyState::default();
         k.key(HID_A, true);
         k.key(HID_LEFT_GUI, true);
@@ -502,8 +546,36 @@ mod tests {
         assert_eq!(actions.last(), Some(&KeyAction::Lock));
         assert!(actions.contains(&KeyAction::Send(HID_LEFT_GUI, false)));
         assert!(actions.contains(&KeyAction::Send(HID_RIGHT_GUI, false)));
-        assert_eq!(k.pressed, HashSet::from([HID_A]));
-        assert_eq!(k.key(HID_A, false), [KeyAction::Send(HID_A, false)]);
+        assert!(k.pressed.is_empty());
+        assert!(actions.contains(&KeyAction::Send(HID_A, false)));
+        assert!(k.key(HID_A, false).is_empty());
+    }
+
+    #[test]
+    fn repeat_l_before_win_and_modified_chords_do_not_lock() {
+        let mut k = KeyState::default();
+        k.key(HID_L, true);
+        k.key(HID_LEFT_GUI, true);
+        assert_eq!(k.key(HID_L, true), [KeyAction::Send(HID_L, true)]);
+        assert_eq!(k.key(HID_L, false), [KeyAction::Send(HID_L, false)]);
+        for modifier in [0xe0, 0xe1, 0xe2, 0xe4, 0xe5, 0xe6] {
+            let mut k = KeyState::default();
+            k.key(modifier, true);
+            k.key(HID_LEFT_GUI, true);
+            assert_eq!(k.key(HID_L, true), [KeyAction::Send(HID_L, true)]);
+        }
+    }
+
+    #[test]
+    fn pending_input_is_bounded_coalesced_and_cancelled() {
+        let target = InputTarget { monitor_index: 0, video_width: 1, video_height: 1 };
+        let q = WorkerQueue::default();
+        for x in 0..1000 { q.send(Command::Inject(InputEvent::MouseMove { x, y: 1 }, target)); }
+        assert_eq!(q.0.0.lock().unwrap().pending.len(), 1);
+        for _ in 0..1000 { q.send(Command::Inject(InputEvent::Key { hid: HID_A, down: true }, target)); }
+        assert!(q.0.0.lock().unwrap().pending.len() <= MAX_PENDING);
+        q.stop();
+        assert_eq!(q.recv(), None);
     }
 
     #[test]
@@ -521,7 +593,7 @@ mod tests {
         k.key(HID_A, true);
         k.key(HID_LEFT_GUI, true);
         k.key(HID_L, true);
-        assert_eq!(k.release_all(), [KeyAction::Send(HID_A, false)]);
+        assert!(k.release_all().is_empty());
         // 会话重来后控制端不会补发旧的抬起：L 必须能直接按
         assert_eq!(k.key(HID_L, true), [KeyAction::Send(HID_L, true)]);
     }
@@ -541,13 +613,18 @@ mod tests {
         // 从多个线程依次投递（模拟 Tokio 任务在不同工作线程间迁移）
         for cmd in cmds {
             let tx = tx.clone();
-            std::thread::spawn(move || tx.send(cmd).unwrap()).join().unwrap();
+            std::thread::spawn(move || tx.send(cmd)).join().unwrap();
         }
         // 丢掉发送端后线程处理完排着的命令再退出
-        drop(tx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while seen.lock().unwrap().len() < cmds.len() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        tx.stop();
         thread.join().unwrap();
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.iter().map(|(_, c)| *c).collect::<Vec<_>>(), cmds);
+        assert_eq!(seen[..cmds.len()].iter().map(|(_, c)| *c).collect::<Vec<_>>(), cmds);
+        assert_eq!(seen.last().unwrap().1, Command::ReleaseAll);
         let worker = seen[0].0;
         assert_ne!(worker, std::thread::current().id());
         assert!(seen.iter().all(|(id, _)| *id == worker));

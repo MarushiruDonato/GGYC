@@ -50,11 +50,16 @@ impl Dib {
             };
             let mut bits: *mut core::ffi::c_void = null_mut();
             let bmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if bmp.is_null() || bits.is_null() {
+            if bmp.is_null() { return None; }
+            if bits.is_null() { DeleteObject(bmp); return None; }
+            let dc = CreateCompatibleDC(screen);
+            if dc.is_null() { DeleteObject(bmp); return None; }
+            let old = SelectObject(dc, bmp);
+            if old.is_null() || old as isize == -1 {
+                DeleteDC(dc);
+                DeleteObject(bmp);
                 return None;
             }
-            let dc = CreateCompatibleDC(screen);
-            let old = SelectObject(dc, bmp);
             Some(Self { dc, bmp, old, bits: bits.cast(), w, h })
         }
     }

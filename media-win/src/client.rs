@@ -5,11 +5,12 @@
 //! - 媒体管线由 [`WinVideoSink`] 持有，连上后绑定到同一窗口并在断开时拆除。
 //! - 快捷键（Ctrl+Alt+Shift 加一个键）：Z 开关控制，F 切换全屏，Q 退出。
 
+use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ptr::{null, null_mut},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
@@ -24,7 +25,6 @@ use stream_client::{DecodeSample, HudSnapshot, UiAction, VideoSink};
 use stream_proto::{VideoProfile, 
     Codec, CompletedFrame, CursorShape, InputEvent, MouseButton, input::hid_to_win_scancode,
 };
-use tokio::sync::mpsc;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
@@ -181,7 +181,7 @@ struct Shared {
     toolbar_hwnd: AtomicUsize,
     stats_hwnd: AtomicUsize,
     device_name: String,
-    input_tx: Mutex<Option<mpsc::UnboundedSender<InputEvent>>>,
+    input_tx: Mutex<Option<stream_client::LocalInputSender>>,
     actions: Mutex<VecDeque<UiAction>>,
     window_events: Mutex<VecDeque<SessionWindowEvent>>,
     stage: Mutex<SessionStage>,
@@ -225,10 +225,8 @@ struct Shared {
     toolbar_content: Mutex<Option<Content>>,
     /// 工具条上次重画时的内容摘要，没变就不重画。
     toolbar_key: Mutex<String>,
-    /// 发给后台绘制线程的请求；会话窗口关掉时清空，线程随之退出。
-    render_tx: Mutex<Option<std::sync::mpsc::Sender<RenderJob>>>,
-    /// 后台绘制线程；窗口销毁前等它退出，免得它还在用正要销毁的窗口
-    render_thread: Mutex<Option<JoinHandle<()>>>,
+    /// 每个浮层至多保留一个待绘制请求。窗口销毁前停止工作线程。
+    renderer: Mutex<Option<OverlayWorker>>,
     /// 后台绘制线程合成好、等窗口线程贴上去的工具条 / 状态角标（只留最新的一帧）
     toolbar_frame: Mutex<Option<Composed>>,
     stats_frame: Mutex<Option<Composed>>,
@@ -267,7 +265,7 @@ struct HandleDrag {
 static CURRENT: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
 
 fn current() -> Option<Arc<Shared>> {
-    CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    CURRENT.lock().clone()
 }
 
 impl Shared {
@@ -287,11 +285,11 @@ impl Shared {
     fn set_stats_mode(&self, mode: StatsMode) {
         self.stats_mode.store(mode.to_u8(), Ordering::Relaxed);
         LAST_STATS_MODE.store(mode.to_u8(), Ordering::Relaxed);
-        if let Some(cb) = self.on_stats_mode.lock().unwrap().as_ref() {
+        if let Some(cb) = self.on_stats_mode.lock().as_ref() {
             cb(mode);
         }
         // 让下一次重画不被“一秒内不重画”挡住
-        self.stats_key.lock().unwrap().1 = None;
+        self.stats_key.lock().1 = None;
         self.sync_overlays();
         self.request_overlay_refresh();
     }
@@ -301,25 +299,25 @@ impl Shared {
     }
 
     fn is_streaming(&self) -> bool {
-        matches!(*self.stage.lock().unwrap(), SessionStage::Streaming)
+        matches!(*self.stage.lock(), SessionStage::Streaming)
     }
 
     fn send(&self, ev: InputEvent) {
-        if let Some(tx) = self.input_tx.lock().unwrap().as_ref() {
-            let _ = tx.send(ev);
+        if let Some(tx) = self.input_tx.lock().as_ref() {
+            tx.send(ev);
         }
     }
 
     fn push_action(&self, action: UiAction) {
-        self.actions.lock().unwrap().push_back(action);
+        self.actions.lock().push_back(action);
     }
 
     fn push_window_event(&self, ev: SessionWindowEvent) {
-        self.window_events.lock().unwrap().push_back(ev);
+        self.window_events.lock().push_back(ev);
     }
 
     fn release_all(&self) {
-        let mut pressed = self.pressed.lock().unwrap();
+        let mut pressed = self.pressed.lock();
         if !pressed.is_empty() {
             pressed.clear();
         }
@@ -427,12 +425,12 @@ impl Shared {
     }
 
     fn is_fullscreen(&self) -> bool {
-        self.windowed.lock().unwrap().is_some()
+        self.windowed.lock().is_some()
     }
 
     fn toggle_fullscreen(&self) {
         let hwnd = self.hwnd();
-        let mut saved = self.windowed.lock().unwrap();
+        let mut saved = self.windowed.lock();
         unsafe {
             match saved.take() {
                 Some((style, rc)) => {
@@ -486,12 +484,12 @@ impl Shared {
     /// 由随后的 [`Self::sync_overlays`]（在窗口线程上）补开。
     fn set_toolbar_target(&self, visible: bool) {
         self.toolbar_visible.store(visible, Ordering::Relaxed);
-        self.toolbar_anim.lock().unwrap().retarget(visible, Instant::now());
-        self.ensure_anim_timer();
+        self.toolbar_anim.lock().retarget(visible, Instant::now());
+        // Only sync_overlays on the window thread may start/stop the timer.
     }
 
     fn toolbar_shown(&self) -> f32 {
-        self.toolbar_anim.lock().unwrap().shown(Instant::now())
+        self.toolbar_anim.lock().shown(Instant::now())
     }
 
     fn handle_hwnd(&self) -> HWND {
@@ -504,13 +502,14 @@ impl Shared {
 
     /// 工具条的水平位置：小把手模式下跟着把手，否则居中。
     fn toolbar_center(&self) -> f32 {
-        if self.handle_mode() { *self.handle_center.lock().unwrap() } else { 0.5 }
+        if self.handle_mode() { *self.handle_center.lock() } else { 0.5 }
     }
 
     /// 摆好并重画小把手：小把手模式、在串流、工具条收着（或正在收回去）时显示。
     fn sync_handle(&self) {
-        let visible = self.handle_mode() && self.is_streaming() && !self.toolbar_visible.load(Ordering::Relaxed);
-        let center = *self.handle_center.lock().unwrap();
+        let visible = self.handle_mode() && self.is_streaming()
+            && !self.toolbar_visible.load(Ordering::Relaxed) && self.toolbar_shown() <= 0.0;
+        let center = *self.handle_center.lock();
         if let Some((w, h)) = place_handle(self.hwnd(), self.handle_hwnd(), center, caption_height(self.hwnd()), visible) {
             present_handle(self.handle_hwnd(), w, h, overlay_scale(self), self.handle_hover.load(Ordering::Relaxed));
         }
@@ -518,10 +517,10 @@ impl Shared {
 
     /// 点了把手：工具条在把手的位置滑出来（鼠标离开工具条一会儿后照常收回去）。
     fn open_toolbar_from_handle(&self) {
-        *self.leave_since.lock().unwrap() = None;
+        *self.leave_since.lock() = None;
         // 把手随即藏起来，收不到鼠标离开的通知；下次出来时不该还是悬停的样子
         self.handle_hover.store(false, Ordering::Relaxed);
-        self.toolbar_key.lock().unwrap().clear();
+        self.toolbar_key.lock().clear();
         self.set_toolbar_target(true);
         self.sync_overlays();
     }
@@ -532,7 +531,7 @@ impl Shared {
         if hwnd.is_null() || self.anim_timer.load(Ordering::Relaxed) {
             return;
         }
-        if self.toolbar_anim.lock().unwrap().settled(Instant::now()) {
+        if self.toolbar_anim.lock().settled(Instant::now()) {
             return;
         }
         if unsafe { SetTimer(hwnd, ANIM_TIMER, 10, None) } != 0 {
@@ -549,7 +548,7 @@ impl Shared {
         }
         let now = Instant::now();
         {
-            let mut quiet = self.suggest_quiet_until.lock().unwrap();
+            let mut quiet = self.suggest_quiet_until.lock();
             if quiet.is_some_and(|t| now < t) {
                 return;
             }
@@ -559,9 +558,9 @@ impl Shared {
             return;
         };
         diag::log!("win-client: link cannot carry {}, suggesting {label}", hud.active_profile.display_label());
-        *self.suggest.lock().unwrap() = Some((profile, label, now + SUGGEST_SHOW));
+        *self.suggest.lock() = Some((profile, label, now + SUGGEST_SHOW));
         // 工具条的显隐由窗口线程的定时器根据 peek_until 决定
-        *self.peek_until.lock().unwrap() = Some(now + SUGGEST_SHOW);
+        *self.peek_until.lock() = Some(now + SUGGEST_SHOW);
     }
 
     fn sync_overlays(&self) {
@@ -613,8 +612,8 @@ impl Shared {
     }
 
     fn queue_render(&self, job: RenderJob) {
-        if let Some(tx) = self.render_tx.lock().unwrap().as_ref() {
-            let _ = tx.send(job);
+        if let Some(renderer) = self.renderer.lock().as_ref() {
+            renderer.request(job);
         }
     }
 
@@ -626,10 +625,10 @@ impl Shared {
         }
         let mut rc: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(tb, &mut rc) };
-        let hud = self.hud.lock().unwrap().clone();
-        let hover = *self.toolbar_hover.lock().unwrap();
+        let hud = self.hud.lock().clone();
+        let hover = *self.toolbar_hover.lock();
         let toast = {
-            let mut t = self.toast.lock().unwrap();
+            let mut t = self.toast.lock();
             match t.as_ref() {
                 Some((text, until)) if Instant::now() < *until => Some(text.clone()),
                 Some(_) => {
@@ -640,7 +639,7 @@ impl Shared {
             }
         };
         let suggest = {
-            let mut sg = self.suggest.lock().unwrap();
+            let mut sg = self.suggest.lock();
             if sg.as_ref().is_some_and(|(_, _, until)| Instant::now() >= *until) {
                 *sg = None;
             }
@@ -679,20 +678,18 @@ impl Shared {
             )),
         );
         {
-            let mut last = self.toolbar_key.lock().unwrap();
-            if *last == key && self.toolbar_content.lock().unwrap().is_some() {
-                return;
-            }
-            *last = key;
+            let last = self.toolbar_key.lock();
+            if *last == key && self.toolbar_content.lock().is_some() { return; }
         }
         let began = Instant::now();
         if let Some((content, hits)) =
             render_content(rc.right, rc.bottom, scale, |hdc, logical| paint_toolbar(hdc, logical, &info))
         {
-            *self.toolbar_hits.lock().unwrap() = hits;
-            *self.toolbar_content.lock().unwrap() = Some(content);
+            *self.toolbar_hits.lock() = hits;
+            *self.toolbar_content.lock() = Some(content);
+            *self.toolbar_key.lock() = key;
+            self.refresh_toolbar_glass();
         }
-        self.refresh_toolbar_glass();
         let ms = began.elapsed().as_secs_f64() * 1000.0;
         if ms > 15.0 {
             diag::log!("win-client: toolbar repaint took {ms:.1} ms ({}x{})", rc.right, rc.bottom);
@@ -703,7 +700,7 @@ impl Shared {
     /// 在后台绘制线程上执行。
     fn refresh_toolbar_glass(&self) {
         let frame = {
-            let content = self.toolbar_content.lock().unwrap();
+            let content = self.toolbar_content.lock();
             let Some(content) = content.as_ref() else {
                 return;
             };
@@ -718,7 +715,7 @@ impl Shared {
             )
         };
         if let Some(frame) = frame {
-            *self.toolbar_frame.lock().unwrap() = Some(frame);
+            *self.toolbar_frame.lock() = Some(frame);
             self.post_present();
         }
     }
@@ -734,12 +731,12 @@ impl Shared {
     /// 把后台合成好的帧贴到工具条、状态角标上。在窗口线程上执行：
     /// 工具条动画每帧也在这个线程上改透明度，两边不会同时更新同一个窗口。
     fn apply_composed_frames(&self) {
-        let toolbar = self.toolbar_frame.lock().unwrap().take();
+        let toolbar = self.toolbar_frame.lock().take();
         if let Some(frame) = toolbar {
             // 正在滑入滑出时按动画此刻的透明度贴，不然重画的那一帧会闪一下
             frame.apply(self.toolbar_hwnd(), toolbar_opacity(self.toolbar_shown()));
         }
-        let stats = self.stats_frame.lock().unwrap().take();
+        let stats = self.stats_frame.lock().take();
         if let Some(frame) = stats {
             frame.apply(self.stats_hwnd(), 255);
         }
@@ -749,14 +746,10 @@ impl Shared {
     ///
     /// 绘制线程只读窗口大小、合成位图、`PostMessage`，从不同步等窗口线程，所以这里等它不会死锁。
     fn stop_overlay_renderer(&self) {
-        // 先关掉发送端（锁随即放开），线程处理完手上的就退出
-        drop(self.render_tx.lock().unwrap().take());
-        let thread = self.render_thread.lock().unwrap().take();
-        if let Some(thread) = thread {
-            let _ = thread.join();
-        }
-        self.toolbar_frame.lock().unwrap().take();
-        self.stats_frame.lock().unwrap().take();
+        let renderer = self.renderer.lock().take();
+        drop(renderer);
+        self.toolbar_frame.lock().take();
+        self.stats_frame.lock().take();
     }
 
     /// 重画状态角标：底板几乎全透明（90% 透明），字是实的。在后台绘制线程上执行。
@@ -767,7 +760,7 @@ impl Shared {
         }
         let mut rc: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(st, &mut rc) };
-        let hud = self.hud.lock().unwrap().clone();
+        let hud = self.hud.lock().clone();
         let mode = self.stats_mode();
         if mode == StatsMode::Hidden {
             return;
@@ -777,11 +770,10 @@ impl Shared {
         // 重画在窗口线程上做，太频繁会让视频子窗口跟着卡。
         let key = format!("{}x{}@{scale}|{mode:?}|{}", rc.right, rc.bottom, hud.is_some());
         {
-            let mut last = self.stats_key.lock().unwrap();
+            let last = self.stats_key.lock();
             if last.0 == key && last.1.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
                 return;
             }
-            *last = (key, Some(Instant::now()));
         }
         let began = Instant::now();
         if let Some((content, ())) =
@@ -790,7 +782,8 @@ impl Shared {
             && let Some(frame) =
                 compose(&content, scale, 12.0, Backdrop::Tint { rgb: (0, 0, 0), alpha: 0.2 }, None, "overlay-stats")
         {
-            *self.stats_frame.lock().unwrap() = Some(frame);
+            *self.stats_frame.lock() = Some(frame);
+            *self.stats_key.lock() = (key, Some(Instant::now()));
             self.post_present();
         }
         let ms = began.elapsed().as_secs_f64() * 1000.0;
@@ -801,7 +794,7 @@ impl Shared {
 
     fn rebuild_cursor(&self) {
         let new_cursor = {
-            let src = self.cursor_src.lock().unwrap();
+            let src = self.cursor_src.lock();
             let system = src.as_ref().and_then(|(shape, _)| shape.system);
             let system = if std::env::var_os("GGYC_BITMAP_CURSOR").is_some() { None } else { system };
             self.system_cursor.store(
@@ -818,49 +811,24 @@ impl Shared {
             }
         };
         let old = self.hcursor.swap(new_cursor, Ordering::Relaxed);
-        refresh_cursor(self);
-        if old != 0 {
-            unsafe { DestroyIcon(old as HICON) };
+        // WM_APP_CURSOR runs on the window thread. Replace any selected
+        // cursor synchronously before freeing the previous owned bitmap.
+        unsafe {
+            if old != 0 && GetCursor() == old as HCURSOR {
+                SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+            }
+            let mut pt = std::mem::zeroed();
+            if GetCursorPos(&mut pt) != 0 && WindowFromPoint(pt) == self.hwnd() {
+                SendMessageW(self.hwnd(), WM_SETCURSOR, self.hwnd() as WPARAM, HTCLIENT as LPARAM);
+            }
+            if old != 0 { DestroyIcon(old as HICON); }
         }
     }
 }
 
-/// 浮层重画请求。
-#[derive(Clone, Copy)]
-enum RenderJob {
-    Toolbar,
-    Stats,
-}
+mod overlay_worker;
+use overlay_worker::{OverlayWorker, RenderJob};
 
-/// 浮层的后台绘制线程：超采样画字、合成透明度都比较费时（十几到几十毫秒），
-/// 放在窗口线程上会拖住窗口，视频子窗口也跟着卡。这里攒一批请求只做最后一次。
-///
-/// 线程只合成位图，贴到窗口上（`UpdateLayeredWindow`）由窗口线程做（见 [`WM_APP_PRESENT`]）。
-/// 发送端丢掉后线程退出；返回的句柄由窗口线程在销毁浮层窗口前 join。
-fn spawn_overlay_renderer(shared: Arc<Shared>) -> (std::sync::mpsc::Sender<RenderJob>, Option<JoinHandle<()>>) {
-    let (tx, rx) = std::sync::mpsc::channel::<RenderJob>();
-    let thread = std::thread::Builder::new().name("ggyc-overlay-render".into()).spawn(move || {
-        while let Ok(first) = rx.recv() {
-            let (mut toolbar, mut stats) = (false, false);
-            for job in std::iter::once(first).chain(rx.try_iter()) {
-                match job {
-                    RenderJob::Toolbar => toolbar = true,
-                    RenderJob::Stats => stats = true,
-                }
-            }
-            if toolbar {
-                shared.render_toolbar_now();
-            }
-            if stats {
-                shared.render_stats_now();
-            }
-        }
-    });
-    let thread = thread.map_err(|err| diag::warn!("win-client: cannot start overlay render thread: {err}")).ok();
-    (tx, thread)
-}
-
-/// 浮层按主窗口的 DPI 放大。
 fn overlay_scale(shared: &Shared) -> f32 {
     window_scale(shared.hwnd())
 }
@@ -997,11 +965,10 @@ unsafe extern "system" fn toolbar_proc(
             let hit = shared
                 .toolbar_hits
                 .lock()
-                .unwrap()
                 .iter()
                 .find(|h| pt_in_rect(&h.rect, x, y))
                 .map(|h| h.kind);
-            let mut hov = shared.toolbar_hover.lock().unwrap();
+            let mut hov = shared.toolbar_hover.lock();
             if *hov != hit {
                 *hov = hit;
                 drop(hov);
@@ -1014,7 +981,6 @@ unsafe extern "system" fn toolbar_proc(
             let hit = shared
                 .toolbar_hits
                 .lock()
-                .unwrap()
                 .iter()
                 .find(|h| pt_in_rect(&h.rect, x, y))
                 .cloned();
@@ -1036,14 +1002,14 @@ unsafe extern "system" fn toolbar_proc(
                         let mut pt = POINT { x: (hit.rect.left as f32 * k) as i32, y: (hit.rect.bottom as f32 * k) as i32 };
                         unsafe { ClientToScreen(hwnd, &mut pt) };
                         shared.menu_open.store(true, Ordering::Relaxed);
-                        let hud = shared.hud.lock().unwrap().clone();
-                        let decoder = *shared.decoder_device.lock().unwrap();
+                        let hud = shared.hud.lock().clone();
+                        let decoder = *shared.decoder_device.lock();
                         let choice = show_quality_menu(shared.hwnd(), pt, hud.as_ref(), decoder);
                         shared.menu_open.store(false, Ordering::Relaxed);
                         match choice {
                             Some(QualityChoice::Action(act)) => shared.push_action(act),
                             // 解码管线在下一帧到来时按新显卡重建（等关键帧）
-                            Some(QualityChoice::Decoder(device)) => *shared.decoder_device.lock().unwrap() = device,
+                            Some(QualityChoice::Decoder(device)) => *shared.decoder_device.lock() = device,
                             None => {}
                         }
                     }
@@ -1070,13 +1036,6 @@ unsafe extern "system" fn toolbar_proc(
                             shared.send(ev);
                         }
                     }
-                    ToolbarItemKind::FileTransfer => {
-                        *shared.toast.lock().unwrap() = Some((
-                            "文件传输功能计划在 M4 阶段上线".to_string(),
-                            Instant::now() + Duration::from_secs(3),
-                        ));
-                        shared.render_toolbar();
-                    }
                     ToolbarItemKind::Fullscreen => {
                         shared.toggle_fullscreen();
                     }
@@ -1086,12 +1045,12 @@ unsafe extern "system" fn toolbar_proc(
                         shared.render_toolbar();
                     }
                     ToolbarItemKind::LowerResolution => {
-                        let picked = shared.suggest.lock().unwrap().take();
+                        let picked = shared.suggest.lock().take();
                         if let Some((profile, label, _)) = picked {
                             diag::log!("win-client: lowering to {label} as suggested");
                             shared.push_action(UiAction::SetProfile(profile));
                         }
-                        *shared.peek_until.lock().unwrap() = None;
+                        *shared.peek_until.lock() = None;
                         shared.render_toolbar();
                     }
                     ToolbarItemKind::Disconnect => {
@@ -1122,7 +1081,7 @@ unsafe extern "system" fn handle_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 GetWindowRect(hwnd, &mut rc);
                 SetCapture(hwnd);
             }
-            *shared.handle_drag.lock().unwrap() =
+            *shared.handle_drag.lock() =
                 Some(HandleDrag { start_x: pt.x, grab_dx: pt.x - (rc.left + rc.right) / 2, moved: false });
             return 0;
         }
@@ -1145,7 +1104,7 @@ unsafe extern "system" fn handle_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             let main = shared.hwnd();
             let scale = overlay_scale(&shared);
             let center = {
-                let mut drag = shared.handle_drag.lock().unwrap();
+                let mut drag = shared.handle_drag.lock();
                 let Some(d) = drag.as_mut() else { return 0 };
                 // 挪动超过几个像素才算拖，手抖一下还是点击
                 if !d.moved && (pt.x - d.start_x).abs() < (4.0 * scale).round() as i32 {
@@ -1161,21 +1120,22 @@ unsafe extern "system" fn handle_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 let cw = (crc.right - crc.left).max(1);
                 let hw = (HANDLE_W as f32 * scale).round() as i32;
                 // 存的是把手实际所在的位置（拖出窗口两边时贴边）
-                let left = handle_left(cw, hw, (pt.x - d.grab_dx - tl.x) as f32 / cw as f32);
+                let left = handle_left(cw, hw, (pt.x - d.grab_dx - tl.x + hw / 2) as f32 / cw as f32);
                 (left + hw / 2) as f32 / cw as f32
             };
-            *shared.handle_center.lock().unwrap() = center;
-            shared.sync_handle();
+            *shared.handle_center.lock() = center;
+            // Dragging changes position only. Reuse the layered bitmap.
+            place_handle(main, hwnd, center, caption_height(main), true);
             return 0;
         }
         WM_LBUTTONUP => {
-            let drag = shared.handle_drag.lock().unwrap().take();
+            let drag = shared.handle_drag.lock().take();
             unsafe { ReleaseCapture() };
             match drag {
                 Some(d) if d.moved => {
-                    let center = *shared.handle_center.lock().unwrap();
+                    let center = *shared.handle_center.lock();
                     diag::log!("win-client: toolbar handle moved to {center:.3}");
-                    if let Some(cb) = shared.on_handle_moved.lock().unwrap().as_ref() {
+                    if let Some(cb) = shared.on_handle_moved.lock().as_ref() {
                         cb(center);
                     }
                 }
@@ -1186,11 +1146,11 @@ unsafe extern "system" fn handle_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         }
         WM_CAPTURECHANGED => {
             // 拖到一半被别的窗口抢走了鼠标：停在哪就记哪
-            let drag = shared.handle_drag.lock().unwrap().take();
+            let drag = shared.handle_drag.lock().take();
             if drag.is_some_and(|d| d.moved)
-                && let Some(cb) = shared.on_handle_moved.lock().unwrap().as_ref()
+                && let Some(cb) = shared.on_handle_moved.lock().as_ref()
             {
-                cb(*shared.handle_center.lock().unwrap());
+                cb(*shared.handle_center.lock());
             }
             return 0;
         }
@@ -1231,6 +1191,11 @@ unsafe extern "system" fn stats_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+fn no_mouse_buttons(flags: usize) -> bool {
+    // MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2
+    flags & 0x73 == 0
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let Some(shared) = current() else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1242,7 +1207,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             unsafe {
                 if down {
                     SetCapture(hwnd);
-                } else {
+                } else if no_mouse_buttons(wparam) && GetCapture() == hwnd {
                     ReleaseCapture();
                 }
             }
@@ -1251,7 +1216,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
     };
     // 鼠标离开标题栏按钮进到画面里：取消按钮的悬停高亮
-    if msg == WM_MOUSEMOVE && !in_caption(hwnd, lparam) && shared.caption_hover.lock().unwrap().take().is_some() {
+    if msg == WM_MOUSEMOVE && !in_caption(hwnd, lparam) && shared.caption_hover.lock().take().is_some() {
         shared.invalidate_caption();
     }
     match msg {
@@ -1311,7 +1276,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 .map(|(kind, _)| kind);
             match msg {
                 WM_MOUSEMOVE => {
-                    let mut hover = shared.caption_hover.lock().unwrap();
+                    let mut hover = shared.caption_hover.lock();
                     if *hover != hit {
                         *hover = hit;
                         drop(hover);
@@ -1343,7 +1308,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return 0;
         }
         WM_MOUSELEAVE => {
-            if shared.caption_hover.lock().unwrap().take().is_some() {
+            if shared.caption_hover.lock().take().is_some() {
                 shared.invalidate_caption();
             }
             return 0;
@@ -1358,7 +1323,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return 0;
         }
         WM_APP_QUIT => {
-            *shared.closed_size.lock().unwrap() = unsafe { normal_logical_size(hwnd, &shared) };
+            *shared.closed_size.lock() = unsafe { normal_logical_size(hwnd, &shared) };
             // 先停掉后台绘制线程（关通道并等它退出），再销毁它会用到的浮层窗口
             shared.stop_overlay_renderer();
             let tb = shared.toolbar_hwnd.swap(0, Ordering::Relaxed) as HWND;
@@ -1379,7 +1344,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return 0;
         }
         WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+            let old = shared.hcursor.swap(0, Ordering::Relaxed);
+            unsafe {
+                if old != 0 {
+                    if GetCursor() == old as HCURSOR { SetCursor(LoadCursorW(null_mut(), IDC_ARROW)); }
+                    DestroyIcon(old as HICON);
+                }
+                PostQuitMessage(0);
+            }
             return 0;
         }
         WM_PAINT => {
@@ -1390,23 +1362,22 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let cap = caption_height(hwnd);
             if cap > 0 {
                 // 没在串流时（连接中、失败页）不显示上一次的统计
-                let sub = if streaming { shared.caption_sub.lock().unwrap().clone() } else { String::new() };
-                let hover = *shared.caption_hover.lock().unwrap();
+                let sub = if streaming { shared.caption_sub.lock().clone() } else { String::new() };
+                let hover = *shared.caption_hover.lock();
                 let maximized = unsafe { IsZoomed(hwnd) } != 0;
                 paint_caption(hdc, rc.right, cap, window_scale(hwnd), &shared.device_name, &sub, maximized, hover);
             }
             // 串流时标题栏以下是视频子窗口，不用画
             if !streaming {
                 rc.top += cap;
-                let stage = shared.stage.lock().unwrap().clone();
-                let hover = *shared.main_hover.lock().unwrap();
+                let stage = shared.stage.lock().clone();
+                let hover = *shared.main_hover.lock();
                 let copied = shared
                     .copied_until
                     .lock()
-                    .unwrap()
                     .is_some_and(|u| Instant::now() < u);
                 let hits = paint_stage_screen(hdc, rc, window_scale(hwnd), &shared.device_name, &stage, hover, copied);
-                *shared.main_hits.lock().unwrap() = hits;
+                *shared.main_hits.lock() = hits;
             }
             unsafe { EndPaint(hwnd, &ps) };
             return 0;
@@ -1426,7 +1397,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_TIMER if wparam == ANIM_TIMER => {
             let now = Instant::now();
             let (shown, settled) = {
-                let anim = shared.toolbar_anim.lock().unwrap();
+                let anim = shared.toolbar_anim.lock();
                 (anim.shown(now), anim.settled(now))
             };
             if streaming {
@@ -1435,6 +1406,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if settled {
                 unsafe { KillTimer(hwnd, ANIM_TIMER) };
                 shared.anim_timer.store(false, Ordering::Relaxed);
+                shared.sync_handle();
             }
             return 0;
         }
@@ -1444,9 +1416,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let menu_open = shared.menu_open.load(Ordering::Relaxed);
                 let cur_vis = shared.toolbar_visible.load(Ordering::Relaxed);
                 let (handle_mode, center) = (shared.handle_mode(), shared.toolbar_center());
-                let mut peek = shared.peek_until.lock().unwrap();
-                let mut leave = shared.leave_since.lock().unwrap();
-                let mut enter = shared.enter_since.lock().unwrap();
+                let mut peek = shared.peek_until.lock();
+                let mut leave = shared.leave_since.lock();
+                let mut enter = shared.enter_since.lock();
                 let next_vis = update_toolbar_auto_visibility(
                     hwnd, pinned, menu_open, handle_mode, center, &mut peek, &mut leave, &mut enter, cur_vis,
                 );
@@ -1457,14 +1429,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     shared.set_toolbar_target(next_vis);
                     if next_vis {
                         // 工具条每次出现都重画一次，别指望隐藏前贴上去的图还在
-                        shared.toolbar_key.lock().unwrap().clear();
+                        shared.toolbar_key.lock().clear();
                     }
                     shared.sync_overlays();
                 }
             } else {
                 // 检查“已复制”提示是否过期
                 let expired = {
-                    let mut c = shared.copied_until.lock().unwrap();
+                    let mut c = shared.copied_until.lock();
                     if c.is_some_and(|u| Instant::now() >= u) {
                         *c = None;
                         true
@@ -1478,12 +1450,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             return 0;
         }
-        WM_SIZE | WM_MOVE | WM_WINDOWPOSCHANGED => {
-            shared.sync_overlays();
-            if msg == WM_SIZE {
-                unsafe { PostMessageW(hwnd, WM_APP_CURSOR, 0, 0) };
-            }
-        }
+        WM_WINDOWPOSCHANGED => shared.sync_overlays(),
+        WM_SIZE => { unsafe { PostMessageW(hwnd, WM_APP_CURSOR, 0, 0) }; }
         WM_APP_HOTKEY => {
             match wparam {
                 HOTKEY_CONTROL => shared.set_control(!shared.control.load(Ordering::Relaxed)),
@@ -1509,7 +1477,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return 0;
         }
         WM_APP_TITLE => {
-            let title = wide(&shared.title.lock().unwrap());
+            let title = wide(&shared.title.lock());
             unsafe { SetWindowTextW(hwnd, title.as_ptr()) };
             shared.invalidate_caption();
             return 0;
@@ -1544,11 +1512,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let hit = shared
                     .main_hits
                     .lock()
-                    .unwrap()
                     .iter()
                     .find(|h| pt_in_rect(&h.rect, x, y))
                     .map(|h| h.kind);
-                let mut hov = shared.main_hover.lock().unwrap();
+                let mut hov = shared.main_hover.lock();
                 if *hov != hit {
                     *hov = hit;
                     drop(hov);
@@ -1576,7 +1543,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let hit = shared
                     .main_hits
                     .lock()
-                    .unwrap()
                     .iter()
                     .find(|h| pt_in_rect(&h.rect, x, y))
                     .map(|h| h.kind);
@@ -1592,14 +1558,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             shared.push_window_event(SessionWindowEvent::OpenDiagnostics);
                         }
                         MainButtonKind::CopyDiagnostics => {
-                            let text = match &*shared.stage.lock().unwrap() {
+                            let text = match &*shared.stage.lock() {
                                 SessionStage::Failed { reason, diagnostics } => {
                                     format!("{reason}\n\n{diagnostics}")
                                 }
                                 _ => String::new(),
                             };
                             if !text.is_empty() && copy_text_to_clipboard(hwnd, &text) {
-                                *shared.copied_until.lock().unwrap() =
+                                *shared.copied_until.lock() =
                                     Some(Instant::now() + Duration::from_secs(2));
                                 unsafe { InvalidateRect(hwnd, null(), 0) };
                             }
@@ -1676,7 +1642,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     };
 
     let chord = {
-        let pressed = shared.pressed.lock().unwrap();
+        let pressed = shared.pressed.lock();
         let any = |a: u16, b: u16| pressed.contains(&a) || pressed.contains(&b);
         any(0xE0, 0xE4) && any(0xE1, 0xE5) && any(0xE2, 0xE6)
     };
@@ -1695,7 +1661,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     }
     let control = shared.control.load(Ordering::Relaxed);
     if is_modifier || control {
-        let mut pressed = shared.pressed.lock().unwrap();
+        let mut pressed = shared.pressed.lock();
         if down {
             pressed.insert(hid);
         } else {
@@ -1748,7 +1714,7 @@ fn spawn_keyboard_hook() -> Option<(u32, std::thread::JoinHandle<()>)> {
 unsafe fn normal_logical_size(hwnd: HWND, shared: &Shared) -> Option<(u32, u32)> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
     unsafe {
-        let rc = if let Some((_, rc)) = *shared.windowed.lock().unwrap() {
+        let rc = if let Some((_, rc)) = *shared.windowed.lock() {
             rc
         } else {
             let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
@@ -1976,9 +1942,14 @@ fn ui_thread(
             shared.handle_hwnd.store(hd_hwnd as usize, Ordering::Relaxed);
         }
 
-        let (render_tx, render_thread) = spawn_overlay_renderer(shared.clone());
-        *shared.render_tx.lock().unwrap() = Some(render_tx);
-        *shared.render_thread.lock().unwrap() = render_thread;
+        let target = Arc::downgrade(&shared);
+        *shared.renderer.lock() = OverlayWorker::start(move |job| {
+            let Some(target) = target.upgrade() else { return };
+            match job {
+                RenderJob::Toolbar => target.render_toolbar_now(),
+                RenderJob::Stats => target.render_stats_now(),
+            }
+        }).map_err(|err| diag::warn!("win-client: cannot start overlay render thread: {err}")).ok();
         let hook = spawn_keyboard_hook();
         SetTimer(hwnd, CHILD_TIMER, 300, None);
         SetTimer(hwnd, OVERLAY_TIMER, 60, None);
@@ -2074,8 +2045,7 @@ impl WinSessionHandle {
             toolbar_hits: Mutex::new(Vec::new()),
             toolbar_content: Mutex::new(None),
             toolbar_key: Mutex::new(String::new()),
-            render_tx: Mutex::new(None),
-            render_thread: Mutex::new(None),
+            renderer: Mutex::new(None),
             toolbar_frame: Mutex::new(None),
             stats_frame: Mutex::new(None),
             stats_key: Mutex::new((String::new(), None)),
@@ -2093,33 +2063,48 @@ impl WinSessionHandle {
             handle_drag: Mutex::new(None),
             on_handle_moved: Mutex::new(None),
         });
-        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(shared.clone());
+        {
+            let mut current = CURRENT.lock();
+            if current.is_some() { bail!("会话窗口已经打开"); }
+            *current = Some(shared.clone());
+        }
+        let clear_current = || {
+            let mut current = CURRENT.lock();
+            if current.as_ref().is_some_and(|v| Arc::ptr_eq(v, &shared)) { current.take(); }
+        };
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (thread_shared, thread_title) = (shared.clone(), title);
         let ui = std::thread::Builder::new()
             .name("ggyc-win-ui".into())
             .spawn(move || ui_thread(thread_shared, thread_title, initial_size, ready_tx))
+            .inspect_err(|_| clear_current())
             .context("创建会话窗口线程失败")?;
         match ready_rx.recv() {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => bail!(err),
-            Err(_) => bail!("会话窗口线程意外退出"),
+            failure => {
+                let _ = ui.join();
+                clear_current();
+                match failure {
+                    Ok(Err(err)) => bail!(err),
+                    _ => bail!("会话窗口线程意外退出"),
+                }
+            }
         }
         Ok(Self { shared, ui: Some(ui), closed: false })
     }
 
     pub fn set_stage(&self, stage: SessionStage) {
         let becoming_streaming = matches!(stage, SessionStage::Streaming);
-        *self.shared.stage.lock().unwrap() = stage;
+        *self.shared.stage.lock() = stage;
         if becoming_streaming && !self.shared.handle_mode() {
             // 刚出画面时把顶部工具条轻展 2.5 秒提示位置，随后自动收起（小把手模式下把手一直在，不用提示）
-            *self.shared.peek_until.lock().unwrap() = Some(Instant::now() + Duration::from_millis(2500));
+            *self.shared.peek_until.lock() = Some(Instant::now() + Duration::from_millis(2500));
             self.shared.set_toolbar_target(true);
         } else if !becoming_streaming {
             self.shared.release_all();
             self.shared.toolbar_visible.store(false, Ordering::Relaxed);
-            self.shared.toolbar_anim.lock().unwrap().jump(false);
+            self.shared.toolbar_anim.lock().jump(false);
         }
         self.shared.request_overlay_refresh();
     }
@@ -2145,14 +2130,14 @@ impl WinSessionHandle {
     }
 
     pub fn poll_event(&self) -> Option<SessionWindowEvent> {
-        self.shared.window_events.lock().unwrap().pop_front()
+        self.shared.window_events.lock().pop_front()
     }
 
     /// 绑定一个 [`WinVideoSink`] 到当前窗口以开始视频解码与渲染（窗口本身保持打开）。
     pub fn attach_sink(&self) -> Result<WinVideoSink> {
-        let (input_tx, input_rx) = mpsc::unbounded_channel();
-        *self.shared.input_tx.lock().unwrap() = Some(input_tx);
-        self.shared.actions.lock().unwrap().clear();
+        let (input_tx, input_rx) = stream_client::input_channel();
+        *self.shared.input_tx.lock() = Some(input_tx);
+        self.shared.actions.lock().clear();
         let control = self.shared.control.load(Ordering::Relaxed);
         self.shared.push_action(UiAction::SetControl(control));
         self.set_stage(SessionStage::Streaming);
@@ -2172,7 +2157,6 @@ impl WinSessionHandle {
             title_at: None,
             finished: false,
             pacer: None,
-            pacer_inflight: Arc::new(AtomicUsize::new(0)),
             playout_delay: None,
             audio_offset_ms: 0,
         };
@@ -2196,7 +2180,7 @@ impl WinSessionHandle {
         if old != 0 {
             unsafe { DestroyIcon(old as HICON) };
         }
-        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *CURRENT.lock() = None;
     }
 
     /// 这台设备记住的角标样子（会话开始前调用，不触发通知）。
@@ -2210,25 +2194,25 @@ impl WinSessionHandle {
 
     /// 用户在会话里换角标样子时调用 `f`。
     pub fn on_stats_mode_changed(&self, f: impl Fn(StatsMode) + Send + Sync + 'static) {
-        *self.shared.on_stats_mode.lock().unwrap() = Some(Box::new(f));
+        *self.shared.on_stats_mode.lock() = Some(Box::new(f));
     }
 
     /// 顶部工具条用“小把手”模式：平时只在顶边 `center`（客户区宽度的比例，None 为正中）处显示一个
     /// 带向下箭头的半圆，点了才出来。会话开始前调用。
     pub fn set_toolbar_handle(&self, enabled: bool, center: Option<f32>) {
         self.shared.handle_mode.store(enabled, Ordering::Relaxed);
-        *self.shared.handle_center.lock().unwrap() = center.filter(|c| c.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
+        *self.shared.handle_center.lock() = center.filter(|c| c.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
         self.shared.request_overlay_refresh();
     }
 
     /// 用户拖完小把手时调用 `f`（参数是新的水平位置，同 [`Self::set_toolbar_handle`]）。在窗口线程上调用。
     pub fn on_toolbar_handle_moved(&self, f: impl Fn(f32) + Send + Sync + 'static) {
-        *self.shared.on_handle_moved.lock().unwrap() = Some(Box::new(f));
+        *self.shared.on_handle_moved.lock() = Some(Box::new(f));
     }
 
     /// 窗口关闭（[`Self::close`]）后它最后的普通大小，逻辑像素；还没关或取不到时为 `None`。
     pub fn closed_size(&self) -> Option<(u32, u32)> {
-        *self.shared.closed_size.lock().unwrap()
+        *self.shared.closed_size.lock()
     }
 }
 
@@ -2403,7 +2387,7 @@ impl AudioPlayback {
             .downcast::<gst_app::AppSrc>()
             .map_err(|_| anyhow::anyhow!("src 不是 AppSrc"))?;
         pipeline.set_latency(Some(gst::ClockTime::ZERO));
-        pipeline.set_state(gst::State::Playing).context("启动声音播放失败")?;
+        crate::start_pipeline(&pipeline).context("启动声音播放失败")?;
         Ok(Self { pipeline, appsrc, jitter: AudioJitter::new() })
     }
 
@@ -2590,59 +2574,8 @@ impl Drop for AudioPlayback {
     }
 }
 
-type Pending = Arc<Mutex<HashMap<u64, (u32, u64, Instant)>>>;
-
-/// 等着准点送去解码的一帧（均衡、流畅模式，见 `stream_client::playout`）。
-struct PacedFrame {
-    appsrc: gst_app::AppSrc,
-    buf: gst::Buffer,
-    pts_ns: u64,
-    frame_id: u32,
-    capture_ts_us: u64,
-    due: Option<Instant>,
-}
-
-/// 把一帧交给解码管线，并记下送进去的时刻（算解码耗时用）。
-fn push_paced(pending: &Pending, job: PacedFrame) {
-    pending.lock().unwrap().insert(job.pts_ns, (job.frame_id, job.capture_ts_us, Instant::now()));
-    // 管线已经换掉（换编码、清积压）时会推不进去，这一帧本来也不要了
-    let _ = job.appsrc.push_buffer(job.buf);
-}
-
-/// 准点送帧的线程：按到期时刻睡到点再送。
-///
-/// 不放在会话循环里做：那边 10 ms 才转一圈，Windows 上 tokio 的定时器精度还只有约 16 ms，
-/// 准点送就没意义了。`std::thread::sleep` 在 Windows 上用高精度定时器（误差约 1 ms）。
-/// 线程在发送端（`WinVideoSink`）丢掉时退出，退出前把准点情况写进日志。
-fn spawn_video_pacer(pending: Pending, inflight: Arc<AtomicUsize>) -> std::sync::mpsc::Sender<PacedFrame> {
-    let (tx, rx) = std::sync::mpsc::channel::<PacedFrame>();
-    let _ = std::thread::Builder::new().name("ggyc-video-pacer".into()).spawn(move || {
-        let (mut sent, mut late, mut max_late_ms) = (0u64, 0u64, 0.0f64);
-        let mut last_log = Instant::now();
-        for job in rx {
-            if let Some(due) = job.due {
-                let now = Instant::now();
-                if due > now {
-                    std::thread::sleep(due - now);
-                }
-                let late_ms = Instant::now().saturating_duration_since(due).as_secs_f64() * 1000.0;
-                if late_ms > 2.0 {
-                    late += 1;
-                }
-                max_late_ms = max_late_ms.max(late_ms);
-            }
-            push_paced(&pending, job);
-            sent += 1;
-            inflight.fetch_sub(1, Ordering::Relaxed);
-            if last_log.elapsed() >= Duration::from_secs(10) {
-                last_log = Instant::now();
-                diag::log!("win-client: video pacer sent={sent} late_over_2ms={late} max_late_ms={max_late_ms:.1}");
-            }
-        }
-        diag::log!("win-client: video pacer sent={sent} late_over_2ms={late} max_late_ms={max_late_ms:.1}");
-    });
-    tx
-}
+mod video_pacer;
+use video_pacer::{PacedFrame, Pending, VideoPacer, push_paced};
 
 pub struct WinVideoSink {
     shared: Arc<Shared>,
@@ -2655,14 +2588,13 @@ pub struct WinVideoSink {
     backlog_resets: u32,
     /// 选了别的解码显卡后发生积压清空的时刻；短时间内两次就退回默认显卡
     chosen_decoder_reset_at: Option<(u32, Instant)>,
-    input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
+    input_rx: Option<stream_client::LocalInputReceiver>,
     audio: Option<AudioPlayback>,
     audio_failed: bool,
     title_at: Option<Instant>,
     finished: bool,
     /// 准点送帧的线程（第一次要准点送时才开）和还在它手里的帧数
-    pacer: Option<std::sync::mpsc::Sender<PacedFrame>>,
-    pacer_inflight: Arc<AtomicUsize>,
+    pacer: Option<VideoPacer>,
     /// 画面的播放缓冲（声音跟着攒）
     playout_delay: Option<Duration>,
     /// 声音偏移（毫秒，正数声音更晚；负数时把画面推迟这么多）
@@ -2676,6 +2608,12 @@ impl WinVideoSink {
         let mut sink = handle.attach_sink()?;
         sink.owned_window = Some(handle);
         Ok(sink)
+    }
+
+    fn reset_video(&mut self) {
+        self.pacer = None;
+        self.chain = None;
+        self.pending_push.lock().clear();
     }
 
     fn build_chain(&self, codec: Codec, decoder_device: Option<u32>) -> Result<Chain> {
@@ -2726,7 +2664,7 @@ impl WinVideoSink {
                         let decoded_at = Instant::now();
                         let pts_ns = buf.pts().map(|p| p.nseconds()).unwrap_or(0);
                         let done = {
-                            let mut map = pending.lock().unwrap();
+                            let mut map = pending.lock();
                             let done = map.remove(&pts_ns);
                             if let Some((frame_id, _, _)) = done {
                                 map.retain(|_, v| v.0 > frame_id);
@@ -2734,7 +2672,7 @@ impl WinVideoSink {
                             done
                         };
                         if let Some((frame_id, capture_ts_us, pushed_at)) = done {
-                            samples.lock().unwrap().push_back(DecodeSample {
+                            samples.lock().push_back(DecodeSample {
                                 frame_id,
                                 capture_ts_us,
                                 decode_ms: decoded_at.saturating_duration_since(pushed_at).as_secs_f64()
@@ -2760,7 +2698,7 @@ impl WinVideoSink {
             },
         );
 
-        pipeline.set_state(gst::State::Playing).context("启动 Windows 播放管线失败")?;
+        crate::start_pipeline(&pipeline).context("启动 Windows 播放管线失败")?;
         diag::log!("win-client: playback pipeline started: {desc}");
         Ok(Chain { codec, decoder_device, pipeline, appsrc })
     }
@@ -2805,17 +2743,17 @@ impl VideoSink for WinVideoSink {
             ms if ms < 0 => Some(due.unwrap_or_else(Instant::now) + Duration::from_millis(ms.unsigned_abs().into())),
             _ => due,
         };
-        let decoder_device = *self.shared.decoder_device.lock().unwrap();
+        let decoder_device = *self.shared.decoder_device.lock();
         if self.chain.as_ref().is_none_or(|c| c.codec != frame.codec || c.decoder_device != decoder_device) {
             if !frame.is_keyframe {
                 self.keyframe_needed = true;
                 return Ok(());
             }
-            self.chain = None;
+            self.reset_video();
             self.chain = Some(self.build_chain(frame.codec, decoder_device)?);
         }
         let (backlog, oldest_wait) = {
-            let map = self.pending_push.lock().unwrap();
+            let map = self.pending_push.lock();
             let oldest = map.values().map(|v| v.2).min();
             (map.len(), oldest.map_or(Duration::ZERO, |t| t.elapsed()))
         };
@@ -2829,14 +2767,13 @@ impl VideoSink for WinVideoSink {
             if let Some(device) = decoder_device {
                 if self.chosen_decoder_reset_at.is_some_and(|(d, t)| d == device && t.elapsed() < Duration::from_secs(30)) {
                     diag::warn!("client: decoder device {device} cannot keep up, switching back to the default GPU");
-                    *self.shared.decoder_device.lock().unwrap() = None;
+                    *self.shared.decoder_device.lock() = None;
                     self.chosen_decoder_reset_at = None;
                 } else {
                     self.chosen_decoder_reset_at = Some((device, Instant::now()));
                 }
             }
-            self.pending_push.lock().unwrap().clear();
-            self.chain = None;
+            self.reset_video();
             self.keyframe_needed = true;
             return Ok(());
         }
@@ -2849,7 +2786,7 @@ impl VideoSink for WinVideoSink {
             bail!("Windows 播放管线出错 [{src}]: {}", e.error());
         }
         let pts_ns = u64::from(frame.frame_id) * 1_000_000;
-        let mut buf = gst::Buffer::from_mut_slice(frame.payload.to_vec());
+        let mut buf = gst::Buffer::from_slice(frame.payload.clone());
         {
             let buf_ref = buf.get_mut().unwrap();
             buf_ref.set_pts(gst::ClockTime::from_nseconds(pts_ns));
@@ -2864,28 +2801,27 @@ impl VideoSink for WinVideoSink {
             due,
         };
         // 要准点送，或者准点线程手里还有帧（刚切回低延迟）：都交给它，保证按顺序
-        if due.is_some() || self.pacer_inflight.load(Ordering::Relaxed) > 0 {
-            let (pending, inflight) = (self.pending_push.clone(), self.pacer_inflight.clone());
-            let tx = self.pacer.get_or_insert_with(|| spawn_video_pacer(pending, inflight));
-            self.pacer_inflight.fetch_add(1, Ordering::Relaxed);
-            if let Err(err) = tx.send(job) {
-                self.pacer_inflight.fetch_sub(1, Ordering::Relaxed);
-                self.pacer = None;
-                push_paced(&self.pending_push, err.0);
-            }
-        } else {
-            push_paced(&self.pending_push, job);
+        if due.is_some() && self.pacer.is_none() {
+            self.pacer = Some(VideoPacer::start(self.pending_push.clone())?);
+        }
+        let submitted = match &self.pacer {
+            Some(pacer) => pacer.submit(job),
+            None => push_paced(&self.pending_push, job),
+        };
+        if !submitted {
+            self.reset_video();
+            self.keyframe_needed = true;
         }
         Ok(())
     }
 
     fn drain_decode_samples(&mut self) -> Vec<DecodeSample> {
-        self.decoded_samples.lock().unwrap().drain(..).collect()
+        self.decoded_samples.lock().drain(..).collect()
     }
 
     fn update_hud(&mut self, hud: &HudSnapshot) {
         self.shared.audio_enabled.store(hud.audio_enabled, Ordering::Relaxed);
-        *self.shared.hud.lock().unwrap() = Some(hud.clone());
+        *self.shared.hud.lock() = Some(hud.clone());
         self.shared.suggest_lower_profile(hud);
         self.shared.request_overlay_refresh();
 
@@ -2897,20 +2833,24 @@ impl VideoSink for WinVideoSink {
         let control = if self.shared.control.load(Ordering::Relaxed) { "控制中" } else { "仅观看" };
         let stats = format!("{}  ·  RTT {} ms  ·  {:.1} Mbps  ·  {control}", hud.profile_label, ms(hud.rtt_ms), hud.rx_mbps);
         // 任务栏上的标题；自绘标题栏里设备名加粗、这一串统计用灰字跟在后面
-        *self.shared.title.lock().unwrap() = format!("GG远程 — {}  {stats}", self.shared.device_name);
-        *self.shared.caption_sub.lock().unwrap() = stats;
+        *self.shared.title.lock() = format!("GG远程 — {}  {stats}", self.shared.device_name);
+        *self.shared.caption_sub.lock() = stats;
         unsafe { PostMessageW(self.shared.hwnd(), WM_APP_TITLE, 0, 0) };
     }
 
     fn poll_ui_action(&mut self) -> Option<UiAction> {
-        self.shared.actions.lock().unwrap().pop_front()
+        self.shared.actions.lock().pop_front()
     }
 
     fn take_keyframe_request(&mut self) -> bool {
+        if self.pacer.as_ref().is_some_and(VideoPacer::failed) {
+            self.reset_video();
+            self.keyframe_needed = true;
+        }
         std::mem::take(&mut self.keyframe_needed)
     }
 
-    fn take_input_events(&mut self) -> Option<mpsc::UnboundedReceiver<InputEvent>> {
+    fn take_input_events(&mut self) -> Option<stream_client::LocalInputReceiver> {
         self.input_rx.take()
     }
 
@@ -2946,7 +2886,7 @@ impl VideoSink for WinVideoSink {
         if !shape.is_valid() {
             return;
         }
-        *self.shared.cursor_src.lock().unwrap() = Some((shape.clone(), source_width_px));
+        *self.shared.cursor_src.lock() = Some((shape.clone(), source_width_px));
         unsafe { PostMessageW(self.shared.hwnd(), WM_APP_CURSOR, 0, 0) };
     }
 
@@ -2962,9 +2902,8 @@ impl VideoSink for WinVideoSink {
         self.finished = true;
         self.audio = None;
         // 准点线程收完手里的帧就退出
-        self.pacer = None;
-        self.chain = None;
-        *self.shared.input_tx.lock().unwrap() = None;
+        self.reset_video();
+        *self.shared.input_tx.lock() = None;
         if let Some(mut win) = self.owned_window.take() {
             win.close();
         }
@@ -3086,4 +3025,10 @@ mod audio_jitter_tests {
         assert!(j.stats.dropped_backlog > 0);
         assert_eq!(j.stats.resynced, 0);
     }
+}
+
+#[test]
+fn retain_capture_until_the_last_mouse_button_is_up() {
+    for down in [1, 2, 0x10, 0x20, 0x40, 3] { assert!(!no_mouse_buttons(down)); }
+    assert!(no_mouse_buttons(0x0001_000c));
 }

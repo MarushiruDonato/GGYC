@@ -138,9 +138,16 @@ impl EncoderChoice {
 /// 属性是装在共用的基类上的，类上的默认值都是 0，要建一个实例才读得到真正的值
 /// （元素在 NULL 状态下不打开显卡，建一个很便宜）。
 fn adapter_luid(factory_name: &str) -> Option<i64> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, i64>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(luid) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(factory_name) {
+        return Some(*luid);
+    }
     let element = gst::ElementFactory::make(factory_name).build().ok()?;
     element.find_property("adapter-luid")?;
-    element.property_value("adapter-luid").get::<i64>().ok()
+    let luid = element.property_value("adapter-luid").get::<i64>().ok()?;
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(factory_name.into(), luid);
+    Some(luid)
 }
 
 /// 驱动这块显示器（HMONITOR）的显卡的 LUID，编码方式和元素的 `adapter-luid` 属性一样。
@@ -170,9 +177,14 @@ fn monitor_adapter_luid(hmonitor: u64) -> Option<i64> {
 /// 驱动这块显示器的那块显卡上、能编 `codec` 的编码器（按 [`available_encoders`] 的顺序取第一个）。
 pub fn encoder_on_monitor(hmonitor: u64, codec: Codec) -> Option<EncoderChoice> {
     let luid = monitor_adapter_luid(hmonitor)?;
-    available_encoders()
-        .iter()
-        .find(|e| e.codecs.contains(&codec) && e.element(Codec::H264).and_then(|n| adapter_luid(&n)) == Some(luid))
+    encoder_for_adapter(available_encoders(), codec, luid, adapter_luid)
+}
+
+fn encoder_for_adapter(
+    choices: &[EncoderChoice], codec: Codec, luid: i64, resolve: impl Fn(&str) -> Option<i64>,
+) -> Option<EncoderChoice> {
+    choices.iter()
+        .find(|e| e.codecs.contains(&codec) && e.element(codec).and_then(|n| resolve(&n)) == Some(luid))
         .cloned()
 }
 
@@ -267,7 +279,7 @@ mod tests {
     #[test]
     fn lists_encoders_and_decoders() {
         // 和别的测试一样先装好自建插件：列表只枚举一次，不能在换插件的半路上枚举
-        let plugins = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../native/build/plugins");
+        let plugins = crate::test_plugin_dir();
         crate::init_gstreamer(&plugins).unwrap();
         for device in 0..4 {
             for name in [format!("mfh264{}enc", device_part(device)), format!("d3d11h264{}dec", device_part(device))] {
@@ -285,6 +297,24 @@ mod tests {
         println!("{encoders:#?}");
         println!("{:#?}", available_decoders());
         assert!(encoders.iter().all(|e| e.codecs.contains(&Codec::H264)));
+    }
+
+    #[test]
+    fn matching_uses_the_requested_codec_and_actual_adapter() {
+        let make = |device, codecs| EncoderChoice { vendor: EncoderVendor::Qsv, device, adapter: String::new(), codecs };
+        let choices = [
+            make(0, vec![Codec::H264]),
+            make(1, vec![Codec::H264, Codec::Hevc]),
+            make(2, vec![Codec::Hevc]),
+        ];
+        let resolve = |name: &str| match name {
+            "qsvh264enc" | "qsvh265device2enc" => Some(17),
+            "qsvh265device1enc" => Some(28),
+            _ => None,
+        };
+        assert_eq!(encoder_for_adapter(&choices, Codec::Hevc, 17, resolve), Some(choices[2].clone()));
+        assert_eq!(encoder_for_adapter(&choices, Codec::H264, 17, resolve), Some(choices[0].clone()));
+        assert_eq!(encoder_for_adapter(&choices, Codec::Hevc, 999, resolve), None);
     }
 }
 

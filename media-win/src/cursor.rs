@@ -162,7 +162,7 @@ pub fn displayed_cursor_px(base_size: u32, dpi: u32) -> u32 {
 /// `GetIconInfo` 给出的位图不包含"鼠标指针大小"设置和显示器缩放带来的放大
 /// （例如指针大小第 2 档、显示器 175% 缩放时位图是 48 像素，实际显示 84 像素），
 /// 控制端要按这个比例放大才和主机上看到的一样大。
-fn cursor_scale_percent(pos: POINT) -> u16 {
+fn cursor_scale_percent(pos: POINT, base: u32) -> u16 {
     let nominal = unsafe { GetSystemMetrics(SM_CXCURSOR) }.max(1) as u32;
     let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
     unsafe {
@@ -171,7 +171,7 @@ fn cursor_scale_percent(pos: POINT) -> u16 {
             dpi_x = 96;
         }
     }
-    let percent = displayed_cursor_px(cursor_base_size(), dpi_x) * 100 / nominal;
+    let percent = displayed_cursor_px(base, dpi_x) * 100 / nominal;
     percent.clamp(25, 1600) as u16
 }
 
@@ -395,12 +395,14 @@ impl Drop for CursorWatcher {
 }
 
 /// 启动光标监视线程：立刻发送当前的形状与显隐，之后只在变化时发送。
-pub fn watch_cursor(tx: mpsc::UnboundedSender<CursorUpdate>) -> CursorWatcher {
+pub fn watch_cursor(tx: mpsc::Sender<CursorUpdate>) -> CursorWatcher {
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
     let spawned = std::thread::Builder::new()
         .name("ggyc-cursor-watch".into())
         .spawn(move || {
+            let mut base = cursor_base_size();
+            let mut sampled = std::time::Instant::now();
             let mut last_handle: usize = 0;
             let mut last_scale: u16 = 0;
             let mut last_showing: Option<bool> = None;
@@ -414,7 +416,11 @@ pub fn watch_cursor(tx: mpsc::UnboundedSender<CursorUpdate>) -> CursorWatcher {
                     let showing = ci.flags & CURSOR_SHOWING != 0;
                     let handle = ci.hCursor as usize;
                     // 光标移到缩放比例不同的显示器上时，句柄不变但显示大小变了，也要重发
-                    let scale = cursor_scale_percent(ci.ptScreenPos);
+                    if sampled.elapsed() >= Duration::from_secs(2) {
+                        base = cursor_base_size();
+                        sampled = std::time::Instant::now();
+                    }
+                    let scale = cursor_scale_percent(ci.ptScreenPos, base);
                     if showing
                         && handle != 0
                         && (handle != last_handle || scale != last_scale)
@@ -427,13 +433,13 @@ pub fn watch_cursor(tx: mpsc::UnboundedSender<CursorUpdate>) -> CursorWatcher {
                         }
                         last_handle = handle;
                         last_scale = scale;
-                        if tx.send(CursorUpdate::Shape(shape)).is_err() {
+                        if tx.blocking_send(CursorUpdate::Shape(shape)).is_err() {
                             return;
                         }
                     }
                     if last_showing != Some(showing) {
                         last_showing = Some(showing);
-                        if tx.send(CursorUpdate::Visible(showing)).is_err() {
+                        if tx.blocking_send(CursorUpdate::Visible(showing)).is_err() {
                             return;
                         }
                     }

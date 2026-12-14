@@ -6,6 +6,7 @@ edition.workspace = true
 # 只在 Windows 上有依赖和代码；其他平台编译成空 crate，`cargo build --workspace` 不受影响。
 [target.'cfg(windows)'.dependencies]
 diag = { path = "../diag" }
+parking_lot.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 gstreamer = "0.25"

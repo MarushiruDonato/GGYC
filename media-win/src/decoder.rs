@@ -84,9 +84,7 @@ impl WinVideoDecoder {
             .downcast::<gst_app::AppSink>()
             .map_err(|_| anyhow::anyhow!("sink 不是 AppSink"))?;
 
-        pipeline
-            .set_state(gst::State::Playing)
-            .context("启动 Windows 解码管线失败")?;
+        crate::start_pipeline(&pipeline).context("启动 Windows 解码管线失败")?;
 
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -112,11 +110,11 @@ impl WinVideoDecoder {
                     };
                     let pts_ns = buf.pts().map(|p| p.nseconds()).unwrap_or(0);
                     if let Some((frame_id, capture_ts_us, pushed_at)) =
-                        pending_clone.lock().unwrap().remove(&pts_ns)
+                        pending_clone.lock().unwrap_or_else(|e| e.into_inner()).remove(&pts_ns)
                     {
                         let decode_ms = decoded_at.saturating_duration_since(pushed_at).as_secs_f64()
                             * 1000.0;
-                        samples_clone.lock().unwrap().push_back(DecodeSample {
+                        samples_clone.lock().unwrap_or_else(|e| e.into_inner()).push_back(DecodeSample {
                             frame_id,
                             capture_ts_us,
                             decode_ms,
@@ -125,6 +123,7 @@ impl WinVideoDecoder {
                     }
                 }
             })
+            .inspect_err(|_| { let _ = pipeline.set_state(gst::State::Null); })
             .context("创建解码拉取线程失败")?;
 
         Ok(DecodeChain { codec, pipeline, appsrc, stop, worker: Some(worker) })
@@ -222,13 +221,13 @@ impl VideoSink for WinVideoDecoder {
         let chain = self.chain.as_ref().expect("上面刚建好");
         let pts_ns = u64::from(frame.frame_id) * 1_000_000;
         {
-            let mut map = self.pending_push.lock().unwrap();
+            let mut map = self.pending_push.lock().unwrap_or_else(|e| e.into_inner());
             if map.len() > 240 {
                 map.clear();
             }
             map.insert(pts_ns, (frame.frame_id, frame.capture_ts_us, Instant::now()));
         }
-        let mut buf = gst::Buffer::from_mut_slice(frame.payload.to_vec());
+        let mut buf = gst::Buffer::from_slice(frame.payload.clone());
         {
             let buf_ref = buf.get_mut().unwrap();
             buf_ref.set_pts(gst::ClockTime::from_nseconds(pts_ns));
@@ -237,12 +236,13 @@ impl VideoSink for WinVideoDecoder {
         chain
             .appsrc
             .push_buffer(buf)
+            .inspect_err(|_| { self.pending_push.lock().unwrap_or_else(|e| e.into_inner()).remove(&pts_ns); })
             .map_err(|e| anyhow::anyhow!("appsrc push_buffer failed: {e:?}"))?;
         Ok(())
     }
 
     fn drain_decode_samples(&mut self) -> Vec<DecodeSample> {
-        let mut q = self.decoded_samples.lock().unwrap();
+        let mut q = self.decoded_samples.lock().unwrap_or_else(|e| e.into_inner());
         q.drain(..).collect()
     }
 

@@ -5,7 +5,6 @@
 
 use std::{
     ptr::{null, null_mut},
-    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -95,9 +94,6 @@ pub enum ToolbarItemKind {
     Quality,
     Audio,
     SpecialKeys,
-    /// 预留入口：当前工具条尚未构造该项，处理分支保留。
-    #[allow(dead_code)]
-    FileTransfer,
     Fullscreen,
     Pin,
     Disconnect,
@@ -1818,7 +1814,10 @@ pub fn place_toolbar(main_hwnd: HWND, toolbar_hwnd: HWND, shown: f32, center: f3
         // 滑动中只在顶上横着裁一刀（直边，不涉及圆角）
         let hidden_rows = (tl.y + top_inset - y).clamp(0, tb_h);
         if hidden_rows > 0 {
-            SetWindowRgn(toolbar_hwnd, CreateRectRgn(0, hidden_rows, tb_w, tb_h), 0);
+            let region = CreateRectRgn(0, hidden_rows, tb_w, tb_h);
+            if !region.is_null() && SetWindowRgn(toolbar_hwnd, region, 0) == 0 {
+                DeleteObject(region);
+            }
         } else {
             SetWindowRgn(toolbar_hwnd, null_mut(), 0);
         }
@@ -1921,9 +1920,6 @@ pub fn update_toolbar_auto_visibility(
     }
 }
 
-#[allow(dead_code)]
-pub fn _check_ordering(_: Ordering) {}
-
 #[cfg(test)]
 mod gdi_tests {
     use super::*;
@@ -1975,4 +1971,12 @@ mod gdi_tests {
         // 留一点余量给并行跑的其他测试
         assert!(after < before + ROUNDS / 4, "GDI objects grew from {before} to {after}");
     }
+}
+
+#[test]
+fn handle_position_stays_inside_client_area() {
+    assert_eq!(handle_left(1000, 80, 0.5), 460);
+    assert_eq!(handle_left(1000, 80, -0.1), 0);
+    assert_eq!(handle_left(1000, 80, 1.5), 920);
+    assert_eq!(handle_left(32, 80, 0.5), 0);
 }

@@ -17,13 +17,24 @@ use crate::{
 
 /// 把 GStreamer 自己的日志也写进诊断日志：所有类别的警告和错误（主机启动时已经开了，见
 /// [`crate::forward_gst_warnings`]），这里再加上编码器、D3D11 设备的信息级日志。
-fn forward_gst_logs() {
+struct ProbeLogs(Vec<(gst::DebugCategory, gst::DebugLevel)>);
+
+impl Drop for ProbeLogs {
+    fn drop(&mut self) {
+        for (category, level) in self.0.drain(..) { category.set_threshold(level); }
+    }
+}
+
+fn forward_gst_logs() -> ProbeLogs {
     crate::forward_gst_warnings();
+    let mut restore = ProbeLogs(Vec::new());
     for name in ["nvencoder", "nvh264encoder", "nvh265encoder", "d3d11device", "qsvencoder", "amfencoder", "mfvideoencoder"] {
         if let Some(cat) = gst::DebugCategory::get(name) {
+            restore.0.push((cat, cat.threshold()));
             cat.set_threshold(gst::DebugLevel::Info);
         }
     }
+    restore
 }
 
 /// 最小管线检查：测试画面直接送进编码器跑 60 帧，看能不能跑完。返回结果描述。
@@ -211,7 +222,7 @@ fn run_encoder_attempt(id: &str, codec: Codec, source: CaptureSource, height: u1
 
 /// 跑完整个诊断。`secs` 是每个编码器每种格式跑多久。
 pub fn probe_encoders(secs: u64) {
-    forward_gst_logs();
+    let _logs = forward_gst_logs();
     diag::log!("probe: ==== GPUs and encoders ====");
     let encoders = available_encoders();
     for e in encoders {

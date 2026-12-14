@@ -35,7 +35,7 @@ fn desktop_name(h: HDESK) -> String {
 /// 当前输入桌面的名字；打不开（普通进程在安全桌面时）返回空串。
 pub fn input_desktop_name() -> String {
     unsafe {
-        let h = OpenInputDesktop(0, 0, GENERIC_ALL);
+        let h = OpenInputDesktop(0, 0, windows_sys::Win32::System::StationsAndDesktops::DESKTOP_READOBJECTS);
         if h.is_null() {
             return String::new();
         }

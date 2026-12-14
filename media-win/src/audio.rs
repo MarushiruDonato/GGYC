@@ -27,13 +27,13 @@ const AUDIO_BITRATE_BPS: u32 = 128_000;
 static PLAYBACK_PID: AtomicU32 = AtomicU32::new(0);
 
 /// 告诉采集端哪个进程在播放远程声音（系统服务的代理进程里由界面进程告知），采集时排除它。
-/// 只影响之后开始的采集。
+/// 会话检测到 PID 改变后只重启声音采集。
 pub fn set_playback_pid(pid: u32) {
     PLAYBACK_PID.store(pid, Ordering::Relaxed);
 }
 
 /// 采集时要排除的进程。
-fn playback_pid() -> u32 {
+pub(crate) fn playback_pid() -> u32 {
     match PLAYBACK_PID.load(Ordering::Relaxed) {
         0 => std::process::id(),
         pid => pid,
@@ -57,27 +57,10 @@ pub struct WinAudioCapture {
 impl WinAudioCapture {
     /// 开始采集。编码好的 Opus 帧逐个送进 `tx`；接收端来不及取时丢弃新帧（声音宁可断一下也不能越积越晚）。
     pub fn start(tx: mpsc::Sender<Bytes>) -> Result<Self> {
-        if process_loopback_supported() {
-            let pid = playback_pid();
-            let source = format!(
-                "wasapi2src name=capture loopback=true low-latency=true \
-                 loopback-mode=exclude-process-tree loopback-target-pid={pid}"
-            );
-            match Self::start_with(&source, tx.clone()) {
-                Ok(mut capture) => {
-                    diag::log!("host-audio: capturing system sound, excluding playback process {pid}");
-                    capture.excluding = Some(pid);
-                    return Ok(capture);
-                }
-                Err(err) => diag::warn!(
-                    "host-audio: process loopback excluding {pid} failed, falling back to plain loopback \
-                     (remote sound played here may echo back): {err:#}"
-                ),
-            }
-        } else {
-            diag::warn!("host-audio: process loopback not supported on this system, using plain loopback");
-        }
-        Self::start_with("wasapi2src name=capture loopback=true low-latency=true", tx)
+        let target = process_loopback_supported().then(playback_pid);
+        let (mut capture, excluding) = select_loopback(target, |source| Self::start_with(source, tx.clone()))?;
+        capture.excluding = excluding;
+        Ok(capture)
     }
 
     fn start_with(source: &str, tx: mpsc::Sender<Bytes>) -> Result<Self> {
@@ -125,15 +108,13 @@ impl WinAudioCapture {
             bus.set_sync_handler(|_, msg| {
                 if let gst::MessageView::Error(e) = msg.view() {
                     let src = e.src().map(|s| s.name().to_string()).unwrap_or_default();
-                    eprintln!("host: 系统声音采集出错 [{src}]: {}", e.error());
+                    diag::warn!("host: 系统声音采集出错 [{src}]: {}", e.error());
                 }
                 gst::BusSyncReply::Drop
             });
         }
 
-        pipeline
-            .set_state(gst::State::Playing)
-            .context("启动系统声音采集失败")?;
+        crate::start_pipeline(&pipeline).context("启动系统声音采集失败")?;
         Ok(Self { pipeline, excluding: None })
     }
 
@@ -141,6 +122,26 @@ impl WinAudioCapture {
     pub fn excluding(&self) -> Option<u32> {
         self.excluding
     }
+}
+
+// Keep the actual mode with the capture so the fallback cannot report a stale PID.
+fn select_loopback<T>(target: Option<u32>, mut launch: impl FnMut(&str) -> Result<T>) -> Result<(T, Option<u32>)> {
+    const SOURCE: &str = "wasapi2src name=capture loopback=true low-latency=true";
+    if let Some(pid) = target.filter(|pid| *pid != 0) {
+        let source = format!("{SOURCE} loopback-mode=exclude-process-tree loopback-target-pid={pid}");
+        match launch(&source) {
+            Ok(capture) => {
+                diag::log!("host-audio: capturing system sound, excluding playback process {pid}");
+                return Ok((capture, Some(pid)));
+            }
+            Err(err) => diag::warn!(
+                "host-audio: cannot exclude process {pid}, plain loopback may echo: {err:#}"
+            ),
+        }
+    } else {
+        diag::warn!("host-audio: process loopback unavailable, using plain loopback");
+    }
+    Ok((launch(SOURCE)?, None))
 }
 
 impl Drop for WinAudioCapture {
@@ -189,5 +190,24 @@ mod tests {
         // 输入 50 个 10 ms 的缓冲（共 0.5 秒），应得到 500 / AUDIO_FRAME_MS 帧左右
         let want = (500 / AUDIO_FRAME_MS) as i32;
         assert!((want - 2..=want + 2).contains(&frames), "编码出 {frames} 帧，应为 {want} 左右");
+    }
+
+    #[test]
+    fn loopback_uses_the_supplied_pid_and_reports_actual_fallback() {
+        let (src, pid) = select_loopback(Some(123), |s| Ok(s.to_string())).unwrap();
+        assert_eq!(pid, Some(123));
+        assert!(src.contains("loopback-target-pid=123"));
+        for target in [Some(456), Some(0), None] {
+            let mut calls = 0;
+            let (source, pid) = select_loopback(target, |source| {
+                calls += 1;
+                anyhow::ensure!(!source.contains("loopback-target-pid"), "process has exited");
+                Ok(source.to_string())
+            }).unwrap();
+            assert_eq!(calls, if target == Some(456) { 2 } else { 1 });
+            assert_eq!(pid, None);
+            assert!(!source.contains("exclude-process-tree"));
+        }
+        assert!(select_loopback::<()>(Some(23), |_| anyhow::bail!("no sound device")).is_err());
     }
 }
