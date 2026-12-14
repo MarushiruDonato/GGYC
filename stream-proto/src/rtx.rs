@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// 主机留着已发帧的分片供补发。要盖住控制端等关键帧的耐心（[`KEYFRAME_PATIENCE`]）。
-const MAX_SEND_CACHE_FRAMES: usize = 150;
+const MAX_SEND_CACHE_FRAMES: usize = 2 * 144;
 const MAX_SEND_CACHE_AGE: Duration = Duration::from_millis(2000);
 /// 每个分片最多请求补发的次数。普通帧等不了这么多轮就过期了，主要是给关键帧用的。
 const MAX_SHARD_RETRIES: u8 = 6;
@@ -32,7 +32,7 @@ const MAX_INCOMPLETE_AGE: Duration = Duration::from_millis(400);
 /// 单帧分片数上限（4K 高清 IDR 约 1500 片，按最小 256 B 分片也够用）。超过的包直接丢弃。
 pub const MAX_SHARDS_PER_FRAME: usize = 8192;
 /// 同时在重组中的帧数上限，超出时丢弃最旧的帧。
-const MAX_PENDING_FRAMES: usize = 160;
+const MAX_PENDING_FRAMES: usize = 216 + 1;
 /// 所有重组中的帧加起来最多预留这么多个槽位（数据分片 + FEC），超出时丢弃最旧的帧。
 ///
 /// 每个槽位约百来字节，64K 个约 10 MB。正常情况：4K IDR 约 1500 片，P 帧几十到几百片，
@@ -54,6 +54,7 @@ struct CachedShard {
 #[derive(Debug)]
 struct CachedFrame {
     created: Instant,
+    bytes: usize,
     shards: Vec<CachedShard>,
 }
 
@@ -61,48 +62,69 @@ struct CachedFrame {
 #[derive(Debug, Default)]
 pub struct FrameSendCache {
     frames: BTreeMap<u32, CachedFrame>,
+    bytes: usize,
 }
 
 impl FrameSendCache {
     pub fn insert(&mut self, frame_id: u32, shards: Vec<VideoShard>, now: Instant) {
+        // 帧号回绕后旧帧与新帧不再按 BTreeMap 键排序。
+        if self.frames.last_key_value().is_some_and(|(&id, _)| id >= frame_id) {
+            self.clear();
+        }
+        let bytes = shards.iter().map(|s| s.payload.len() + std::mem::size_of::<CachedShard>()).sum::<usize>();
+        self.bytes += bytes;
         self.frames.insert(
             frame_id,
             CachedFrame {
                 created: now,
+                bytes,
                 shards: shards
                     .into_iter()
                     .map(|shard| CachedShard { shard, retries: 0 })
                     .collect(),
             },
         );
-        while self.frames.len() > MAX_SEND_CACHE_FRAMES {
-            let oldest = *self.frames.keys().next().unwrap();
-            self.frames.remove(&oldest);
+        // 正常最大档 100 Mbps 的 2s 约 25 MB，给关键帧和槽位留出余量。
+        while self.frames.first_key_value().is_some_and(|(_, f)| {
+            self.frames.len() > MAX_SEND_CACHE_FRAMES || self.bytes > 48 * 1024 * 1024
+                || now.saturating_duration_since(f.created) > MAX_SEND_CACHE_AGE
+        }) {
+            if let Some((_, old)) = self.frames.pop_first() { self.bytes -= old.bytes; }
         }
-        self.frames
-            .retain(|_, f| now.saturating_duration_since(f.created) <= MAX_SEND_CACHE_AGE);
     }
 
     pub fn handle_nack(&mut self, nack: &VideoNack) -> Vec<VideoShard> {
-        let Some(frame) = self.frames.get_mut(&nack.frame_id) else {
-            return Vec::new();
-        };
         let mut out = Vec::new();
-        for &idx in &nack.missing_shards {
+        self.retransmit(nack, |shard| {
+            out.push(shard);
+            true
+        });
+        out
+    }
+
+    /// Backpressure must not consume the retry budget of unsent shards.
+    pub fn retransmit(&mut self, nack: &VideoNack, mut enqueue: impl FnMut(VideoShard) -> bool) {
+        let Some(frame) = self.frames.get_mut(&nack.frame_id) else { return };
+        let mut seen = [0u64; MAX_SHARDS_PER_FRAME / 64];
+        for &idx in nack.missing_shards.iter().take(MAX_NACK_INDICES) {
+            let Some(word) = seen.get_mut(usize::from(idx) / 64) else { continue };
+            let bit = 1u64 << (idx % 64);
+            if *word & bit != 0 { continue; }
+            *word |= bit;
             if let Some(entry) = frame.shards.get_mut(idx as usize)
                 && entry.retries < MAX_SHARD_RETRIES
             {
-                entry.retries += 1;
                 let mut dup = entry.shard.clone();
                 dup.is_retransmit = true;
-                out.push(dup);
+                if !enqueue(dup) { break; }
+                entry.retries += 1;
             }
         }
-        out
     }
 
     pub fn clear(&mut self) {
         self.frames.clear();
+        self.bytes = 0;
     }
 }
 
@@ -113,8 +135,6 @@ pub struct CompletedFrame {
     pub codec: Codec,
     pub is_keyframe: bool,
     pub payload: Bytes,
-    pub first_packet_at: Instant,
-    pub completed_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -170,6 +190,7 @@ struct PendingFrame {
     gaps: BTreeSet<u16>,
     /// `gaps` 已经覆盖到的位置：`[0, scanned_to)` 里缺的片都已登记在 `gaps` 里
     scanned_to: usize,
+    next_gap_scan: Option<Instant>,
 }
 
 /// 帧布局（分片数、FEC 分组大小、FEC 组数）是否合理且自洽。不合理的包直接丢弃，
@@ -250,6 +271,7 @@ impl PendingFrame {
             group_missing,
             gaps: BTreeSet::new(),
             scanned_to: 0,
+            next_gap_scan: None,
         }
     }
 
@@ -344,11 +366,18 @@ impl PendingFrame {
                 if slot.shard.is_none() {
                     // 第一次发现这一片缺了（后面的片已经到了，或已判定尾部丢了）
                     slot.gap_since = Some(origin);
+                    let due = origin + REORDER_WAIT;
+                    self.next_gap_scan = Some(self.next_gap_scan.map_or(due, |t| t.min(due)));
                     self.gaps.insert(idx as u16);
                 }
             }
             self.scanned_to = frontier;
         }
+        // 乱序批量到达时，未到首次重传时间无需在每个包上扫描整棵缺口树。
+        if self.gaps.is_empty() || self.next_gap_scan.is_some_and(|t| now < t) {
+            return Vec::new();
+        }
+        self.next_gap_scan = Some(now + Duration::from_millis(1));
         // 主机先发完整帧的分片再发 FEC：组内只缺 1 片且该组 FEC 还没到时，先等 FEC 恢复，不立刻 NACK。
         // 已有更新帧到达 / 尾部久等、帧已等待超过一个冷却期、或后面组的 FEC 已到（本组 FEC 丢了）时不再等。
         let fec_wait_over =
@@ -421,8 +450,6 @@ impl PendingFrame {
             codec: self.codec,
             is_keyframe: self.is_keyframe,
             payload: buf.freeze(),
-            first_packet_at: self.first_seen,
-            completed_at: Instant::now(),
         }
     }
 }
@@ -435,6 +462,10 @@ impl PendingFrame {
 pub struct FrameReassembler {
     pending: BTreeMap<u32, PendingFrame>,
     last_delivered_frame: Option<u32>,
+    last_delivery: Option<Instant>,
+    // 按序号取模，窗口大于 SEQ_RESYNC_GAP，记录已到达的首发包，防止重复迟到反复扣减。
+    seen_seq: Box<[Option<u32>]>,
+    tracked_span: u32,
     jitter_timeout: Duration,
     nack_cooldown: Duration,
     need_keyframe: bool,
@@ -475,6 +506,9 @@ impl FrameReassembler {
         Self {
             pending: BTreeMap::new(),
             last_delivered_frame: None,
+            last_delivery: None,
+            seen_seq: vec![None; 16384].into_boxed_slice(),
+            tracked_span: 0,
             jitter_timeout,
             nack_cooldown: Duration::from_millis(6),
             need_keyframe: false,
@@ -512,9 +546,25 @@ impl FrameReassembler {
         }
     }
 
-    fn accepts_frame_id(&self, frame_id: u32) -> bool {
+    fn accepts_frame_id(&mut self, frame_id: u32, key: bool, now: Instant) -> bool {
         if let Some(last) = self.last_delivered_frame {
-            return frame_id > last && frame_id - last <= MAX_FRAME_ID_AHEAD;
+            let ahead = frame_id.wrapping_sub(last);
+            if ahead == 0 || ahead > i32::MAX as u32 { return false; }
+            if ahead > MAX_FRAME_ID_AHEAD {
+                // 只有视频长时间没有进展，才允许超窗的关键帧重新建立基准。
+                // 不完整的关键帧不能提前推进 last_delivered_frame。
+                if self.last_delivery.is_none_or(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
+                    return false;
+                }
+                if self.awaiting_keyframe_since.is_none() {
+                    self.mark_damaged(now);
+                }
+                if !key { return false; }
+                if !self.pending.contains_key(&frame_id) { self.pending.clear(); }
+            } else if frame_id < last && key {
+                self.pending.clear();
+            }
+            return true;
         }
         match self.pending.keys().next() {
             Some(&first) => frame_id.abs_diff(first) <= MAX_FRAME_ID_AHEAD,
@@ -534,10 +584,15 @@ impl FrameReassembler {
             total_slots -= old.slot_count();
             let missing = old.shard_count.saturating_sub(old.received_shards) as u64;
             self.frames_dropped += 1;
-            self.window.push_back((now, 0, 0, missing));
+            self.record_window(now, 0, 0, missing);
             self.last_delivered_frame = Some(id);
             self.mark_damaged(now);
         }
+    }
+
+    /// 关键帧请求发出时记下进度，避免把播放缓冲里的旧解码样本当成恢复。
+    pub fn frame_watermark(&self) -> Option<u32> {
+        self.last_delivered_frame
     }
 
     pub fn set_jitter_timeout(&mut self, timeout: Duration) {
@@ -549,27 +604,46 @@ impl FrameReassembler {
     }
 
     fn record_primary_seq(&mut self, seq: u32, now: Instant) {
-        self.packets_received += 1;
+        let idx = seq as usize % self.seen_seq.len();
         let mut lost = 0i64;
-        match self.max_seq_seen {
-            None => self.max_seq_seen = Some(seq),
-            Some(prev) => {
-                let diff = seq.wrapping_sub(prev) as i32;
-                if diff >= 1 {
-                    if diff < SEQ_RESYNC_GAP {
-                        lost = i64::from(diff - 1);
-                        self.packets_lost_raw += lost as u64;
-                    }
-                    // 大跳跃（长时间断流后恢复）：直接重新对齐，不计丢包
-                    self.max_seq_seen = Some(seq);
-                } else if diff < 0 && diff > -SEQ_RESYNC_GAP && self.packets_lost_raw > 0 {
-                    // 乱序迟到的包：之前已被算作丢失，这里扣回
-                    self.packets_lost_raw -= 1;
-                    lost = -1;
+        if let Some(prev) = self.max_seq_seen {
+            let diff = seq.wrapping_sub(prev) as i32;
+            if diff > 0 {
+                if diff < SEQ_RESYNC_GAP {
+                    lost = i64::from(diff - 1);
+                    self.packets_lost_raw += lost as u64;
+                    self.tracked_span = (self.tracked_span + diff as u32).min(SEQ_RESYNC_GAP as u32);
+                } else {
+                    self.tracked_span = 0;
                 }
+                self.max_seq_seen = Some(seq);
+            } else {
+                if diff == 0 || diff.unsigned_abs() >= SEQ_RESYNC_GAP as u32
+                    || diff.unsigned_abs() > self.tracked_span || self.seen_seq[idx] == Some(seq) {
+                    return;
+                }
+                self.packets_lost_raw = self.packets_lost_raw.saturating_sub(1);
+                lost = -1;
             }
+        } else {
+            self.max_seq_seen = Some(seq);
         }
-        self.window.push_back((now, 1, lost, 0));
+        self.seen_seq[idx] = Some(seq);
+        self.packets_received += 1;
+        self.record_window(now, 1, lost, 0);
+    }
+
+    // 按 5ms 分桶，3s 的统计窗口最多约 601 项，不随包速膨胀。
+    fn record_window(&mut self, now: Instant, received: u64, lost: i64, missing: u64) {
+        if let Some((at, r, l, m)) = self.window.back_mut()
+            && now.saturating_duration_since(*at) < Duration::from_millis(5)
+        {
+            *r += received;
+            *l += lost;
+            *m += missing;
+        } else {
+            self.window.push_back((now, received, lost, missing));
+        }
         self.prune_window(now);
     }
 
@@ -588,12 +662,6 @@ impl FrameReassembler {
         shard: VideoShard,
         now: Instant,
     ) -> (Vec<CompletedFrame>, Vec<VideoNack>) {
-        if !shard.is_retransmit {
-            self.record_primary_seq(shard.seq, now);
-        }
-        if !self.accepts_frame_id(shard.frame_id) {
-            return (Vec::new(), Vec::new());
-        }
         let shard_count = shard.shard_count as usize;
         let shard_idx = shard.shard_idx as usize;
         let fec_group_size = shard.fec_group_size as usize;
@@ -602,6 +670,23 @@ impl FrameReassembler {
             return (Vec::new(), Vec::new());
         }
 
+        if let Some(frame) = self.pending.get(&shard.frame_id)
+            && !frame.meta_matches(
+            shard_count,
+            fec_group_size,
+            fec_count,
+            shard.is_keyframe,
+            shard.codec,
+            shard.capture_ts_us,
+        ) {
+            return (Vec::new(), Vec::new());
+        }
+        // 交付后到达的冗余包仍是有效的网络样本，不能误算成丢包。
+        let accepted = self.accepts_frame_id(shard.frame_id, shard.is_keyframe, now);
+        let late = self.last_delivered_frame.is_some_and(|last| last.wrapping_sub(shard.frame_id) <= MAX_FRAME_ID_AHEAD);
+        if !accepted && !late { return (Vec::new(), Vec::new()); }
+        if !shard.is_retransmit { self.record_primary_seq(shard.seq, now); }
+        if !accepted { return (Vec::new(), Vec::new()); }
         let is_new = !self.pending.contains_key(&shard.frame_id);
         let frame = self.pending.entry(shard.frame_id).or_insert_with(|| {
             PendingFrame::new(
@@ -615,16 +700,7 @@ impl FrameReassembler {
                 now,
             )
         });
-        if !frame.meta_matches(
-            shard_count,
-            fec_group_size,
-            fec_count,
-            shard.is_keyframe,
-            shard.codec,
-            shard.capture_ts_us,
-        ) {
-            return (Vec::new(), Vec::new());
-        }
+
 
         if frame.slots[shard_idx].shard.is_some() {
             if shard.is_retransmit {
@@ -652,10 +728,6 @@ impl FrameReassembler {
     }
 
     pub fn push_fec(&mut self, fec: VideoFec, now: Instant) -> (Vec<CompletedFrame>, Vec<VideoNack>) {
-        self.record_primary_seq(fec.seq, now);
-        if !self.accepts_frame_id(fec.frame_id) {
-            return (Vec::new(), Vec::new());
-        }
         let shard_count = fec.shard_count as usize;
         let group_idx = fec.group_idx as usize;
         let fec_count = fec.fec_count as usize;
@@ -664,6 +736,23 @@ impl FrameReassembler {
             return (Vec::new(), Vec::new());
         }
 
+        if let Some(frame) = self.pending.get(&fec.frame_id)
+            && !frame.meta_matches(
+            shard_count,
+            fec_group_size,
+            fec_count,
+            fec.is_keyframe,
+            fec.codec,
+            fec.capture_ts_us,
+        ) {
+            return (Vec::new(), Vec::new());
+        }
+        // 交付后到达的冗余包仍是有效的网络样本，不能误算成丢包。
+        let accepted = self.accepts_frame_id(fec.frame_id, fec.is_keyframe, now);
+        let late = self.last_delivered_frame.is_some_and(|last| last.wrapping_sub(fec.frame_id) <= MAX_FRAME_ID_AHEAD);
+        if !accepted && !late { return (Vec::new(), Vec::new()); }
+        self.record_primary_seq(fec.seq, now);
+        if !accepted { return (Vec::new(), Vec::new()); }
         let is_new = !self.pending.contains_key(&fec.frame_id);
         let frame = self.pending.entry(fec.frame_id).or_insert_with(|| {
             PendingFrame::new(
@@ -677,16 +766,7 @@ impl FrameReassembler {
                 now,
             )
         });
-        if !frame.meta_matches(
-            shard_count,
-            fec_group_size,
-            fec_count,
-            fec.is_keyframe,
-            fec.codec,
-            fec.capture_ts_us,
-        ) {
-            return (Vec::new(), Vec::new());
-        }
+
 
         if frame.fecs.get(group_idx).is_some_and(Option::is_none) {
             let group_end = ((group_idx + 1) * frame.fec_group_size).min(frame.shard_count);
@@ -734,7 +814,7 @@ impl FrameReassembler {
                     let missing = old.shard_count.saturating_sub(old.received_shards) as u64;
                     if missing > 0 {
                         self.frames_dropped += 1;
-                        self.window.push_back((now, 0, 0, missing));
+                        self.record_window(now, 0, 0, missing);
                     }
                 }
             }
@@ -772,6 +852,7 @@ impl FrameReassembler {
                     self.frames_skipped += 1;
                     continue;
                 }
+                self.last_delivery = Some(now);
                 self.frames_delivered += 1;
                 delivered.push(frame.assemble());
                 continue;
@@ -800,7 +881,7 @@ impl FrameReassembler {
                 let dropped = self.pending.remove(&head_id).unwrap();
                 let missing = dropped.shard_count.saturating_sub(dropped.received_shards) as u64;
                 self.frames_dropped += 1;
-                self.window.push_back((now, 0, 0, missing));
+                self.record_window(now, 0, 0, missing);
                 self.last_delivered_frame = Some(head_id);
                 self.mark_damaged(now);
                 continue;
@@ -923,7 +1004,7 @@ mod tests {
         let mut reassembler = FrameReassembler::new(Duration::from_millis(30));
         let mut seq = 1u32;
         let payload = vec![0x5a; 4500];
-        let (shards, fecs) = packetize_frame(1, 1000, Codec::H264, true, &payload, 1000, &mut seq);
+        let (shards, fecs) = packetize_frame(1, 1000, Codec::H264, true, &payload, 1000, &mut seq).unwrap();
         assert_eq!(shards.len(), 5);
         assert_eq!(fecs.len(), 1);
 
@@ -946,7 +1027,7 @@ mod tests {
         let mut reassembler = FrameReassembler::new(Duration::from_millis(30));
         let mut seq = 1u32;
         let payload = vec![0x33; 5500];
-        let (shards, fecs) = packetize_frame(1, 1000, Codec::H264, true, &payload, 1000, &mut seq);
+        let (shards, fecs) = packetize_frame(1, 1000, Codec::H264, true, &payload, 1000, &mut seq).unwrap();
         let t0 = Instant::now();
         cache.insert(1, shards.clone(), t0);
 
@@ -984,7 +1065,7 @@ mod tests {
 
     /// 先收齐一个关键帧，结束会话开头"等关键帧"的状态（那时对关键帧本来就多等，会掩盖别的逻辑）。
     fn start_with_keyframe(r: &mut FrameReassembler, seq: &mut u32, now: Instant) {
-        let (s, f) = packetize_frame(1, 0, Codec::H264, true, &[1u8; 2000], 1000, seq);
+        let (s, f) = packetize_frame(1, 0, Codec::H264, true, &[1u8; 2000], 1000, seq).unwrap();
         assert_eq!(deliver_all(r, s, f, now).len(), 1);
         assert!(r.awaiting_keyframe_since().is_none());
     }
@@ -999,7 +1080,7 @@ mod tests {
         let mut r = FrameReassembler::new(ms(30));
         let mut seq = 1u32;
         start_with_keyframe(&mut r, &mut seq, t0);
-        let (shards, _) = packetize_frame(2, 0, Codec::H264, false, &[2u8; 5000], 1000, &mut seq);
+        let (shards, _) = packetize_frame(2, 0, Codec::H264, false, &[2u8; 5000], 1000, &mut seq).unwrap();
         assert!(shards.len() >= 3);
         r.push_shard(shards[0].clone(), t0);
         r.tick(t0 + ms(10));
@@ -1029,7 +1110,7 @@ mod tests {
         let mut r = FrameReassembler::new(ms(30));
         let mut seq = 1u32;
         start_with_keyframe(&mut r, &mut seq, t0);
-        let (shards, _) = packetize_frame(2, 0, Codec::H264, false, &[2u8; 5000], 1000, &mut seq);
+        let (shards, _) = packetize_frame(2, 0, Codec::H264, false, &[2u8; 5000], 1000, &mut seq).unwrap();
         r.push_shard(shards[0].clone(), t0);
         r.tick(t0 + ms(10));
         r.tick(t0 + ms(70)); // 卡过
@@ -1060,7 +1141,7 @@ mod tests {
                 2
             };
             let payload = vec![3u8; 40_000];
-            let (shards, fecs) = packetize_frame(fid, 0, Codec::H264, is_keyframe, &payload, 1000, &mut seq);
+            let (shards, fecs) = packetize_frame(fid, 0, Codec::H264, is_keyframe, &payload, 1000, &mut seq).unwrap();
             assert_eq!(shards.len(), 40);
             cache.insert(fid, shards.clone(), t0);
             let last_group = fecs.len() - 1;
@@ -1097,7 +1178,7 @@ mod tests {
         let mut r = FrameReassembler::new(ms(30));
         let mut seq = 1u32;
         start_with_keyframe(&mut r, &mut seq, t0);
-        let (shards, _) = packetize_frame(2, 0, Codec::H264, false, &vec![1u8; 40_000], 1000, &mut seq);
+        let (shards, _) = packetize_frame(2, 0, Codec::H264, false, &vec![1u8; 40_000], 1000, &mut seq).unwrap();
         let mut nacks = Vec::new();
         for (i, s) in shards.into_iter().enumerate() {
             let at = t0 + ms(2 * i as u64);
@@ -1112,7 +1193,7 @@ mod tests {
     fn bogus_fec_layout_is_rejected() {
         let now = Instant::now();
         let mut seq = 1u32;
-        let (shards, fecs) = packetize_frame(1, 0, Codec::H264, true, &[1u8; 100], 1000, &mut seq);
+        let (shards, fecs) = packetize_frame(1, 0, Codec::H264, true, &[1u8; 100], 1000, &mut seq).unwrap();
 
         let mut r = FrameReassembler::new(Duration::from_millis(30));
         let mut bad = shards[0].clone();
@@ -1142,7 +1223,7 @@ mod tests {
     fn shard_with_inconsistent_metadata_is_dropped() {
         let now = Instant::now();
         let mut seq = 1u32;
-        let (shards, _) = packetize_frame(1, 77, Codec::H264, true, &[1u8; 3000], 1000, &mut seq);
+        let (shards, _) = packetize_frame(1, 77, Codec::H264, true, &[1u8; 3000], 1000, &mut seq).unwrap();
         let mut r = FrameReassembler::new(Duration::from_millis(30));
         r.push_shard(shards[0].clone(), now);
         let mut bad_kf = shards[1].clone();
@@ -1165,7 +1246,7 @@ mod tests {
     fn pending_slot_budget_is_bounded() {
         let now = Instant::now();
         let mut seq = 1u32;
-        let (shards, _) = packetize_frame(1, 0, Codec::H264, false, &[1u8; 10], 1000, &mut seq);
+        let (shards, _) = packetize_frame(1, 0, Codec::H264, false, &[1u8; 10], 1000, &mut seq).unwrap();
         let mut r = FrameReassembler::new(Duration::from_secs(60));
         let shard_count = MAX_SHARDS_PER_FRAME as u16;
         for fid in 1..=MAX_PENDING_FRAMES as u32 {
@@ -1197,7 +1278,7 @@ mod tests {
             let mut seq = 1u32;
             start_with_keyframe(&mut r, &mut seq, t0);
             let payload = vec![9u8; N * 1000];
-            let (shards, fecs) = packetize_frame(2, 0, Codec::H264, false, &payload, 1000, &mut seq);
+            let (shards, fecs) = packetize_frame(2, 0, Codec::H264, false, &payload, 1000, &mut seq).unwrap();
             assert_eq!(shards.len(), N);
             let mut cache = FrameSendCache::default();
             cache.insert(2, shards.clone(), t0);
@@ -1242,11 +1323,11 @@ mod tests {
         let mut r = FrameReassembler::new(ms(30));
         let mut seq = 1u32;
         // 先收齐一个关键帧（会话开头等关键帧时对关键帧本来就多等）
-        let (key, _) = packetize_frame(1, 0, Codec::H264, true, &[1u8; 2000], 1000, &mut seq);
+        let (key, _) = packetize_frame(1, 0, Codec::H264, true, &[1u8; 2000], 1000, &mut seq).unwrap();
         for s in key {
             r.push_shard(s, t0);
         }
-        let (shards, _) = packetize_frame(2, 0, Codec::H264, false, &[2u8; 5000], 1000, &mut seq);
+        let (shards, _) = packetize_frame(2, 0, Codec::H264, false, &[2u8; 5000], 1000, &mut seq).unwrap();
         r.push_shard(shards[0].clone(), t0);
         for i in 1..=5 {
             r.tick(t0 + ms(10 * i));
@@ -1258,7 +1339,7 @@ mod tests {
     fn mismatched_shard_layout_is_ignored_without_panic() {
         let mut r = FrameReassembler::new(Duration::from_millis(30));
         let mut seq = 1u32;
-        let (shards, _) = packetize_frame(7, 0, Codec::H264, true, &[1u8; 1500], 1000, &mut seq);
+        let (shards, _) = packetize_frame(7, 0, Codec::H264, true, &[1u8; 1500], 1000, &mut seq).unwrap();
         let now = Instant::now();
         r.push_shard(shards[0].clone(), now);
         // 同一帧号却声称有 10 片、取第 5 片：旧实现会越界 panic
@@ -1276,7 +1357,7 @@ mod tests {
     fn oversized_shard_count_is_rejected() {
         let mut r = FrameReassembler::new(Duration::from_millis(30));
         let mut seq = 1u32;
-        let (shards, _) = packetize_frame(1, 0, Codec::H264, true, &[1u8; 100], 1000, &mut seq);
+        let (shards, _) = packetize_frame(1, 0, Codec::H264, true, &[1u8; 100], 1000, &mut seq).unwrap();
         let mut bad = shards[0].clone();
         bad.shard_count = u16::MAX;
         bad.shard_idx = 3;
@@ -1289,14 +1370,14 @@ mod tests {
         let mut r = FrameReassembler::new(Duration::from_millis(30));
         let mut seq = 1u32;
         let t0 = Instant::now();
-        let (s, f) = packetize_frame(1, 0, Codec::H264, true, &[1u8; 900], 1000, &mut seq);
+        let (s, f) = packetize_frame(1, 0, Codec::H264, true, &[1u8; 900], 1000, &mut seq).unwrap();
         assert_eq!(deliver_all(&mut r, s, f, t0).len(), 1);
         assert!(r.awaiting_keyframe_since().is_none());
 
         // 帧 2 的所有包全丢
-        let _lost = packetize_frame(2, 0, Codec::H264, false, &[2u8; 900], 1000, &mut seq);
+        let _lost = packetize_frame(2, 0, Codec::H264, false, &[2u8; 900], 1000, &mut seq).unwrap();
         // 帧 3 完整到达：在宽限期内先等待
-        let (s3, f3) = packetize_frame(3, 0, Codec::H264, false, &[3u8; 900], 1000, &mut seq);
+        let (s3, f3) = packetize_frame(3, 0, Codec::H264, false, &[3u8; 900], 1000, &mut seq).unwrap();
         assert!(deliver_all(&mut r, s3, f3, t0).is_empty());
         // 宽限期过后判定帧 2 整帧丢失：帧 3 不交付，并请求关键帧
         let (done, _) = r.tick(t0 + Duration::from_millis(20));
@@ -1307,9 +1388,9 @@ mod tests {
         assert_eq!(r.stats(t0).frames_skipped, 1);
 
         // 更多 P 帧仍被跳过，直到关键帧到达
-        let (s4, f4) = packetize_frame(4, 0, Codec::H264, false, &[4u8; 900], 1000, &mut seq);
+        let (s4, f4) = packetize_frame(4, 0, Codec::H264, false, &[4u8; 900], 1000, &mut seq).unwrap();
         assert!(deliver_all(&mut r, s4, f4, t0).is_empty());
-        let (s5, f5) = packetize_frame(5, 0, Codec::H264, true, &[5u8; 900], 1000, &mut seq);
+        let (s5, f5) = packetize_frame(5, 0, Codec::H264, true, &[5u8; 900], 1000, &mut seq).unwrap();
         let done = deliver_all(&mut r, s5, f5, t0);
         assert_eq!(done.len(), 1);
         assert!(done[0].is_keyframe);
@@ -1321,7 +1402,7 @@ mod tests {
         let mut r = FrameReassembler::new(Duration::from_millis(30));
         let mut seq = 1u32;
         let now = Instant::now();
-        let (s, f) = packetize_frame(1, 0, Codec::H264, false, &[1u8; 500], 1000, &mut seq);
+        let (s, f) = packetize_frame(1, 0, Codec::H264, false, &[1u8; 500], 1000, &mut seq).unwrap();
         assert!(deliver_all(&mut r, s, f, now).is_empty());
         assert!(r.awaiting_keyframe_since().is_some());
     }
@@ -1333,10 +1414,10 @@ mod tests {
         let mut seq = 0u32;
         let t0 = Instant::now();
         // 先来一个关键帧，结束"等关键帧"状态
-        let (shards, fecs) = packetize_frame(1, 0, Codec::Hevc, true, &vec![1u8; 4000], 1000, &mut seq);
+        let (shards, fecs) = packetize_frame(1, 0, Codec::Hevc, true, &vec![1u8; 4000], 1000, &mut seq).unwrap();
         assert_eq!(deliver_all(&mut r, shards, fecs, t0).len() + r.tick(t0).0.len(), 1);
 
-        let (shards, fecs) = packetize_frame(2, 0, Codec::Hevc, false, &vec![2u8; 40_000], 1000, &mut seq);
+        let (shards, fecs) = packetize_frame(2, 0, Codec::Hevc, false, &vec![2u8; 40_000], 1000, &mut seq).unwrap();
         let mut done = Vec::new();
         let mut now = t0;
         for shard in shards {
@@ -1358,14 +1439,14 @@ mod tests {
         let mut r = FrameReassembler::new(Duration::from_millis(30));
         let mut seq = 1u32;
         let t0 = Instant::now();
-        let (s, f) = packetize_frame(1, 0, Codec::H264, true, &[1u8; 500], 1000, &mut seq);
+        let (s, f) = packetize_frame(1, 0, Codec::H264, true, &[1u8; 500], 1000, &mut seq).unwrap();
         assert_eq!(deliver_all(&mut r, s, f, t0).len(), 1);
 
-        let (bad, _) = packetize_frame(0xFFFF_FFF0, 0, Codec::H264, false, &[9u8; 500], 1000, &mut seq);
+        let (bad, _) = packetize_frame(0xFFFF_FFF0, 0, Codec::H264, false, &[9u8; 500], 1000, &mut seq).unwrap();
         r.push_shard(bad[0].clone(), t0);
         r.tick(t0 + Duration::from_secs(1));
 
-        let (s2, f2) = packetize_frame(2, 0, Codec::H264, false, &[2u8; 500], 1000, &mut seq);
+        let (s2, f2) = packetize_frame(2, 0, Codec::H264, false, &[2u8; 500], 1000, &mut seq).unwrap();
         assert_eq!(deliver_all(&mut r, s2, f2, t0 + Duration::from_secs(1)).len(), 1);
     }
 
@@ -1375,7 +1456,7 @@ mod tests {
         let mut r = FrameReassembler::new(Duration::from_millis(30));
         let mut seq = 1u32;
         let t0 = Instant::now();
-        let (shards, _) = packetize_frame(1, 0, Codec::H264, true, &[5u8; 8000], 1000, &mut seq);
+        let (shards, _) = packetize_frame(1, 0, Codec::H264, true, &[5u8; 8000], 1000, &mut seq).unwrap();
         let mut nacks = Vec::new();
         // 1 号和 2 号晚到 1 毫秒
         for i in [0usize, 3, 4, 5, 6, 7] {
@@ -1396,7 +1477,7 @@ mod tests {
         let mut seq = 1u32;
         let now = Instant::now();
         for fid in 1..=200u32 {
-            let (s, _) = packetize_frame(fid, 0, Codec::H264, false, &[0u8; 3000], 1000, &mut seq);
+            let (s, _) = packetize_frame(fid, 0, Codec::H264, false, &[0u8; 3000], 1000, &mut seq).unwrap();
             r.push_shard(s[0].clone(), now);
         }
         assert!(r.pending.len() <= MAX_PENDING_FRAMES);
@@ -1408,12 +1489,12 @@ mod tests {
         let mut seq = 1u32;
         let now = Instant::now();
         let payload = vec![7u8; 1200 * 1000];
-        let (shards, _) = packetize_frame(1, 0, Codec::H264, true, &payload, 1000, &mut seq);
+        let (shards, _) = packetize_frame(1, 0, Codec::H264, true, &payload, 1000, &mut seq).unwrap();
         assert_eq!(shards.len(), 1200);
         // 只收到第一片和最后一片，中间全丢；更新帧到达后强制扫描到末尾
         let mut nacks = r.push_shard(shards[0].clone(), now).1;
         nacks.extend(r.push_shard(shards[1199].clone(), now).1);
-        let (s2, _) = packetize_frame(2, 0, Codec::H264, false, &[1u8; 10], 1000, &mut seq);
+        let (s2, _) = packetize_frame(2, 0, Codec::H264, false, &[1u8; 10], 1000, &mut seq).unwrap();
         nacks.extend(r.push_shard(s2[0].clone(), now + Duration::from_millis(1)).1);
         nacks.extend(r.tick(now + Duration::from_millis(1) + REORDER_WAIT).1);
         assert!(nacks.len() >= 3);
@@ -1485,7 +1566,7 @@ mod tests {
             let size = if is_kf { 36_000 } else { 14_000 };
             let payload = vec![(fid & 0xff) as u8; size];
             let (shards, fecs) =
-                packetize_frame(fid, fid as u64 * 16_667, Codec::H264, is_kf, &payload, 1000, &mut seq);
+                packetize_frame(fid, fid as u64 * 16_667, Codec::H264, is_kf, &payload, 1000, &mut seq).unwrap();
             cache.insert(fid, shards.clone(), t);
 
             let mut nacks = Vec::new();
@@ -1558,4 +1639,95 @@ mod tests {
         );
         assert!(st.frames_delivered > 1100, "delivered only {}", st.frames_delivered);
     }
+}
+
+#[cfg(test)]
+mod review_regressions {
+    use super::*;
+
+    #[test]
+    fn review_recover_after_video_gap() {
+        use crate::fec::packetize_frame;
+        let mut r = FrameReassembler::new(Duration::from_millis(30));
+        let mut seq = 1u32;
+        let now = Instant::now();
+        let frame = |r: &mut FrameReassembler, id: u32, seq: &mut u32, at: Instant| {
+            let (s, f) = packetize_frame(id, 0, Codec::H264, true, &[1u8; 500], 1000, seq).unwrap();
+            let mut count = 0;
+            for x in s {
+                count += r.push_shard(x, at).0.len();
+            }
+            for x in f {
+                count += r.push_fec(x, at).0.len();
+            }
+            count
+        };
+        assert_eq!(frame(&mut r, 1, &mut seq, now), 1);
+        seq += 2200;
+        let later = now + Duration::from_secs(8);
+        r.force_resync(later);
+        let mut count = 0;
+        for id in 1101..=1110 {
+            count += frame(
+                &mut r,
+                id,
+                &mut seq,
+                later + Duration::from_millis((id - 1101) as u64 * 150),
+            );
+        }
+        assert!(count > 0, "delivered {count} of 10 complete keyframes after gap");
+    }
+
+    #[test]
+    fn review_keyframe_retention_at_144fps() {
+        let now = Instant::now();
+        let mut seq = 1;
+        let mut cache = FrameSendCache::default();
+        for id in 1..=151 {
+            let (shards, _) =
+                crate::packetize_frame(id, 0, Codec::H264, id == 1, &[1u8; 500], 1000, &mut seq).unwrap();
+            let elapsed = Duration::from_secs_f64(f64::from(id - 1) / 144.0);
+            assert!(elapsed < KEYFRAME_PATIENCE);
+            cache.insert(id, shards, now + elapsed);
+        }
+        let reply = cache.handle_nack(&VideoNack {
+            frame_id: 1,
+            missing_shards: vec![0],
+        });
+        assert_eq!(
+            reply.len(),
+            1,
+            "keyframe expired at 1042ms, earlier than client patience"
+        );
+    }
+
+    #[test]
+    fn reverse_arrival_and_repeated_nacks_are_bounded() {
+        let now = Instant::now();
+        let mut seq = 1;
+        let (mut shards, _) = crate::packetize_frame(1, 0, Codec::H264, true, &[0; 64 * 1024], 64, &mut seq).unwrap();
+        let mut cache = FrameSendCache::default();
+        cache.insert(1, shards.clone(), now);
+        assert_eq!(cache.handle_nack(&VideoNack {frame_id: 1, missing_shards: vec![1; 128]}).len(), 1);
+        let mut r = FrameReassembler::new(Duration::from_millis(30));
+        let before = scan_counter::get();
+        shards.reverse();
+        for shard in shards { r.push_shard(shard, now); }
+        assert_eq!(r.frames_delivered, 1);
+        assert!(scan_counter::get() - before < 3 * 1024);
+    }
+
+    #[test]
+    fn invalid_and_duplicate_packets_do_not_change_loss() {
+        let mut r = FrameReassembler::new(Duration::from_millis(30));
+        let now = Instant::now();
+        for seq in [1, 5, 2, 2, 2, 5] { r.record_primary_seq(seq, now); }
+        let (mut shards, _) = crate::packetize_frame(1, 0, Codec::H264, true, &[1; 128], 64, &mut 7).unwrap();
+        shards[0].fec_count = u16::MAX;
+        r.push_shard(shards.remove(0), now);
+        assert_eq!((r.packets_received, r.packets_lost_raw), (3, 2));
+        for i in 6..100_000 { r.record_primary_seq(i, now); }
+        assert_eq!(r.window.len(), 1);
+    }
+
 }

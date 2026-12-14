@@ -51,6 +51,8 @@ impl CursorShape {
     pub fn is_valid(&self) -> bool {
         self.width > 0
             && self.height > 0
+            && self.hot_x < self.width
+            && self.hot_y < self.height
             && self.width <= MAX_CURSOR_SIZE
             && self.height <= MAX_CURSOR_SIZE
             && self.rgba.len() == usize::from(self.width) * usize::from(self.height) * 4

@@ -8,6 +8,8 @@ pub const SUPPORTED_HEIGHTS: [u16; 4] = [720, 1080, 1440, 2160];
 pub const SUPPORTED_FPS: [u8; 5] = [30, 60, 90, 120, 144];
 /// 0.1.0 早期的主机只认到 90 帧（它们报的 `max_fps` 就是 90）。
 pub const LEGACY_MAX_FPS: u8 = 90;
+/// 自适应码率及测速报告使用相同的链路余量。
+pub const CAPACITY_SHARE: f64 = 0.7;
 pub const MAX_H264_BITRATE_KBPS: u32 = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -260,9 +262,6 @@ impl LatencyMode {
         }
     }
 
-    pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|m| m.key() == key.trim().to_ascii_lowercase())
-    }
 }
 
 /// 主机上一个可选的视频编码器。

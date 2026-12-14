@@ -39,7 +39,7 @@ pub enum ControlMessage {
         active_monitor: i32,
         active_profile: VideoProfile,
         /// 主机能编码的格式；旧版主机不带这个字段，按只支持 H.264 处理
-        #[serde(default)]
+        #[serde(default = "legacy_capabilities")]
         capabilities: Capabilities,
     },
     StartStream {
@@ -157,11 +157,28 @@ pub enum ControlMessage {
     },
 }
 
+fn legacy_capabilities() -> Capabilities {
+    Capabilities { max_fps: crate::profile::LEGACY_MAX_FPS, ..Default::default() }
+}
+
+impl ControlMessage {
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::Hello { chain, .. } => crate::chain::check_chain(chain)?,
+            Self::LoopDetected { path } if path.len() > crate::chain::MAX_CHAIN_HOPS + 1
+                || path.iter().any(|name| name.len() > 320) => bail!("回环路径过长"),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 fn default_cursor_scale() -> u16 {
     100
 }
 
 pub async fn write_control<W: AsyncWrite + Unpin>(tx: &mut W, msg: &ControlMessage) -> Result<()> {
+    msg.validate()?;
     let body = serde_json::to_vec(msg).context("序列化控制消息失败")?;
     if body.len() > MAX_CONTROL_FRAME {
         bail!("控制消息过大: {} 字节", body.len());
@@ -181,7 +198,18 @@ pub async fn read_control<R: AsyncRead + Unpin>(rx: &mut R) -> Result<ControlMes
     }
     let mut body = vec![0u8; len];
     rx.read_exact(&mut body).await?;
-    serde_json::from_slice(&body).context("解析控制消息失败")
+    let mut msg: ControlMessage = serde_json::from_slice(&body).context("解析控制消息失败")?;
+    msg.validate()?;
+    match &mut msg {
+        ControlMessage::Hello { chain, .. } => {
+            for hop in chain { hop.name = crate::chain::display_name(&hop.name); }
+        }
+        ControlMessage::LoopDetected { path } => {
+            for name in path { *name = crate::chain::display_name(name); }
+        }
+        _ => {}
+    }
+    Ok(msg)
 }
 
 #[cfg(test)]
@@ -228,4 +256,15 @@ mod tests {
         let got = read_control(&mut rx).await.unwrap();
         assert_eq!(got, msg);
     }
+
+    #[test]
+    fn legacy_host_and_chain_limits() {
+        let old = serde_json::json!({"type":"host_state", "monitors":[], "active_monitor":0,
+                                     "active_profile": VideoProfile::default()});
+        let ControlMessage::HostState { capabilities, .. } = serde_json::from_value(old).unwrap() else { panic!() };
+        assert_eq!(capabilities.max_fps, 90);
+        assert!(crate::chain::check_chain(&vec![ChainHop::default(); 17]).is_err());
+        assert_eq!(crate::chain::display_name("A\r\nB\u{202e}"), "A B");
+    }
+
 }

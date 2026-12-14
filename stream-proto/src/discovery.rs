@@ -81,7 +81,7 @@ pub async fn discover(wait: Duration) -> Result<Vec<FoundHost>> {
     let mut index: HashMap<String, usize> = HashMap::new();
     let deadline = tokio::time::Instant::now() + wait;
     let mut buf = [0u8; 2048];
-    loop {
+    while tokio::time::Instant::now() < deadline && found.len() < 256 {
         let recv = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await;
         let Ok(result) = recv else { break };
         let Ok((n, from)) = result else { continue };
@@ -89,13 +89,13 @@ pub async fn discover(wait: Duration) -> Result<Vec<FoundHost>> {
         let addr = SocketAddr::new(from.ip(), announce.port);
         match index.get(&announce.device_id) {
             Some(&i) => {
-                if !found[i].addrs.contains(&addr) {
+                if found[i].addrs.len() < 16 && !found[i].addrs.contains(&addr) {
                     found[i].addrs.push(addr);
                 }
             }
             None => {
                 index.insert(announce.device_id.clone(), found.len());
-                found.push(FoundHost { name: announce.name, device_id: announce.device_id, addrs: vec![addr] });
+                found.push(FoundHost { name: crate::chain::display_name(&announce.name), device_id: announce.device_id, addrs: vec![addr] });
             }
         }
     }
@@ -121,7 +121,7 @@ fn addr_rank(addr: &SocketAddr) -> u8 {
 fn parse_reply(data: &[u8]) -> Option<Announce> {
     let json = data.strip_prefix(REPLY_PREFIX)?;
     let announce: Announce = serde_json::from_slice(json).ok()?;
-    (announce.port != 0 && !announce.device_id.is_empty()).then_some(announce)
+    (announce.port != 0 && !announce.device_id.is_empty() && announce.device_id.len() <= 128).then_some(announce)
 }
 
 /// 每块开着的、有局域网 IPv4 地址的网卡的子网广播地址，再加上 255.255.255.255 和本机回环。
@@ -144,11 +144,6 @@ fn broadcast_targets() -> Vec<Ipv4Addr> {
         }
     }
     targets
-}
-
-/// 回答来自本机时的地址（用来在列表里把本机标出来或排除）。
-pub fn is_loopback(addr: &SocketAddr) -> bool {
-    matches!(addr.ip(), IpAddr::V4(ip) if ip.is_loopback())
 }
 
 #[cfg(test)]

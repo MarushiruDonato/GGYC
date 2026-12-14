@@ -11,6 +11,8 @@ use rustls::{
     pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
 };
 
+pub const DATAGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
 pub const STREAM_ALPN: &[u8] = b"ggyc-stream/1";
 
 /// 低延迟串流专用 QUIC 传输参数：
@@ -19,8 +21,8 @@ pub const STREAM_ALPN: &[u8] = b"ggyc-stream/1";
 /// - 500 ms 保活与 5 s 空闲超时
 pub fn stream_transport_config() -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
-    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
-    transport.datagram_send_buffer_size(4 * 1024 * 1024);
+    transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_BYTES));
+    transport.datagram_send_buffer_size(DATAGRAM_BUFFER_BYTES);
     transport.keep_alive_interval(Some(Duration::from_millis(500)));
     transport.max_idle_timeout(Some(Duration::from_secs(5).try_into().unwrap()));
 

@@ -13,6 +13,27 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub const MAX_CHAIN_HOPS: usize = 16;
+
+/// 用于标题、确认请求和回环路径的单行名称。避免控制字符改变界面结构或文字方向。
+pub fn display_name(raw: &str) -> String {
+    let text: String = raw.chars()
+        .filter(|c| !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'))
+        .map(|c| if c.is_control() || c.is_whitespace() { ' ' } else { c })
+        .take(80).collect();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() { "未命名设备".into() } else { text }
+}
+
+pub fn check_chain(chain: &[ChainHop]) -> anyhow::Result<()> {
+    anyhow::ensure!(chain.len() <= MAX_CHAIN_HOPS, "控制链超过 {MAX_CHAIN_HOPS} 跳");
+    for hop in chain {
+        anyhow::ensure!(hop.name.len() <= 320 && hop.ids.len() <= 4
+            && hop.ids.iter().all(|id| !id.is_empty() && id.len() <= 128), "控制链设备信息过长或无效");
+    }
+    Ok(())
+}
+
 /// 控制链上的一台设备。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainHop {
@@ -50,8 +71,8 @@ impl std::error::Error for LoopDetected {}
 /// 主机端：在控制端带来的控制链里找自己。找到时返回从自己出发、绕回自己的路径。
 pub fn find_loop(chain: &[ChainHop], own_id: &str, own_name: &str) -> Option<LoopDetected> {
     let start = chain.iter().position(|hop| hop.ids.iter().any(|id| id == own_id))?;
-    let mut path: Vec<String> = chain[start..].iter().map(|hop| hop.name.clone()).collect();
-    path.push(own_name.to_string());
+    let mut path: Vec<String> = chain[start..].iter().map(|hop| display_name(&hop.name)).collect();
+    path.push(display_name(own_name));
     Some(LoopDetected { path })
 }
 

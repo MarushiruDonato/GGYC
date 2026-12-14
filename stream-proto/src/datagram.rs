@@ -97,7 +97,8 @@ impl AudioPacket {
 }
 
 impl VideoShard {
-    pub fn encode(&self) -> Bytes {
+    pub fn encode(&self) -> Result<Bytes> {
+        let payload_len = u16::try_from(self.payload.len())?;
         let mut buf = BytesMut::with_capacity(VIDEO_HEADER_LEN + self.payload.len());
         let mut flags = 0u8;
         if self.is_keyframe {
@@ -115,10 +116,10 @@ impl VideoShard {
         buf.put_u16(self.shard_idx);
         buf.put_u16(self.shard_count);
         buf.put_u16(self.fec_count);
-        buf.put_u16(self.payload.len() as u16);
+        buf.put_u16(payload_len);
         buf.put_u32(self.seq);
         buf.extend_from_slice(&self.payload);
-        buf.freeze()
+        Ok(buf.freeze())
     }
 }
 
@@ -180,6 +181,11 @@ impl ClockPong {
 
 impl Datagram {
     pub fn decode(data: &[u8]) -> Result<Self> {
+        Self::decode_bytes(Bytes::copy_from_slice(data))
+    }
+
+    /// QUIC 已返回 Bytes，正文直接切片，不为每个包再分配、复制一次。
+    pub fn decode_bytes(data: Bytes) -> Result<Self> {
         let Some(&kind) = data.first() else {
             bail!("空数据报");
         };
@@ -217,7 +223,7 @@ impl Datagram {
                         shard_count,
                         fec_count,
                         seq,
-                        payload: Bytes::copy_from_slice(body),
+                        payload: data.slice(VIDEO_HEADER_LEN..),
                     }))
                 } else {
                     Ok(Self::VideoFec(VideoFec {
@@ -231,7 +237,7 @@ impl Datagram {
                         fec_count,
                         xor_payload_len: payload_len_field,
                         seq,
-                        payload: Bytes::copy_from_slice(body),
+                        payload: data.slice(VIDEO_HEADER_LEN..),
                     }))
                 }
             }
@@ -241,7 +247,7 @@ impl Datagram {
                 }
                 let frame_id = u32::from_be_bytes(data[1..5].try_into().unwrap());
                 let count = u16::from_be_bytes(data[5..7].try_into().unwrap()) as usize;
-                if data.len() != 7 + count * 2 {
+                if count > crate::rtx::MAX_NACK_INDICES || data.len() != 7 + count * 2 {
                     bail!("NACK 长度不匹配");
                 }
                 let mut missing_shards = Vec::with_capacity(count);
@@ -279,7 +285,7 @@ impl Datagram {
                 }
                 Ok(Self::Audio(AudioPacket {
                     seq: u32::from_be_bytes(data[1..5].try_into().unwrap()),
-                    payload: Bytes::copy_from_slice(&data[AUDIO_HEADER_LEN..]),
+                    payload: data.slice(AUDIO_HEADER_LEN..),
                 }))
             }
             _ => bail!("未知数据报类型: {kind:#x}"),
@@ -307,7 +313,7 @@ mod tests {
             payload: Bytes::from_static(b"hello-nalu"),
         };
         assert_eq!(
-            Datagram::decode(&shard.encode()).unwrap(),
+            Datagram::decode(&shard.encode().unwrap()).unwrap(),
             Datagram::VideoShard(shard)
         );
 

@@ -19,31 +19,33 @@ pub fn packetize_frame(
     payload: &[u8],
     max_payload_bytes: usize,
     seq: &mut u32,
-) -> (Vec<VideoShard>, Vec<VideoFec>) {
-    // 分片长度与分片数都用 u16 编码，超出会被静默截断成无法解码的包
-    let chunk_size = max_payload_bytes.clamp(64, usize::from(u16::MAX));
-    let slices: Vec<&[u8]> = if payload.is_empty() {
-        vec![&[][..]]
-    } else {
-        payload.chunks(chunk_size).collect()
-    };
-    assert!(
-        slices.len() <= usize::from(u16::MAX),
-        "frame too large to packetize: {} bytes",
-        payload.len()
-    );
+) -> anyhow::Result<(Vec<VideoShard>, Vec<VideoFec>)> {
+    packetize_bytes(frame_id, capture_ts_us, codec, is_keyframe, Bytes::copy_from_slice(payload), max_payload_bytes, seq)
+}
 
-    let shard_count = slices.len() as u16;
-    let group_size = if is_keyframe {
-        KEYFRAME_FEC_GROUP
-    } else {
-        INTERFRAME_FEC_GROUP
-    };
-    let fec_count = slices.len().div_ceil(group_size) as u16;
+/// 保留编码器已有的 Bytes 存储，按切片共享给重传缓存。分片过多时不消耗发送序号。
+pub fn packetize_bytes(
+    frame_id: u32,
+    capture_ts_us: u64,
+    codec: Codec,
+    is_keyframe: bool,
+    payload: Bytes,
+    max_payload_bytes: usize,
+    seq: &mut u32,
+) -> anyhow::Result<(Vec<VideoShard>, Vec<VideoFec>)> {
+    let chunk_size = max_payload_bytes.min(usize::from(u16::MAX));
+    anyhow::ensure!(chunk_size >= 64, "视频分片上限过小: {chunk_size}");
+    let count = payload.len().div_ceil(chunk_size).max(1);
+    anyhow::ensure!(count <= crate::rtx::MAX_SHARDS_PER_FRAME,
+        "视频帧过大，{} 字节需要 {count} 个分片", payload.len());
+    let shard_count = count as u16;
+    let group_size = if is_keyframe { KEYFRAME_FEC_GROUP } else { INTERFRAME_FEC_GROUP };
+    let fec_count = count.div_ceil(group_size) as u16;
     let fec_group_u8 = group_size as u8;
 
-    let mut shards = Vec::with_capacity(slices.len());
-    for (idx, chunk) in slices.iter().enumerate() {
+    let mut shards = Vec::with_capacity(count);
+    for idx in 0..count {
+        let start = idx * chunk_size;
         let s = *seq;
         *seq = seq.wrapping_add(1);
         shards.push(VideoShard {
@@ -57,16 +59,17 @@ pub fn packetize_frame(
             shard_count,
             fec_count,
             seq: s,
-            payload: Bytes::copy_from_slice(chunk),
+            payload: payload.slice(start..(start + chunk_size).min(payload.len())),
         });
     }
 
     let mut fecs = Vec::with_capacity(fec_count as usize);
-    for (group_idx, group) in slices.chunks(group_size).enumerate() {
-        let max_len = group.iter().map(|c| c.len()).max().unwrap_or(0);
+    for (group_idx, group) in shards.chunks(group_size).enumerate() {
+        let max_len = group.iter().map(|c| c.payload.len()).max().unwrap_or(0);
         let mut xor_buf = vec![0u8; max_len];
         let mut xor_len = 0u16;
-        for chunk in group {
+        for shard in group {
+            let chunk = &shard.payload;
             xor_len ^= chunk.len() as u16;
             for (dst, &src) in xor_buf.iter_mut().zip(chunk.iter()) {
                 *dst ^= src;
@@ -89,7 +92,7 @@ pub fn packetize_frame(
         });
     }
 
-    (shards, fecs)
+    Ok((shards, fecs))
 }
 
 /// 当同一 FEC 组内恰好缺少 1 片且已收到对应 `VideoFec` 时，无损恢复缺失的 `VideoShard`。
@@ -146,7 +149,7 @@ mod tests {
         let frame_data: Vec<u8> = (0..10_503u32).map(|i| ((i * 37 + 11) % 251) as u8).collect();
         let mut seq = 1u32;
         let (shards, fecs) =
-            packetize_frame(7, 999, Codec::H264, true, &frame_data, 1000, &mut seq);
+            packetize_frame(7, 999, Codec::H264, true, &frame_data, 1000, &mut seq).unwrap();
         assert_eq!(shards.len(), 11);
         assert_eq!(fecs.len(), 2); // 8 + 3
 
@@ -164,4 +167,13 @@ mod tests {
         let rec1 = recover_group_shard(&group1, &fecs[1], 10).unwrap();
         assert_eq!(rec1.payload, shards[10].payload);
     }
+
+    #[test]
+    fn rejects_frames_larger_than_receiver_before_consuming_seq() {
+        let mut seq = 17;
+        let bytes = Bytes::from(vec![0; 8192 * 64 + 1]);
+        assert!(packetize_bytes(1, 0, Codec::Hevc, true, bytes, 64, &mut seq).is_err());
+        assert_eq!(seq, 17);
+    }
+
 }
