@@ -1,7 +1,11 @@
 //! Mac 媒体与展示后端：VideoToolbox 硬件解码（vtdec_hw）+ Metal 零拷贝显示与原生中文 HUD。
 
+#[cfg(any(test, target_os = "macos"))]
+mod timing;
+
 #[cfg(target_os = "macos")]
 mod macos_impl {
+    use super::timing::{ScheduleDecision, ScheduleGate, Timing, cursor_source_width};
     use std::{
         collections::{BTreeMap, VecDeque},
         ffi::{CStr, CString, c_char, c_double, c_int, c_void},
@@ -22,16 +26,18 @@ mod macos_impl {
     struct AudioPlayback {
         pipeline: gst::Pipeline,
         appsrc: gst_app::AppSrc,
+        output: gst::Element,
     }
 
     impl AudioPlayback {
         fn new() -> Result<Self> {
+            // 10ms Opus 包。覆盖最长 150ms 播放缓冲、300ms 正偏移和额外抖动。
             let desc = format!(
                 "appsrc name=asrc is-live=true do-timestamp=true format=time min-latency={jitter_ns} \
-                 max-buffers=30 leaky-type=downstream \
+                 max-buffers=64 leaky-type=downstream \
                  caps=\"audio/x-opus,channel-mapping-family=(int)0,channels=(int)2,rate=(int)48000\" ! \
                  opusdec plc=true ! audioconvert ! audioresample ! \
-                 osxaudiosink buffer-time={jitter_us} latency-time=10000",
+                 osxaudiosink name=output buffer-time={jitter_us} latency-time=10000",
                 jitter_ns = AUDIO_JITTER_MS * 1_000_000,
                 jitter_us = AUDIO_JITTER_MS * 1_000,
             );
@@ -44,10 +50,16 @@ mod macos_impl {
                 .context("找不到音频 appsrc")?
                 .downcast::<gst_app::AppSrc>()
                 .map_err(|_| anyhow::anyhow!("asrc 不是 AppSrc"))?;
-            pipeline
-                .set_state(gst::State::Playing)
-                .map_err(|e| anyhow::anyhow!("启动音频播放失败: {e:?}"))?;
-            Ok(Self { pipeline, appsrc })
+            let output = pipeline.by_name("output").context("找不到音频输出")?;
+            if let Err(e) = pipeline.set_state(gst::State::Playing) {
+                let _ = pipeline.set_state(gst::State::Null);
+                bail!("启动音频播放失败: {e:?}");
+            }
+            Ok(Self { pipeline, appsrc, output })
+        }
+
+        fn sync_timing(&self, timing: &Timing) {
+            self.output.set_property("ts-offset", timing.audio_delay_ns());
         }
 
         fn push(&self, payload: &[u8]) -> Result<()> {
@@ -78,7 +90,6 @@ mod macos_impl {
         Codec, CompletedFrame, CursorShape, InputEvent, MouseButton, Quality, VideoProfile,
         input::mac_keycode_to_hid,
     };
-    use tokio::sync::mpsc;
 
     const PWP_CODEC_H264: c_int = 1;
     const PWP_CODEC_HEVC: c_int = 3;
@@ -160,6 +171,7 @@ mod macos_impl {
         fn pwp_set_remote_cursor(
             handle: *mut c_void,
             rgba: *const u8,
+            len: usize,
             width: c_int,
             height: c_int,
             hot_x: c_int,
@@ -201,7 +213,7 @@ mod macos_impl {
     /// 展示器在主线程上报键鼠事件（含义见 ggyc_mac_presenter.m 的 GgycInputCallback）。
     /// `ctx` 是 `MacVideoSink` 持有的发送端，注销回调之后才会释放。
     unsafe extern "C" fn input_trampoline(ctx: *mut c_void, kind: i32, a: i32, b: i32) {
-        let tx = unsafe { &*(ctx as *const mpsc::UnboundedSender<InputEvent>) };
+        let tx = unsafe { &*(ctx as *const stream_client::LocalInputSender) };
         let event = match kind {
             1 => InputEvent::MouseMove { x: a as u16, y: b as u16 },
             2 => match MouseButton::from_u8(a as u8) {
@@ -216,7 +228,7 @@ mod macos_impl {
             5 => InputEvent::ReleaseAll,
             _ => return,
         };
-        let _ = tx.send(event);
+        tx.send(event);
     }
 
     /// 在 macOS 主线程运行 AppKit RunLoop，并在后台线程执行异步任务（保证 NSWindow 不死锁）。
@@ -268,9 +280,10 @@ mod macos_impl {
             let out = pipeline.by_name("out").context("找不到解码输出 appsink")?;
 
             // 先启动再挂到展示器：展示器的拉取线程要求 appsink 已经在运行
-            pipeline
-                .set_state(gst::State::Playing)
-                .map_err(|err| anyhow::anyhow!("启动 H.264 解码管线失败: {err:?}"))?;
+            if let Err(err) = pipeline.set_state(gst::State::Playing) {
+                let _ = pipeline.set_state(gst::State::Null);
+                bail!("启动 H.264 解码管线失败: {err:?}");
+            }
             if unsafe { pwp_attach_sink(presenter, out.as_ptr() as *mut c_void, PWP_CODEC_H264) } != 0 {
                 let _ = pipeline.set_state(gst::State::Null);
                 bail!("挂载 H.264 解码输出到 Metal 窗口失败");
@@ -285,9 +298,10 @@ mod macos_impl {
         hevc_supported: bool,
         /// 当前在解的编码格式，跟着收到的帧切换
         active: Codec,
-        /// 会话当前档位的编码（来自最近一次 HUD 快照）：菜单改分辨率/帧率/画质时沿用，
-        /// 不能写死 H.264，否则会把 HEVC 会话静默降级
-        profile_codec: Codec,
+        timing: Timing,
+        scheduled: VecDeque<(Instant, CompletedFrame)>,
+        scheduled_bytes: usize,
+        schedule_gate: ScheduleGate,
         presenter: *mut c_void,
         /// pts → (frame_id, capture_ts_us, 推入解码器的时刻 [pwp_now 纳秒])
         pending_push: BTreeMap<u64, (u32, u64, u64)>,
@@ -298,8 +312,8 @@ mod macos_impl {
         keyframe_needed: bool,
         finished: bool,
         /// 交给展示器回调用的发送端（`Box::into_raw`），Drop 时注销回调后释放
-        input_tx: *mut mpsc::UnboundedSender<InputEvent>,
-        input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
+        input_tx: *mut stream_client::LocalInputSender,
+        input_rx: Option<stream_client::LocalInputReceiver>,
         /// 收到第一个音频帧时才创建；创建或播放失败后不再重试（只是没有声音）
         audio: Option<AudioPlayback>,
         audio_failed: bool,
@@ -339,7 +353,7 @@ mod macos_impl {
             unsafe { pwp_set_active(presenter, PWP_CODEC_H264) };
             let hevc_supported = unsafe { pwp_hevc_supported() } != 0;
 
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = stream_client::input_channel();
             let input_tx = Box::into_raw(Box::new(tx));
             unsafe {
                 pwp_set_input_callback(presenter, Some(input_trampoline), input_tx as *mut c_void);
@@ -354,7 +368,10 @@ mod macos_impl {
                 h264,
                 hevc_supported,
                 active: Codec::H264,
-                profile_codec: Codec::H264,
+                timing: Timing::default(),
+                scheduled: VecDeque::new(),
+                scheduled_bytes: 0,
+                schedule_gate: ScheduleGate::default(),
                 presenter,
                 pending_push: BTreeMap::new(),
                 decode_samples: VecDeque::new(),
@@ -455,6 +472,8 @@ mod macos_impl {
                     self.keyframe_needed = true;
                     return Ok(());
                 }
+                self.poll_presenter_stats();
+                self.pending_push.clear();
                 self.active = frame.codec;
                 self.dropping_until_keyframe = false;
                 unsafe { pwp_set_active(self.presenter, pwp_codec) };
@@ -483,7 +502,11 @@ mod macos_impl {
                         self.pending_push.remove(&pts_ns);
                         self.keyframe_needed = true;
                     }
-                    _ => bail!("VideoToolbox HEVC 解码失败: {}", last_pwp_error()),
+                    2 => { self.pending_push.remove(&pts_ns); } // 仅参数集，无输出
+                    _ => {
+                        self.pending_push.remove(&pts_ns);
+                        bail!("VideoToolbox HEVC 解码失败: {}", last_pwp_error());
+                    }
                 }
                 return Ok(());
             }
@@ -518,10 +541,63 @@ mod macos_impl {
                 buf_ref.set_pts(gst::ClockTime::from_nseconds(pts_ns));
                 buf_ref.set_flags(gst::BufferFlags::MARKER);
             }
-            self.h264
-                .appsrc
-                .push_buffer(buf)
-                .map_err(|e| anyhow::anyhow!("appsrc push_buffer 失败: {e:?}"))?;
+            if let Err(err) = self.h264.appsrc.push_buffer(buf) {
+                self.pending_push.remove(&pts_ns);
+                bail!("appsrc push_buffer 失败: {err:?}");
+            }
+            Ok(())
+        }
+
+        fn set_playout_delay(&mut self, delay: Option<Duration>) {
+            self.timing.playout = delay.unwrap_or_default();
+            if let Some(playback) = &self.audio {
+                playback.sync_timing(&self.timing);
+            }
+        }
+
+        fn set_audio_offset(&mut self, ms: i32) {
+            self.timing.offset_ms = stream_client::clamp_audio_offset(ms);
+            if let Some(playback) = &self.audio {
+                playback.sync_timing(&self.timing);
+            }
+        }
+
+        fn push_encoded_at(&mut self, frame: &CompletedFrame, due: Option<Instant>) -> Result<()> {
+            let decision = self.schedule_gate.decide(
+                self.scheduled.len(), self.scheduled_bytes, frame.payload.len(), frame.is_keyframe,
+            );
+            match decision {
+                ScheduleDecision::Drop => return Ok(()),
+                ScheduleDecision::ClearAndRequest | ScheduleDecision::ReplaceWithKeyframe => {
+                    self.scheduled.clear();
+                    self.scheduled_bytes = 0;
+                    if decision == ScheduleDecision::ClearAndRequest {
+                        self.keyframe_needed = true;
+                        return Ok(());
+                    }
+                }
+                ScheduleDecision::Keep => {}
+            }
+            let now = Instant::now();
+            let due = self.timing.video_due(now, due, self.scheduled.back().map(|(at, _)| *at));
+            if self.scheduled.is_empty() && due <= now {
+                return self.push_encoded(frame);
+            }
+            self.scheduled_bytes += frame.payload.len();
+            self.scheduled.push_back((due, frame.clone()));
+            Ok(())
+        }
+
+        fn next_decode_deadline(&self) -> Option<Instant> {
+            self.scheduled.front().map(|(at, _)| *at)
+        }
+
+        fn submit_due_frames(&mut self, now: Instant) -> Result<()> {
+            while self.scheduled.front().is_some_and(|(at, _)| *at <= now) {
+                let (_, frame) = self.scheduled.pop_front().unwrap();
+                self.scheduled_bytes -= frame.payload.len();
+                self.push_encoded(&frame)?;
+            }
             Ok(())
         }
 
@@ -536,12 +612,11 @@ mod macos_impl {
         }
 
         fn update_hud(&mut self, hud: &HudSnapshot) {
-            self.profile_codec = hud.active_profile.codec;
             let mut entries = Vec::with_capacity(hud.monitors.len().min(16));
             for m in hud.monitors.iter().take(16) {
                 let mut name_buf = [0u8; 64];
                 let bytes = m.name.as_bytes();
-                let copy_len = bytes.len().min(63);
+                let copy_len = m.name.floor_char_boundary(bytes.len().min(63));
                 name_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
                 entries.push(GgycMonitorEntry {
                     index: m.index as i32,
@@ -622,8 +697,8 @@ mod macos_impl {
                             height: act.arg1 as u16,
                             fps: act.arg2 as u8,
                             quality,
-                            // 沿用当前会话的编码
-                            codec: self.profile_codec,
+                            // 会话按协商结果保留编码，只有 SetCodec 能切换。
+                            codec: self.active,
                         }));
                     }
                     GGYC_ACTION_SET_MONITOR => return Some(UiAction::SetMonitor(act.arg1)),
@@ -639,7 +714,7 @@ mod macos_impl {
             std::mem::take(&mut self.keyframe_needed)
         }
 
-        fn take_input_events(&mut self) -> Option<mpsc::UnboundedReceiver<InputEvent>> {
+        fn take_input_events(&mut self) -> Option<stream_client::LocalInputReceiver> {
             self.input_rx.take()
         }
 
@@ -649,7 +724,10 @@ mod macos_impl {
             }
             if self.audio.is_none() {
                 match AudioPlayback::new() {
-                    Ok(playback) => self.audio = Some(playback),
+                    Ok(playback) => {
+                        playback.sync_timing(&self.timing);
+                        self.audio = Some(playback);
+                    }
                     Err(err) => {
                         eprintln!("mac: {err:#}，本次会话没有声音");
                         self.audio_failed = true;
@@ -674,14 +752,14 @@ mod macos_impl {
                 pwp_set_remote_cursor(
                     self.presenter,
                     shape.rgba.as_ptr(),
+                    shape.rgba.len(),
                     c_int::from(shape.width),
                     c_int::from(shape.height),
                     c_int::from(shape.hot_x),
                     c_int::from(shape.hot_y),
                     // 展示器按"画面宽度 ÷ 显示器宽度"缩放光标；主机还要再放大 scale_percent，
                     // 等价于把显示器宽度按同样比例缩小
-                    (u64::from(source_width_px) * 100 / u64::from(shape.scale_percent.max(1)))
-                        .min(i32::MAX as u64) as c_int,
+                    cursor_source_width(source_width_px, shape.scale_percent.into()),
                 );
             }
         }
@@ -695,10 +773,13 @@ mod macos_impl {
                 return Ok(());
             }
             self.finished = true;
+            self.scheduled.clear();
+            self.scheduled_bytes = 0;
             self.audio = None;
             let _ = self.h264.appsrc.end_of_stream();
-            self.poll_presenter_stats();
             unsafe { pwp_stop_sources(self.presenter) };
+            self.poll_presenter_stats();
+            self.pending_push.clear();
             let _ = self.h264.pipeline.set_state(gst::State::Null);
             Ok(())
         }

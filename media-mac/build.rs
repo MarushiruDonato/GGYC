@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=../native/mac-presenter/ggyc_mac_presenter.m");
+    println!("cargo:rerun-if-changed=../native/mac-presenter/ggyc_video.h");
     // 按目标平台判断（build.rs 本身按主机平台编译，不能用 #[cfg(target_os)]）
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
@@ -7,7 +8,6 @@ fn main() {
     build_presenter();
 }
 
-#[cfg(target_os = "macos")]
 fn build_presenter() {
     cc::Build::new()
         .file("../native/mac-presenter/ggyc_mac_presenter.m")
@@ -21,6 +21,3 @@ fn build_presenter() {
     }
     println!("cargo:rustc-link-lib=objc");
 }
-
-#[cfg(not(target_os = "macos"))]
-fn build_presenter() {}
