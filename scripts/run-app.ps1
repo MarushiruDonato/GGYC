@@ -7,9 +7,13 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$GstRoot = $env:GSTREAMER_1_0_ROOT_MSVC_X86_64
-if (-not $GstRoot) { $GstRoot = "D:\gstreamer\1.0\msvc_x86_64" }
+# 优先用仓库里的 third_party\gstreamer（scripts\fetch-gstreamer.ps1 拉下来的），没有时用环境变量指的那份
+$GstRoot = Join-Path (Split-Path -Parent $PSScriptRoot) "third_party\gstreamer"
+if (-not (Test-Path (Join-Path $GstRoot "bin")) -and $env:GSTREAMER_1_0_ROOT_MSVC_X86_64) {
+    $GstRoot = $env:GSTREAMER_1_0_ROOT_MSVC_X86_64
+}
 $GstBin = Join-Path $GstRoot "bin"
+if (-not (Test-Path $GstBin)) { throw "找不到 GStreamer，先执行 scripts\fetch-gstreamer.ps1" }
 $OriginalPath = $env:PATH
 if (Test-Path $GstBin) {
     $env:PATH = "$GstBin;$env:PATH"

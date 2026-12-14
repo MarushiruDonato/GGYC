@@ -1,9 +1,17 @@
 param(
-    [string]$GstRoot = $(if ($env:GSTREAMER_1_0_ROOT_MSVC_X86_64) { $env:GSTREAMER_1_0_ROOT_MSVC_X86_64.TrimEnd('\', '/') } else { "D:\gstreamer\1.0\msvc_x86_64" }),
+    # 默认用仓库里的 third_party\gstreamer（scripts\fetch-gstreamer.ps1 拉下来的）；没有时用环境变量指的那份
+    [string]$GstRoot,
     [string]$Config = "Release"
 )
 
 $ErrorActionPreference = "Stop"
+if (-not $GstRoot) {
+    $GstRoot = Join-Path (Split-Path -Parent $PSScriptRoot) "third_party\gstreamer"
+    if (-not (Test-Path (Join-Path $GstRoot "bin")) -and $env:GSTREAMER_1_0_ROOT_MSVC_X86_64) {
+        $GstRoot = $env:GSTREAMER_1_0_ROOT_MSVC_X86_64
+    }
+}
+$GstRoot = $GstRoot.TrimEnd('\', '/') -replace '\\', '/'
 $NativeDir = $PSScriptRoot
 $BuildDir = Join-Path $NativeDir "build\cmake"
 

@@ -18,7 +18,10 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-GST = os.environ.get("GSTREAMER_1_0_ROOT_MSVC_X86_64", r"D:\gstreamer\1.0\msvc_x86_64")
+# 优先用仓库里的 third_party/gstreamer（scripts/fetch-gstreamer.ps1 拉下来的），没有时用环境变量指的那份
+GST = os.path.join(ROOT, "third_party", "gstreamer")
+if not os.path.isdir(os.path.join(GST, "bin")):
+    GST = os.environ.get("GSTREAMER_1_0_ROOT_MSVC_X86_64") or GST
 GST_BIN = os.path.join(GST, "bin")
 GST_PLUGINS = os.path.join(GST, "lib", "gstreamer-1.0")
 OBJDUMP = shutil.which("objdump") or r"C:\msys64\mingw64\bin\objdump.exe"

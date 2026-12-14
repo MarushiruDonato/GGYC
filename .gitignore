@@ -5,3 +5,5 @@
 *.exp
 *.ilk
 /dist
+/third_party/gstreamer
+/third_party/gstreamer.new
