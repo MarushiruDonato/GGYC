@@ -212,6 +212,12 @@ pub struct GgycApp {
     // 临时轻提示（如“已复制”）
     pub(crate) local_toast: Option<(String, Instant)>,
 
+    // 新版本检查：后台线程和界面上显示的那份状态
+    pub(crate) update: crate::update::UpdateChecker,
+    pub(crate) update_status: crate::update::UpdateStatus,
+    // 自动更新确认框
+    pub(crate) confirm_update: bool,
+
     // 系统托盘句柄（随主视图生命周期存活）
     _tray: Option<TrayHandle>,
 }
@@ -244,6 +250,7 @@ impl GgycApp {
         })));
 
         crate::platform::remember_main_window(&*window);
+        let update = crate::update::UpdateChecker::start(backend.changed.clone());
         let backend_poll = backend.clone();
         let tray_poll = tray_action.clone();
         let win_handle = window.window_handle();
@@ -268,6 +275,7 @@ impl GgycApp {
                 let ver = backend_poll.version();
                 let mut visible = win_handle.update(cx, |_, window, _| window_on_screen(window)).unwrap_or(true);
                 let mut bring_to_front = false;
+                let mut quit_for_update = false;
                 let stop = this
                     .update(cx, |view, cx| {
                         let mut changed = false;
@@ -286,6 +294,15 @@ impl GgycApp {
                                     return;
                                 }
                             }
+                        }
+                        // 安装包已经启动：退出，好让它覆盖文件（装完它会重新打开程序）。藏在托盘里时也要退
+                        if matches!(view.update.status(), crate::update::UpdateStatus::Launched(_)) {
+                            diag::log!("gui: installer launched, quitting for update");
+                            view.backend.stop_host();
+                            cx.quit();
+                            // 只退一次：stop_host 会唤醒本循环，不结束循环会一直空转
+                            quit_for_update = true;
+                            return;
                         }
                         if !visible {
                             view.hidden = true;
@@ -306,6 +323,11 @@ impl GgycApp {
                         if std::mem::take(&mut view.hidden) {
                             // 刚从托盘或最小化恢复：马上查一次局域网（局域网页开着时），界面状态下面一并刷新
                             view.last_lan_scan = None;
+                            changed = true;
+                        }
+                        let update_status = view.update.status();
+                        if update_status != view.update_status {
+                            view.update_status = update_status;
                             changed = true;
                         }
                         if view
@@ -362,7 +384,7 @@ impl GgycApp {
                         window.activate_window();
                     });
                 }
-                if stop {
+                if stop || quit_for_update {
                     break;
                 }
             }
@@ -390,6 +412,9 @@ impl GgycApp {
             last_lan_scan: None,
             hidden: false,
             local_toast: None,
+            update,
+            update_status: crate::update::UpdateStatus::NotChecked,
+            confirm_update: false,
             _tray: tray,
         }
     }
@@ -747,7 +772,7 @@ impl GgycApp {
                             })),
                     ),
             )
-            // 3. 底部工具入口：临时连接 / 局域网 / 诊断 / 设置
+            // 3. 底部工具入口：（有新版本时的提示）/ 临时连接 / 局域网 / 诊断 / 设置
             .child(
                 div()
                     .pt(px(10.0))
@@ -756,6 +781,7 @@ impl GgycApp {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
+                    .children(self.render_update_hint(cx))
                     .child(self.sidebar_nav_item(
                         "nav-temp",
                         IconName::Ticket,
@@ -807,6 +833,81 @@ impl GgycApp {
                         }),
                     )),
             )
+    }
+
+    /// 有新版本或正在更新时左栏底部的一行提示。有新版本时点了弹更新确认框，其余跳到“关于”页。
+    fn render_update_hint(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        use crate::update::UpdateStatus;
+        // 左栏很窄：下载时只写百分比，下面再画一条进度条，详细的 MB 数留给“关于”页。
+        let mut progress = None;
+        let (text, fg, bg, ask) = match &self.update_status {
+            UpdateStatus::Available(r) if r.installer.is_some() => {
+                (format!("新版本 {} 可更新", r.version), c_blue(), c_blue_soft(), true)
+            }
+            UpdateStatus::Available(r) => (format!("新版本 {} 可下载", r.version), c_blue(), c_blue_soft(), false),
+            UpdateStatus::Downloading { done, total, .. } => {
+                let text = if *total > 0 {
+                    let frac = (*done as f32 / *total as f32).clamp(0.0, 1.0);
+                    progress = Some(frac);
+                    format!("下载更新 {}%", (frac * 100.0) as u32)
+                } else {
+                    format!("下载更新 {:.1} MB", *done as f64 / 1_000_000.0)
+                };
+                (text, c_blue(), c_blue_soft(), false)
+            }
+            UpdateStatus::Starting(_) | UpdateStatus::Launched(_) => ("正在安装更新…".into(), c_blue(), c_blue_soft(), false),
+            UpdateStatus::InstallFailed { .. } => ("更新失败，点此查看".into(), c_rose(), c_rose_soft(), false),
+            _ => return None,
+        };
+        Some(
+            div()
+                .id("nav-update")
+                .mb(px(4.0))
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(10.0))
+                .cursor_pointer()
+                .bg(bg)
+                .hover(|s| s.bg(c_glass_active()))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon_el(IconName::ArrowUp, 14.0, fg))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(fg)
+                                .truncate()
+                                .child(text),
+                        )
+                        .children(progress.map(|frac| {
+                            div()
+                                .h(px(3.0))
+                                .w_full()
+                                .rounded(px(2.0))
+                                .bg(c_glass_active())
+                                .child(div().h_full().w(relative(frac)).rounded(px(2.0)).bg(fg))
+                        })),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if ask {
+                        this.confirm_update = true;
+                    } else {
+                        this.nav = NavPage::Settings;
+                        this.settings_tab = SettingsTab::About;
+                    }
+                    this.device_more_open = false;
+                    cx.notify();
+                })),
+        )
     }
 
     fn sidebar_nav_item(
@@ -1196,6 +1297,8 @@ impl Render for GgycApp {
             .when(self.show_pair_modal, |el| {
                 el.child(self.render_pair_modal(cx))
             })
+            // 自动更新确认框
+            .when(self.confirm_update, |el| el.children(self.render_update_modal(cx)))
             // 网络测试进度与报表
             .when_some(self.snap.link_test.clone(), |el, test| {
                 // 报表正文按窗口高度留出标题和底部按钮的位置，小窗口里正文滚动

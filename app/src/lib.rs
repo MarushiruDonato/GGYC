@@ -18,6 +18,7 @@ mod service;
 mod platform;
 mod prompt;
 mod state;
+mod update;
 
 use std::{
     net::SocketAddr,

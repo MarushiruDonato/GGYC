@@ -197,6 +197,34 @@ mod imp {
         });
     }
 
+    /// 带参数运行安装包，等到它真正启动（或用户在 UAC 确认框里点了“否”）才返回。
+    /// 安装包的清单要求管理员权限，`ShellExecute` 会弹 UAC；`CreateProcess` 做不到这一点。
+    pub fn run_installer(exe: &Path, params: &str) -> anyhow::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        let file: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let args = wide(params);
+        let worker = std::thread::Builder::new().name("ggyc-run-installer".into()).spawn(move || unsafe {
+            use windows_sys::Win32::{
+                System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
+                UI::Shell::ShellExecuteW,
+            };
+            let com = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+            let verb = wide("open");
+            let result = ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL);
+            if com >= 0 {
+                CoUninitialize();
+            }
+            result as isize
+        })?;
+        let result = worker.join().map_err(|_| anyhow::anyhow!("启动安装程序的线程异常退出"))?;
+        // 返回值大于 32 表示成功；SE_ERR_ACCESSDENIED(5) 通常是 UAC 被拒绝
+        match result {
+            r if r > 32 => Ok(()),
+            5 => anyhow::bail!("没有获得管理员权限，更新已取消"),
+            r => anyhow::bail!("启动安装程序失败（ShellExecute 返回 {r}）"),
+        }
+    }
+
     // ─── Windows 系统托盘图标 ────────────────────────────────────────────────
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 31;
@@ -1009,6 +1037,17 @@ pub fn open_file(path: &Path) {
     let _ = std::process::Command::new("open").arg(path).spawn();
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = path;
+}
+
+/// 带参数运行安装包（会弹 UAC），见 `imp::run_installer`。
+#[cfg(target_os = "windows")]
+pub fn run_installer(exe: &Path, params: &str) -> anyhow::Result<()> {
+    imp::run_installer(exe, params)
+}
+
+/// 用默认浏览器打开网址。
+pub fn open_url(url: &str) {
+    open_file(Path::new(url));
 }
 
 /// 第三方许可声明文件：安装后在程序旁边；开发时用仓库根目录那份。

@@ -8,6 +8,8 @@
 ; - AppId 固定不变，新版本直接覆盖安装；安装前会先关掉正在运行的 GG远程。
 ;   如果关之前程序开着，装完会自动以托盘方式重新启动它（不用点“完成”）：远程连着做升级时，
 ;   连接会随程序关闭断开，装完系统服务和程序都会自己起来，主控端重新连上即可。
+; - 程序内“立即更新”以 /SILENT /LaunchApp=1 运行本安装包（见 app/src/update.rs）：程序启动安装包后
+;   自己退出，装完按 /LaunchApp=1 打开程序窗口；安装前的停止步骤失败时也把程序重新打开，不让它就此消失。
 ; - 用户数据（设备身份、配对记录、设置、日志）在 %LOCALAPPDATA%\GGYC，安装和升级都不碰；
 ;   卸载时可以勾选一并删除，默认保留。
 ; - 系统服务“GG远程 服务”（开机未登录、锁屏、UAC 确认框时也能被控，见 app/src/service.rs）：
@@ -259,31 +261,47 @@ begin
   end;
 end;
 
+{ 程序内自动更新传了 /LaunchApp=1：装完打开程序窗口（不是只放托盘） }
+function LaunchRequested: Boolean;
+begin
+  Result := ExpandConstant('{param:LaunchApp|0}') = '1';
+end;
+
+procedure LaunchApp(Params: String);
+var
+  ResultCode: Integer;
+begin
+  if ExecAsOriginalUser(ExpandConstant('{app}\{#AppExe}'), Params, '', SW_SHOWNORMAL, ewNoWait, ResultCode) then
+    Log('launched {#AppExe} ' + Params)
+  else
+    Log('failed to launch {#AppExe}: ' + SysErrorMessage(ResultCode));
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
-  if not StopRunningApp then Result := CustomMessage('StopFailed');
+  if not StopRunningApp then
+  begin
+    Result := CustomMessage('StopFailed');
+    { 自动更新时程序已经自己退出了：装不了就把旧版本重新打开 }
+    if LaunchRequested and FileExists(ExpandConstant('{app}\{#AppExe}')) then LaunchApp('');
+  end;
 end;
 
 { 完成页上“启动 GG远程”的勾选项：升级前程序开着的话已经自动拉起了，不再给 }
 function OfferLaunchApp: Boolean;
 begin
-  Result := not AppWasRunning;
+  Result := not AppWasRunning and not LaunchRequested;
 end;
 
 { 文件、防火墙、计划任务、系统服务都弄好以后（[Run] 里非 postinstall 的项已经跑完），
-  把升级前开着的程序重新拉起来。静默安装也照做；用当前登录用户的身份启动，--tray 只放托盘图标不弹窗口。 }
+  把升级前开着的程序重新拉起来。静默安装也照做；用当前登录用户的身份启动，--tray 只放托盘图标不弹窗口。
+  程序内自动更新（/LaunchApp=1）时程序已经自己退出了，装完直接打开窗口。 }
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  ResultCode: Integer;
 begin
-  if (CurStep = ssPostInstall) and AppWasRunning then
-  begin
-    if ExecAsOriginalUser(ExpandConstant('{app}\{#AppExe}'), '--tray', '', SW_SHOWNORMAL, ewNoWait, ResultCode) then
-      Log('relaunched {#AppExe} after upgrade')
-    else
-      Log('failed to relaunch {#AppExe}: ' + SysErrorMessage(ResultCode));
-  end;
+  if CurStep <> ssPostInstall then exit;
+  if LaunchRequested then LaunchApp('')
+  else if AppWasRunning then LaunchApp('--tray');
 end;
 
 { 卸载前弹一个确认框，带“删除本机数据”的勾选项（默认不勾） }

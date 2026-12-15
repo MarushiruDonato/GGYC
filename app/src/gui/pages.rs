@@ -31,6 +31,40 @@ pub(super) fn tonal_block() -> Div {
     div().p(px(16.0)).rounded(px(12.0)).bg(c_block())
 }
 
+/// 色块里的次要按钮：白底小按钮（同“诊断日志 · 打开目录”）
+fn small_white_btn(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded(px(8.0))
+        .bg(c_card())
+        .hover(|s| s.bg(c_block_hover()))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(icon_el(icon, 13.0, c_ink_sub()))
+        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(c_ink()).child(label))
+        .on_click(on_click)
+}
+
+/// 下载进度：`45%（8.1 / 18.0 MB）`，不知道总大小时只显示已下载多少。
+pub(crate) fn download_progress(done: u64, total: u64) -> String {
+    let mb = |b: u64| b as f64 / 1_000_000.0;
+    if total > 0 {
+        format!("{}%（{:.1} / {:.1} MB）", (done * 100 / total).min(100), mb(done), mb(total))
+    } else {
+        format!("{:.1} MB", mb(done))
+    }
+}
+
 fn route_dot_color(route: RouteKind) -> Hsla {
     match route {
         RouteKind::Lan => c_green(),
@@ -1923,7 +1957,8 @@ impl GgycApp {
                                     .text_color(c_ink_muted())
                                     .child(format!("版本 {}　·　低延迟远程桌面", env!("CARGO_PKG_VERSION"))),
                             ),
-                    ),
+                    )
+                    .child(div().ml_auto().child(self.render_update_check(cx))),
             )
             // 第三方开源软件
             .child(
@@ -1975,6 +2010,201 @@ impl GgycApp {
                         }),
                     ))),
             )
+    }
+
+    /// 关于页右上角：新版本检查、更新进度和对应的按钮。
+    fn render_update_check(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::update::UpdateStatus;
+        let (text, color): (SharedString, Hsla) = match &self.update_status {
+            UpdateStatus::NotChecked => ("".into(), c_ink_muted()),
+            UpdateStatus::Checking => ("正在检查…".into(), c_ink_muted()),
+            UpdateStatus::UpToDate => ("已是最新版本".into(), c_green_text()),
+            UpdateStatus::Available(r) => (format!("发现新版本 {}", r.version).into(), c_blue()),
+            UpdateStatus::Failed(_) => ("检查失败，请稍后重试".into(), c_rose()),
+            UpdateStatus::Downloading { release, done, total } => (
+                format!("正在下载 {}　{}", release.version, download_progress(*done, *total)).into(),
+                c_blue(),
+            ),
+            UpdateStatus::Starting(_) => ("请在弹出的窗口里允许安装…".into(), c_blue()),
+            UpdateStatus::Launched(_) => ("正在安装，程序即将退出…".into(), c_blue()),
+            UpdateStatus::InstallFailed { reason, .. } => (format!("更新失败：{reason}").into(), c_rose()),
+        };
+
+        let mut buttons: Vec<AnyElement> = Vec::new();
+        match &self.update_status {
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Starting(_) | UpdateStatus::Launched(_) => {}
+            UpdateStatus::Available(r) | UpdateStatus::InstallFailed { release: r, .. } => {
+                let url = r.url.clone();
+                let failed = matches!(self.update_status, UpdateStatus::InstallFailed { .. });
+                if r.installer.is_some() {
+                    buttons.push(
+                        small_white_btn(
+                            "about-update-notes",
+                            IconName::ExternalLink,
+                            if failed { "手动下载" } else { "更新说明" },
+                            move |_, _, _| platform::open_url(&url),
+                        )
+                        .into_any_element(),
+                    );
+                    buttons.push(
+                        primary_btn(
+                            "about-update-install",
+                            Some(IconName::ArrowUp),
+                            if failed { "重试" } else { "立即更新" },
+                            cx.listener(|this, _, _, cx| {
+                                this.confirm_update = true;
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                    );
+                } else {
+                    // 发布里没有安装包或校验文件：只能去网页下载
+                    buttons.push(
+                        primary_btn("about-update-open", Some(IconName::ExternalLink), "前往下载", move |_, _, _| {
+                            platform::open_url(&url)
+                        })
+                        .into_any_element(),
+                    );
+                }
+            }
+            _ => buttons.push(
+                small_white_btn(
+                    "about-update-check",
+                    IconName::RefreshCw,
+                    "检查更新",
+                    cx.listener(|this, _, _, cx| {
+                        this.update.check_now();
+                        this.update_status = this.update.status();
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            ),
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(div().max_w(px(280.0)).text_xs().text_color(color).child(text))
+            .children(buttons)
+    }
+
+    /// 自动更新的确认框：说明会发生什么，正在远程连接时提醒会断开。
+    pub(crate) fn render_update_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let release = self.update_status.installable()?.clone();
+        let size = release.installer.as_ref()?.size;
+        let connected = self.snap.active_session.is_some()
+            || [&self.snap.host_status, &self.snap.agent_host_status]
+                .into_iter()
+                .any(|st| matches!(st, crate::backend::HostStatus::Controlled { .. }));
+        let url = release.url.clone();
+        let size_text = if size > 0 { format!("（约 {:.0} MB）", size as f64 / 1_000_000.0) } else { String::new() };
+
+        Some(
+            div()
+                .id("update-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0xe2e8f099))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.confirm_update = false;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("update-modal")
+                        .w(px(420.0))
+                        .p(px(24.0))
+                        .rounded(px(16.0))
+                        .bg(rgba(0xfffffff5))
+                        .border_1()
+                        .border_color(rgba(0x0f172a14))
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
+                        // 点框内不关闭
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(c_ink())
+                                        .child(format!("更新到 {}", release.version)),
+                                )
+                                .child(pixel_accent_bar()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(c_ink_sub())
+                                .child(format!(
+                                    "将下载安装包{size_text}并自动安装，期间需要允许一次管理员权限。安装时 GG远程 会先退出，装完自动重新打开，设置和配对记录都会保留。"
+                                )),
+                        )
+                        .when(connected, |el| {
+                            el.child(
+                                div()
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .rounded(px(8.0))
+                                    .bg(c_amber_soft())
+                                    .text_xs()
+                                    .text_color(c_amber_text())
+                                    .child("当前有远程连接，更新时会断开。"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .id("update-modal-notes")
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(c_blue())
+                                        .hover(|s| s.text_color(c_blue_hover()))
+                                        .child("查看更新说明")
+                                        .on_click(move |_, _, _| platform::open_url(&url)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(10.0))
+                                        .child(soft_btn(
+                                            "update-modal-cancel",
+                                            None,
+                                            "取消",
+                                            cx.listener(|this, _, _, cx| {
+                                                this.confirm_update = false;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(primary_btn(
+                                            "update-modal-confirm",
+                                            Some(IconName::ArrowUp),
+                                            "立即更新",
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.confirm_update = false;
+                                                this.update.install(release.clone());
+                                                this.update_status = this.update.status();
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
+                        ),
+                ),
+        )
     }
 
     fn render_settings_general(&self) -> impl IntoElement {
