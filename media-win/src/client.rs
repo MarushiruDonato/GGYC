@@ -51,7 +51,7 @@ use crate::overlay::{
     paint_stage_screen, paint_stats_badge, paint_toolbar, pt_in_rect, show_quality_menu, show_stats_menu, QualityChoice,
     StatsMode,
     show_special_keys_menu, sync_overlay_positions, update_toolbar_auto_visibility, wide, place_toolbar,
-    toolbar_opacity, place_handle, handle_left, HANDLE_W,
+    toolbar_opacity, place_handle, handle_drag_center, HANDLE_W,
 };
 
 /// 鼠标离开窗口（`TrackMouseEvent` 请求的通知）。windows-sys 没有把它放在已启用的模块里。
@@ -1119,9 +1119,7 @@ unsafe extern "system" fn handle_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 }
                 let cw = (crc.right - crc.left).max(1);
                 let hw = (HANDLE_W as f32 * scale).round() as i32;
-                // 存的是把手实际所在的位置（拖出窗口两边时贴边）
-                let left = handle_left(cw, hw, (pt.x - d.grab_dx - tl.x + hw / 2) as f32 / cw as f32);
-                (left + hw / 2) as f32 / cw as f32
+                handle_drag_center(cw, hw, pt.x - tl.x, d.grab_dx)
             };
             *shared.handle_center.lock() = center;
             // Dragging changes position only. Reuse the layered bitmap.

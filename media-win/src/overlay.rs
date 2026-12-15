@@ -1729,6 +1729,14 @@ fn toolbar_x_range(cw: i32, scale: f32, center: f32) -> (i32, i32) {
     (x, x + tb_w)
 }
 
+/// 拖小把手时新的中心比例。`cursor_x` 是光标在客户区里的横坐标，`grab_dx` 是按下时光标相对
+/// 把手中心的偏移，拖动中保持不变。存的是把手实际所在的位置（拖出窗口两边时贴边）。
+pub fn handle_drag_center(cw: i32, handle_w: i32, cursor_x: i32, grab_dx: i32) -> f32 {
+    let cw = cw.max(1);
+    let left = handle_left(cw, handle_w, (cursor_x - grab_dx) as f32 / cw as f32);
+    (left + handle_w / 2) as f32 / cw as f32
+}
+
 /// 小把手的左边（客户区物理像素）：中心对着 `center`，不出界。
 pub fn handle_left(cw: i32, handle_w: i32, center: f32) -> i32 {
     ((center.clamp(0.0, 1.0) * cw as f32).round() as i32 - handle_w / 2).clamp(0, (cw - handle_w).max(0))
@@ -1979,4 +1987,17 @@ fn handle_position_stays_inside_client_area() {
     assert_eq!(handle_left(1000, 80, -0.1), 0);
     assert_eq!(handle_left(1000, 80, 1.5), 920);
     assert_eq!(handle_left(32, 80, 0.5), 0);
+}
+
+#[test]
+fn dragging_the_handle_keeps_the_grab_point_under_the_cursor() {
+    // 1000px 宽、把手 40px，中心在 500，按在中心右边 10px 处
+    let (cw, hw, grab_dx) = (1000, 40, 10);
+    let center = |cursor_x| handle_drag_center(cw, hw, cursor_x, grab_dx);
+    assert_eq!(center(510), 0.5, "刚按下还没动，把手不能跳");
+    assert_eq!(center(520), 0.51, "右拖 10px，中心也只右移 10px");
+    let left = handle_left(cw, hw, center(520));
+    assert_eq!(left + hw / 2 + grab_dx, 520, "光标始终在按下时的那个点上");
+    assert_eq!(center(5), hw as f32 / 2.0 / cw as f32, "拖出左边时贴边");
+    assert_eq!(center(5000), (cw - hw / 2) as f32 / cw as f32, "拖出右边时贴边");
 }

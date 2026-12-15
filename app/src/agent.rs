@@ -71,8 +71,13 @@ pub enum ToAgent {
     Devices { devices: Vec<Device> },
     /// 加入或更新这些已配对设备（允许它们连进来），列表里没有的设备不动
     UpsertDevices { devices: Vec<Device> },
-    /// 去掉这些设备（被控身份或主控身份都算）：界面里取消配对了
-    RemoveDevices { ids: Vec<EndpointId> },
+    /// 去掉这些设备（被控身份或主控身份都算）：界面里取消配对了。`revoked_at` 与 `ids` 一一对应，
+    /// 是用户取消配对的时间（旧版本不带或为 `None` 时按收到时撤销），见 `Store::remove_devices_at`。
+    RemoveDevices {
+        ids: Vec<EndpointId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        revoked_at: Vec<Option<u64>>,
+    },
     RotateTempCode,
     /// 断开当前连进来的人
     Disconnect,
@@ -549,10 +554,12 @@ async fn serve_client(
                 match serde_json::from_slice::<ToAgent>(&line)? {
                     ToAgent::PromptCapable => client.register(),
                     ToAgent::PlaybackPid { pid } => client.playback(pid),
-                    ToAgent::RemoveDevices { ids } => {
+                    ToAgent::RemoveDevices { ids, revoked_at } => {
                         let store = agent.store.clone();
                         let removed = tokio::task::spawn_blocking(move || {
-                            store.remove_devices(&ids)?;
+                            let entries: Vec<_> = ids.iter().enumerate()
+                                .map(|(i, &id)| (id, revoked_at.get(i).copied().flatten())).collect();
+                            store.remove_devices_at(&entries)?;
                             anyhow::Ok(ids)
                         }).await??;
                         // Ack only after atomic persistence, including idempotent retries.
@@ -593,17 +600,118 @@ async fn serve_pipe(agent: Arc<Agent>) -> Result<()> {
     }
 }
 
-pub(crate) async fn revoke(ids: Vec<EndpointId>) -> Result<()> {
-    revoke_at(PIPE_NAME, ids).await
+/// 连上代理的管道，并确认对面就是系统服务的代理。
+///
+/// 管道名谁都能抢先创建（代理重启的间隙）：不核对的话，冒充的服务端能伪造撤销回执，
+/// 界面和命令行就以为授权已经撤销了。
+fn open_agent_pipe(pipe: &str) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    let client = ClientOptions::new().open(pipe)?;
+    // 调试时（数据目录指到别处）代理以当前用户身份运行。
+    let allow_current_user = cfg!(test) || crate::service::debug_machine_home().is_some();
+    pipe_server::verify(&client, allow_current_user)?;
+    Ok(client)
 }
 
-async fn revoke_at(pipe: &str, ids: Vec<EndpointId>) -> Result<()> {
+mod pipe_server {
+    use std::{os::windows::io::AsRawHandle, ptr::null_mut};
+
+    use anyhow::{Result, bail};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE},
+        Security::{EqualSid, GetTokenInformation, IsWellKnownSid, TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid},
+        System::{
+            Pipes::GetNamedPipeServerProcessId,
+            RemoteDesktop::ProcessIdToSessionId,
+            Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+        },
+    };
+
+    struct Handle(HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) { unsafe { CloseHandle(self.0); } }
+    }
+
+    /// 进程令牌里的用户 SID（按 `TOKEN_USER` 布局存放）。
+    fn token_user(process: HANDLE) -> std::io::Result<Vec<u64>> {
+        unsafe {
+            let mut token = null_mut();
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let token = Handle(token);
+            let mut len = 0;
+            GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut len);
+            let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+            if GetTokenInformation(token.0, TokenUser, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut len) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(buf)
+        }
+    }
+
+    fn sid_of(user: &[u64]) -> windows_sys::Win32::Security::PSID {
+        unsafe { (*(user.as_ptr() as *const TOKEN_USER)).User.Sid }
+    }
+
+    pub(super) fn verify(pipe: &impl AsRawHandle, allow_current_user: bool) -> Result<()> {
+        unsafe {
+            let mut pid = 0;
+            if GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) == 0 {
+                bail!("无法确认管道服务端（错误 {}）", GetLastError());
+            }
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                bail!("无法确认管道服务端进程 {pid}（错误 {}）", GetLastError());
+            }
+            let process = Handle(process);
+            match token_user(process.0) {
+                Ok(user) => {
+                    if IsWellKnownSid(sid_of(&user), WinLocalSystemSid) != 0 {
+                        return Ok(());
+                    }
+                    if allow_current_user && let Ok(me) = token_user(GetCurrentProcess())
+                        && EqualSid(sid_of(&user), sid_of(&me)) != 0 {
+                        return Ok(());
+                    }
+                    bail!("管道服务端进程 {pid} 不是系统服务，拒绝连接");
+                }
+                // SYSTEM 进程的令牌不一定允许查询。普通用户无法在会话 0 里启动进程，会话 0 里
+                // 运行的安装目录（只有管理员能写）中的程序就是服务拉起的代理。命令行是 ggyc-cli.exe，
+                // 代理是 ggyc.exe，所以比的是目录。
+                Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                    let mut session = u32::MAX;
+                    let in_session_0 = ProcessIdToSessionId(pid, &mut session) != 0 && session == 0;
+                    let mut path = vec![0u16; 1024];
+                    let mut len = path.len() as u32;
+                    let image = (QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len) != 0)
+                        .then(|| std::path::PathBuf::from(String::from_utf16_lossy(&path[..len as usize])));
+                    let ours = std::env::current_exe().ok();
+                    let dir = |p: &std::path::Path| p.parent().map(|d| d.to_string_lossy().to_lowercase());
+                    let same_dir = image.zip(ours).is_some_and(|(a, b)| dir(&a).is_some() && dir(&a) == dir(&b));
+                    if in_session_0 && same_dir {
+                        return Ok(());
+                    }
+                    bail!("管道服务端进程 {pid} 不是系统服务，拒绝连接");
+                }
+                Err(err) => bail!("无法确认管道服务端进程 {pid} 的身份：{err}"),
+            }
+        }
+    }
+}
+
+/// 让服务撤销这些身份的授权，`at` 是用户取消配对的时间。服务落盘后才返回成功。
+pub(crate) async fn revoke(ids: Vec<EndpointId>, at: u64) -> Result<()> {
+    revoke_at(PIPE_NAME, ids, at).await
+}
+
+async fn revoke_at(pipe: &str, ids: Vec<EndpointId>, at: u64) -> Result<()> {
     tokio::time::timeout(PIPE_TIMEOUT, async {
-        let client = ClientOptions::new().open(pipe).context("无法连接系统服务，请检查服务和管理员权限")?;
+        let client = open_agent_pipe(pipe).context("无法连接系统服务，请检查服务和管理员权限")?;
         let (rd, mut wr) = tokio::io::split(client);
         let mut rd = BufReader::new(rd);
         let mut buf = Vec::new();
-        write_line(&mut wr, &ToAgent::RemoveDevices { ids: ids.clone() }).await?;
+        write_line(&mut wr, &ToAgent::RemoveDevices { ids: ids.clone(), revoked_at: vec![Some(at); ids.len()] }).await?;
         while let Some(line) = read_line(&mut rd, &mut buf).await? {
             if let Reply::Removed { removed } = serde_json::from_slice(&line)? && removed == ids {
                 return Ok(());
@@ -635,7 +743,7 @@ impl AgentLink {
             let mut reported_down = false;
             loop {
                 if rx.is_closed() { return; }
-                let client = match ClientOptions::new().open(PIPE_NAME) {
+                let client = match open_agent_pipe(PIPE_NAME) {
                     Ok(c) => {
                         reported_down = false;
                         c
@@ -675,7 +783,7 @@ impl AgentLink {
                         line = read_line(&mut rd, &mut buf) => match line {
                             Ok(Some(line)) => match serde_json::from_slice::<Reply>(&line) {
                                 Ok(Reply::Status(st)) => on_status(Some(st)),
-                                Ok(Reply::Removed { removed: ids }) => on_delivered(&ToAgent::RemoveDevices { ids }),
+                                Ok(Reply::Removed { removed: ids }) => on_delivered(&ToAgent::RemoveDevices { ids, revoked_at: Vec::new() }),
                                 Err(err) => diag::warn!("gui: bad status from agent: {err}"),
                             },
                             _ => break,
@@ -852,7 +960,7 @@ mod review_regressions {
         let (rd, mut wr) = tokio::io::split(client);
         let mut rd = BufReader::new(rd);
         let mut buf = Vec::new();
-        write_line(&mut wr, &ToAgent::RemoveDevices { ids: vec![key] }).await.unwrap();
+        write_line(&mut wr, &ToAgent::RemoveDevices { ids: vec![key], revoked_at: Vec::new() }).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(line) = read_line(&mut rd, &mut buf).await.unwrap() {
                 if let Reply::Removed { removed } = serde_json::from_slice(&line).unwrap() {
@@ -867,6 +975,48 @@ mod review_regressions {
         assert!(agent.store.devices().unwrap().is_empty());
         drop((rd, wr));
         tokio::time::timeout(Duration::from_secs(2), serving).await.unwrap().unwrap().unwrap();
+    }
+
+    /// 离线排队的撤销晚于另一个账户的重新配对送到：按取消配对的时间判断，新配对保留。
+    #[tokio::test]
+    async fn a_queued_revocation_keeps_a_newer_pairing_from_another_account() {
+        let (scratch, agent, _) = isolated_agent();
+        let name = format!(r"\\.\pipe\ggyc-late-revoke-{}", std::process::id());
+        let key = agent.store.secret_key().unwrap().public();
+        let unpaired_at = peerlink::store::timestamp_ns();
+        let newer = Device { name: "pc".into(), id: key, controller_id: None, known_host_id: None, paired_at_ns: unpaired_at + 1 };
+        agent.apply(ToAgent::UpsertDevices { devices: vec![newer.clone()] });
+        let server = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&name).unwrap();
+        let serving = tokio::spawn({
+            let agent = agent.clone();
+            async move {
+                server.connect().await?;
+                serve_client(agent, server).await
+            }
+        });
+        revoke_at(&name, vec![key], unpaired_at).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), serving).await.unwrap().unwrap().unwrap();
+        assert_eq!(Store::at(scratch.0.clone()).unwrap().devices().unwrap(), vec![newer]);
+    }
+
+    /// 抢先占了管道名的普通进程不被当成服务：只认 LocalSystem（测试和调试时另认当前用户）。
+    #[tokio::test]
+    async fn a_pipe_server_that_is_not_the_service_is_refused() {
+        let name = format!(r"\\.\pipe\ggyc-impostor-{}", std::process::id());
+        let server = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&name).unwrap();
+        let client = ClientOptions::new().open(&name).unwrap();
+        server.connect().await.unwrap();
+        let err = super::pipe_server::verify(&client, false).unwrap_err();
+        assert!(err.to_string().contains("不是系统服务"), "{err:#}");
+        super::pipe_server::verify(&client, true).unwrap();
+    }
+
+    #[test]
+    fn removal_without_revocation_times_still_parses() {
+        let key = peerlink::code::ShortCode::generate().endpoint_id(peerlink::code::CodeKind::Pair);
+        let old = format!(r#"{{"type":"remove_devices","ids":["{key}"]}}"#);
+        let parsed: ToAgent = serde_json::from_str(&old).unwrap();
+        assert!(matches!(parsed, ToAgent::RemoveDevices { ids, revoked_at } if ids == vec![key] && revoked_at.is_empty()));
     }
 
     #[tokio::test]
@@ -885,7 +1035,7 @@ mod review_regressions {
                 server.connect().await?;
                 serve_client(agent, server).await
             });
-            let result = revoke_at(&name, vec![key]).await;
+            let result = revoke_at(&name, vec![key], peerlink::store::timestamp_ns()).await;
             let served = tokio::time::timeout(Duration::from_secs(5), serving).await.unwrap().unwrap();
             let store = Store::at(scratch.0.clone()).unwrap();
             if attempt == 0 {

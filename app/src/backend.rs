@@ -559,18 +559,24 @@ impl Backend {
     pub fn unpair_device(self: &Arc<Self>, id_str: &str) -> Result<Device> {
         let sync = self.device_sync.lock();
         let device = self.store.find(id_str)?;
+        // 撤销以用户取消配对的这一刻为准：服务晚些才收到时，期间别的账户重新配对的记录不受影响。
+        let at = peerlink::store::timestamp_ns().max(device.paired_at_ns);
+        let ids: Vec<peerlink::EndpointId> = std::iter::once(device.id).chain(device.controller_id).collect();
         // Persist the pending revocation before its only source disappears.
-        self.mutate_ui_state(|u| u.remember_unpaired(&device));
+        self.mutate_ui_state(|u| u.remember_unpaired(&device, at));
         self.flush_settings()?;
-        let removed = self.store.remove_device(&device.id.to_string())?;
+        // 本地也记下撤销时间，以后在这里重新配对时，配对时间一定晚于它（墙钟回调过也一样）。
+        let entries: Vec<_> = ids.iter().map(|&id| (id, Some(at))).collect();
+        self.store.remove_devices_at(&entries)?;
+        let removed = device;
         // 记下来：服务这次没连上的话，下次连上时补发删除
         self.mutate_ui_state(|u| {
             u.device_meta.remove(&removed.id.to_string());
         });
         #[cfg(target_os = "windows")]
         if let Some(link) = self.agent.lock().as_ref() {
-            let ids = std::iter::once(removed.id).chain(removed.controller_id).collect();
-            link.send(crate::agent::ToAgent::RemoveDevices { ids });
+            let revoked_at = vec![Some(at); ids.len()];
+            link.send(crate::agent::ToAgent::RemoveDevices { ids, revoked_at });
         }
         drop(sync);
         self.refresh_devices();
@@ -1099,7 +1105,7 @@ impl Backend {
                 let _sync = b.device_sync.lock();
                 let (config, unpaired) = {
                     let s = b.snap.lock();
-                    (s.ui_state.settings.host_config(), s.ui_state.unpaired_ids.clone())
+                    (s.ui_state.settings.host_config(), s.ui_state.pending_revocations())
                 };
                 let mut cmds = vec![
                     crate::agent::ToAgent::Config { config },
@@ -1120,14 +1126,19 @@ impl Backend {
                 let is_paired = |id: &str| {
                     devices.iter().any(|d| d.id.to_string() == id || d.controller_id.is_some_and(|c| c.to_string() == id))
                 };
-                if unpaired.iter().any(|id| is_paired(id)) {
+                if unpaired.iter().any(|(id, _)| is_paired(id)) {
                     b.mutate_ui_state(|u| u.forget_unpaired(&devices));
                 }
-                let ids: Vec<peerlink::EndpointId> =
-                    unpaired.iter().filter(|id| !is_paired(id)).filter_map(|id| id.parse().ok()).collect();
+                let pending: Vec<(peerlink::EndpointId, Option<u64>)> = unpaired.iter()
+                    .filter(|(id, _)| !is_paired(id))
+                    .filter_map(|(id, at)| Some((id.parse().ok()?, *at)))
+                    .collect();
                 // 撤销优先，分批发送，避免断线积攒的命令突破单条管道消息上限。
-                for batch in ids.chunks(128) {
-                    cmds.push(crate::agent::ToAgent::RemoveDevices { ids: batch.to_vec() });
+                for batch in pending.chunks(128) {
+                    cmds.push(crate::agent::ToAgent::RemoveDevices {
+                        ids: batch.iter().map(|(id, _)| *id).collect(),
+                        revoked_at: batch.iter().map(|(_, at)| *at).collect(),
+                    });
                 }
                 for batch in devices.chunks(128) {
                     cmds.push(crate::agent::ToAgent::UpsertDevices { devices: batch.to_vec() });
@@ -1140,14 +1151,14 @@ impl Backend {
         let on_delivered = {
             let weak = weak.clone();
             move |cmd: &crate::agent::ToAgent| {
-                if let crate::agent::ToAgent::RemoveDevices { ids } = cmd
+                if let crate::agent::ToAgent::RemoveDevices { ids, .. } = cmd
                     && let Some(b) = weak.upgrade()
                 {
                     let _sync = b.device_sync.lock();
                     let sent: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
                     let pending = b.snap.lock().ui_state.unpaired_ids.iter().any(|id| sent.contains(id));
                     if pending {
-                        b.mutate_ui_state(|u| u.unpaired_ids.retain(|id| !sent.contains(id)));
+                        b.mutate_ui_state(|u| u.clear_unpaired(&sent));
                     }
                 }
             }

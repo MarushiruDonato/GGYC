@@ -413,14 +413,16 @@ fn run_peer_command(cmd: Command) -> Result<()> {
         }
         Command::Unpair { device } => {
             let target = store.find(&device)?;
+            // 撤销以此刻为准，服务保留之后别的账户重新配对的记录。
+            let at = peerlink::store::timestamp_ns().max(target.paired_at_ns);
+            let ids: Vec<_> = std::iter::once(target.id).chain(target.controller_id).collect();
             #[cfg(target_os = "windows")]
             if service::check_installed().context("未能确认系统服务状态，本地记录已保留")? {
-                let mut ids = vec![target.id];
-                ids.extend(target.controller_id);
-                rt.block_on(agent::revoke(ids)).context("服务授权撤销未获确认，本地记录已保留")?;
+                rt.block_on(agent::revoke(ids.clone(), at)).context("服务授权撤销未获确认，本地记录已保留")?;
             }
-            let removed = store.remove_device(&target.id.to_string())?;
-            println!("已删除：{}", removed.name);
+            let entries: Vec<_> = ids.iter().map(|&id| (id, Some(at))).collect();
+            store.remove_devices_at(&entries)?;
+            println!("已删除：{}", target.name);
             Ok(())
         }
         Command::Doctor => {

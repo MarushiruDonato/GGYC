@@ -27,7 +27,7 @@ use peerlink::Store;
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, GetLastError, HANDLE, WAIT_OBJECT_0},
     Security::{
-        DuplicateTokenEx,
+        DuplicateTokenEx, SID_AND_ATTRIBUTES, TOKEN_MANDATORY_LABEL, TokenIntegrityLevel,
         SecurityIdentification, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
         TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId,
     },
@@ -580,11 +580,36 @@ pub(crate) fn start_user_prompt(peer: &str, timeout: u32) -> Result<UserPrompt> 
         if WTSQueryUserToken(session, &mut token) == 0 {
             bail!("无法取得登录用户的令牌（错误 {}）", GetLastError());
         }
-        let token = OwnedHandle::from_raw_handle(token);
-        let mut env = null_mut();
-        if CreateEnvironmentBlock(&mut env, token.as_raw_handle(), 0) == 0 {
+        let user = OwnedHandle::from_raw_handle(token);
+        // The user's own token runs at medium integrity, where any program of the
+        // same user could click "Allow" with SendInput or inject into the prompt.
+        // Raise a copy to high integrity so UIPI and the no-write-up label keep
+        // medium processes out, while the prompt keeps only the user's rights.
+        let mut raised: HANDLE = null_mut();
+        if DuplicateTokenEx(user.as_raw_handle(), 0x0200_0000 /* MAXIMUM_ALLOWED */, null(),
+            SecurityIdentification, TokenPrimary, &mut raised) == 0 {
+            bail!("复制登录用户令牌失败（错误 {}）", GetLastError());
+        }
+        let token = OwnedHandle::from_raw_handle(raised);
+        let mut high = HIGH_INTEGRITY_SID;
+        let label = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES { Sid: high.0.as_mut_ptr().cast(), Attributes: SE_GROUP_INTEGRITY },
+        };
+        if SetTokenInformation(token.as_raw_handle(), TokenIntegrityLevel, (&label as *const TOKEN_MANDATORY_LABEL).cast(),
+            (size_of::<TOKEN_MANDATORY_LABEL>() + size_of::<HighSid>()) as u32) == 0 {
+            bail!("无法提高确认窗口的完整性级别（错误 {}）", GetLastError());
+        }
+        // User environment variables are writable from medium integrity. Keep
+        // them from steering DLL or plugin loading in the raised prompt.
+        let mut block = null_mut();
+        if CreateEnvironmentBlock(&mut block, user.as_raw_handle(), 0) == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+        let user_vars = environment_entries(block as *const u16);
+        DestroyEnvironmentBlock(block);
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let exe_dir = exe.parent().map(|p| p.display().to_string()).unwrap_or_default();
+        let mut env = prompt_environment(user_vars, std::env::vars(), &exe_dir, &system_root);
         let mut desktop = wide("winsta0\\default");
         let mut si: STARTUPINFOW = zeroed();
         si.cb = size_of::<STARTUPINFOW>() as u32;
@@ -592,12 +617,131 @@ pub(crate) fn start_user_prompt(peer: &str, timeout: u32) -> Result<UserPrompt> 
         let mut pi: PROCESS_INFORMATION = zeroed();
         let dir = exe.parent().map(|p| wide(&p.to_string_lossy()));
         let ok = CreateProcessAsUserW(token.as_raw_handle(), app.as_ptr(), cmd.as_mut_ptr(), null(), null(),
-            0, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env,
+            0, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env.as_mut_ptr().cast(),
             dir.as_ref().map_or(null(), |d| d.as_ptr()), &si, &mut pi);
         let err = GetLastError();
-        DestroyEnvironmentBlock(env);
         if ok == 0 { bail!("无法以登录用户身份启动确认窗口（错误 {err}）"); }
         CloseHandle(pi.hThread);
         Ok(UserPrompt(Some(OwnedHandle::from_raw_handle(pi.hProcess))))
+    }
+}
+
+/// S-1-16-12288 (Mandatory Label\High Mandatory Level), laid out as a SID.
+#[derive(Clone, Copy)]
+#[repr(C, align(4))]
+struct HighSid([u8; 12]);
+const HIGH_INTEGRITY_SID: HighSid = HighSid([1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x30, 0, 0]);
+const SE_GROUP_INTEGRITY: u32 = 0x20;
+
+/// Variables of the machine, taken from the service's own environment.
+const SYSTEM_VARS: &[&str] = &[
+    "ALLUSERSPROFILE", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "COMPUTERNAME",
+    "ComSpec", "NUMBER_OF_PROCESSORS", "OS", "PATHEXT", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL", "PROCESSOR_REVISION", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+    "PUBLIC", "SystemDrive", "SystemRoot", "windir",
+];
+/// Variables that describe the user's profile; they only point at places the user can already write.
+const USER_VARS: &[&str] = &[
+    "APPDATA", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "TEMP", "TMP", "USERDOMAIN", "USERNAME", "USERPROFILE",
+];
+
+/// Splits a `KEY=VALUE\0...\0\0` environment block.
+///
+/// # Safety
+/// `block` must be a valid, double-NUL-terminated UTF-16 environment block or null.
+unsafe fn environment_entries(block: *const u16) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if block.is_null() {
+        return out;
+    }
+    let mut p = block;
+    loop {
+        let mut len = 0;
+        while unsafe { *p.add(len) } != 0 { len += 1; }
+        if len == 0 { break; }
+        let entry = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) });
+        // Hidden per-drive entries such as `=C:=C:\` start with '='.
+        let first = entry.chars().next().map_or(0, char::len_utf8);
+        if let Some((k, v)) = entry[first..].split_once('=') {
+            out.push((format!("{}{k}", &entry[..first]), v.to_string()));
+        }
+        p = unsafe { p.add(len + 1) };
+    }
+    out
+}
+
+/// Builds the prompt's environment from an allow-list, with a `PATH` that only
+/// names the install directory and the system directories.
+fn prompt_environment(
+    user: impl IntoIterator<Item = (String, String)>,
+    service: impl IntoIterator<Item = (String, String)>,
+    exe_dir: &str,
+    system_root: &str,
+) -> Vec<u16> {
+    let pick = |names: &[&str], vars: Vec<(String, String)>| -> Vec<(String, String)> {
+        vars.into_iter().filter(|(k, _)| names.iter().any(|n| n.eq_ignore_ascii_case(k))).collect()
+    };
+    let mut vars = pick(SYSTEM_VARS, service.into_iter().collect());
+    vars.extend(pick(USER_VARS, user.into_iter().collect()));
+    let path = [exe_dir.to_string(), format!(r"{system_root}\System32"), system_root.to_string(),
+        format!(r"{system_root}\System32\Wbem")];
+    vars.push(("PATH".into(), path.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(";")));
+    // CreateProcess expects the block sorted by name, case-insensitively.
+    vars.sort_by_key(|(k, _)| k.to_uppercase());
+    vars.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    let mut block: Vec<u16> = Vec::new();
+    for (k, v) in vars {
+        block.extend(format!("{k}={v}").encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+#[cfg(test)]
+mod prompt_env_tests {
+    use super::{environment_entries, prompt_environment, HIGH_INTEGRITY_SID};
+
+    fn decode(block: &[u16]) -> Vec<String> {
+        block.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
+    }
+
+    #[test]
+    fn user_controlled_search_paths_do_not_reach_the_raised_prompt() {
+        let user = vec![
+            ("PATH".into(), r"C:\Users\u\evil".into()),
+            ("GST_PLUGIN_PATH".into(), r"C:\Users\u\plugins".into()),
+            ("SystemRoot".into(), r"C:\Users\u\fake".into()),
+            ("LOCALAPPDATA".into(), r"C:\Users\u\AppData\Local".into()),
+            ("TEMP".into(), r"C:\Users\u\Temp".into()),
+        ];
+        let service = vec![
+            ("SystemRoot".into(), r"C:\Windows".into()),
+            ("Path".into(), r"C:\Windows\system32;D:\tools".into()),
+            ("GSTREAMER_1_0_ROOT_MSVC_X86_64".into(), r"D:\gst".into()),
+        ];
+        let vars = decode(&prompt_environment(user, service, r"C:\Program Files\GGYC", r"C:\Windows"));
+        assert!(vars.contains(&r"SystemRoot=C:\Windows".to_string()));
+        assert!(vars.contains(&r"LOCALAPPDATA=C:\Users\u\AppData\Local".to_string()));
+        assert!(vars.contains(&r"PATH=C:\Program Files\GGYC;C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem".to_string()));
+        assert!(!vars.iter().any(|v| v.contains("evil") || v.contains("plugins") || v.contains("fake") || v.contains("GST")));
+        assert_eq!(vars.iter().filter(|v| v.to_uppercase().starts_with("PATH=")).count(), 1);
+        let mut sorted = vars.clone();
+        sorted.sort_by_key(|v| v.split('=').next().unwrap().to_uppercase());
+        assert_eq!(vars, sorted);
+    }
+
+    #[test]
+    fn environment_blocks_keep_hidden_drive_entries_and_stop_at_the_terminator() {
+        let raw: Vec<u16> = "=C:=C:\\x\0A=1\0B=x=y\0\0junk=1\0\0".encode_utf16().collect();
+        let got = unsafe { environment_entries(raw.as_ptr()) };
+        assert_eq!(got, vec![("=C:".into(), "C:\\x".into()), ("A".into(), "1".into()), ("B".into(), "x=y".into())]);
+    }
+
+    #[test]
+    fn the_raised_label_is_high_integrity() {
+        // revision 1, one sub-authority, authority 16 (mandatory label), RID 0x3000
+        assert_eq!(HIGH_INTEGRITY_SID.0[..8], [1, 1, 0, 0, 0, 0, 0, 16]);
+        assert_eq!(u32::from_le_bytes(HIGH_INTEGRITY_SID.0[8..].try_into().unwrap()), 0x3000);
     }
 }

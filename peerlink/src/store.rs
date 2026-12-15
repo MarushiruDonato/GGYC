@@ -32,6 +32,11 @@ pub struct Device {
     pub paired_at_ns: u64,
 }
 
+/// 本机墙钟时间（纳秒）。配对时间和撤销时间都用它，同一台机器上的界面、命令行和服务可以互相比较。
+pub fn timestamp_ns() -> u64 {
+    local_timestamp()
+}
+
 fn local_timestamp() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default().as_nanos().min(u64::MAX as u128) as u64
@@ -276,7 +281,12 @@ impl Store {
             unique = format!("{base}-{n}");
             n += 1;
         }
-        devices.push(Device { name: unique.clone(), id, controller_id, known_host_id, paired_at_ns: local_timestamp() });
+        // 明确的重新配对一定晚于这些身份之前的撤销，即使墙钟在撤销之后往回调过。
+        let revoked = self.revocations()?;
+        let last_revoked = std::iter::once(id).chain(controller_id)
+            .filter_map(|i| revoked.get(&i.to_string()).copied()).max();
+        let paired_at_ns = last_revoked.map_or(0, |at| at.saturating_add(1)).max(local_timestamp());
+        devices.push(Device { name: unique.clone(), id, controller_id, known_host_id, paired_at_ns });
         self.save_devices(&devices)?;
         Ok(unique)
     }
@@ -319,8 +329,16 @@ impl Store {
         Ok(true)
     }
 
-    /// 去掉给定身份（被控身份或主控身份都算）的设备，返回去掉了几台。
+    /// 去掉给定身份（被控身份或主控身份都算）的设备，返回去掉了几台。撤销时间取收到时的本机时间。
     pub fn remove_devices(&self, ids: &[EndpointId]) -> Result<usize> {
+        let ids: Vec<_> = ids.iter().map(|&id| (id, None)).collect();
+        self.remove_devices_at(&ids)
+    }
+
+    /// 同 [`Self::remove_devices`]，每个身份可以带上用户取消配对的时间（[`timestamp_ns`]）。
+    /// 带了时间时，配对时间晚于它的记录是之后才重新配对的（比如另一个账户），保留不删，
+    /// 撤销请求离线排队、晚些才送到也不会误删新的配对。不带时间按收到时撤销。
+    pub fn remove_devices_at(&self, ids: &[(EndpointId, Option<u64>)]) -> Result<usize> {
         if ids.is_empty() {
             return Ok(0);
         }
@@ -335,10 +353,14 @@ impl Store {
             let stamp = revoked.entry(id.to_string()).or_default();
             *stamp = (*stamp).max(cutoff);
         };
-        for &id in ids { deny(id, now); }
+        for &(id, at) in ids { deny(id, at.unwrap_or(now)); }
         devices.retain(|d| {
-            if !ids.iter().any(|id| d.is(*id)) { return true; }
-            let cutoff = now.max(d.paired_at_ns);
+            let mut matched = ids.iter().filter(|(id, _)| d.is(*id)).map(|(_, at)| *at);
+            let Some(first) = matched.next() else { return true };
+            // 同一台设备的几个身份时间不一致时取最晚的；有一个不带时间就按收到时处理。
+            let at = matched.fold(first, |a, b| a.zip(b).map(|(a, b)| a.max(b)));
+            if at.is_some_and(|at| d.paired_at_ns > at) { return true; }
+            let cutoff = at.unwrap_or(now).max(d.paired_at_ns);
             deny(d.id, cutoff);
             if let Some(id) = d.controller_id { deny(id, cutoff); }
             false
@@ -617,6 +639,44 @@ mod tests {
         assert!(machine.upsert_devices(&repaired).unwrap());
         assert!(!machine.upsert_devices(&old).unwrap());
         assert_eq!(machine.devices().unwrap(), repaired);
+    }
+
+    /// 另一个账户在撤销送达之前重新配对：按取消配对的时间判断，新配对保留，旧快照仍挡住。
+    #[test]
+    fn a_late_revocation_keeps_a_newer_pairing() {
+        let machine = Store::at(scratch("late-revoke")).unwrap();
+        let host = SecretKey::generate().public();
+        let controller = SecretKey::generate().public();
+        let old = Device { name: "pc".into(), id: host, controller_id: Some(controller), known_host_id: None, paired_at_ns: 100 };
+        let unpaired_at = 200;
+        let newer = Device { paired_at_ns: 300, ..old.clone() };
+        machine.upsert_devices(std::slice::from_ref(&newer)).unwrap();
+        let ids = [(host, Some(unpaired_at)), (controller, Some(unpaired_at))];
+        assert_eq!(machine.remove_devices_at(&ids).unwrap(), 0);
+        assert_eq!(machine.devices().unwrap(), vec![newer.clone()]);
+        // 取消配对之前的那份记录不能借旧快照回来盖掉新配对
+        assert!(!machine.upsert_devices(std::slice::from_ref(&old)).unwrap());
+        assert_eq!(machine.devices().unwrap(), vec![newer]);
+        // 取消配对时间晚于配对时间的照常删
+        let later = [(host, Some(400)), (controller, Some(400))];
+        assert_eq!(machine.remove_devices_at(&later).unwrap(), 1);
+        assert!(machine.devices().unwrap().is_empty());
+    }
+
+    /// 撤销之后墙钟往回调，再明确重新配对：新记录的配对时间仍晚于撤销，不会被过滤掉。
+    #[test]
+    fn re_pairing_after_a_clock_rollback_stays_paired() {
+        let machine = Store::at(scratch("rollback")).unwrap();
+        let host = SecretKey::generate().public();
+        let controller = SecretKey::generate().public();
+        machine.add_paired("pc", host, Some(controller), None).unwrap();
+        let future = timestamp_ns() + 3_600_000_000_000;
+        machine.remove_devices_at(&[(host, Some(future)), (controller, Some(future))]).unwrap();
+        assert!(machine.devices().unwrap().is_empty());
+        machine.add_paired("pc", host, Some(controller), None).unwrap();
+        let devices = machine.devices().unwrap();
+        assert_eq!(devices.len(), 1);
+        assert!(devices[0].paired_at_ns > future);
     }
 
     #[test]

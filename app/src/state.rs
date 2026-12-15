@@ -3,7 +3,7 @@
 //! 保存在 `peerlink::Store::dir()` 下的 `ui-state.json`，与 `devices.json` 同目录。
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -328,6 +328,10 @@ pub struct UiState {
     /// 不整份覆盖，取消配对要单独告诉服务；服务当时没连上的话，下次连上时按这里补发。重新配对后去掉。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unpaired_ids: Vec<String>,
+    /// [`Self::unpaired_ids`] 里各身份取消配对的时间（[`peerlink::store::timestamp_ns`]）。补发时一起告诉服务，
+    /// 服务据此保留之后（比如另一个账户）重新配对的记录。旧版本记下的没有时间，按服务收到时撤销。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unpaired_at: BTreeMap<String, u64>,
 }
 
 impl UiState {
@@ -400,21 +404,34 @@ impl UiState {
         rotate_temp_code(&mut self.temp_code)
     }
 
-    /// 记下取消配对的设备（见 [`Self::unpaired_ids`]）。
-    pub fn remember_unpaired(&mut self, device: &peerlink::Device) {
+    /// 记下取消配对的设备（见 [`Self::unpaired_ids`]），`at` 是用户取消配对的时间。
+    pub fn remember_unpaired(&mut self, device: &peerlink::Device, at: u64) {
         for id in std::iter::once(device.id).chain(device.controller_id) {
             let id = id.to_string();
+            let stamp = self.unpaired_at.entry(id.clone()).or_default();
+            *stamp = (*stamp).max(at);
             if !self.unpaired_ids.contains(&id) {
                 self.unpaired_ids.push(id);
             }
         }
     }
 
+    /// 服务已确认撤销的身份，不用再补发。
+    pub fn clear_unpaired(&mut self, sent: &[String]) {
+        self.unpaired_ids.retain(|id| !sent.contains(id));
+        self.unpaired_at.retain(|id, _| !sent.contains(id));
+    }
+
+    /// 待补发的撤销，带上取消配对的时间（旧记录没有时间）。
+    pub fn pending_revocations(&self) -> Vec<(String, Option<u64>)> {
+        self.unpaired_ids.iter().map(|id| (id.clone(), self.unpaired_at.get(id).copied())).collect()
+    }
+
     /// 又配对上的设备不再算取消配对过的。
     pub fn forget_unpaired(&mut self, devices: &[peerlink::Device]) {
-        self.unpaired_ids.retain(|id| {
-            !devices.iter().any(|d| d.id.to_string() == *id || d.controller_id.is_some_and(|c| c.to_string() == *id))
-        });
+        let paired = |id: &String| devices.iter().any(|d| d.id.to_string() == *id || d.controller_id.is_some_and(|c| c.to_string() == *id));
+        self.unpaired_ids.retain(|id| !paired(id));
+        self.unpaired_at.retain(|id, _| !paired(id));
     }
 }
 
@@ -510,9 +527,10 @@ mod tests {
         let (host, ctrl, other) = (key(), key(), key());
         let dev = peerlink::Device { name: "pc".into(), id: host, controller_id: Some(ctrl), known_host_id: None, paired_at_ns: 0 };
         let mut state = UiState::default();
-        state.remember_unpaired(&dev);
-        state.remember_unpaired(&dev);
+        state.remember_unpaired(&dev, 7);
+        state.remember_unpaired(&dev, 5);
         assert_eq!(state.unpaired_ids, vec![host.to_string(), ctrl.to_string()]);
+        assert_eq!(state.pending_revocations(), vec![(host.to_string(), Some(7)), (ctrl.to_string(), Some(7))]);
         // 别的设备不影响；重新配对（按任一身份）后去掉
         let other_dev = peerlink::Device { name: "x".into(), id: other, controller_id: None, known_host_id: None, paired_at_ns: 0 };
         state.forget_unpaired(std::slice::from_ref(&other_dev));
@@ -520,9 +538,14 @@ mod tests {
         let again = peerlink::Device { name: "pc".into(), id: key(), controller_id: Some(ctrl), known_host_id: None, paired_at_ns: 0 };
         state.forget_unpaired(&[again]);
         assert_eq!(state.unpaired_ids, vec![host.to_string()]);
+        assert!(!state.unpaired_at.contains_key(&ctrl.to_string()));
+        // 旧版本记下的没有时间
+        state.unpaired_ids.push(other.to_string());
+        assert_eq!(state.pending_revocations()[1], (other.to_string(), None));
+        state.clear_unpaired(&[other.to_string()]);
         // 有上限
         for _ in 0..100 {
-            state.remember_unpaired(&peerlink::Device { name: "y".into(), id: key(), controller_id: None, known_host_id: None, paired_at_ns: 0 });
+            state.remember_unpaired(&peerlink::Device { name: "y".into(), id: key(), controller_id: None, known_host_id: None, paired_at_ns: 0 }, 1);
         }
         assert_eq!(state.unpaired_ids.len(), 101);
         assert_eq!(state.unpaired_ids[0], host.to_string(), "未确认的撤销不能因超过 64 条被丢弃");
