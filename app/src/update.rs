@@ -7,6 +7,9 @@
 //! 升级流程：下载到 `%TEMP%\ggyc-update`，核对发布时附带的 `.sha256`，然后以
 //! `/SILENT /LaunchApp=1` 运行安装包（会弹 UAC），状态变成 [`UpdateStatus::Launched`]，界面随即退出。
 //! 安装包会停掉系统服务和残留进程、覆盖安装，装完按 `/LaunchApp=1` 把程序重新打开（见 installer/ggyc.iss）。
+//!
+//! 清理：安装日志写进程序自己的日志目录，跟着日志的保留规则（`diag`）过期删除；下载目录在每次
+//! 自动检查（启动 10 秒后和之后每天）时删掉，更新完重新打开程序后安装包不会一直留在 `%TEMP%` 里。
 
 use std::{
     path::{Path, PathBuf},
@@ -339,6 +342,9 @@ async fn run(status: Arc<Mutex<UpdateStatus>>, mut commands: mpsc::UnboundedRece
                     wait = INTERVAL;
                     continue;
                 }
+                if !manual {
+                    clean_downloads();
+                }
                 let result = fetch_latest(&client).await;
                 match &result {
                     Ok(Some(r)) => diag::log!("update: latest {} (current {current})", r.version),
@@ -380,7 +386,7 @@ async fn install(
     let Some(inst) = &release.installer else {
         bail!("这个版本没有附带安装包，请到网页上手动下载");
     };
-    let dir = std::env::temp_dir().join("ggyc-update");
+    let dir = download_dir();
     // 清掉以前留下的安装包；删不掉（比如上一个安装包还在运行）不影响这次
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).with_context(|| format!("创建 {} 失败", dir.display()))?;
@@ -403,7 +409,7 @@ async fn install(
 
     *status.lock() = UpdateStatus::Starting(release.clone());
     wake.notify_one();
-    let log = dir.join("install.log");
+    let log = install_log_path(&dir, release.version);
     // /SILENT：不显示安装向导，只显示进度条；出错时的提示框照常弹出
     // /LaunchApp=1：装完以当前用户身份打开程序窗口（installer/ggyc.iss 的 CurStepChanged）
     let params = format!("/SILENT /SP- /NORESTART /LaunchApp=1 /LOG=\"{}\"", log.display());
@@ -412,6 +418,33 @@ async fn install(
         .await
         .context("启动安装程序失败")??;
     Ok(())
+}
+
+/// 安装包下载到这里。
+fn download_dir() -> PathBuf {
+    std::env::temp_dir().join("ggyc-update")
+}
+
+/// 删掉上次更新留下的安装包。更新完程序是安装包重新打开的，到第一次自动检查（10 秒后）时安装包早已退出；
+/// 万一还占着删不掉，下次再删。
+fn clean_downloads() {
+    let dir = download_dir();
+    if !dir.exists() {
+        return;
+    }
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => diag::log!("update: removed {}", dir.display()),
+        Err(e) => diag::log!("update: cannot remove {} yet: {e}", dir.display()),
+    }
+}
+
+/// 安装日志放进程序的日志目录（`install-X.Y.Z.log`），由日志的保留规则过期删除；
+/// 没有日志目录时放在下载目录里。
+fn install_log_path(download_dir: &Path, version: Version) -> PathBuf {
+    let name = format!("install-{version}.log");
+    diag::current_path()
+        .and_then(|p| p.parent().map(|d| d.join(&name)))
+        .unwrap_or_else(|| download_dir.join(name))
 }
 
 /// 边下载边算 SHA-256，返回小写十六进制哈希。

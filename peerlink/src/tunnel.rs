@@ -188,10 +188,17 @@ fn remember_hints(store: &Store, device: &Device, outcome: &Result<(Tunnel, Punc
     let Some((seen, ports)) = observe(connected, report) else { return };
     let Ok(_lock) = store.lock() else { return };
     let mut all = load_hints(store);
-    let entry = all.entry(device.id.to_string()).or_default();
+    let count = all.len();
+    let key = device.id.to_string();
+    // 顺手去掉已经取消配对的设备的线索，文件不会随配对过的设备越积越多。读不到设备列表时不动。
+    if let Ok(devices) = store.devices() {
+        all.retain(|id, _| *id == key || devices.iter().any(|d| d.id.to_string() == *id));
+    }
+    let pruned = all.len() != count;
+    let entry = all.entry(key).or_default();
     let before = entry.clone();
     merge_observation(entry, seen, ports.as_ref(), unix_now());
-    if *entry != before
+    if (pruned || *entry != before)
         && let Ok(data) = serde_json::to_vec_pretty(&all)
         && let Err(err) = crate::store::write_atomic(&hints_path(store), &data)
     {

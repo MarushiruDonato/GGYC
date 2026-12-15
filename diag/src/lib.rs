@@ -3,11 +3,14 @@
 //! - 没有调用 [`init`] 时所有写入都是空操作（测试和库的其他使用方不受影响）。
 //! - 每行开头是 UTC 时间（两台机器的日志可以直接按时间对照）和距离启动的秒数。
 //! - 不记录按键内容、画面或声音数据，只记录数量、耗时和网络地址。
+//! - 公网 IP 只留前一半（`124.90.*.*`、`2408:8207::*`），能看出运营商和网段，认不出具体的人；
+//!   内网地址和端口照记（排查打洞要用）。只影响写进文件的内容，界面上显示的地址不受影响。
 
 use std::{
     fmt,
     fs::File,
     io::{self, Write},
+    net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -245,10 +248,97 @@ fn format_line(date: (i64, u32, u32, u32, u32, u32, u32), elapsed: f64, level: L
     out
 }
 
+/// 公网 IPv4：不是内网、本机、链路本地、运营商级 NAT（100.64/10）、组播、广播这些只在局部有意义的地址。
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    let shared = a == 100 && (64..128).contains(&b);
+    !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+        || ip.is_broadcast() || ip.is_multicast() || shared)
+}
+
+/// 公网 IPv6：全局单播（2000::/3），不含文档示例段以外的特殊地址。映射的 IPv4 按 IPv4 判断。
+fn is_public_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_v4(v4);
+    }
+    ip.segments()[0] & 0xe000 == 0x2000
+}
+
+/// 一段候选文本（只含十六进制字符、`.` 和 `:`）如果是公网地址，返回打码后的写法；端口照留。
+fn mask_token(token: &str) -> Option<String> {
+    if let Ok(ip) = token.parse::<Ipv4Addr>() {
+        let [a, b, ..] = ip.octets();
+        return is_public_v4(ip).then(|| format!("{a}.{b}.*.*"));
+    }
+    if let Some((host, port)) = token.rsplit_once(':')
+        && !port.is_empty() && port.bytes().all(|c| c.is_ascii_digit())
+        && let Some(masked) = host.parse::<Ipv4Addr>().ok().and_then(|_| mask_token(host))
+    {
+        return Some(format!("{masked}:{port}"));
+    }
+    if token.contains("::") || token.bytes().filter(|&c| c == b':').count() >= 7 {
+        let ip = token.parse::<Ipv6Addr>().ok()?;
+        if !is_public_v6(ip) {
+            return None;
+        }
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            let [a, b, ..] = v4.octets();
+            return Some(format!("::ffff:{a}.{b}.*.*"));
+        }
+        let s = ip.segments();
+        return Some(format!("{:x}:{:x}::*", s[0], s[1]));
+    }
+    None
+}
+
+/// 把一行里的公网 IP 打码，其余原样保留。
+fn mask_public_ips(msg: &str) -> std::borrow::Cow<'_, str> {
+    let candidate = |c: char| c.is_ascii_hexdigit() || c == '.' || c == ':';
+    let mut out = String::new();
+    let mut last = 0;
+    let mut rest = msg.char_indices().peekable();
+    while let Some((start, c)) = rest.next() {
+        if !candidate(c) {
+            continue;
+        }
+        // 前面紧挨着字母数字的不算（比如 `v1.2.3.4`、标识符里的十六进制片段）
+        let glued = c.is_ascii_hexdigit()
+            && msg[..start].chars().next_back().is_some_and(|p| p.is_alphanumeric() || p == '_');
+        let mut end = start + c.len_utf8();
+        while let Some(&(i, c)) = rest.peek() {
+            if !candidate(c) {
+                break;
+            }
+            end = i + c.len_utf8();
+            rest.next();
+        }
+        if glued || msg[end..].chars().next().is_some_and(|n| n.is_alphanumeric() || n == '_') {
+            continue;
+        }
+        // 句末的点、前后多出的冒号（`ip:1.2.3.4`、`1.2.3.4.`、`1.2.3.4:`）不属于地址；
+        // 但 `::ffff:1.2.3.4`、`2408::` 这类 IPv6 本身就以冒号开头或结尾，先按原样试
+        let run = msg[start..end].trim_end_matches('.');
+        let inner = run.trim_start_matches([':', '.']).trim_end_matches(':');
+        let found = [run, inner].into_iter().find_map(|body| mask_token(body).map(|m| (body, m)));
+        if let Some((body, masked)) = found {
+            let from = start + (body.as_ptr() as usize - msg[start..].as_ptr() as usize);
+            out.push_str(&msg[last..from]);
+            out.push_str(&masked);
+            last = from + body.len();
+        }
+    }
+    if last == 0 {
+        return std::borrow::Cow::Borrowed(msg);
+    }
+    out.push_str(&msg[last..]);
+    std::borrow::Cow::Owned(out)
+}
+
 /// 写一条（可以是多行）。一般用 [`log!`] / [`warn!`] 宏。
 pub fn write_at(level: Level, args: fmt::Arguments<'_>) {
     let Some(log) = LOG.get() else { return };
-    let line = format_line(utc_now(), log.started.elapsed().as_secs_f64(), level, &args.to_string());
+    let raw = args.to_string();
+    let line = format_line(utc_now(), log.started.elapsed().as_secs_f64(), level, &mask_public_ips(&raw));
     append_line(log, level, &line);
 }
 
@@ -338,6 +428,29 @@ mod tests {
         let big = MAX_TOTAL_BYTES / 3;
         let mut logs = vec![entry("a.log", big, day), entry("b.log", big, day * 2), entry("c.log", big, day * 3)];
         assert_eq!(pick_for_removal(&mut logs, now, big), vec![PathBuf::from("c.log")]);
+    }
+
+    #[test]
+    fn public_ips_are_masked_private_ones_and_ports_kept() {
+        let m = |s: &str| mask_public_ips(s).into_owned();
+        assert_eq!(
+            m("start local_port=51395 public=124.90.12.34 stun_ports=[10707] lan=[172.17.0.5, 192.168.1.20]"),
+            "start local_port=51395 public=124.90.*.* stun_ports=[10707] lan=[172.17.0.5, 192.168.1.20]"
+        );
+        assert_eq!(m("peer 8.8.4.4:40123 via 10.0.0.2:5000."), "peer 8.8.*.*:40123 via 10.0.0.2:5000.");
+        assert_eq!(m("connected to 1.2.3.4."), "connected to 1.2.*.*.");
+        assert_eq!(m("addr [2408:8207:1234:5678::1]:443"), "addr [2408:8207::*]:443");
+        assert_eq!(m("ip:203.0.113.9"), "ip:203.0.*.*");
+        assert_eq!(m("mapped ::ffff:9.9.9.9"), "mapped ::ffff:9.9.*.*");
+        // 不是公网地址的照留
+        for keep in ["fe80::1%12", "::1", "127.0.0.1:80", "100.64.1.2", "fd00::5", "0.0.0.0:0", "255.255.255.255"] {
+            assert_eq!(m(keep), keep);
+        }
+        // 不是地址的照留：时间、版本号、标识符里的片段、哈希
+        for keep in ["12:51:20.538", "GStreamer 1.28.7", "v1.2.3.4", "id=ab12cd34ef", "std::io::Error", "deadbeef:cafe"] {
+            assert_eq!(m(keep), keep);
+        }
+        assert!(matches!(mask_public_ips("nothing here"), std::borrow::Cow::Borrowed(_)));
     }
 
     #[test]
