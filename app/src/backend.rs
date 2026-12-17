@@ -153,7 +153,7 @@ pub struct BackendSnapshot {
     pub doctor: DoctorStatus,
     pub pair_listen: PairListenStatus,
     pub pair_join: PairJoinStatus,
-    pub active_session: Option<String>,
+    pub(crate) active_sessions: sessions::ActiveSessions,
     pub ui_state: UiState,
     /// 装了系统服务时，服务推过来的临时连接码：只在界面上显示，不写进 `ui_state`（不落盘，
     /// 界面里的兼容被控端也不用它，免得和服务用同一个码开两个端点互相挤掉）
@@ -173,6 +173,13 @@ pub struct BackendSnapshot {
 }
 
 impl BackendSnapshot {
+    /// 网络测试需独占带宽，安装更新也会断开所有主控和被控会话。
+    pub(crate) fn has_session(&self) -> bool {
+        !self.active_sessions.is_empty()
+            || [&self.host_status, &self.agent_host_status].into_iter()
+                .any(|st| matches!(st, HostStatus::Controlled { .. }))
+    }
+
     /// 本机页上显示的临时连接码：装了系统服务时是服务的码，否则是界面自己的。
     pub fn shown_temp_code(&self) -> Option<&TempCodeState> {
         if self.service_mode { self.service_temp_code.as_ref() } else { self.ui_state.temp_code.as_ref() }
@@ -180,6 +187,7 @@ impl BackendSnapshot {
 }
 
 mod persistence;
+mod sessions;
 
 pub struct Backend {
     writer: persistence::StateWriter,
@@ -327,7 +335,7 @@ impl Backend {
             doctor: DoctorStatus::Idle,
             pair_listen: PairListenStatus::Idle,
             pair_join: PairJoinStatus::Idle,
-            active_session: None,
+            active_sessions: Default::default(),
             ui_state,
             service_temp_code: None,
             logs_dir,
@@ -737,8 +745,7 @@ impl Backend {
         let lease;
         {
             let mut s = self.snap.lock();
-            if s.active_session.is_some() || matches!(s.host_status, HostStatus::Controlled { .. })
-                || matches!(s.agent_host_status, HostStatus::Controlled { .. }) {
+            if s.has_session() {
                 drop(s);
                 self.flash_banner("正在远程连接中，网络测试会和画面抢带宽，请先关闭会话窗口");
                 return;
@@ -1362,14 +1369,14 @@ impl Backend {
             return;
         }
         // 在主窗口里就拦住写错的地址：不为它开会话窗口，也不记进最近使用的地址
-        if parse_addr(&trimmed, DEFAULT_HOST_PORT).is_err() {
+        let Ok(addr) = parse_addr(&trimmed, DEFAULT_HOST_PORT) else {
             self.set_banner(format!(
                 "“{trimmed}”不是有效的地址，请填 IP，例如 192.168.1.10 或 192.168.1.10:50680"
             ));
             return;
-        }
+        };
         self.clear_banner();
-        self.launch_session(ConnectTarget::Lan { addr: trimmed, name: None, device_id: None }, preset, control);
+        self.launch_session(ConnectTarget::Lan { addr, name: None, device_id: None }, preset, control);
     }
 
     /// 连接局域网自动发现到的主机。多网卡主机有好几个地址时用最先回答的那个。
@@ -1384,7 +1391,7 @@ impl Backend {
         };
         self.clear_banner();
         self.launch_session(
-            ConnectTarget::Lan { addr: addr.to_string(), name: Some(host.name), device_id: Some(host.device_id) },
+            ConnectTarget::Lan { addr: *addr, name: Some(host.name), device_id: Some(host.device_id) },
             preset,
             control,
         );
@@ -1412,33 +1419,38 @@ impl Backend {
         preset: ConnectionPreset,
         control: bool,
     ) {
-        {
+        let session = {
             let mut s = self.snap.lock();
-            if s.active_session.is_some() {
-                drop(s);
-                self.flash_banner("当前已有正在进行的远程会话，请先关闭当前会话窗口");
-                return;
-            }
             if s.link_test.as_ref().is_some_and(|t| t.outcome == LinkTestOutcome::Running) {
                 drop(s);
                 self.flash_banner("网络测试进行中，请等测试结束或取消后再连接");
                 return;
             }
-            s.active_session = Some(target.display_name());
-        }
-        self.bump();
-
-        let this = self.clone();
-        self.rt.spawn(async move {
-            struct SessionGuard(Arc<Backend>);
-            impl Drop for SessionGuard {
-                fn drop(&mut self) {
-                    self.0.snap.lock().active_session = None;
-                    self.0.bump();
+            match s.active_sessions.reserve(&target) {
+                Ok(session) => session,
+                Err(existing) => {
+                    drop(s);
+                    existing.activate();
+                    return;
                 }
             }
-            let _guard = SessionGuard(this.clone());
-            this.run_windows_gui_session(target, preset, control).await;
+        };
+        self.bump();
+
+        // 在 spawn 前就持有守卫，取消、建窗失败、重试后退出都只移除自己的记录。
+        struct SessionGuard {
+            backend: Arc<Backend>,
+            session: Arc<sessions::ActiveSession>,
+        }
+        impl Drop for SessionGuard {
+            fn drop(&mut self) {
+                self.backend.snap.lock().active_sessions.remove(&self.session);
+                self.backend.bump();
+            }
+        }
+        let guard = SessionGuard { backend: self.clone(), session };
+        self.rt.spawn(async move {
+            guard.backend.run_windows_gui_session(&guard.session, target, preset, control).await;
         });
     }
 
@@ -1455,6 +1467,7 @@ impl Backend {
     #[cfg(target_os = "windows")]
     async fn run_windows_gui_session(
         self: &Arc<Self>,
+        session: &sessions::ActiveSession,
         target: ConnectTarget,
         preset: ConnectionPreset,
         control: bool,
@@ -1468,9 +1481,10 @@ impl Backend {
         }
 
         let audio = preset.audio && !self.mute_to_avoid_echo();
-        let display_name = target.display_name();
+        let display_name = session.display_name.clone();
         let last_size = self.snap.lock().ui_state.session_window_size;
-        let mut handle = match WinSessionHandle::open(
+        // 建窗、建立解码管线和最终关窗都可能同步等待其他线程，让运行时继续调度其他会话。
+        let handle = match tokio::task::block_in_place(|| WinSessionHandle::open(
             &display_name,
             control,
             audio,
@@ -1480,13 +1494,14 @@ impl Backend {
                 detail: "正在初始化直连通道…".into(),
             },
             last_size,
-        ) {
-            Ok(h) => Arc::new(Mutex::new(h)),
+        )) {
+            Ok(h) => Arc::new(h),
             Err(err) => {
                 self.set_banner(format!("创建会话窗口失败：{err:#}"));
                 return;
             }
         };
+        session.attach(&handle);
         // 已配对设备：会话里改的角标样子、分辨率、帧率、画质、声音偏移按设备记住
         let device_id = match &target {
             ConnectTarget::Device { id_str, .. } => Some(id_str.clone()),
@@ -1497,22 +1512,20 @@ impl Backend {
                 let snap = self.snap.lock();
                 (snap.ui_state.settings.toolbar_handle, snap.ui_state.toolbar_handle_center)
             };
-            let h = handle.lock();
-            h.set_toolbar_handle(enabled, center);
+            handle.set_toolbar_handle(enabled, center);
             // 小把手拖到哪，本机记住，之后所有会话都在那里
             let this = self.clone();
-            h.on_toolbar_handle_moved(move |center| {
+            handle.on_toolbar_handle_moved(move |center| {
                 this.mutate_ui_state(|u| u.toolbar_handle_center = Some(center));
             });
         }
         if let Some(id) = &device_id {
-            let h = handle.lock();
             if let Some(mode) = preset.stats_mode.as_deref().and_then(media_win::StatsMode::from_key) {
-                h.set_initial_stats_mode(mode);
+                handle.set_initial_stats_mode(mode);
             }
             let this = self.clone();
             let id = id.clone();
-            h.on_stats_mode_changed(move |mode| {
+            handle.on_stats_mode_changed(move |mode| {
                 this.remember_for_device(&id, |p| p.stats_mode = Some(mode.key().to_string()));
             });
         }
@@ -1551,7 +1564,7 @@ impl Backend {
             let link_result = if let Some(link) = preconnected.take() {
                 ConnectAttempt::Connected(link)
             } else {
-                handle.lock().set_connecting(
+                handle.set_connecting(
                     ConnectStep::Contacting,
                     None,
                     match &target {
@@ -1591,7 +1604,7 @@ impl Backend {
                             },
                         });
                     });
-                    handle.lock().set_failed(reason, diagnostics);
+                    handle.set_failed(reason, diagnostics);
                     match wait_failure_action(&handle).await {
                         FailureDecision::Retry => continue 'session_loop,
                         FailureDecision::OpenDiagnostics => {
@@ -1611,15 +1624,12 @@ impl Backend {
                         }
                         None => "直连已建立，正在协商视频参数并启动画面…".to_string(),
                     };
-                    handle.lock().set_connecting(ConnectStep::StartingStream, None, starting);
-                    let sink_res = handle.lock().attach_sink();
-                    let sink = match sink_res {
+                    handle.set_connecting(ConnectStep::StartingStream, None, starting);
+                    let sink = match tokio::task::block_in_place(|| handle.attach_sink()) {
                         Ok(s) => s,
                         Err(err) => {
                             link.close().await;
-                            handle
-                                .lock()
-                                .set_failed("初始化视频解码管线失败", format!("{err:#}"));
+                            handle.set_failed("初始化视频解码管线失败", format!("{err:#}"));
                             match wait_failure_action(&handle).await {
                                 FailureDecision::Retry => continue 'session_loop,
                                 FailureDecision::OpenDiagnostics => {
@@ -1689,7 +1699,7 @@ impl Backend {
                             // 被控端主动断开：不自动重连，也不给重试
                             if summary.host_ended {
                                 // 页面上只写“被对方断开”
-                                handle.lock().set_ended("");
+                                handle.set_ended("");
                                 while !matches!(
                                     wait_failure_action(&handle).await,
                                     FailureDecision::Close
@@ -1698,7 +1708,7 @@ impl Backend {
                             }
                             // 临时连接不自动重连：对方可能已经换了码，重连还要对方再点一次“允许”
                             if matches!(target, ConnectTarget::Temp(_)) {
-                                handle.lock().set_failed(
+                                handle.set_failed(
                                     "连接已断开",
                                     "临时连接断开后不会自动重连。点“重试”会用同一个码再连一次（对方要重新点“允许”）；如果对方设置了每次连接后换码，需要请对方给新的码。",
                                 );
@@ -1716,14 +1726,14 @@ impl Backend {
                             // 意外断线：自动重连（最多 3 次），超时转失败页
                             let mut last_err = ("连接意外中断".to_string(), "对端连接已关闭或网络超时".to_string());
                             for attempt in 1..=3u32 {
-                                handle.lock().set_reconnecting(
+                                handle.set_reconnecting(
                                     attempt,
                                     3,
                                     "正在重新打洞并恢复画面…",
                                 );
                                 tokio::time::sleep(Duration::from_millis(800)).await;
                                 if matches!(
-                                    handle.lock().poll_event(),
+                                    handle.poll_event(),
                                     Some(SessionWindowEvent::CancelOrClose)
                                 ) {
                                     break 'session_loop;
@@ -1746,7 +1756,7 @@ impl Backend {
                             if preconnected.is_some() {
                                 continue 'session_loop;
                             }
-                            handle.lock().set_failed(last_err.0, last_err.1);
+                            handle.set_failed(last_err.0, last_err.1);
                             match wait_failure_action(&handle).await {
                                 FailureDecision::Retry => continue 'session_loop,
                                 FailureDecision::OpenDiagnostics => {
@@ -1761,7 +1771,7 @@ impl Backend {
                         Err(err) if err.downcast_ref::<stream_proto::LoopDetected>().is_some() => {
                             // 对方发现绕回了本机（本机连本机，或 A → B → A）：问用户，确认了就重新连
                             let found = err.downcast::<stream_proto::LoopDetected>().expect("checked above");
-                            handle.lock().set_connecting(
+                            handle.set_connecting(
                                 ConnectStep::StartingStream,
                                 None,
                                 format!("{found}，等你确认是否继续…"),
@@ -1773,7 +1783,7 @@ impl Backend {
                                 _ = wait_failure_action(&handle) => false,
                                 allow = ask => allow,
                             };
-                            if !go || matches!(handle.lock().poll_event(), Some(SessionWindowEvent::CancelOrClose)) {
+                            if !go || matches!(handle.poll_event(), Some(SessionWindowEvent::CancelOrClose)) {
                                 break 'session_loop;
                             }
                             diag::log!("gui: user confirmed loop connection: {}", found.path.join(" -> "));
@@ -1799,7 +1809,7 @@ impl Backend {
                                     detail: msg.clone(),
                                 });
                             });
-                            handle.lock().set_failed("串流会话异常中断", msg);
+                            handle.set_failed("串流会话异常中断", msg);
                             match wait_failure_action(&handle).await {
                                 FailureDecision::Retry => continue 'session_loop,
                                 FailureDecision::OpenDiagnostics => {
@@ -1816,24 +1826,19 @@ impl Backend {
             }
         }
 
-        let closed_size = {
-            let mut h = handle.lock();
-            h.close();
-            h.closed_size()
-        };
-        if let Some(size) = closed_size
+        tokio::task::block_in_place(|| handle.close());
+        if let Some(size) = handle.closed_size()
             && Some(size) != last_size
         {
             self.mutate_ui_state(|u| u.session_window_size = Some(size));
         }
-        let _ = &mut handle;
     }
 
     #[cfg(target_os = "windows")]
     async fn open_link_with_progress(
         &self,
         target: &ConnectTarget,
-        handle: &Arc<Mutex<media_win::WinSessionHandle>>,
+        handle: &Arc<media_win::WinSessionHandle>,
         punch_rounds: &Arc<std::sync::atomic::AtomicU32>,
     ) -> ConnectAttempt {
         use media_win::{ConnectStep, SessionWindowEvent};
@@ -1846,15 +1851,14 @@ impl Backend {
 
         let connect_fut = async move {
             match target_c {
-                ConnectTarget::Lan { addr: raw, device_id, .. } => {
-                    let addr = parse_addr(&raw, DEFAULT_HOST_PORT)?;
-                    handle_c.lock().set_connecting(
+                ConnectTarget::Lan { addr, device_id, .. } => {
+                    handle_c.set_connecting(
                         ConnectStep::Exchanging,
                         None,
                         format!("正在与 {addr} 进行 QUIC 握手…"),
                     );
                     let (ep, conn) = connect_lan(addr).await?;
-                    handle_c.lock().set_connecting(
+                    handle_c.set_connecting(
                         ConnectStep::Exchanging,
                         None,
                         "正在出示本机身份（没配对过时要等对方点“允许”）…".to_string(),
@@ -1886,21 +1890,21 @@ impl Backend {
                     let endpoint = signal_endpoint(&signal, &store).await?;
                     let sink: Sink = Arc::new(move |ev| match ev {
                         Event::Connecting { device } => {
-                            handle_c.lock().set_connecting(
+                            handle_c.set_connecting(
                                 ConnectStep::Contacting,
                                 None,
                                 format!("正在通过信令寻找 {device}…"),
                             );
                         }
                         Event::AwaitingApproval => {
-                            handle_c.lock().set_connecting(
+                            handle_c.set_connecting(
                                 ConnectStep::Contacting,
                                 None,
                                 "已找到对方，正在等对方点“允许”（最多 30 秒）…",
                             );
                         }
                         Event::Exchanging => {
-                            handle_c.lock().set_connecting(
+                            handle_c.set_connecting(
                                 ConnectStep::Exchanging,
                                 None,
                                 "已联系到对方，正在探测公网地址并交换候选列表…",
@@ -1908,7 +1912,7 @@ impl Backend {
                         }
                         Event::PunchRound { round, max } => {
                             rounds_c.store(round, Ordering::Relaxed);
-                            handle_c.lock().set_connecting(
+                            handle_c.set_connecting(
                                 ConnectStep::Punching,
                                 Some((round, max)),
                                 format!("正在执行第 {round} 轮 UDP 打洞（最多 {max} 轮）…"),
@@ -1916,14 +1920,14 @@ impl Backend {
                         }
                         Event::Retrying { error } => {
                             let r = rounds_c.load(Ordering::Relaxed);
-                            handle_c.lock().set_connecting(
+                            handle_c.set_connecting(
                                 ConnectStep::Punching,
                                 Some((r, 25)),
                                 error,
                             );
                         }
                         Event::Connected { addr, .. } => {
-                            handle_c.lock().set_connecting(
+                            handle_c.set_connecting(
                                 ConnectStep::StartingStream,
                                 None,
                                 format!("已建立直连通道：{addr}"),
@@ -1959,7 +1963,7 @@ impl Backend {
             loop {
                 tokio::time::sleep(Duration::from_millis(80)).await;
                 if matches!(
-                    handle.lock().poll_event(),
+                    handle.poll_event(),
                     Some(SessionWindowEvent::CancelOrClose)
                 ) {
                     return;
@@ -1988,7 +1992,7 @@ enum ConnectTarget {
     Device { name: String, id_str: String },
     /// 局域网直连。`name` 是自动发现到的主机名，`device_id` 是发现时对方报的被控身份
     /// （握手时核对）；手动填地址时都没有。
-    Lan { addr: String, name: Option<String>, device_id: Option<String> },
+    Lan { addr: SocketAddr, name: Option<String>, device_id: Option<String> },
     /// 用对方给的临时连接码连，不存设备。
     Temp(ShortCode),
 }
@@ -1997,7 +2001,7 @@ impl ConnectTarget {
     fn display_name(&self) -> String {
         match self {
             Self::Device { name, .. } => name.clone(),
-            Self::Lan { addr, name: None, .. } => addr.clone(),
+            Self::Lan { addr, name: None, .. } => addr.to_string(),
             Self::Lan { name: Some(name), .. } => format!("{name}（局域网）"),
             // 码就是钥匙，窗口标题里只露前半截
             Self::Temp(code) => format!("临时连接 {}-****", &code.as_str()[..4]),
@@ -2051,11 +2055,11 @@ enum FailureDecision {
 }
 
 #[cfg(target_os = "windows")]
-async fn wait_failure_action(handle: &Arc<Mutex<media_win::WinSessionHandle>>) -> FailureDecision {
+async fn wait_failure_action(handle: &media_win::WinSessionHandle) -> FailureDecision {
     use media_win::SessionWindowEvent;
     loop {
         tokio::time::sleep(Duration::from_millis(80)).await;
-        if let Some(ev) = handle.lock().poll_event() {
+        if let Some(ev) = handle.poll_event() {
             match ev {
                 SessionWindowEvent::Retry => return FailureDecision::Retry,
                 SessionWindowEvent::OpenDiagnostics => return FailureDecision::OpenDiagnostics,

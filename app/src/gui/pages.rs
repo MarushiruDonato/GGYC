@@ -811,6 +811,7 @@ impl GgycApp {
 
         let is_renaming = self.renaming_device.as_deref() == Some(device_id.as_str());
         let is_confirming_unpair = self.confirm_unpair.as_deref() == Some(device_id.as_str());
+        let session = self.snap.active_sessions.for_device(&device_id);
         let short_id = short_device_id(&device_id);
 
         let dev_for_ctrl = device.clone();
@@ -1061,24 +1062,34 @@ impl GgycApp {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(primary_btn(
-                        "btn-remote-control",
-                        Some(IconName::MousePointer),
-                        "远程控制",
-                        cx.listener(move |this, _, _, cx| {
-                            this.backend.connect_device(dev_for_ctrl.clone(), true);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(soft_btn(
-                        "btn-view-only",
-                        Some(IconName::Eye),
-                        "仅观看",
-                        cx.listener(move |this, _, _, cx| {
-                            this.backend.connect_device(dev_for_view.clone(), false);
-                            cx.notify();
-                        }),
-                    ))
+                    .when(session.is_none(), |el| {
+                        el.child(primary_btn(
+                            "btn-remote-control",
+                            Some(IconName::MousePointer),
+                            "远程控制",
+                            cx.listener(move |this, _, _, cx| {
+                                this.backend.connect_device(dev_for_ctrl.clone(), true);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(soft_btn(
+                            "btn-view-only",
+                            Some(IconName::Eye),
+                            "仅观看",
+                            cx.listener(move |this, _, _, cx| {
+                                this.backend.connect_device(dev_for_view.clone(), false);
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .when_some(session, |el, session| {
+                        el.child(primary_btn(
+                            "btn-show-session",
+                            Some(IconName::Monitor),
+                            "返回会话",
+                            move |_, _, _| session.activate(),
+                        ))
+                    })
                     .child(soft_btn(
                         "btn-link-test",
                         Some(IconName::Activity),
@@ -1087,20 +1098,7 @@ impl GgycApp {
                             this.backend.start_link_test(dev_for_test.clone());
                             cx.notify();
                         }),
-                    ))
-                    .when_some(self.snap.active_session.clone(), |el, active| {
-                        el.child(
-                            div()
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded_full()
-                                .bg(c_blue_soft())
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(c_blue())
-                                .child(format!("会话中：{active}")),
-                        )
-                    }),
+                    )),
             )
             // 双列柔和无框遥测块：上次线路 / 连接方式
             .child(
@@ -1251,6 +1249,7 @@ impl GgycApp {
                 .children(found.into_iter().enumerate().map(|(i, host)| {
                     let is_self = host.device_id == local_id;
                     let is_paired = paired.contains(&host.device_id);
+                    let session = self.snap.active_sessions.for_device(&host.device_id);
                     // 只显示要连的那个地址（多网卡时其余的多半是虚拟网卡）
                     let addr_text = host.addrs.first().map(|a| a.ip().to_string()).unwrap_or_default();
                     let (h_ctrl, h_view) = (host.clone(), host.clone());
@@ -1293,7 +1292,15 @@ impl GgycApp {
                                         .child(div().text_xs().text_color(c_ink_muted()).child(addr_text)),
                                 ),
                         )
-                        .child(
+                        .when_some(session.clone(), |el, session| {
+                            el.child(primary_btn(
+                                SharedString::from(format!("lan-found-show-{i}")),
+                                Some(IconName::Monitor),
+                                "返回会话",
+                                move |_, _, _| session.activate(),
+                            ))
+                        })
+                        .when(session.is_none(), |el| el.child(
                             div()
                                 .flex()
                                 .items_center()
@@ -1316,7 +1323,7 @@ impl GgycApp {
                                         cx.notify();
                                     }),
                                 )),
-                        )
+                        ))
                 }))
                 .into_any_element()
         };
@@ -2094,10 +2101,7 @@ impl GgycApp {
     pub(crate) fn render_update_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let release = self.update_status.installable()?.clone();
         let size = release.installer.as_ref()?.size;
-        let connected = self.snap.active_session.is_some()
-            || [&self.snap.host_status, &self.snap.agent_host_status]
-                .into_iter()
-                .any(|st| matches!(st, crate::backend::HostStatus::Controlled { .. }));
+        let connected = self.snap.has_session();
         let url = release.url.clone();
         let size_text = if size > 0 { format!("（约 {:.0} MB）", size as f64 / 1_000_000.0) } else { String::new() };
 
