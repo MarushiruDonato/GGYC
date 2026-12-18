@@ -302,6 +302,21 @@ impl Shared {
         matches!(*self.stage.lock(), SessionStage::Streaming)
     }
 
+    fn set_stage(&self, stage: SessionStage) {
+        let streaming = matches!(stage, SessionStage::Streaming);
+        *self.stage.lock() = stage;
+        if streaming && !self.handle_mode() {
+            // 首帧出现后展示工具条，恢复期间暂停输入，避免用户操作看不到的桌面。
+            *self.peek_until.lock() = Some(Instant::now() + Duration::from_millis(2500));
+            self.set_toolbar_target(true);
+        } else if !streaming {
+            self.release_all();
+            self.toolbar_visible.store(false, Ordering::Relaxed);
+            self.toolbar_anim.lock().jump(false);
+        }
+        self.request_overlay_refresh();
+    }
+
     fn send(&self, ev: InputEvent) {
         if let Some(tx) = self.input_tx.lock().as_ref() {
             tx.send(ev);
@@ -1547,6 +1562,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if let Some(kind) = hit {
                     match kind {
                         MainButtonKind::Cancel => {
+                            // 等首帧和恢复画面时会话仍在运行，单发窗口事件不能中断串流。
+                            shared.push_action(UiAction::Quit);
                             shared.push_window_event(SessionWindowEvent::CancelOrClose);
                         }
                         MainButtonKind::Retry => {
@@ -1683,20 +1700,27 @@ fn spawn_keyboard_hook() -> Option<(u32, std::thread::JoinHandle<()>)> {
     let thread = std::thread::Builder::new()
         .name("ggyc-keyboard-hook".into())
         .spawn(move || unsafe {
+            // 通知窗口线程可以用 PostThreadMessageW 退出前，先确保消息队列已创建。
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
             let hinstance = GetModuleHandleW(null());
-            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), hinstance, 0);
-            if hook.is_null() {
+            // 测试只驱动隐藏窗口的消息循环，不拦截本机键盘。
+            let hook = if cfg!(test) { null_mut() } else {
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), hinstance, 0)
+            };
+            if hook.is_null() && !cfg!(test) {
                 diag::warn!("win-client: keyboard hook install failed, keys will not be forwarded to host");
                 let _ = tx.send(None);
                 return;
             }
             let _ = tx.send(Some(windows_sys::Win32::System::Threading::GetCurrentThreadId()));
-            let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            UnhookWindowsHookEx(hook);
+            if !hook.is_null() {
+                UnhookWindowsHookEx(hook);
+            }
         })
         .ok()?;
     match rx.recv() {
@@ -1951,8 +1975,11 @@ fn ui_thread(
         let hook = spawn_keyboard_hook();
         SetTimer(hwnd, CHILD_TIMER, 300, None);
         SetTimer(hwnd, OVERLAY_TIMER, 60, None);
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
+        // 单元测试也走真实的窗口过程，保持隐藏以免抢走用户焦点。
+        if !cfg!(test) {
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+        }
         shared.sync_overlays();
         let _ = ready.send(Ok(()));
 
@@ -2093,18 +2120,7 @@ impl WinSessionHandle {
     }
 
     pub fn set_stage(&self, stage: SessionStage) {
-        let becoming_streaming = matches!(stage, SessionStage::Streaming);
-        *self.shared.stage.lock() = stage;
-        if becoming_streaming && !self.shared.handle_mode() {
-            // 刚出画面时把顶部工具条轻展 2.5 秒提示位置，随后自动收起（小把手模式下把手一直在，不用提示）
-            *self.shared.peek_until.lock() = Some(Instant::now() + Duration::from_millis(2500));
-            self.shared.set_toolbar_target(true);
-        } else if !becoming_streaming {
-            self.shared.release_all();
-            self.shared.toolbar_visible.store(false, Ordering::Relaxed);
-            self.shared.toolbar_anim.lock().jump(false);
-        }
-        self.shared.request_overlay_refresh();
+        self.shared.set_stage(stage);
     }
 
     pub fn set_connecting(&self, step: ConnectStep, round: Option<(u32, u32)>, detail: impl Into<String>) {
@@ -2133,22 +2149,24 @@ impl WinSessionHandle {
 
     /// 绑定一个 [`WinVideoSink`] 到当前窗口以开始视频解码与渲染（窗口本身保持打开）。
     pub fn attach_sink(&self) -> Result<WinVideoSink> {
+        // GUI 可能已显示身份核对提示；不要覆盖它，也不要丢掉刚点击的取消。
+        if !matches!(*self.shared.stage.lock(), SessionStage::Connecting { step: ConnectStep::StartingStream, .. }) {
+            self.set_connecting(ConnectStep::StartingStream, None, "连接已建立，正在等待远程画面…");
+        }
         let (input_tx, input_rx) = stream_client::input_channel();
         *self.shared.input_tx.lock() = Some(input_tx);
-        self.shared.actions.lock().clear();
+        self.shared.actions.lock().retain(|a| matches!(a, UiAction::Quit));
         let control = self.shared.control.load(Ordering::Relaxed);
         self.shared.push_action(UiAction::SetControl(control));
-        self.set_stage(SessionStage::Streaming);
-
-        let mut sink = WinVideoSink {
+        // 首个关键帧到来时再打开协商的解码器，避免 H.264 预热失败阻塞 HEVC 和备用显卡。
+        Ok(WinVideoSink {
             shared: self.shared.clone(),
             owned_window: None,
             chain: None,
             pending_push: Arc::new(Mutex::new(HashMap::new())),
             decoded_samples: Arc::new(Mutex::new(VecDeque::new())),
             keyframe_needed: false,
-            backlog_resets: 0,
-            chosen_decoder_reset_at: None,
+            recovery: PlaybackRecovery::start(),
             input_rx: Some(input_rx),
             audio: None,
             audio_failed: false,
@@ -2157,9 +2175,7 @@ impl WinSessionHandle {
             pacer: None,
             playout_delay: None,
             audio_offset_ms: 0,
-        };
-        sink.chain = Some(sink.build_chain(Codec::H264, None)?);
-        Ok(sink)
+        })
     }
 
     pub fn close(&mut self) {
@@ -2220,13 +2236,13 @@ impl Drop for WinSessionHandle {
     }
 }
 
-fn sink_tail() -> &'static str {
+fn sink_tail(prefer_d3d11: bool) -> &'static str {
     const QUEUE: &str = "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream";
     let want_d3d11 = std::env::var("GGYC_WIN_SINK").is_ok_and(|v| v.eq_ignore_ascii_case("d3d11"));
     let has = |name: &str| gst::ElementFactory::find(name).is_some();
     static D3D12: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     static D3D11: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    if !want_d3d11 && has("d3d12videosink") && has("d3d11download") {
+    if !want_d3d11 && !(prefer_d3d11 && has("d3d11videosink")) && has("d3d12videosink") && has("d3d11download") {
         // 解码和拷出之间隔一个小队列，两步各占一个线程、可以重叠：同一个线程里先等这一帧解完、再拷出来，
         // 核显上每帧合计超过 11 ms，跟不上 90 帧（2026-12-09 实测 2K 90 帧只能解 77 帧，积压后反复清空、画面闪）
         D3D12.get_or_init(|| {
@@ -2259,6 +2275,9 @@ struct Chain {
     decoder_device: Option<u32>,
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
+    vsink: gst::Element,
+    render: RenderProgress,
+    decoded_since_check: bool,
 }
 
 impl Drop for Chain {
@@ -2573,6 +2592,8 @@ impl Drop for AudioPlayback {
 }
 
 mod video_pacer;
+mod playback_recovery;
+use playback_recovery::{PlaybackRecovery, RenderProgress};
 use video_pacer::{PacedFrame, Pending, VideoPacer, push_paced};
 
 pub struct WinVideoSink {
@@ -2583,9 +2604,7 @@ pub struct WinVideoSink {
     pending_push: Pending,
     decoded_samples: Arc<Mutex<VecDeque<DecodeSample>>>,
     keyframe_needed: bool,
-    backlog_resets: u32,
-    /// 选了别的解码显卡后发生积压清空的时刻；短时间内两次就退回默认显卡
-    chosen_decoder_reset_at: Option<(u32, Instant)>,
+    recovery: PlaybackRecovery,
     input_rx: Option<stream_client::LocalInputReceiver>,
     audio: Option<AudioPlayback>,
     audio_failed: bool,
@@ -2600,9 +2619,11 @@ pub struct WinVideoSink {
 }
 
 impl WinVideoSink {
-    /// CLI 模式入口：直接以串流态打开窗口并挂载解码管线。
+    /// CLI 模式入口：在首帧到达前保持等待状态。
     pub fn new(title: &str, control: bool) -> Result<Self> {
-        let handle = WinSessionHandle::open(title, control, true, SessionStage::Streaming, None)?;
+        let handle = WinSessionHandle::open(title, control, true, SessionStage::Connecting {
+            step: ConnectStep::StartingStream, round: None, detail: "连接已建立，正在等待远程画面…".into(),
+        }, None)?;
         let mut sink = handle.attach_sink()?;
         sink.owned_window = Some(handle);
         Ok(sink)
@@ -2612,6 +2633,37 @@ impl WinVideoSink {
         self.pacer = None;
         self.chain = None;
         self.pending_push.lock().clear();
+        // finish 后还要取一次最后的解码统计，只有重建时才丢弃旧管线的样本。
+        if !self.finished {
+            self.decoded_samples.lock().clear();
+        }
+    }
+
+    fn show_recovery(&mut self, detail: &'static str) {
+        self.recovery.waiting(Instant::now());
+        if !matches!(*self.shared.stage.lock(), SessionStage::Recovering { detail: shown } if shown == detail) {
+            self.shared.set_stage(SessionStage::Recovering { detail });
+        }
+    }
+
+    fn recover_video(&mut self, codec: Codec, device: Option<u32>, reason: &str) -> Result<()> {
+        let available = crate::gpus::available_decoders().iter().filter_map(|d| {
+            gst::ElementFactory::find(&d.element(codec)?).map(|_| d.device)
+        });
+        let Some(next) = self.recovery.retry(device, available) else {
+            diag::warn!("win-client: playback failed after retries: {reason}");
+            bail!("本机解码或显示画面失败。请检查显卡驱动，或从托盘完全退出 GG远程 后重新打开。\n{reason}");
+        };
+        diag::warn!("win-client: rebuilding {codec} playback, decoder={device:?} next={next:?}: {reason}");
+        *self.shared.decoder_device.lock() = next;
+        self.keyframe_needed = true;
+        self.show_recovery(if next == device {
+            "本机视频播放异常，正在重新初始化解码器和显示窗口…"
+        } else {
+            "本机解码器不可用，正在尝试其他显卡…"
+        });
+        self.reset_video();
+        Ok(())
     }
 
     fn build_chain(&self, codec: Codec, decoder_device: Option<u32>) -> Result<Chain> {
@@ -2624,7 +2676,7 @@ impl WinVideoSink {
             })
             .filter(|name| gst::ElementFactory::find(name).is_some())
             .unwrap_or_else(|| default_dec.to_string());
-        let tail = sink_tail();
+        let tail = sink_tail(self.recovery.prefer_d3d11);
         let desc = format!(
             "appsrc name=src is-live=true format=time \
              caps=\"{media},stream-format=byte-stream,alignment=au\" ! \
@@ -2640,7 +2692,7 @@ impl WinVideoSink {
             .downcast::<gst_app::AppSrc>()
             .map_err(|_| anyhow::anyhow!("src 不是 AppSrc"))?;
         let vsink = pipeline.by_name("vsink").context("找不到视频输出元素")?;
-        let overlay = vsink
+        let overlay = vsink.clone()
             .dynamic_cast::<gstreamer_video::VideoOverlay>()
             .map_err(|_| anyhow::anyhow!("视频输出元素不支持嵌入窗口"))?;
         // 画到标题栏以下的视频子窗口里；没有子窗口时退回主窗口
@@ -2698,11 +2750,52 @@ impl WinVideoSink {
 
         crate::start_pipeline(&pipeline).context("启动 Windows 播放管线失败")?;
         diag::log!("win-client: playback pipeline started: {desc}");
-        Ok(Chain { codec, decoder_device, pipeline, appsrc })
+        Ok(Chain {
+            codec, decoder_device, pipeline, appsrc, vsink,
+            render: RenderProgress::default(), decoded_since_check: false,
+        })
     }
 }
 
 impl VideoSink for WinVideoSink {
+    fn check_video_health(&mut self, host_recovering: bool) -> Result<()> {
+        let now = Instant::now();
+        if self.recovery.expired(now) {
+            bail!("长时间没有收到可显示的画面。请重试连接，或检查远程设备的显卡和被控服务。");
+        }
+        if let Some(chain) = self.chain.as_mut() {
+            let (codec, device) = (chain.codec, chain.decoder_device);
+            if self.pacer.as_ref().is_some_and(VideoPacer::failed) {
+                return self.recover_video(codec, device, "视频送帧线程异常退出");
+            }
+            if let Some(bus) = chain.pipeline.bus()
+                && let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Eos])
+            {
+                let reason = match msg.view() {
+                    gst::MessageView::Error(e) => {
+                        let src = e.src().map(|s| s.name().to_string()).unwrap_or_default();
+                        format!("播放管线出错 [{src}] {}", e.error())
+                    }
+                    _ => "播放管线意外结束".into(),
+                };
+                return self.recover_video(codec, device, &reason);
+            }
+            let decoded = std::mem::take(&mut chain.decoded_since_check);
+            let visible = self.shared.is_streaming() && unsafe { IsIconic(self.shared.hwnd()) == 0 };
+            if let Ok(rendered) = chain.vsink.property::<gst::Structure>("stats").get::<u64>("rendered")
+                && chain.render.stalled(now, rendered, decoded && visible)
+            {
+                return self.recover_video(codec, device, "解码仍在运行，显示窗口连续两秒未渲染新帧");
+            }
+        }
+        if host_recovering {
+            self.show_recovery("远程设备正在重新初始化画面采集和编码…");
+        } else if self.recovery.stalled(now) && self.shared.is_streaming() {
+            self.show_recovery("正在等待新的远程画面…");
+        }
+        Ok(())
+    }
+
     fn supported_codecs(&self) -> Vec<Codec> {
         [Codec::H264, Codec::Hevc]
             .into_iter()
@@ -2748,7 +2841,10 @@ impl VideoSink for WinVideoSink {
                 return Ok(());
             }
             self.reset_video();
-            self.chain = Some(self.build_chain(frame.codec, decoder_device)?);
+            match self.build_chain(frame.codec, decoder_device) {
+                Ok(chain) => self.chain = Some(chain),
+                Err(err) => return self.recover_video(frame.codec, decoder_device, &format!("{err:#}")),
+            }
         }
         let (backlog, oldest_wait) = {
             let map = self.pending_push.lock();
@@ -2756,33 +2852,9 @@ impl VideoSink for WinVideoSink {
             (map.len(), oldest.map_or(Duration::ZERO, |t| t.elapsed()))
         };
         if backlog > MAX_DECODE_BACKLOG && oldest_wait > MAX_DECODE_WAIT {
-            self.backlog_resets += 1;
-            diag::warn!(
-                "client: decode backlog of {backlog} frames, flushing and waiting for keyframe (resets={})",
-                self.backlog_resets
-            );
-            // 用的是手动选的解码显卡、而且 30 秒内第二次清空：这块显卡跟不上，退回默认的，免得一直闪
-            if let Some(device) = decoder_device {
-                if self.chosen_decoder_reset_at.is_some_and(|(d, t)| d == device && t.elapsed() < Duration::from_secs(30)) {
-                    diag::warn!("client: decoder device {device} cannot keep up, switching back to the default GPU");
-                    *self.shared.decoder_device.lock() = None;
-                    self.chosen_decoder_reset_at = None;
-                } else {
-                    self.chosen_decoder_reset_at = Some((device, Instant::now()));
-                }
-            }
-            self.reset_video();
-            self.keyframe_needed = true;
-            return Ok(());
+            return self.recover_video(frame.codec, decoder_device, &format!("解码器积压了 {backlog} 帧"));
         }
         let chain = self.chain.as_ref().expect("上面刚建好");
-        if let Some(bus) = chain.pipeline.bus()
-            && let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
-            && let gst::MessageView::Error(e) = msg.view()
-        {
-            let src = e.src().map(|s| s.name().to_string()).unwrap_or_default();
-            bail!("Windows 播放管线出错 [{src}]: {}", e.error());
-        }
         let pts_ns = u64::from(frame.frame_id) * 1_000_000;
         let mut buf = gst::Buffer::from_slice(frame.payload.clone());
         {
@@ -2807,14 +2879,22 @@ impl VideoSink for WinVideoSink {
             None => push_paced(&self.pending_push, job),
         };
         if !submitted {
-            self.reset_video();
-            self.keyframe_needed = true;
+            return self.recover_video(frame.codec, decoder_device, "视频帧提交失败");
         }
         Ok(())
     }
 
     fn drain_decode_samples(&mut self) -> Vec<DecodeSample> {
-        self.decoded_samples.lock().drain(..).collect()
+        let samples: Vec<_> = self.decoded_samples.lock().drain(..).collect();
+        if !self.finished && let Some(ds) = samples.last() {
+            if let Some(chain) = self.chain.as_mut() {
+                chain.decoded_since_check = true;
+            }
+            if self.recovery.decoded(ds.decoded_at) {
+                self.shared.set_stage(SessionStage::Streaming);
+            }
+        }
+        samples
     }
 
     fn update_hud(&mut self, hud: &HudSnapshot) {
@@ -2841,10 +2921,6 @@ impl VideoSink for WinVideoSink {
     }
 
     fn take_keyframe_request(&mut self) -> bool {
-        if self.pacer.as_ref().is_some_and(VideoPacer::failed) {
-            self.reset_video();
-            self.keyframe_needed = true;
-        }
         std::mem::take(&mut self.keyframe_needed)
     }
 

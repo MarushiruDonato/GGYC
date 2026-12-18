@@ -56,6 +56,9 @@ pub enum SessionStage {
         detail: String,
     },
     Streaming,
+    Recovering {
+        detail: &'static str,
+    },
     Reconnecting {
         round: u32,
         max: u32,
@@ -541,7 +544,14 @@ pub fn paint_stage_screen(
                 );
                 hits.push(HitRect { rect: btn_rc, kind: MainButtonKind::Cancel });
             }
-            SessionStage::Reconnecting { round, max, detail } => {
+            SessionStage::Reconnecting { .. } | SessionStage::Recovering { .. } => {
+                let (heading, subheading, detail) = match stage {
+                    SessionStage::Reconnecting { round, max, detail } =>
+                        ("连接中断，正在重连…", format!("{device_name} · 第 {round} / {max} 次"), detail.as_str()),
+                    SessionStage::Recovering { detail } =>
+                        ("正在恢复画面…", device_name.to_string(), *detail),
+                    _ => unreachable!(),
+                };
                 let card_w = 460.min(w - 48).max(300);
                 let card_h = 204;
                 let left = (w - card_w) / 2;
@@ -553,7 +563,7 @@ pub fn paint_stage_screen(
                 SelectObject(mem_dc, f_title);
                 draw_text_in(
                     mem_dc,
-                    "连接中断，正在重连…",
+                    heading,
                     RECT { left: left + 24, top: top + 28, right: card.right - 24, bottom: top + 58 },
                     rgb(180, 83, 9),
                     DT_CENTER | DT_SINGLELINE,
@@ -561,7 +571,7 @@ pub fn paint_stage_screen(
                 SelectObject(mem_dc, f_sub);
                 draw_text_in(
                     mem_dc,
-                    &format!("{device_name} · 第 {round} / {max} 次"),
+                    &subheading,
                     RECT { left: left + 24, top: top + 66, right: card.right - 24, bottom: top + 90 },
                     rgb(24, 24, 27),
                     DT_CENTER | DT_SINGLELINE,
