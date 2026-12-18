@@ -65,14 +65,28 @@ pub unsafe fn prepare_gstreamer_env() {
     ONCE.call_once(use_bundled_plugins_once);
 }
 
+static STARTUP_ADAPTERS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// 以本进程初始化插件时的显卡为基准。枚举失败时不能认定设备已变更。
+pub fn changed_adapter_fingerprint() -> Option<String> {
+    let baseline = STARTUP_ADAPTERS.get()?;
+    let current = adapter_fingerprint();
+    adapter_changed(baseline, &current).then_some(current)
+}
+
+fn adapter_changed(baseline: &str, current: &str) -> bool {
+    baseline != "unknown" && current != "unknown" && baseline != current
+}
+
 fn use_bundled_plugins_once() {
+    let startup = STARTUP_ADAPTERS.get_or_init(adapter_fingerprint);
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         let bundled = dir.join("gst-plugins");
         if bundled.is_dir() {
             // 注册表缓存放到临时目录，不和系统安装的 GStreamer 混用
-            let registry = registry_cache_path(&std::env::temp_dir(), &adapter_fingerprint());
+            let registry = registry_cache_path(&std::env::temp_dir(), startup);
             // SAFETY: 整个进程只执行一次（`Once`）；调用方应在起其他线程之前调用 `prepare_gstreamer_env`
             unsafe {
                 std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", &bundled);
@@ -168,10 +182,14 @@ fn adapter_fingerprint() -> String {
     unsafe {
         if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
             let mut i = 0;
-            while let Ok(adapter) = factory.EnumAdapters1(i) {
-                if let Ok(desc) = adapter.GetDesc1() {
-                    ids.push((desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart, desc.VendorId, desc.DeviceId));
-                }
+            loop {
+                let adapter = match factory.EnumAdapters1(i) {
+                    Ok(adapter) => adapter,
+                    Err(e) if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_NOT_FOUND => break,
+                    Err(_) => return "unknown".into(),
+                };
+                let Ok(desc) = adapter.GetDesc1() else { return "unknown".into() };
+                ids.push((desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart, desc.VendorId, desc.DeviceId));
                 i += 1;
             }
         }
@@ -409,6 +427,10 @@ mod registry_cache_tests {
 
     #[test]
     fn fingerprint_changes_when_adapter_luid_changes() {
+        assert!(!adapter_changed("unknown", "new"));
+        assert!(!adapter_changed("old", "unknown"));
+        assert!(!adapter_changed("same", "same"));
+        assert!(adapter_changed("old", "new"));
         let before = fingerprint_of(&[(0, 0x1234, 0x10de, 0x2560), (0, 0x5678, 0x8086, 0x9a49)]);
         let after = fingerprint_of(&[(0, 0x9999, 0x10de, 0x2560), (0, 0x5678, 0x8086, 0x9a49)]);
         assert_ne!(before, after);

@@ -49,6 +49,10 @@ fn send_event(tx: &mpsc::Sender<PipelineEvent>, stop: &AtomicBool, mut ev: Pipel
 pub struct WinPipelineFactory;
 
 impl VideoPipelineFactory for WinPipelineFactory {
+    fn adapters_changed(&self) -> bool {
+        crate::changed_adapter_fingerprint().is_some()
+    }
+
     fn enumerate_monitors(&self) -> Vec<MonitorInfo> {
         enumerate_monitors()
     }

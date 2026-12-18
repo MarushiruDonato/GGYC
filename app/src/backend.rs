@@ -2383,6 +2383,17 @@ struct GenHooks<H> {
 
 #[cfg(target_os = "windows")]
 impl<H: crate::host::HostHooks> crate::host::HostHooks for GenHooks<H> {
+    fn video_restart_at(&self) -> Option<Instant> {
+        self.inner.video_restart_at()
+    }
+
+    fn request_video_restart(&self) -> bool {
+        let Some(slot) = self.slot.upgrade() else { return false };
+        // 和状态回调一样，持锁核对代际并通知，防止旧会话重启了新循环。
+        let g = slot.inner.lock();
+        g.generation == self.generation && self.inner.request_video_restart()
+    }
+
     fn store(&self) -> &Store {
         self.inner.store()
     }

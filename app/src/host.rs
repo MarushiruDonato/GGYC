@@ -11,7 +11,7 @@ use std::{
     sync::{
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -32,6 +32,13 @@ pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// 被控循环需要外面提供的东西。
 pub trait HostHooks: Send + Sync + 'static {
+    /// 只有被系统服务托管的代理可以重启，冷却期限按故障发生的时刻判断。
+    fn video_restart_at(&self) -> Option<Instant> {
+        None
+    }
+    fn request_video_restart(&self) -> bool {
+        false
+    }
     /// 被控身份和允许连进来的设备列表
     fn store(&self) -> &Store;
     /// 本机名字（局域网自动发现里显示）
@@ -223,6 +230,12 @@ pub(crate) async fn open_control(
     }
 }
 
+fn confirmed_gpu_change(previous: &mut Option<String>, current: Option<String>) -> bool {
+    let confirmed = current.is_some() && *previous == current;
+    *previous = current;
+    confirmed
+}
+
 async fn run(
     hooks: Arc<dyn HostHooks>,
     cancel: CancellationToken,
@@ -329,6 +342,10 @@ async fn run(
     let mut retry_paired = tokio::time::Instant::now();
     let mut refresh = tokio::time::interval(Duration::from_secs(600));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut gpu_check = tokio::time::interval(Duration::from_secs(10));
+    gpu_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut gpu_probes = JoinSet::new();
+    let mut changed_gpu = None;
     while !cancel.is_cancelled() {
         if temp_on {
             let code = hooks.temp_code();
@@ -369,6 +386,28 @@ async fn run(
             _ = cancel.cancelled() => break,
             _ = temp_changed.notified() => continue,
             _ = refresh.tick() => continue,
+            // DXGI 枚举可能被重载中的驱动阻塞。只在空闲时发起一次，不影响接入和停止。
+            _ = gpu_check.tick() => {
+                if gpu_probes.is_empty() && lan_pending.is_empty() && confirm_gate.available_permits() > 0
+                    && hooks.video_restart_at().is_some_and(|at| Instant::now() >= at)
+                {
+                    gpu_probes.spawn_blocking(media_win::changed_adapter_fingerprint);
+                } else {
+                    changed_gpu = None;
+                }
+                continue;
+            }
+            // 热插拔和驱动升级可能分几个阶段完成，等两次结果稳定，且没有用户正在确认接入。
+            Some(result) = gpu_probes.join_next(), if !gpu_probes.is_empty() => {
+                if confirmed_gpu_change(&mut changed_gpu, result.ok().flatten())
+                    && lan_pending.is_empty() && confirm_gate.available_permits() > 0
+                    && !cancel.is_cancelled() && hooks.request_video_restart()
+                {
+                    diag::log!("host: GPU adapters changed while idle, refreshing agent");
+                    break;
+                }
+                continue;
+            }
             _ = tokio::time::sleep_until(retry_temp), if temp_on && temp.is_none() && binding_temp.is_none() => continue,
             _ = tokio::time::sleep_until(retry_paired), if p2p.is_none() && binding_paired.is_none() => continue,
             res = poll_slot(&mut binding_paired) => {
@@ -479,6 +518,7 @@ async fn run(
         binding_paired = None;
         binding_temp = None;
         let is_probe = opened.is_probe();
+        changed_gpu = None;
         *disconnect_peer.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn.clone());
         hooks.set_status(HostStatus::Controlled {
             peer: peer.clone(),
@@ -497,6 +537,7 @@ async fn run(
         cfg.default_monitor = config.monitor;
         cfg.idle_timeout = (config.idle_disconnect_mins != 0)
             .then(|| Duration::from_secs(u64::from(config.idle_disconnect_mins) * 60));
+        let mut restart_for_video = false;
         if is_probe {
             diag::log!("host: network test requested by {peer}");
             tokio::select! {
@@ -508,11 +549,12 @@ async fn run(
             }
             conn.close(0u32.into(), b"probe done");
         } else {
+            cfg.video_restart_at = hooks.video_restart_at();
             let mut session = tokio::spawn(run_host_session_with(conn.clone(), opened, factory.clone(), cfg));
             tokio::select! {
                 _ = refuse_while_busy(server.as_ref()) => unreachable!(),
                 res = &mut session => match res {
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(summary)) => restart_for_video = summary.restart_for_video,
                     Ok(Err(err)) => diag::warn!("host: session failed: {err:#}"),
                     Err(err) => diag::warn!("host: session task failed: {err}"),
                 },
@@ -530,6 +572,10 @@ async fn run(
         // 设置为“每次连接后换”时，用过的临时连接码作废
         if via_temp_code && hooks.config().temp_code_rotation == TempCodeRotation::EachSession {
             hooks.rotate_temp_code();
+        }
+        // 先完成断开、释放输入、临时码轮换，再通知服务。不能把失效的会话留给新代理。
+        if restart_for_video && !cancel.is_cancelled() && hooks.request_video_restart() {
+            break;
         }
     }
 
@@ -707,6 +753,15 @@ async fn admit_lan(hooks: Arc<dyn HostHooks>, confirm_gate: Arc<Semaphore>, inc:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_restart_requires_two_consecutive_identical_changed_adapters() {
+        let mut previous = None;
+        for current in [None, Some("a"), None, Some("a"), Some("b")] {
+            assert!(!confirmed_gpu_change(&mut previous, current.map(String::from)));
+        }
+        assert!(confirmed_gpu_change(&mut previous, Some("b".into())));
+    }
 
     /// 关掉“临时连接要本机确认”也不能放过未配对的局域网来客：要么拒绝，要么问本机用户。
     #[test]

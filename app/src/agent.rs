@@ -202,6 +202,8 @@ struct Agent {
     /// 被控循环（带代际号，停了马上再起时先等旧的退出，见 [`HostSlot`]）
     host: Arc<HostSlot>,
     asks: Arc<Asks>,
+    video_restart: Notify,
+    restart_allowed_at: Option<Instant>,
 }
 
 impl Agent {
@@ -271,6 +273,18 @@ impl Agent {
 }
 
 impl HostHooks for Agent {
+    fn video_restart_at(&self) -> Option<Instant> {
+        self.restart_allowed_at
+    }
+
+    fn request_video_restart(&self) -> bool {
+        if self.restart_allowed_at.is_none_or(|at| Instant::now() < at) || !self.status.borrow().asks.is_empty() {
+            return false;
+        }
+        self.video_restart.notify_one();
+        true
+    }
+
     fn store(&self) -> &Store {
         &self.store
     }
@@ -400,7 +414,8 @@ async fn ask_in_own_window(peer: &str, timeout_secs: u32) -> bool {
     }
 }
 
-pub fn run(stop_event: Option<&str>) -> Result<()> {
+/// 返回 true 时，代理已完成清理，需要服务为新显卡环境启动一个新进程。
+pub fn run(stop_event: Option<&str>, gpu_cooldown_secs: u64) -> Result<bool> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, Storage::FileSystem::SYNCHRONIZE, System::Threading::{OpenEventW, WaitForSingleObject}};
     // A command-line event is only a shutdown signal. It is not proof that
@@ -449,6 +464,10 @@ pub fn run(stop_event: Option<&str>) -> Result<()> {
         temp_changed,
         signal: Arc::new(tokio::sync::Mutex::new(None)),
         asks: Arc::default(),
+        video_restart: Notify::new(),
+        restart_allowed_at: stop.as_ref().map(|_| {
+            Instant::now() + Duration::from_secs(gpu_cooldown_secs).min(crate::service::VIDEO_RESTART_COOLDOWN)
+        }),
     });
     if enabled {
         agent.start_host();
@@ -461,8 +480,9 @@ pub fn run(stop_event: Option<&str>) -> Result<()> {
             }
         };
         let result = tokio::select! {
-            result = serve_pipe(agent.clone()) => result,
-            _ = exit => Ok(()),
+            result = serve_pipe(agent.clone()) => result.map(|_| false),
+            _ = exit => Ok(false),
+            _ = agent.video_restart.notified() => Ok(true),
         };
         agent.stop_host();
         let _ = tokio::time::timeout(Duration::from_secs(5), agent.host.wait_stopped()).await;
@@ -840,8 +860,35 @@ mod review_regressions {
             temp_changed: Arc::new(Notify::new()),
             signal: Arc::new(tokio::sync::Mutex::new(None)),
             asks: Arc::default(),
+            video_restart: Notify::new(),
+            restart_allowed_at: None,
         };
         (Scratch(dir), Arc::new(agent), reader)
+    }
+
+    #[tokio::test]
+    async fn video_restart_requires_supervision_cooldown_and_no_pending_prompt() {
+        let (_scratch, mut agent, mut reader) = isolated_agent();
+        assert!(!agent.request_video_restart());
+        Arc::get_mut(&mut agent).unwrap().restart_allowed_at = Some(Instant::now() + Duration::from_secs(15));
+        assert!(!agent.request_video_restart());
+        Arc::get_mut(&mut agent).unwrap().restart_allowed_at = Some(Instant::now());
+
+        let mut client = PipeClient::new(agent.asks.clone(), 0);
+        client.register();
+        let task = tokio::spawn(agent.ask_allow("peer".into()));
+        reader.changed().await.unwrap();
+        assert!(!agent.request_video_restart());
+        let id = reader.borrow().asks[0].id;
+        agent.apply(ToAgent::AskAnswer { id, allow: false });
+        assert!(!task.await.unwrap());
+        tokio::select! {
+            biased;
+            _ = agent.video_restart.notified() => panic!("unexpected restart"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(agent.request_video_restart());
+        tokio::time::timeout(Duration::from_secs(1), agent.video_restart.notified()).await.unwrap();
     }
 
     #[tokio::test]

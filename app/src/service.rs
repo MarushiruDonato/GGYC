@@ -44,6 +44,8 @@ use windows_sys::Win32::{
 };
 
 pub const SERVICE_NAME: &str = "GGYC";
+pub(crate) const VIDEO_RESTART_EXIT: u32 = 75;
+pub(crate) const VIDEO_RESTART_COOLDOWN: Duration = Duration::from_secs(120);
 const DISPLAY_NAME: &str = "GG远程 服务";
 const DESCRIPTION: &str = "让本机在开机未登录、锁屏和 UAC 确认框时也能被已配对的设备远程控制。停止后只能在登录后由 GG远程 主程序被控。";
 
@@ -414,8 +416,21 @@ impl Agent {
     }
 }
 
+/// 正常的显卡恢复只跳过一次崩溃退避。即使新代理马上退出，也不能丢掉父进程的冷却期限。
+fn agent_retry_at(code: u32, started: Instant, now: Instant, gpu_retry_at: &mut Instant) -> Instant {
+    if code == VIDEO_RESTART_EXIT && now >= *gpu_retry_at {
+        *gpu_retry_at = now + VIDEO_RESTART_COOLDOWN;
+        diag::log!("service: restarting agent to refresh video devices");
+    } else if now.saturating_duration_since(started) < Duration::from_secs(30) {
+        return now + Duration::from_secs(5);
+    }
+    now
+}
+
 fn supervise(stop: HANDLE, wake: HANDLE) -> Result<()> {
     let mut agent: Option<Agent> = None;
+    // 冷却期由父进程保存。驱动一直坏时，新代理仍能监听、接受配置和网络测试。
+    let mut gpu_retry_at = Instant::now();
     // 代理刚起来就退出时等一会儿再起，免得出问题时不停地重启
     let mut retry_at = Instant::now();
     loop {
@@ -423,9 +438,7 @@ fn supervise(stop: HANDLE, wake: HANDLE) -> Result<()> {
         if let Some(a) = &agent {
             if let Some(code) = a.exited() {
                 diag::warn!("service: agent pid={} exited with code {code} after {:?}", a.pid, a.started.elapsed());
-                if a.started.elapsed() < Duration::from_secs(30) {
-                    retry_at = Instant::now() + Duration::from_secs(5);
-                }
+                retry_at = agent_retry_at(code, a.started, Instant::now(), &mut gpu_retry_at);
                 unsafe { CloseHandle(a.process) };
                 agent = None;
             } else if a.session != session && session != u32::MAX {
@@ -434,7 +447,7 @@ fn supervise(stop: HANDLE, wake: HANDLE) -> Result<()> {
             }
         }
         if agent.is_none() && session != u32::MAX && Instant::now() >= retry_at {
-            match spawn_agent(session) {
+            match spawn_agent(session, gpu_retry_at.saturating_duration_since(Instant::now())) {
                 Ok(a) => {
                     diag::log!("service: agent started pid={} session={session}", a.pid);
                     agent = Some(a);
@@ -445,8 +458,10 @@ fn supervise(stop: HANDLE, wake: HANDLE) -> Result<()> {
                 }
             }
         }
-        let handles = [stop, wake];
-        let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 2000) };
+        // 代理退出后立即唤醒，不让重连中的控制端再等一轮两秒的会话轮询。
+        let handles = [stop, wake, agent.as_ref().map_or(null_mut(), |a| a.process)];
+        let count = if agent.is_some() { 3 } else { 2 };
+        let r = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, 2000) };
         if r == WAIT_OBJECT_0 { break; }
         if r == windows_sys::Win32::Foundation::WAIT_FAILED {
             let err = std::io::Error::last_os_error();
@@ -462,7 +477,7 @@ fn supervise(stop: HANDLE, wake: HANDLE) -> Result<()> {
 }
 
 /// 复制服务自己的 SYSTEM 令牌，改到 `session` 会话里，在那里的 `winsta0\default` 桌面上起代理。
-fn spawn_agent(session: u32) -> Result<Agent> {
+fn spawn_agent(session: u32, gpu_cooldown: Duration) -> Result<Agent> {
     let exe = std::env::current_exe()?;
     let mut guid = windows_sys::core::GUID::default();
     if unsafe { windows_sys::Win32::System::Com::CoCreateGuid(&mut guid) } < 0 {
@@ -470,7 +485,8 @@ fn spawn_agent(session: u32) -> Result<Agent> {
     }
     let event_name = format!(r"Global\GGYC.Stop.{}-{}-{}-{}", guid.data1, guid.data2, guid.data3, u64::from_le_bytes(guid.data4));
     let stop = event(true, Some(&wide(&event_name)))?;
-    let mut cmd = wide(&format!("\"{}\" agent --stop-event {event_name}", exe.display()));
+    let secs = gpu_cooldown.as_secs() + u64::from(gpu_cooldown.subsec_nanos() != 0);
+    let mut cmd = wide(&format!("\"{}\" agent --stop-event {event_name} --gpu-cooldown-secs {secs}", exe.display()));
     unsafe {
         let mut own: HANDLE = null_mut();
         if OpenProcessToken(
@@ -696,6 +712,24 @@ fn prompt_environment(
     }
     block.push(0);
     block
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_first_gpu_restart_bypasses_the_crash_backoff() {
+    let start = Instant::now();
+    let mut allowed_at = start;
+    let exit = start + Duration::from_secs(1);
+    assert!(agent_retry_at(1, start, exit, &mut allowed_at) > exit);
+    assert_eq!(allowed_at, start);
+    assert_eq!(agent_retry_at(VIDEO_RESTART_EXIT, start, exit, &mut allowed_at), exit);
+    let deadline = exit + VIDEO_RESTART_COOLDOWN;
+    assert_eq!(allowed_at, deadline);
+    let next = exit + Duration::from_secs(1);
+    assert!(agent_retry_at(VIDEO_RESTART_EXIT, exit, next, &mut allowed_at) > next);
+    assert_eq!(allowed_at, deadline);
+    assert_eq!(agent_retry_at(VIDEO_RESTART_EXIT, deadline, deadline, &mut allowed_at), deadline);
+    assert_eq!(allowed_at, deadline + VIDEO_RESTART_COOLDOWN);
 }
 
 #[cfg(test)]

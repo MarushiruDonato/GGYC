@@ -159,6 +159,8 @@ enum Command {
     Agent {
         #[arg(long, hide = true)]
         stop_event: Option<String>,
+        #[arg(long, hide = true, default_value_t = 0)]
+        gpu_cooldown_secs: u64,
     },
     /// 内部用：系统服务的代理在没有界面连着时，用它弹窗问临时连接请求。
     /// 退出码 10 表示允许，11 表示拒绝（含超时、关掉弹窗）。
@@ -1215,10 +1217,13 @@ pub fn run() -> Result<()> {
                 }
             };
         }
-        Command::Agent { stop_event } => {
+        Command::Agent { stop_event, gpu_cooldown_secs } => {
             // 改环境变量必须赶在起 Tokio 运行时等其他线程之前（Rust 2024 起 set_var 为 unsafe）
             unsafe { media_win::prepare_gstreamer_env() };
-            return agent::run(stop_event.as_deref());
+            if agent::run(stop_event.as_deref(), *gpu_cooldown_secs)? {
+                std::process::exit(service::VIDEO_RESTART_EXIT as i32);
+            }
+            return Ok(());
         }
         _ => {}
     }
