@@ -1536,6 +1536,7 @@ impl Backend {
         });
 
         let mut preconnected: Option<GuiLink> = None;
+        let mut last_video_restart: Option<Instant> = None;
         // 用户确认过“是回环也照样连”（只对这个会话窗口有效）
         let mut allow_loop = false;
         'session_loop: loop {
@@ -1649,10 +1650,13 @@ impl Backend {
                     };
 
                     let res = run_client_session(link.conn.clone(), Box::new(sink), opts).await;
+                    let remote_failure = res.as_ref().err()
+                        .and_then(|e| e.downcast_ref::<stream_proto::VideoFailure>()).copied();
+                    let paired = link.paired;
                     link.close().await;
 
                     let rounds = punch_rounds.load(Ordering::Relaxed);
-                    match res {
+                    let reconnect = match res {
                         Ok(summary) => {
                             let detail = format!(
                                 "线路：{} | 档位：{} | 往返延迟：{} ms | 采集到解码：{} ms | 带宽：{:.1} Mbps | 网络丢包：{} | 解码 {} 帧",
@@ -1696,6 +1700,17 @@ impl Backend {
                                 ) {}
                                 break 'session_loop;
                             }
+                            Ok(ReconnectCause::Network)
+                        }
+                        Err(_) if should_retry_video(remote_failure, paired, last_video_restart) => {
+                            last_video_restart = Some(Instant::now());
+                            diag::log!("gui: reconnecting after remote video restart");
+                            Ok(ReconnectCause::VideoRestart)
+                        }
+                        Err(err) => Err(err),
+                    };
+                    match reconnect {
+                        Ok(cause) => {
                             // 临时连接不自动重连：对方可能已经换了码，重连还要对方再点一次“允许”
                             if matches!(target, ConnectTarget::Temp(_)) {
                                 handle.lock().set_failed(
@@ -1719,13 +1734,16 @@ impl Backend {
                                 handle.lock().set_reconnecting(
                                     attempt,
                                     3,
-                                    "正在重新打洞并恢复画面…",
+                                    cause.message(),
                                 );
-                                tokio::time::sleep(Duration::from_millis(800)).await;
+                                // 已经点了取消就直接退出；等待新代理时也继续响应窗口操作。
                                 if matches!(
                                     handle.lock().poll_event(),
                                     Some(SessionWindowEvent::CancelOrClose)
                                 ) {
+                                    break 'session_loop;
+                                }
+                                if tokio::time::timeout(cause.delay(attempt), wait_failure_action(&handle)).await.is_ok() {
                                     break 'session_loop;
                                 }
                                 let retry_rounds = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -1781,7 +1799,11 @@ impl Backend {
                             continue 'session_loop;
                         }
                         Err(err) => {
-                            let msg = format!("{err:#}");
+                            let msg = match (remote_failure, &target) {
+                                (Some(stream_proto::VideoFailure::Restarting), ConnectTarget::Temp(_)) =>
+                                    "对方正在恢复画面。临时连接需要手动重连，如果连接码已轮换，请使用新码。".into(),
+                                _ => format!("{err:#}"),
+                            };
                             self.mutate_ui_state(|u| {
                                 u.push_record(SessionRecord {
                                     id: 0,
@@ -1868,7 +1890,8 @@ impl Backend {
                     let host = peerlink::lan_auth::prove_expect(&conn, &store.secret_key()?, &peerlink::host_name(), expect)
                         .await?;
                     let mut notice = None;
-                    if expect.is_none() && host.paired(&store)?.is_none() {
+                    let paired = host.paired(&store)?.is_some();
+                    if expect.is_none() && !paired {
                         // 手动填的地址：对方身份没法事先核对，不是已配对设备时提示一下（不拦）。
                         // 连上后会被下一步的进度覆盖，所以带出去，连上后在主窗口横幅里留着
                         let short: String = host.id.to_string().chars().take(8).collect();
@@ -1876,6 +1899,7 @@ impl Backend {
                         notice = Some(format!("{addr} 不是已配对的设备（ID {short}…），请确认连的是你要控制的电脑"));
                     }
                     Ok::<GuiLink, anyhow::Error>(GuiLink {
+                        paired: paired && expect.is_some(),
                         conn,
                         lan: Some(ep),
                         p2p: None,
@@ -1931,6 +1955,7 @@ impl Backend {
                         }
                         _ => {}
                     });
+                    let paired = matches!(remote, ConnectTarget::Device { .. });
                     let tunnel = match remote {
                         ConnectTarget::Device { id_str, .. } => {
                             peerlink::tunnel::connect(&endpoint, &store, &id_str, stream_transport_config(), &sink)
@@ -1950,7 +1975,7 @@ impl Backend {
                         }
                         ConnectTarget::Lan { .. } => unreachable!("局域网直连在上一个分支处理"),
                     };
-                    Ok(GuiLink { conn: tunnel.conn.clone(), lan: None, p2p: Some(tunnel), notice: None })
+                    Ok(GuiLink { paired, conn: tunnel.conn.clone(), lan: None, p2p: Some(tunnel), notice: None })
                 }
             }
         };
@@ -2014,7 +2039,39 @@ impl ConnectTarget {
 }
 
 #[cfg(target_os = "windows")]
+enum ReconnectCause {
+    Network,
+    VideoRestart,
+}
+
+#[cfg(target_os = "windows")]
+impl ReconnectCause {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Network => "正在重新打洞并恢复画面…",
+            Self::VideoRestart => "远程设备正在重新初始化显卡，等待画面恢复…",
+        }
+    }
+
+    fn delay(&self, attempt: u32) -> Duration {
+        // 代理退出、服务新建进程和插件扫描需要时间。
+        match self {
+            Self::Network => Duration::from_millis(800),
+            Self::VideoRestart => Duration::from_millis(1500 * u64::from(attempt)),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn should_retry_video(failure: Option<stream_proto::VideoFailure>, paired: bool, last: Option<Instant>) -> bool {
+    paired && failure == Some(stream_proto::VideoFailure::Restarting)
+        && last.is_none_or(|t| t.elapsed() >= crate::service::VIDEO_RESTART_COOLDOWN)
+}
+
+#[cfg(target_os = "windows")]
 struct GuiLink {
+    /// 自动恢复只连回身份已经固定的已配对设备，避免换 IP 后连错主机或重复请求授权。
+    paired: bool,
     conn: quinn::Connection,
     lan: Option<quinn::Endpoint>,
     /// 打通的直连通道；信令端点是共用的，不随会话关闭。
@@ -2454,6 +2511,19 @@ impl<H: crate::host::HostHooks> crate::host::HostHooks for GenHooks<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn only_retry_restarting_paired_hosts_once_per_cooldown() {
+        use stream_proto::VideoFailure::{Restarting, Unavailable};
+        assert!(should_retry_video(Some(Restarting), true, None));
+        assert!(!should_retry_video(Some(Restarting), false, None));
+        assert!(!should_retry_video(Some(Unavailable), true, None));
+        assert!(!should_retry_video(None, true, None));
+        assert!(!should_retry_video(Some(Restarting), true, Some(Instant::now())));
+        let old = Instant::now().checked_sub(crate::service::VIDEO_RESTART_COOLDOWN);
+        assert!(should_retry_video(Some(Restarting), true, old));
+    }
 
     #[test]
     fn address_input_is_normalized_and_validated() {
