@@ -186,6 +186,11 @@ pub struct HudRow {
 
 /// 控制端视频解码与展示后端接口。
 pub trait VideoSink: Send {
+    /// 每次心跳检查播放状态，即使暂时没有收到视频帧也会调用。
+    fn check_video_health(&mut self, _host_recovering: bool) -> Result<()> {
+        Ok(())
+    }
+
     fn push_encoded(&mut self, frame: &CompletedFrame) -> Result<()>;
 
     /// 同 [`Self::push_encoded`]，但要在 `due` 这个时刻才送去解码（均衡、流畅模式的播放缓冲，

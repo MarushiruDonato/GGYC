@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 
 pub mod rate;
 pub mod session;
+mod video_recovery;
 
 pub use session::{HostSessionConfig, HostSessionSummary, OpenedControl, accept_control, run_host_session, run_host_session_with};
 
@@ -142,6 +143,11 @@ pub trait VideoPipelineFactory: Send + Sync {
 
     /// 这个编码器连续几次启动都没出帧、被放弃了（平台可以借机清理缓存之类的）。
     fn encoder_gave_up(&self, _id: &str) {}
+
+    /// 只在视频管线失败时查。旧进程里的硬件插件可能仍绑定驱动重载前的显卡。
+    fn adapters_changed(&self) -> bool {
+        false
+    }
 
     /// Changes when the process excluded from loopback audio changes.
     fn audio_generation(&self) -> u64 { 0 }

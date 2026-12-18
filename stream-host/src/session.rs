@@ -26,6 +26,7 @@ use crate::{
     CaptureApi, CaptureConfig, CaptureMode, CaptureSource, CursorUpdate, InputInjector,
     InputTarget, PipelineEvent, VideoPipeline, VideoPipelineFactory,
     rate::{HEAVY_LOSS, RateController},
+    video_recovery::{VideoRecovery, wait_for_driver},
 };
 
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -291,6 +292,8 @@ pub struct HostSessionConfig {
     pub idle_timeout: Option<Duration>,
     pub stall_timeout: Duration,
     pub layout_settle_delay: Duration,
+    /// 只有服务托管的代理才可退出并由服务重新拉起。普通 GUI、CLI 为 None。
+    pub video_restart_at: Option<Instant>,
     /// 把收到的键鼠事件（鼠标移动只计数）追加写到这个文件，用于排查按键问题。
     /// 会记录每一次按键，只在调试时打开。
     pub input_log: Option<std::path::PathBuf>,
@@ -312,6 +315,7 @@ impl Default for HostSessionConfig {
             idle_timeout: None,
             stall_timeout: STALL_TIMEOUT,
             layout_settle_delay: LAYOUT_SETTLE_DELAY,
+            video_restart_at: None,
             input_log: None,
         }
     }
@@ -319,6 +323,8 @@ impl Default for HostSessionConfig {
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct HostSessionSummary {
+    #[serde(skip)]
+    pub restart_for_video: bool,
     pub frames_sent: u64,
     pub rtx_packets_sent: u64,
     pub rebuild_count: u64,
@@ -737,6 +743,9 @@ pub async fn run_host_session_with(
     let mut given_up_encoders: Vec<String> = GIVEN_UP_ENCODERS.lock().map(|g| g.clone()).unwrap_or_default();
     // 当前这条管线启动后出过帧没有
     let mut frame_since_start = false;
+    let mut video = VideoRecovery::default();
+    let restart_at = config.video_restart_at.filter(|_| config.source == CaptureSource::Desktop);
+    let mut video_failed = false;
 
     let mut slot = PipelineSlot::new();
     let mut rebuild_at: Option<Instant> = None;
@@ -805,9 +814,26 @@ pub async fn run_host_session_with(
             }
         }
 
+        // 显卡驱动重载后，旧插件仍绑定失效的 LUID。同一进程里重建管线无法修复。
+        // 只在真实故障后枚举，正常推流、切屏、心跳暂停均不触发。
+        if streaming && video.recovering && config.source == CaptureSource::Desktop {
+            let changed = if video.take_check() {
+                let f = factory.clone();
+                let check = tokio::task::spawn_blocking(move || f.adapters_changed());
+                // 枚举超时也只能当作未知，不能据此认定显卡已经更换。
+                matches!(tokio::time::timeout(Duration::from_secs(2), check).await, Ok(Ok(true)))
+            } else {
+                false
+            };
+            if (changed || video.exhausted()) && heartbeat_age() < config.heartbeat_timeout {
+                video_failed = conn.close_reason().is_none();
+                diag::warn!("host: video recovery exhausted or GPU changed (adapters_changed={changed})");
+                break;
+            }
+        }
+
         // 如需创建/重建采集编码管线（在阻塞线程池里创建，不占用 tokio 工作线程）
         if streaming && !slot.is_running() && rebuild_at.is_none_or(|t| Instant::now() >= t) {
-            slot.wait_teardowns().await;
             if active_encoder.is_none()
                 && let Some(default) = host_caps.encoders.iter().find(|e| e.codecs.contains(&active_profile.codec))
                 && given_up_encoders.contains(&default.id)
@@ -829,10 +855,18 @@ pub async fn run_host_session_with(
             };
             let (ev_tx, ev_rx) = mpsc::channel(16);
             let f = factory.clone();
-            let created = tokio::task::spawn_blocking(move || f.create(&cap_cfg, ev_tx))
-                .await
-                .map_err(|e| anyhow::anyhow!("创建管线的线程异常退出: {e}"))
-                .and_then(|r| r);
+            let create = async {
+                slot.wait_teardowns().await;
+                tokio::task::spawn_blocking(move || f.create(&cap_cfg, ev_tx))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("创建管线的线程异常退出: {e}"))
+                    .and_then(|r| r)
+            };
+            let Some(created) = wait_for_driver(restart_at, create).await else {
+                diag::warn!("host: video pipeline creation or teardown timed out, requesting a fresh agent");
+                video_failed = true;
+                break;
+            };
             match created {
                 Ok(p) => {
                     if let Some(fps) = p.effective_fps()
@@ -871,6 +905,7 @@ pub async fn run_host_session_with(
                     }
                 }
                 Err(err) => {
+                    video.failed();
                     let wgc_fallback_possible = config.capture_api == CaptureApi::Auto
                         && config.source == CaptureSource::Desktop
                         && active_api == CaptureApi::Wgc
@@ -886,7 +921,13 @@ pub async fn run_host_session_with(
                         active_api = CaptureApi::Dxgi;
                         summary.fell_back_to_dxgi = true;
                         rebuild_at = Some(Instant::now());
-                    } else if let Some(id) = active_encoder.take() {
+                    } else if let Some(id) = active_encoder.take().or_else(|| {
+                        // 自动编码器在 create 里就失败时没有 running_encoder，也要尝试其他显卡。
+                        host_caps.encoders.iter()
+                            .find(|e| e.codecs.contains(&active_profile.codec))
+                            .filter(|e| !given_up_encoders.contains(&e.id))
+                            .map(|e| e.id.clone())
+                    }) {
                         // 这个编码器在本次会话里起不来（比如它不支持当前格式、采集换了 DXGI 也不行）：
                         // 记下来换下一个，没有了才退回自动选。只记在本次会话里，不进进程级名单。
                         // 以前直接退回自动，自动又选到放弃过的编码器、再换回这个，两个之间每秒来回几次停不下来
@@ -928,6 +969,7 @@ pub async fn run_host_session_with(
                         send_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     }
                     Some(Ok(ControlMessage::StopStream)) => {
+                        video = Default::default();
                         streaming = false;
                         paused_by_timeout = false;
                         slot.stop();
@@ -1079,7 +1121,10 @@ pub async fn run_host_session_with(
                         }
                     }
                     Some(Ok(ControlMessage::Heartbeat { seq: hb_seq })) => {
-                        let _ = write_control(&mut ctrl_tx, &ControlMessage::HeartbeatAck { seq: hb_seq }).await;
+                        let _ = write_control(&mut ctrl_tx, &ControlMessage::HeartbeatAck {
+                            seq: hb_seq,
+                            video_recovering: streaming && video.recovering,
+                        }).await;
                     }
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => {
@@ -1101,6 +1146,7 @@ pub async fn run_host_session_with(
                         frame_since_start = true;
                         let now = Instant::now();
                         last_frame_at = now;
+                        video.frame(now);
                         if failures > 0 && now.saturating_duration_since(started_at) >= Duration::from_secs(5) {
                             failures = 0;
                         }
@@ -1177,6 +1223,7 @@ pub async fn run_host_session_with(
                         }
                     }
                     Some(PipelineEvent::Error { source, message }) => {
+                        video.failed();
                         diag::warn!("host: pipeline error [{source}]: {message}");
                         let mut switched = false;
                         if !frame_since_start
@@ -1210,6 +1257,7 @@ pub async fn run_host_session_with(
                         }
                     }
                     Some(PipelineEvent::Eos) => {
+                        video.failed();
                         diag::warn!("host: capture pipeline ended (EOS), rebuilding");
                         if !frame_since_start
                             && let Some(next) = note_dead_start(&mut dead_starts, &running_encoder, &mut given_up_encoders, &host_caps.encoders, active_profile.codec)
@@ -1226,7 +1274,9 @@ pub async fn run_host_session_with(
                         rebuild_at = Some(Instant::now() + Duration::from_millis(500));
                     }
                     None => {
+                        video.failed();
                         slot.stop();
+                        rebuild_at = Some(Instant::now() + Duration::from_millis(500));
                     }
                 }
             }
@@ -1252,6 +1302,7 @@ pub async fn run_host_session_with(
                 }
                 let hb_age = heartbeat_age();
                 if streaming && hb_age >= config.heartbeat_timeout {
+                    video = Default::default();
                     diag::warn!("host: no heartbeat for {:?}, pausing stream", hb_age);
                     streaming = false;
                     paused_by_timeout = true;
@@ -1275,6 +1326,7 @@ pub async fn run_host_session_with(
                 }
                 if streaming && let Some(p) = slot.pipeline.as_ref() {
                     if config.source == CaptureSource::Desktop && last_frame_at.elapsed() >= config.stall_timeout {
+                        video.failed();
                         diag::warn!("host: desktop capture stalled for {:?}, rebuilding pipeline", config.stall_timeout);
                         slot.stop();
                         summary.rebuild_count += 1;
@@ -1424,7 +1476,20 @@ pub async fn run_host_session_with(
     }
 
     slot.stop();
-    slot.wait_teardowns().await;
+    if wait_for_driver(restart_at, slot.wait_teardowns()).await.is_none() {
+        diag::warn!("host: final video pipeline teardown timed out, requesting a fresh agent");
+        video_failed = true;
+    }
+    if video_failed {
+        summary.restart_for_video = restart_at.is_some_and(|at| Instant::now() >= at);
+        let failure = if summary.restart_for_video {
+            stream_proto::VideoFailure::Restarting
+        } else {
+            stream_proto::VideoFailure::Unavailable
+        };
+        diag::warn!("host: ending session after video failure ({failure:?})");
+        conn.close(0u32.into(), failure.reason());
+    }
     dgram_task.abort();
     let _ = dgram_task.await;
     // 发送端全部放掉后，节拍器把队列里还没过期的包发完就自己结束；等不到就中止（_pacer_guard）
@@ -1627,6 +1692,9 @@ mod tests {
         encoder_list: Vec<stream_proto::EncoderOption>,
         /// 这个编码器的管线起来后不出帧、马上报错（模拟 NVENC 打不开会话）
         dead_encoder: Option<String>,
+        fail_open: Option<String>,
+        adapters_changed: bool,
+        blocked_open: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
         /// 用这个编码器时 WGC 采集起不来（模拟双显卡笔记本上以系统服务身份用核显做 WGC 采集）
         wgc_fails_with_encoder: Option<String>,
         /// 这块屏 WGC 采集起不来（模拟系统服务里切到核显驱动的那块屏）
@@ -1669,6 +1737,10 @@ mod tests {
             self.encoder_list.clone()
         }
 
+        fn adapters_changed(&self) -> bool {
+            self.adapters_changed
+        }
+
         fn create(
             &self,
             config: &CaptureConfig,
@@ -1679,6 +1751,10 @@ mod tests {
                 .unwrap()
                 .push((config.capture_api, config.monitor_index, config.profile));
             self.created_cursor_embedded.lock().unwrap().push(config.cursor_embedded);
+            if let Some(release) = &self.blocked_open {
+                let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(15));
+                anyhow::bail!("simulated driver call returned");
+            }
             if self.fail_wgc && config.capture_api == CaptureApi::Wgc {
                 anyhow::bail!("WGC init failed");
             }
@@ -1692,6 +1768,9 @@ mod tests {
             }
             if let Some(id) = &encoder_id {
                 self.created_encoders.lock().unwrap().push(id.clone());
+                if self.fail_open.as_ref() == Some(id) {
+                    anyhow::bail!("StateChangeError (encoder: Failed to open encoder)");
+                }
             }
             let pipeline = |encoder_id| {
                 Box::new(MockPipeline {
@@ -1856,6 +1935,106 @@ mod tests {
 
     async fn drain_datagrams(conn: &quinn::Connection) {
         while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(50), conn.read_datagram()).await {}
+    }
+
+    fn failed_gpu(changed: bool, alternate: bool) -> Arc<MockFactory> {
+        let enc = |id: &str| stream_proto::EncoderOption { id: id.into(), label: id.into(), codecs: vec![Codec::H264] };
+        let mut encoder_list = vec![enc("broken-open:0")];
+        if alternate {
+            encoder_list.push(enc("works:1"));
+        }
+        Arc::new(MockFactory {
+            emit_frames: Arc::new(AtomicBool::new(true)),
+            encoder_list,
+            fail_open: Some("broken-open:0".into()),
+            adapters_changed: changed,
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn failed_auto_encoder_open_tries_another_encoder_before_restarting() {
+        let factory = failed_gpu(false, true);
+        let (mut c, task) = start(factory.clone(), HostSessionConfig {
+            video_restart_at: Some(Instant::now()), ..Default::default()
+        }).await;
+        write_control(&mut c.tx, &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 }).await.unwrap();
+        assert!(sees_video(&c.conn, Duration::from_secs(2)).await);
+        c.conn.close(0u32.into(), b"done");
+        assert!(!task.await.unwrap().restart_for_video);
+        assert_eq!(*factory.created_encoders.lock().unwrap(), ["broken-open:0", "broken-open:0", "works:1"]);
+    }
+
+    #[tokio::test]
+    async fn stale_adapter_close_reason_matches_supervision() {
+        let now = Instant::now();
+        for video_restart_at in [None, Some(now + Duration::from_secs(120)), Some(now)] {
+            let supervised = video_restart_at == Some(now);
+            let factory = failed_gpu(true, false);
+            let (mut c, task) = start(factory.clone(), HostSessionConfig {
+                video_restart_at, ..Default::default()
+            }).await;
+            write_control(&mut c.tx, &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 }).await.unwrap();
+            let err = tokio::time::timeout(Duration::from_secs(3), c.conn.closed()).await.unwrap();
+            let quinn::ConnectionError::ApplicationClosed(close) = err else { panic!("{err:?}") };
+            let expected = if supervised { stream_proto::VideoFailure::Restarting } else { stream_proto::VideoFailure::Unavailable };
+            assert_eq!(&close.reason[..], expected.reason());
+            let summary = task.await.unwrap();
+            assert_eq!(summary.restart_for_video, supervised);
+            assert_eq!(summary.frames_sent, 0);
+            assert_eq!(factory.created.lock().unwrap().len(), 1, "can't reuse the old adapter");
+        }
+    }
+
+    #[tokio::test]
+    async fn stuck_driver_does_not_start_a_second_pipeline_or_prevent_agent_replacement() {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let factory = Arc::new(MockFactory { blocked_open: Some(Mutex::new(blocked)), ..Default::default() });
+        let (mut c, task) = start(factory.clone(), HostSessionConfig {
+            video_restart_at: Some(Instant::now()), ..Default::default()
+        }).await;
+        write_control(&mut c.tx, &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 }).await.unwrap();
+        let mut seq = 0;
+        let err = tokio::time::timeout(Duration::from_secs(13), async {
+            loop {
+                tokio::select! {
+                    err = c.conn.closed() => break err,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                        seq += 1;
+                        let _ = write_control(&mut c.tx, &ControlMessage::Heartbeat { seq }).await;
+                    }
+                }
+            }
+        }).await.unwrap();
+        assert!(matches!(err, quinn::ConnectionError::ApplicationClosed(ref close)
+            if &close.reason[..] == stream_proto::VideoFailure::Restarting.reason()));
+        assert!(tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().restart_for_video);
+        assert_eq!(factory.created.lock().unwrap().len(), 1);
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistent_open_failure_reports_progress_and_stops_retrying() {
+        let factory = failed_gpu(false, false);
+        let (mut c, task) = start(factory.clone(), HostSessionConfig {
+            video_restart_at: Some(Instant::now()), ..Default::default()
+        }).await;
+        write_control(&mut c.tx, &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 }).await.unwrap();
+        let (conn, mut tx, mut rx) = (c.conn.clone(), c.tx, c.rx);
+        let beats = tokio::spawn(async move {
+            for seq in 1..=90 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if write_control(&mut tx, &ControlMessage::Heartbeat { seq }).await.is_err() { break; }
+            }
+        });
+        let msg = tokio::time::timeout(Duration::from_secs(3), read_control(&mut rx)).await.unwrap().unwrap();
+        assert!(matches!(msg, ControlMessage::HeartbeatAck { video_recovering: true, .. }));
+        let err = tokio::time::timeout(Duration::from_secs(8), conn.closed()).await.unwrap();
+        assert!(matches!(err, quinn::ConnectionError::ApplicationClosed(ref close)
+            if &close.reason[..] == stream_proto::VideoFailure::Restarting.reason()));
+        assert!(task.await.unwrap().restart_for_video);
+        assert!(factory.created.lock().unwrap().len() <= 6);
+        beats.abort();
     }
 
     #[tokio::test]

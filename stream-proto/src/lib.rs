@@ -38,4 +38,50 @@ pub fn host_ended_on_purpose(reason: &[u8]) -> bool {
 pub fn host_ended_reason(why: &str) -> Vec<u8> {
     [HOST_ENDED_PREFIX, why.as_bytes()].concat()
 }
+
+/// 用 QUIC 关闭理由告知控制端是否值得重连，兼容不认识新字段的旧版。
+/// 代理即将重启时不能用 host-ended 前缀，否则旧控制端会当成用户主动断开。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoFailure {
+    Restarting,
+    Unavailable,
+}
+
+impl VideoFailure {
+    pub fn reason(self) -> &'static [u8] {
+        match self {
+            Self::Restarting => b"video-restarting",
+            Self::Unavailable => b"host-ended:video-unavailable",
+        }
+    }
+
+    pub fn from_reason(reason: &[u8]) -> Option<Self> {
+        [Self::Restarting, Self::Unavailable].into_iter().find(|kind| kind.reason() == reason)
+    }
+}
+
+impl std::fmt::Display for VideoFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Restarting => "远程设备正在重新初始化显卡，请稍后重连。",
+            Self::Unavailable => "远程设备的画面采集或编码连续失败。请检查远程设备的显卡驱动，或在那台电脑的 GG远程 托盘菜单中重启被控服务。",
+        })
+    }
+}
+
+impl std::error::Error for VideoFailure {}
+
+#[cfg(test)]
+#[test]
+fn video_failure_reasons_are_specific_and_compatible() {
+    for kind in [VideoFailure::Restarting, VideoFailure::Unavailable] {
+        assert_eq!(VideoFailure::from_reason(kind.reason()), Some(kind));
+        assert_eq!(host_ended_on_purpose(kind.reason()), kind == VideoFailure::Unavailable);
+    }
+    assert_eq!(VideoFailure::from_reason(&host_ended_reason("disconnect")), None);
+    assert_eq!(VideoFailure::from_reason(b"video-restarting-extra"), None);
+    let ack: ControlMessage = serde_json::from_str(r#"{"type":"heartbeat_ack","seq":5}"#).unwrap();
+    assert_eq!(ack, ControlMessage::HeartbeatAck { seq: 5, video_recovering: false });
+    assert!(!serde_json::to_string(&ack).unwrap().contains("video_recovering"));
+}
 pub use rtx::{CompletedFrame, FrameReassembler, FrameSendCache, LossStats};

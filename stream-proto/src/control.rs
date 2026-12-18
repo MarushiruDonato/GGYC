@@ -76,6 +76,9 @@ pub enum ControlMessage {
     },
     HeartbeatAck {
         seq: u64,
+        /// 仍保持连接，但主机正在重建采集或编码管线。旧端不发或忽略此字段。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        video_recovering: bool,
     },
     /// 控制端 → 主机：开始 / 停止传输系统声音（默认不传）。声音走数据报里的 `AudioPacket`。
     SetAudio {

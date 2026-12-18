@@ -648,6 +648,23 @@ impl SplitMix64 {
 
 pub async fn run_client_session(
     conn: quinn::Connection,
+    sink: Box<dyn VideoSink>,
+    opts: ClientOptions,
+) -> Result<ClientSessionSummary> {
+    let result = run_session(conn.clone(), sink, opts).await;
+    // 远端关闭可能先唤醒数据报读、控制流读或写。三条路径都要保留明确的恢复原因。
+    if !result.as_ref().is_ok_and(|s| s.user_closed)
+        && let Some(quinn::ConnectionError::ApplicationClosed(close)) = conn.close_reason()
+        && let Some(failure) = stream_proto::VideoFailure::from_reason(&close.reason)
+    {
+        diag::warn!("client: remote video unavailable ({failure:?})");
+        return Err(failure.into());
+    }
+    result
+}
+
+async fn run_session(
+    conn: quinn::Connection,
     mut sink: Box<dyn VideoSink>,
     opts: ClientOptions,
 ) -> Result<ClientSessionSummary> {
@@ -665,7 +682,30 @@ pub async fn run_client_session(
     )
     .await?;
 
-    let host_state = read_control(&mut ctrl_rx).await?;
+    // QUIC 保活不代表主机能启动视频。等首条回复时也要能取消，且不能反复取消已读了一半的控制消息。
+    let route_kind = RouteKind::from_ip(conn.remote_address().ip());
+    let mut early_actions = std::collections::VecDeque::new();
+    let host_state = {
+        let reply = tokio::time::timeout(Duration::from_secs(15), read_control(&mut ctrl_rx));
+        tokio::pin!(reply);
+        loop {
+            tokio::select! {
+                res = &mut reply => break res.context("已连接，但远程设备没有及时回复视频参数，请检查被控服务")??,
+                _ = tokio::time::sleep(Duration::from_millis(80)) => {
+                    while let Some(action) = sink.poll_ui_action() {
+                        if action == UiAction::Quit {
+                            sink.finish()?;
+                            return Ok(ClientSessionSummary {
+                                user_closed: true, route_kind, active_profile_label: opts.desired_profile.display_label(),
+                                ..Default::default()
+                            });
+                        }
+                        early_actions.push_back(action);
+                    }
+                }
+            }
+        }
+    };
     let (monitors, mut active_monitor, mut active_profile, host_caps) = match host_state {
         ControlMessage::HostState {
             monitors,
@@ -695,7 +735,6 @@ pub async fn run_client_session(
         active_profile.height = follow_host_height(&monitors, active_monitor);
     }
     // 编码协商：用户指定的优先，否则局域网用 H.264、公网优先 HEVC
-    let route_kind = RouteKind::from_ip(conn.remote_address().ip());
     let is_lan = route_kind == RouteKind::Lan;
     let available_codecs: Vec<Codec> = host_caps
         .codecs
@@ -746,7 +785,7 @@ pub async fn run_client_session(
     // 系统服务身份 + DXGI 采集）上每次连接的第一条管线都在画光标时 GPU 挂起
     // （NV_ENC_ERR_INVALID_DEVICE / DXGI_ERROR_DEVICE_HUNG），等驱动恢复黑屏约 3.5 秒；
     // 之后重建的管线一开始就不画光标，从没出过事。其余排好的动作开流后照常处理。
-    let mut early_actions: std::collections::VecDeque<UiAction> = std::iter::from_fn(|| sink.poll_ui_action()).collect();
+    early_actions.extend(std::iter::from_fn(|| sink.poll_ui_action()));
     if early_actions.contains(&UiAction::Quit) {
         sink.finish()?;
         return Ok(ClientSessionSummary {
@@ -849,6 +888,7 @@ pub async fn run_client_session(
     let mut user_closed = false;
     let mut tick_10ms = tokio::time::interval(Duration::from_millis(10));
     let mut tick_500ms = tokio::time::interval(HEARTBEAT_INTERVAL);
+    let mut host_recovering = false;
     let mut tick_hud = tokio::time::interval(HUD_INTERVAL);
     // 每秒写一行日志用的计数
     let mut stat_frames = 0u64;
@@ -934,7 +974,8 @@ pub async fn run_client_session(
                         jitter_base_ms = if active_profile.height >= 2160 { opts.jitter_ms.max(45) } else { opts.jitter_ms };
                         reassembler.set_jitter_timeout(jitter_timeout(jitter_base_ms, &playout));
                     }
-                    Some(Ok(ControlMessage::HeartbeatAck { seq })) => {
+                    Some(Ok(ControlMessage::HeartbeatAck { seq, video_recovering })) => {
+                        host_recovering = video_recovering;
                         if profile_barrier.is_some_and(|barrier| seq >= barrier) {
                             profile_barrier = None;
                         }
@@ -1054,6 +1095,8 @@ pub async fn run_client_session(
                 let now = Instant::now();
                 let client_now_us = clock.now_us();
                 for ds in sink.drain_decode_samples() {
+                    // 心跳可能比修复后的第一帧早到。实际出帧后不要再用旧通知覆盖画面。
+                    host_recovering = false;
                     if let Some(prev) = last_decoded_at {
                         let gap = ds.decoded_at.saturating_duration_since(prev);
                         // 只在写日志时攒（每秒清一次），不写日志时不攒
@@ -1291,6 +1334,7 @@ pub async fn run_client_session(
             }
 
             _ = tick_500ms.tick() => {
+                sink.check_video_health(host_recovering)?;
                 let _ = write_control(&mut ctrl_tx, &ControlMessage::Heartbeat { seq: hb_seq }).await;
                 hb_seq += 1;
                 // 对时探测与心跳同一节拍（每 500ms），不再额外判断间隔，避免定时器抖动跳过一次

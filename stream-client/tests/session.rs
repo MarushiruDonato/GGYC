@@ -17,9 +17,21 @@ struct Sink {
     deadline: Option<Instant>,
     decoded: bool,
     finished: Arc<AtomicBool>,
+    on_recovery: Option<tokio::sync::oneshot::Sender<()>>,
+    cancel_on_recovery: bool,
 }
 
 impl VideoSink for Sink {
+    fn check_video_health(&mut self, host_recovering: bool) -> Result<()> {
+        if host_recovering && let Some(notice) = self.on_recovery.take() {
+            notice.send(()).unwrap();
+            if self.cancel_on_recovery {
+                self.actions.push_back(UiAction::Quit);
+            }
+        }
+        Ok(())
+    }
+
     fn supported_codecs(&self) -> Vec<Codec> { vec![Codec::H264, Codec::Hevc] }
 
     fn push_encoded(&mut self, frame: &CompletedFrame) -> Result<()> {
@@ -131,6 +143,26 @@ async fn session_preserves_negotiation_and_counts_a_sample_delivered_only_on_fin
 }
 
 #[tokio::test]
+async fn closing_while_the_host_has_not_replied_does_not_wait_for_quic_timeout() {
+    let host = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let server = async {
+        let conn = host.accept().await.unwrap().await.unwrap();
+        let (_tx, mut rx) = conn.accept_bi().await.unwrap();
+        assert!(matches!(read_control(&mut rx).await.unwrap(), ControlMessage::Hello { .. }));
+        assert!(read_control(&mut rx).await.is_err());
+    };
+    let client = async {
+        let (_ep, conn) = connect_lan(host.local_addr()).await.unwrap();
+        let sink = Sink { actions: VecDeque::from([UiAction::Quit]), ..Default::default() };
+        let finished = sink.finished.clone();
+        let summary = run_client_session(conn.clone(), Box::new(sink), ClientOptions::default()).await.unwrap();
+        assert!(summary.user_closed && finished.load(Ordering::Acquire));
+        conn.closed().await;
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(server, client) }).await.unwrap();
+}
+
+#[tokio::test]
 async fn quit_during_handshake_does_not_start_a_stream() {
     let host = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let server = async {
@@ -149,4 +181,58 @@ async fn quit_during_handshake_does_not_start_a_stream() {
         conn.closed().await;
     };
     tokio::time::timeout(Duration::from_secs(6), async { tokio::join!(server, client) }).await.unwrap();
+}
+
+// No video datagrams arrive. The heartbeat must still reach the playback window and
+// closing a control stream must not lose the application's reason for closing QUIC.
+async fn recovery_over_quic(failure: Option<stream_proto::VideoFailure>, cancel: bool) {
+    let host = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let (notice, shown) = tokio::sync::oneshot::channel();
+    let server = async {
+        let conn = host.accept().await.unwrap().await.unwrap();
+        let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
+        assert!(matches!(read_control(&mut rx).await.unwrap(), ControlMessage::Hello { .. }));
+        write_control(&mut tx, &state(1080)).await.unwrap();
+        loop {
+            if let ControlMessage::Heartbeat { seq } = read_control(&mut rx).await.unwrap() {
+                write_control(&mut tx, &ControlMessage::HeartbeatAck { seq, video_recovering: true }).await.unwrap();
+                break;
+            }
+        }
+        shown.await.unwrap();
+        if cancel {
+            while !matches!(read_control(&mut rx).await.unwrap(), ControlMessage::StopStream) {}
+        }
+        let reason = failure.map_or_else(|| stream_proto::host_ended_reason("disconnect"), |e| e.reason().to_vec());
+        conn.close(0u32.into(), &reason);
+    };
+    let client = async {
+        let (_ep, conn) = connect_lan(host.local_addr()).await.unwrap();
+        let sink = Sink { on_recovery: Some(notice), cancel_on_recovery: cancel, ..Default::default() };
+        let finished = sink.finished.clone();
+        let result = run_client_session(conn.clone(), Box::new(sink), ClientOptions::default()).await;
+        if cancel {
+            assert!(result.unwrap().user_closed);
+        } else if let Some(expected) = failure {
+            assert_eq!(result.unwrap_err().downcast_ref::<stream_proto::VideoFailure>(), Some(&expected));
+        } else {
+            assert!(result.unwrap().host_ended);
+        }
+        assert!(finished.load(Ordering::Acquire));
+        conn.closed().await;
+    };
+    tokio::time::timeout(Duration::from_secs(6), async { tokio::join!(server, client) }).await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_is_visible_without_frames_and_preserves_the_reason() {
+    use stream_proto::VideoFailure::{Restarting, Unavailable};
+    for failure in [Some(Restarting), Some(Unavailable), None] {
+        recovery_over_quic(failure, false).await;
+    }
+}
+
+#[tokio::test]
+async fn cancel_while_recovering_ends_the_session_locally() {
+    recovery_over_quic(Some(stream_proto::VideoFailure::Restarting), true).await;
 }
