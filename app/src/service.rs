@@ -267,6 +267,22 @@ pub fn uninstall() -> Result<()> {
     Ok(())
 }
 
+/// 托盘命令只重启已经安装的 GGYC，不改启动方式、服务身份或配对信息。
+pub(crate) fn restart() -> Result<()> {
+    let mgr = open_manager(SC_MANAGER_CONNECT)?;
+    let svc = open_service(&mgr, SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP)
+        .context("请以管理员身份运行 GG远程")?
+        .context("本机没有安装 GG远程 服务")?;
+    stop_service(&svc)?;
+    if unsafe { StartServiceW(svc.0, 0, null()) } == 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(windows_sys::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING as i32) {
+            return Err(err).context("启动 GG远程 服务失败");
+        }
+    }
+    Ok(())
+}
+
 /// 停止服务并等它停下（最多 20 秒）。
 fn stop_service(svc: &ScHandle) -> Result<()> {
     let mut st: SERVICE_STATUS = unsafe { zeroed() };

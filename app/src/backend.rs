@@ -1280,6 +1280,35 @@ impl Backend {
     // ─── 本机主机端服务（Windows） ──────────────────────────────────────────
 
     #[cfg(target_os = "windows")]
+    pub fn request_service_restart(self: &Arc<Self>) {
+        static RESTART: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let Ok(permit) = RESTART.try_acquire() else { return };
+        if !self.snap.lock().is_elevated {
+            self.set_banner("请先从托盘退出 GG远程，再以管理员身份打开，才能重启被控服务。");
+            return;
+        }
+        let answer = self.ask_user(crate::prompt::PromptKind::RestartService);
+        let this = self.clone();
+        self.rt.spawn(async move {
+            let _permit = permit;
+            if !answer.await { return; }
+            this.set_banner("正在重启被控服务，等待新代理就绪…");
+            let result: anyhow::Result<()> = async {
+                tokio::task::spawn_blocking(crate::service::restart).await??;
+                let enabled = this.snap.lock().ui_state.settings.allow_host;
+                crate::agent::wait_until_ready(enabled).await
+            }.await;
+            match result {
+                Ok(()) => this.flash_banner("被控服务已重启，新代理已就绪。"),
+                Err(err) => {
+                    diag::warn!("gui: service restart failed: {err:#}");
+                    this.set_banner(format!("重启被控服务失败，{err:#}"));
+                }
+            }
+        });
+    }
+
+    #[cfg(target_os = "windows")]
     pub fn start_host(self: &Arc<Self>) {
         if self.agent.lock().is_some() && !self.needs_legacy_host() {
             return;

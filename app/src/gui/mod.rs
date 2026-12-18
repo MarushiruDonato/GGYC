@@ -288,6 +288,15 @@ impl GgycApp {
                                     changed = true;
                                     visible = true;
                                 }
+                                #[cfg(target_os = "windows")]
+                                TrayEvent::RestartService => {
+                                    crate::platform::show_from_tray();
+                                    cx.activate(true);
+                                    bring_to_front = true;
+                                    changed = true;
+                                    visible = true;
+                                    view.backend.request_service_restart();
+                                }
                                 TrayEvent::QuitApp => {
                                     view.backend.stop_host();
                                     cx.quit();

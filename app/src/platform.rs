@@ -636,9 +636,11 @@ mod imp {
 
     const ID_TRAY_SHOW: usize = 1001;
     const ID_TRAY_QUIT: usize = 1002;
+    const ID_TRAY_RESTART: usize = 1003;
 
     pub enum TrayEvent {
         ShowMain,
+        RestartService,
         QuitApp,
     }
 
@@ -705,6 +707,9 @@ mod imp {
                         let menu = CreatePopupMenu();
                         if !menu.is_null() {
                             AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, wide("显示主窗口").as_ptr());
+                            if crate::service::installed() {
+                                AppendMenuW(menu, MF_STRING, ID_TRAY_RESTART, wide("重启被控服务…").as_ptr());
+                            }
                             AppendMenuW(menu, MF_SEPARATOR, 0, null());
                             AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, wide("退出 GG远程").as_ptr());
                             let mut pt: POINT = std::mem::zeroed();
@@ -725,6 +730,8 @@ mod imp {
                             {
                                 if cmd as usize == ID_TRAY_SHOW {
                                     cb(TrayEvent::ShowMain);
+                                } else if cmd as usize == ID_TRAY_RESTART {
+                                    cb(TrayEvent::RestartService);
                                 } else if cmd as usize == ID_TRAY_QUIT {
                                     cb(TrayEvent::QuitApp);
                                 }

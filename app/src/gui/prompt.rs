@@ -31,6 +31,8 @@ fn prompt_label(raw: &str) -> String {
 
 fn dialog_height(kind: &PromptKind) -> f32 {
     match kind {
+        #[cfg(target_os = "windows")]
+        PromptKind::RestartService => 276.0,
         PromptKind::AllowIncoming { .. } => 296.0,
         PromptKind::Loop { found, .. } => 304.0 + 22.0 * found.path.len().min(5) as f32,
     }
@@ -54,6 +56,8 @@ pub(crate) fn open_prompt_window(req: PromptRequest, display: Option<DisplayId>,
         ..Default::default()
     };
     let title = match &req.kind {
+        #[cfg(target_os = "windows")]
+        PromptKind::RestartService => "重启被控服务",
         PromptKind::AllowIncoming { .. } => "远程控制请求",
         PromptKind::Loop { .. } => "回环连接",
     };
@@ -83,6 +87,8 @@ struct PromptDialog {
 impl PromptDialog {
     fn new(req: PromptRequest, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let deadline = match &req.kind {
+            #[cfg(target_os = "windows")]
+            PromptKind::RestartService => None,
             PromptKind::AllowIncoming { timeout_secs, .. } => {
                 Some(Instant::now() + Duration::from_secs(u64::from(*timeout_secs)))
             }
@@ -144,6 +150,23 @@ impl Render for PromptDialog {
             &str,
             String,
         ) = match &self.kind {
+            #[cfg(target_os = "windows")]
+            PromptKind::RestartService => (
+                IconName::Shield,
+                c_amber(),
+                c_amber_soft(),
+                "重启被控服务".into(),
+                vec![
+                    div().text_sm().text_color(c_ink())
+                        .child("重启会中断当前连入本机的会话，恢复后对方需要重新连接。")
+                        .into_any_element(),
+                    div().text_sm().text_color(c_ink_sub())
+                        .child("配对信息和设置会保留，本机连出去的会话不受影响。")
+                        .into_any_element(),
+                ],
+                "取消",
+                "确认重启".into(),
+            ),
             PromptKind::AllowIncoming { peer, .. } => (
                 IconName::Shield,
                 c_blue(),

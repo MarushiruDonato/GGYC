@@ -720,6 +720,33 @@ mod pipe_server {
     }
 }
 
+/// 服务报告 Running 时代理可能还在加载插件。单独连接一条经过身份验证的管道，
+/// 等新代理报告可用，不拿界面里残留的旧状态判断是否启动成功。
+pub(crate) async fn wait_until_ready(enabled: bool) -> Result<()> {
+    wait_until_ready_at(PIPE_NAME, enabled).await
+}
+
+async fn wait_until_ready_at(pipe: &str, enabled: bool) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(client) = open_agent_pipe(pipe) {
+                let mut reader = BufReader::new(client);
+                let mut buf = Vec::new();
+                while let Some(line) = read_line(&mut reader, &mut buf).await? {
+                    let Reply::Status(status) = serde_json::from_slice(&line)? else { continue };
+                    match status.host {
+                        HostStatus::Listening { .. } | HostStatus::Controlled { .. } => return Ok(()),
+                        HostStatus::Off if !enabled => return Ok(()),
+                        HostStatus::Error(reason) => bail!("被控端启动失败，{reason}"),
+                        _ => {}
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }).await.context("被控服务已请求启动，但尚未收到新代理的就绪确认")?
+}
+
 /// 让服务撤销这些身份的授权，`at` 是用户取消配对的时间。服务落盘后才返回成功。
 pub(crate) async fn revoke(ids: Vec<EndpointId>, at: u64) -> Result<()> {
     revoke_at(PIPE_NAME, ids, at).await
@@ -889,6 +916,46 @@ mod review_regressions {
         }
         assert!(agent.request_video_restart());
         tokio::time::timeout(Duration::from_secs(1), agent.video_restart.notified()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn service_restart_waits_for_a_fresh_ready_status_on_the_verified_pipe() {
+        let (_scratch, agent, reader) = isolated_agent();
+        for (case, (enabled, state)) in [
+            (true, HostStatus::Listening { lan_addr: "127.0.0.1:0".into(), p2p_online: false }),
+            (true, HostStatus::Error("test-error".into())),
+            (false, HostStatus::Off),
+        ].into_iter().enumerate() {
+            let name = format!(r"\\.\pipe\ggyc-ready-{}-{case}", std::process::id());
+            let mut server = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&name).unwrap();
+            let check = wait_until_ready_at(&name, enabled);
+            tokio::pin!(check);
+            let send = async {
+                server.connect().await.unwrap();
+                agent.set_status(HostStatus::Starting);
+                let starting = reader.borrow().clone();
+                write_line(&mut server, &starting).await.unwrap();
+                if enabled {
+                    agent.set_status(HostStatus::Off);
+                    let off = reader.borrow().clone();
+                    write_line(&mut server, &off).await.unwrap();
+                }
+            };
+            tokio::select! {
+                res = &mut check => panic!("premature result: {res:?}"),
+                _ = send => {}
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(30), &mut check).await.is_err());
+            agent.set_status(state.clone());
+            let final_status = reader.borrow().clone();
+            write_line(&mut server, &final_status).await.unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(2), check).await.unwrap();
+            if let HostStatus::Error(reason) = state {
+                assert!(result.unwrap_err().to_string().contains(&reason));
+            } else {
+                result.unwrap();
+            }
+        }
     }
 
     #[tokio::test]
