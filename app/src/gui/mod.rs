@@ -496,6 +496,7 @@ impl GgycApp {
         };
 
         let devices = self.sorted_devices();
+        let sessions = &self.snap.active_sessions;
 
         div()
             .w(px(228.0))
@@ -657,7 +658,11 @@ impl GgycApp {
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(c_ink_muted())
-                                    .child("设备"),
+                                    .child(if sessions.is_empty() {
+                                        "设备".to_string()
+                                    } else {
+                                        format!("设备 · {} 个会话", sessions.len())
+                                    }),
                             )
                             .child(
                                 div()
@@ -686,7 +691,24 @@ impl GgycApp {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .when(devices.is_empty(), |el| {
+                            .children(sessions.unlisted(&self.snap.devices).enumerate().map(|(i, session)| {
+                                div()
+                                    .id(("direct-session", i))
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .rounded(px(10.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c_glass_hover()))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon_el(IconName::Monitor, 14.0, c_blue()))
+                                    .child(div().flex_1().text_sm().text_color(c_ink()).truncate()
+                                        .child(session.display_name.clone()))
+                                    .child(icon_el(IconName::WindowRestore, 14.0, c_blue()))
+                                    .on_click(move |_, _, _| session.activate())
+                            }))
+                            .when(devices.is_empty() && sessions.is_empty(), |el| {
                                 el.child(
                                     div()
                                         .px(px(10.0))
@@ -699,13 +721,14 @@ impl GgycApp {
                             .children(devices.into_iter().map(|(dev, online)| {
                                 let id_str = dev.id.to_string();
                                 let selected = self.nav == NavPage::Device(id_str.clone());
+                                let session = sessions.for_device(&id_str);
                                 let rtt_label = self
                                     .snap
                                     .ui_state
                                     .device_meta
                                     .get(&id_str)
                                     .and_then(|m| m.last_rtt_ms)
-                                    .filter(|_| online == DeviceOnline::Online)
+                                    .filter(|_| session.is_none() && online == DeviceOnline::Online)
                                     .map(|ms| {
                                         if ms < 10.0 {
                                             format!("{ms:.1} ms")
@@ -769,6 +792,25 @@ impl GgycApp {
                                             .child(dev.name),
                                     )
                                     .child(pixel_dot(6.0, dot))
+                                    .when_some(session, |el, session| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!("show-session-{id_str}")))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .bg(c_blue_soft())
+                                                .hover(|s| s.bg(c_blue_border()))
+                                                .text_xs()
+                                                .text_color(c_blue())
+                                                .child("返回会话")
+                                                .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    session.activate();
+                                                }),
+                                        )
+                                    })
                                     .when_some(rtt_label, |el, rtt| {
                                         el.child(
                                             div()

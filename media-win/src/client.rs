@@ -10,7 +10,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     ptr::{null, null_mut},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
@@ -82,6 +82,7 @@ const WM_APP_REFRESH_OVERLAYS: u32 = WM_APP + 4;
 const WM_APP_HOTKEY: u32 = WM_APP + 5;
 /// 后台绘制线程合成好了工具条 / 状态角标的新一帧，交给窗口线程贴上去（`UpdateLayeredWindow`）。
 const WM_APP_PRESENT: u32 = WM_APP + 6;
+const WM_APP_ACTIVATE: u32 = WM_APP + 7;
 const HOTKEY_CONTROL: usize = 1;
 const HOTKEY_FULLSCREEN: usize = 2;
 const HOTKEY_QUIT: usize = 3;
@@ -261,11 +262,14 @@ struct HandleDrag {
     moved: bool,
 }
 
-/// 窗口过程和键盘钩子是全局回调，只能从这里拿到状态。同一时间只有一个活跃会话窗口。
-static CURRENT: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
+thread_local! {
+    // 每个会话有自己的窗口线程。主窗口和三个浮层的窗口过程都在创建它们的线程上执行，
+    // 包括 CreateWindowExW 还没返回 HWND 时同步发来的消息。
+    static WINDOW_SESSION: std::cell::OnceCell<Arc<Shared>> = const { std::cell::OnceCell::new() };
+}
 
 fn current() -> Option<Arc<Shared>> {
-    CURRENT.lock().clone()
+    WINDOW_SESSION.try_with(|slot| slot.get().cloned()).ok().flatten()
 }
 
 impl Shared {
@@ -579,6 +583,10 @@ impl Shared {
     }
 
     fn sync_overlays(&self) {
+        // 浮层是独立的弹出窗口，不应在主窗口尚未显示时弹出来。
+        if unsafe { IsWindowVisible(self.hwnd()) } == 0 {
+            return;
+        }
         let streaming = self.is_streaming();
         let shown = self.toolbar_shown();
         let mode = self.stats_mode();
@@ -1335,6 +1343,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             shared.push_window_event(SessionWindowEvent::CancelOrClose);
             return 0;
         }
+        WM_APP_ACTIVATE => {
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+            }
+            return 0;
+        }
         WM_APP_QUIT => {
             *shared.closed_size.lock() = unsafe { normal_logical_size(hwnd, &shared) };
             // 先停掉后台绘制线程（关通道并等它退出），再销毁它会用到的浮层窗口
@@ -1357,6 +1374,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return 0;
         }
         WM_DESTROY => {
+            shared.hwnd.store(0, Ordering::Relaxed);
             let old = shared.hcursor.swap(0, Ordering::Relaxed);
             unsafe {
                 if old != 0 {
@@ -1513,6 +1531,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_KILLFOCUS => {
             if control {
                 shared.release_all();
+            } else {
+                // 仅观看时也记录了本地快捷键的修饰键，切换窗口后可能收不到抬键。
+                shared.pressed.lock().clear();
             }
         }
         WM_MOUSEMOVE => {
@@ -1633,19 +1654,57 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+// 所有会话共用一个低级键盘钩子，每次按键只查前台窗口。最后一个窗口退出时才卸载。
+struct KeyboardHook {
+    tid: u32,
+    thread: JoinHandle<()>,
+    windows: HashMap<usize, Weak<Shared>>,
+}
+
+static KEYBOARD: Mutex<Option<KeyboardHook>> = Mutex::new(None);
+
+fn register_keyboard(shared: &Arc<Shared>) {
+    let mut slot = KEYBOARD.lock();
+    if slot.is_none() {
+        let Some((tid, thread)) = spawn_keyboard_hook() else { return };
+        *slot = Some(KeyboardHook { tid, thread, windows: HashMap::new() });
+    }
+    if let Some(hook) = slot.as_mut() {
+        hook.windows.insert(shared.hwnd() as usize, Arc::downgrade(shared));
+    }
+}
+
+fn unregister_keyboard(hwnd: HWND, shared: &Arc<Shared>) {
+    let mut slot = KEYBOARD.lock();
+    let Some(hook) = slot.as_mut() else { return };
+    // 销毁到消息循环退出之间，系统可能已把同一个 HWND 分给新窗口。
+    if let Some(window) = hook.windows.get(&(hwnd as usize))
+        && window.as_ptr() == Arc::as_ptr(shared)
+    {
+        hook.windows.remove(&(hwnd as usize));
+    }
+    if hook.windows.is_empty() {
+        let hook = slot.take().unwrap();
+        drop(slot); // 钩子可能也在查表，不能拿着锁等它退出
+        unsafe { PostThreadMessageW(hook.tid, WM_QUIT, 0, 0) };
+        let _ = hook.thread.join();
+    }
+}
+
+fn keyboard_target(hwnd: HWND) -> Option<Arc<Shared>> {
+    KEYBOARD.lock().as_ref()?.windows.get(&(hwnd as usize))?.upgrade()
+}
+
 /// 低级键盘钩子：窗口在前台且处于串流状态时拦截按键并转发给主机。
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let pass = || unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
     if code != HC_ACTION as i32 {
         return pass();
     }
-    let Some(shared) = current() else {
+    let Some(shared) = keyboard_target(unsafe { GetForegroundWindow() }) else {
         return pass();
     };
     if !shared.is_streaming() || shared.menu_open.load(Ordering::Relaxed) {
-        return pass();
-    }
-    if unsafe { GetForegroundWindow() } != shared.hwnd() {
         return pass();
     }
     let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
@@ -1656,11 +1715,15 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         return pass();
     };
 
-    let chord = {
-        let pressed = shared.pressed.lock();
-        let any = |a: u16, b: u16| pressed.contains(&a) || pressed.contains(&b);
-        any(0xE0, 0xE4) && any(0xE1, 0xE5) && any(0xE2, 0xE6)
-    };
+    // 和 WM_KILLFOCUS 的 ReleaseAll 串行，避免切走后又给原窗口补发一次按下。
+    let mut pressed = shared.pressed.lock();
+    let hwnd = shared.hwnd();
+    if hwnd.is_null() || unsafe { GetForegroundWindow() } != hwnd {
+        drop(pressed);
+        return pass();
+    }
+    let any = |a: u16, b: u16| pressed.contains(&a) || pressed.contains(&b);
+    let chord = any(0xE0, 0xE4) && any(0xE1, 0xE5) && any(0xE2, 0xE6);
     let is_modifier = (0xE0..=0xE7).contains(&hid);
     if chord && matches!(hid, HID_Z | HID_F | HID_Q) {
         if down {
@@ -1670,13 +1733,12 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 HID_F => HOTKEY_FULLSCREEN,
                 _ => HOTKEY_QUIT,
             };
-            unsafe { PostMessageW(shared.hwnd(), WM_APP_HOTKEY, which, 0) };
+            unsafe { PostMessageW(hwnd, WM_APP_HOTKEY, which, 0) };
         }
         return 1;
     }
     let control = shared.control.load(Ordering::Relaxed);
     if is_modifier || control {
-        let mut pressed = shared.pressed.lock();
         if down {
             pressed.insert(hid);
         } else {
@@ -1684,6 +1746,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         }
     }
     if !control {
+        drop(pressed);
         return pass();
     }
     shared.send(InputEvent::Key { hid, down });
@@ -1788,6 +1851,9 @@ fn ui_thread(
     initial_size: Option<(u32, u32)>,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
+    WINDOW_SESSION.with(|slot| {
+        let _ = slot.set(shared.clone());
+    });
     unsafe {
         let hinstance = GetModuleHandleW(null());
         let main_cls = wide("GgycClientWindow");
@@ -1815,43 +1881,39 @@ fn ui_thread(
             LR_DEFAULTCOLOR | LR_SHARED,
         ) as HICON;
 
-        RegisterClassW(&WNDCLASSW {
-            style: CS_DBLCLKS,
-            lpfnWndProc: Some(wnd_proc),
-            hInstance: hinstance,
-            hIcon: big_icon,
-            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: GetStockObject(BLACK_BRUSH),
-            lpszClassName: main_cls.as_ptr(),
-            ..std::mem::zeroed()
-        });
-        RegisterClassW(&WNDCLASSW {
-            lpfnWndProc: Some(DefWindowProcW),
-            hInstance: hinstance,
-            hbrBackground: GetStockObject(BLACK_BRUSH),
-            lpszClassName: vh_cls.as_ptr(),
-            ..std::mem::zeroed()
-        });
-        RegisterClassW(&WNDCLASSW {
-            lpfnWndProc: Some(toolbar_proc),
-            hInstance: hinstance,
-            hCursor: LoadCursorW(null_mut(), IDC_HAND),
-            lpszClassName: tb_cls.as_ptr(),
-            ..std::mem::zeroed()
-        });
-        RegisterClassW(&WNDCLASSW {
-            lpfnWndProc: Some(handle_proc),
-            hInstance: hinstance,
-            hCursor: LoadCursorW(null_mut(), IDC_HAND),
-            lpszClassName: hd_cls.as_ptr(),
-            ..std::mem::zeroed()
-        });
-        RegisterClassW(&WNDCLASSW {
-            lpfnWndProc: Some(stats_proc),
-            hInstance: hinstance,
-            hCursor: LoadCursorW(null_mut(), IDC_HAND),
-            lpszClassName: st_cls.as_ptr(),
-            ..std::mem::zeroed()
+        // 窗口类属于整个进程。不能在一个会话结束时注销，其他线程可能正在建窗。
+        static CLASSES: std::sync::Once = std::sync::Once::new();
+        CLASSES.call_once(|| {
+            RegisterClassW(&WNDCLASSW {
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinstance,
+                hIcon: big_icon,
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                hbrBackground: GetStockObject(BLACK_BRUSH),
+                lpszClassName: main_cls.as_ptr(),
+                ..std::mem::zeroed()
+            });
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: hinstance,
+                hbrBackground: GetStockObject(BLACK_BRUSH),
+                lpszClassName: vh_cls.as_ptr(),
+                ..std::mem::zeroed()
+            });
+            for (name, proc) in [
+                (&tb_cls, toolbar_proc as _),
+                (&hd_cls, handle_proc as _),
+                (&st_cls, stats_proc as _),
+            ] {
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(proc),
+                    hInstance: hinstance,
+                    hCursor: LoadCursorW(null_mut(), IDC_HAND),
+                    lpszClassName: name.as_ptr(),
+                    ..std::mem::zeroed()
+                });
+            }
         });
 
         let mut rc = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
@@ -1972,7 +2034,7 @@ fn ui_thread(
                 RenderJob::Stats => target.render_stats_now(),
             }
         }).map_err(|err| diag::warn!("win-client: cannot start overlay render thread: {err}")).ok();
-        let hook = spawn_keyboard_hook();
+        register_keyboard(&shared);
         SetTimer(hwnd, CHILD_TIMER, 300, None);
         SetTimer(hwnd, OVERLAY_TIMER, 60, None);
         // 单元测试也走真实的窗口过程，保持隐藏以免抢走用户焦点。
@@ -1988,17 +2050,9 @@ fn ui_thread(
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if let Some((tid, thread)) = hook {
-            PostThreadMessageW(tid, WM_QUIT, 0, 0);
-            let _ = thread.join();
-        }
+        unregister_keyboard(hwnd, &shared);
         // 正常情况下 WM_APP_QUIT 已经停掉了后台绘制线程；窗口被别的方式销毁时在这里补上
         shared.stop_overlay_renderer();
-        UnregisterClassW(main_cls.as_ptr(), hinstance);
-        UnregisterClassW(vh_cls.as_ptr(), hinstance);
-        UnregisterClassW(tb_cls.as_ptr(), hinstance);
-        UnregisterClassW(st_cls.as_ptr(), hinstance);
-        UnregisterClassW(hd_cls.as_ptr(), hinstance);
     }
 }
 
@@ -2006,8 +2060,8 @@ fn ui_thread(
 /// 断线或失败时在同一个窗口内展示重连/失败诊断页。
 pub struct WinSessionHandle {
     shared: Arc<Shared>,
-    ui: Option<JoinHandle<()>>,
-    closed: bool,
+    // 只在关闭时取一次线程句柄。向窗口投递消息无需等待解码管线初始化或拆除。
+    ui: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl WinSessionHandle {
@@ -2088,35 +2142,31 @@ impl WinSessionHandle {
             handle_drag: Mutex::new(None),
             on_handle_moved: Mutex::new(None),
         });
-        {
-            let mut current = CURRENT.lock();
-            if current.is_some() { bail!("会话窗口已经打开"); }
-            *current = Some(shared.clone());
-        }
-        let clear_current = || {
-            let mut current = CURRENT.lock();
-            if current.as_ref().is_some_and(|v| Arc::ptr_eq(v, &shared)) { current.take(); }
-        };
-
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (thread_shared, thread_title) = (shared.clone(), title);
         let ui = std::thread::Builder::new()
             .name("ggyc-win-ui".into())
             .spawn(move || ui_thread(thread_shared, thread_title, initial_size, ready_tx))
-            .inspect_err(|_| clear_current())
             .context("创建会话窗口线程失败")?;
         match ready_rx.recv() {
             Ok(Ok(())) => {}
             failure => {
                 let _ = ui.join();
-                clear_current();
                 match failure {
                     Ok(Err(err)) => bail!(err),
                     _ => bail!("会话窗口线程意外退出"),
                 }
             }
         }
-        Ok(Self { shared, ui: Some(ui), closed: false })
+        Ok(Self { shared, ui: Mutex::new(Some(ui)) })
+    }
+
+    /// 从主界面切回这个会话，最小化的窗口先还原。
+    pub fn activate(&self) {
+        let hwnd = self.shared.hwnd();
+        if !hwnd.is_null() {
+            unsafe { PostMessageW(hwnd, WM_APP_ACTIVATE, 0, 0) };
+        }
     }
 
     pub fn set_stage(&self, stage: SessionStage) {
@@ -2178,23 +2228,17 @@ impl WinSessionHandle {
         })
     }
 
-    pub fn close(&mut self) {
-        if self.closed {
-            return;
-        }
-        self.closed = true;
+    pub fn close(&self) {
+        let Some(ui) = self.ui.lock().take() else { return };
         let hwnd = self.shared.hwnd();
         if !hwnd.is_null() {
             unsafe { PostMessageW(hwnd, WM_APP_QUIT, 0, 0) };
         }
-        if let Some(ui) = self.ui.take() {
-            let _ = ui.join();
-        }
+        let _ = ui.join();
         let old = self.shared.hcursor.swap(0, Ordering::Relaxed);
         if old != 0 {
             unsafe { DestroyIcon(old as HICON) };
         }
-        *CURRENT.lock() = None;
     }
 
     /// 这台设备记住的角标样子（会话开始前调用，不触发通知）。
@@ -2978,7 +3022,7 @@ impl VideoSink for WinVideoSink {
         // 准点线程收完手里的帧就退出
         self.reset_video();
         *self.shared.input_tx.lock() = None;
-        if let Some(mut win) = self.owned_window.take() {
+        if let Some(win) = self.owned_window.take() {
             win.close();
         }
         Ok(())
@@ -3106,3 +3150,6 @@ fn retain_capture_until_the_last_mouse_button_is_up() {
     for down in [1, 2, 0x10, 0x20, 0x40, 3] { assert!(!no_mouse_buttons(down)); }
     assert!(no_mouse_buttons(0x0001_000c));
 }
+
+#[cfg(test)]
+mod multi_session_tests;

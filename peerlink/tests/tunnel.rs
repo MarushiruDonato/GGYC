@@ -132,6 +132,43 @@ async fn paired_devices_get_a_direct_tunnel_and_strangers_are_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn one_shared_endpoint_keeps_two_device_tunnels_independent() {
+    let root = scratch("multi");
+    let client = Store::at(root.join("client")).unwrap();
+    let a = Store::at(root.join("a")).unwrap();
+    let b = Store::at(root.join("b")).unwrap();
+    for (name, host) in [("a", &a), ("b", &b)] {
+        client.add_device(name, host.secret_key().unwrap().public()).unwrap();
+        host.add_device("client", client.secret_key().unwrap().public()).unwrap();
+    }
+    let shared = tunnel::bind_shared(&client).await.unwrap();
+    let ep_a = tunnel::bind_host(&a).await.unwrap();
+    let ep_b = tunnel::bind_host(&b).await.unwrap();
+    let (sink, _) = recorder();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(ep_a.online(), ep_b.online());
+        let (ca, cb, ha, hb) = tokio::try_join!(
+            tunnel::connect(&shared, &client, "a", transport(), &sink),
+            tunnel::connect(&shared, &client, "b", transport(), &sink),
+            tunnel::accept(&ep_a, &a, transport(), &sink),
+            tunnel::accept(&ep_b, &b, transport(), &sink),
+        ).unwrap();
+        ca.1.conn.send_datagram(bytes_of(b"first")).unwrap();
+        cb.1.conn.send_datagram(bytes_of(b"second")).unwrap();
+        assert_eq!(&ha.1.conn.read_datagram().await.unwrap()[..], b"first");
+        assert_eq!(&hb.1.conn.read_datagram().await.unwrap()[..], b"second");
+        ca.1.close().await;
+        drop(ha);
+        assert!(!shared.is_closed());
+        hb.1.conn.send_datagram(bytes_of(b"still here")).unwrap();
+        assert_eq!(&cb.1.conn.read_datagram().await.unwrap()[..], b"still here");
+        cb.1.close().await;
+    }).await.unwrap();
+    tokio::join!(shared.close(), ep_a.close(), ep_b.close());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn temporary_code_connects_without_pairing_after_approval() {
     let host_store = Store::at(scratch("temp-host")).unwrap();
     let client_store = Store::at(scratch("temp-client")).unwrap();

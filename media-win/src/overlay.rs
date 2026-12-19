@@ -1882,7 +1882,9 @@ pub fn cursor_in_top_trigger(main_hwnd: HWND, currently_visible: bool, center: f
         } else {
             (cw / 3, cw * 2 / 3)
         };
+        // 多个会话窗口重叠时，只让鼠标实际指向的窗口（含它的视频子窗口和浮层）响应。
         rx >= x0.max(0) && rx <= x1.min(cw) && ry >= 0 && ry <= zone_h
+            && GetAncestor(WindowFromPoint(pt), GA_ROOTOWNER) == main_hwnd
     }
 }
 
