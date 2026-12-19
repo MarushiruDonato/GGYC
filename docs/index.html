@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4faff">
+  <title>GG远程 · 低延迟的 Windows 远程桌面</title>
+  <meta name="description" content="GG远程是一款开源的 Windows 远程桌面软件。无需账号，局域网自动发现，公网 P2P 直连，支持硬件编解码、多设备会话和无人值守。">
+  <link rel="icon" href="./assets/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./site.js" defer></script>
+</head>
+<body id="top">
+  <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="symbols" aria-hidden="true">
+    <symbol id="github" viewBox="0 0 24 24">
+      <path fill="currentColor" stroke="none" d="M12 .8a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.55v-2.14c-3.21.7-3.89-1.36-3.89-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.72.08-.7.08-.7 1.16.09 1.77 1.2 1.77 1.2 1.02 1.76 2.68 1.25 3.34.96.1-.74.4-1.25.73-1.54-2.56-.29-5.25-1.28-5.25-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.47.11-3.06 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.76 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.59.23 2.77.12 3.06a4.48 4.48 0 0 1 1.18 3.1c0 4.42-2.7 5.39-5.27 5.68.42.37.78 1.07.78 2.15v3.12c0 .3.21.66.79.55A11.5 11.5 0 0 0 12 .8Z"/>
+    </symbol>
+    <symbol id="arrow-out" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10"/></symbol>
+    <symbol id="cursor" viewBox="0 0 24 24"><path d="m3 3 7 18 3-8 8-3L3 3Zm10 10 7 7"/></symbol>
+    <symbol id="view" viewBox="0 0 24 24"><path d="M2 12q10-16 20 0-10 16-20 0Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></symbol>
+  </svg>
+
+  <header class="header">
+    <div class="wrap bar">
+      <a class="brand" href="#top" aria-label="GG远程首页">
+        <img src="./assets/logo.svg" alt="" width="46" height="39">
+        <span>GG远程</span>
+      </a>
+      <nav aria-label="页面导航" id="main-nav">
+        <a href="#features">功能亮点</a>
+        <a href="#guide">快速上手</a>
+        <a href="#faq">常见问题</a>
+        <a href="https://github.com/MarushiruDonato/GGYC/releases">更新日志<svg class="icon" aria-hidden="true"><use href="#arrow-out"/></svg></a>
+      </nav>
+      <a class="github" href="https://github.com/MarushiruDonato/GGYC" aria-label="在 GitHub 上查看 GG远程">
+        <svg class="icon" aria-hidden="true"><use href="#github"/></svg>GitHub
+      </a>
+      <button type="button" id="menu" aria-label="展开导航" aria-controls="main-nav" aria-expanded="false">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18M3 12h18M3 19h18"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero" aria-labelledby="product">
+      <div class="wrap hero-layout">
+        <div class="intro">
+          <h1 id="product"><span>GG</span>远程<img class="pointer pixel" src="./assets/pointer.png" alt="" width="72" height="64"></h1>
+          <p class="subtitle">低延迟的 Windows 远程桌面</p>
+          <p class="description">无需账号，配对后就能连回家里或公司的电脑。<br>画面和声音在设备间直接传输，不走中继。</p>
+          <div class="actions">
+            <a class="button primary" href="https://github.com/MarushiruDonato/GGYC/releases/latest">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" stroke="none" d="M1 1h10.2v10.2H1zm11.8 0H23v10.2H12.8zM1 12.8h10.2V23H1zm11.8 0H23V23H12.8z"/>
+              </svg>
+              下载 Windows 版
+            </a>
+            <a class="button secondary" href="#guide">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 6c-3-2-6-2-10-1v14c4-1 7-1 10 1 3-2 6-2 10-1V5c-4-1-7-1-10 1Zm0 0v14"/>
+              </svg>
+              快速上手
+            </a>
+          </div>
+          <p class="version">Windows 10 / 11 (x64) <b aria-hidden="true">·</b> 在 GitHub 下载最新版</p>
+        </div>
+        <a class="preview" href="./assets/main.webp" aria-haspopup="dialog" aria-label="放大查看 GG远程主窗口截图">
+          <img src="./assets/main.webp" alt="GG远程主窗口，选中的客厅游戏主机在线，可远程控制、仅观看或进行网络测试" width="1715" height="1118" fetchpriority="high">
+          <span class="expand"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
+        </a>
+      </div>
+    </section>
+
+    <section class="wrap features" id="features" aria-label="功能亮点">
+      <article>
+        <img class="pixel" src="./assets/direct.png" width="72" height="64" alt="">
+        <h2>点对点直连</h2>
+        <p>局域网内自动发现设备，在公网通过 UDP 打洞实现 P2P 直连。</p>
+      </article>
+      <article>
+        <img class="pixel" src="./assets/speed.png" width="72" height="64" alt="">
+        <h2>低延迟串流</h2>
+        <p>硬件编解码，最高支持 4K 和 144&nbsp;fps，码率随网络自动调整。</p>
+      </article>
+      <article>
+        <img class="pixel" src="./assets/trust.png" width="72" height="64" alt="">
+        <h2>免账号配对</h2>
+        <p>用 8 位配对码添加常用设备。临时帮忙时，可以只连接一次。</p>
+      </article>
+      <article>
+        <img class="pixel" src="./assets/night.png" width="72" height="64" alt="">
+        <h2>无人值守</h2>
+        <p>安装系统服务后，电脑锁屏或开机未登录时也能远程操作。</p>
+      </article>
+    </section>
+
+    <section class="guide" id="guide" aria-labelledby="guide-title">
+      <div class="wrap">
+        <h2 id="guide-title" class="heading">快速上手</h2>
+        <p class="lead">在两台电脑上安装 GG远程，选择适合你的连接方式。</p>
+        <div class="modes" role="radiogroup" aria-label="连接方式">
+          <input class="sr-only" id="pair" type="radio" name="mode" checked>
+          <input class="sr-only" id="once" type="radio" name="mode">
+          <input class="sr-only" id="lan" type="radio" name="mode">
+          <div class="segments">
+            <label for="pair">设备配对</label>
+            <label for="once">临时连接</label>
+            <label for="lan">局域网</label>
+          </div>
+
+          <div class="method pairing">
+            <ol>
+              <li><h3>允许远程控制</h3><p>在被控电脑上进入「本机」，打开「允许远程控制」。</p></li>
+              <li><h3>用 8 位配对码添加设备</h3><p>两台电脑都点左上角的「+」。一台显示本机配对码，另一台选择「输入对方配对码」，填好后点「开始配对」。</p></li>
+              <li><h3>从设备列表连接</h3><p>选中已配对的电脑，点「远程控制」或「仅观看」。下次连接无需再输入配对码。</p></li>
+            </ol>
+            <div class="example" aria-hidden="true">
+              <div class="window">
+                <div class="window-title">添加设备<span class="bridge"></span><svg class="icon"><use href="#close"/></svg></div>
+                <div class="mock-tabs"><span>本机配对码</span><span>输入对方配对码</span></div>
+                <div class="code"><strong>K7QM-3XFD</strong>示例配对码</div>
+                <div class="waiting">等待对方输入…</div>
+                <div class="mock-buttons"><span>重新生成</span><span>复制配对码</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="method temporary">
+            <ol>
+              <li><h3>获取临时连接码</h3><p>请对方在「本机」打开「允许远程控制」，把临时连接码告诉你。</p></li>
+              <li><h3>发起一次连接</h3><p>在你的电脑上打开「临时连接」，输入对方提供的临时连接码，点「远程控制」。</p></li>
+              <li><h3>等对方确认</h3><p>默认需要对方在 30 秒内点「允许」。连接结束后，双方都不会保存对方的设备。</p></li>
+            </ol>
+            <div class="example" aria-hidden="true">
+              <div class="window">
+                <div class="window-title">临时连接<span class="bridge"></span></div>
+                <p>请对方在本机页上把「临时连接码」告诉你，连上前对方要点一次「允许」。</p>
+                <div class="code"><strong>H6FR-9NXP</strong>示例临时连接码</div>
+                <div class="mock-buttons"><span><svg class="icon"><use href="#cursor"/></svg>远程控制</span><span><svg class="icon"><use href="#view"/></svg>仅观看</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="method network">
+            <ol>
+              <li><h3>连入同一网络</h3><p>将两台电脑接入同一个路由器，在要连接的电脑上打开「允许远程控制」。</p></li>
+              <li><h3>查找附近的电脑</h3><p>进入「局域网」，GG远程会自动查找设备。如果列表中没有目标电脑，也可以手动输入它的局域网 IP 地址。</p></li>
+              <li><h3>选择操作模式</h3><p>点「远程控制」使用键盘和鼠标操作对方的电脑。只想看看画面时，选「仅观看」。</p></li>
+            </ol>
+            <div class="example" aria-hidden="true">
+              <div class="window">
+                <div class="window-title">局域网<span class="bridge"></span></div>
+                <p>自动列出同一网络里开着「允许远程控制」的电脑，不用填地址。</p>
+                <div class="device">
+                  <svg class="icon"><use href="#monitor"/></svg>
+                  <div><strong>客厅游戏主机</strong>192.168.1.18</div>
+                  <span class="waiting">已配对</span>
+                </div>
+                <div class="mock-buttons"><span><svg class="icon"><use href="#cursor"/></svg>远程控制</span><span><svg class="icon"><use href="#view"/></svg>仅观看</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section class="faq wrap" id="faq" aria-labelledby="faq-title">
+      <h2 class="heading" id="faq-title">常见问题</h2>
+      <details>
+        <summary>需要什么系统和显卡？</summary>
+        <p>当前发布版支持 Windows 10 / 11（x64）。被控电脑的显卡需要支持硬件编码，可使用 NVIDIA、AMD 或 Intel 显卡。GG远程支持 H.264 和 HEVC，实际分辨率和帧率取决于硬件、显示器和网络状况。</p>
+      </details>
+      <details>
+        <summary>为什么安装时会出现 Windows SmartScreen 提示？</summary>
+        <p>当前安装包没有代码签名，Windows 可能会提示发布者未知。请从<a href="https://github.com/MarushiruDonato/GGYC/releases/latest">官方发布页</a>下载 .exe 安装包，核对同版本的 SHA-256 校验值，确认文件来源后再安装。</p>
+      </details>
+      <details>
+        <summary>在外面能连回家里的电脑吗？</summary>
+        <p>可以尝试公网 P2P 直连。家里的电脑需要保持开机、联网，并开启「允许远程控制」。如果双方的网络环境不允许 UDP 打洞，连接就会失败。GG远程不会回退到中继，此时可打开「诊断」查看网络状况。</p>
+      </details>
+      <details>
+        <summary>配对后，连接还需要对方同意吗？</summary>
+        <p>常用设备配对后可以直接互连，请仅与信任的设备配对。需要撤销权限时，在设备页的「…」菜单中取消配对。只帮别人处理一次问题时，建议使用「临时连接」。</p>
+      </details>
+      <details>
+        <summary>可以同时连接多台电脑吗？</summary>
+        <p>可以。保留当前会话窗口，回到主界面选择另一台电脑连接。每台电脑有独立窗口，键盘和快捷键只作用于前台会话。同一台被控电脑同时只接受一个控制方。</p>
+      </details>
+      <details>
+        <summary>远程操作时可以使用哪些功能？</summary>
+        <p>支持键盘、鼠标、系统声音和多显示器切换。安装系统服务后还可以操作登录界面、锁屏和 UAC 确认框。当前版本暂不支持文件传输、剪贴板同步和远程 Ctrl+Alt+Del。</p>
+      </details>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <a class="brand" href="#top"><img src="./assets/logo.svg" alt="" width="39" height="33">GG远程</a>
+      <a class="license" href="https://github.com/MarushiruDonato/GGYC/blob/master/LICENSE">GPL-3.0-or-later</a>
+      <a href="https://github.com/MarushiruDonato/GGYC">GitHub</a>
+      <a href="https://github.com/MarushiruDonato/GGYC/issues">问题反馈</a>
+      <a class="up" href="#top" aria-label="回到顶部"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></a>
+    </div>
+  </footer>
+
+  <dialog class="viewer" aria-label="GG远程主窗口截图">
+    <button class="close" type="button" aria-label="关闭截图" autofocus><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button>
+    <div class="image-scroll">
+      <button class="zoom" type="button" aria-label="放大截图" aria-pressed="false">
+        <img src="./assets/main.webp" alt="GG远程中客厅游戏主机的连接状态和画面、声音预设" width="1715" height="1118">
+      </button>
+    </div>
+  </dialog>
+</body>
+</html>
