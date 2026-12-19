@@ -1,0 +1,256 @@
+//! 仅本机回环。使用正式双方的协议与身份握手，画面和键鼠都由隔离的测试后端接管。
+use crate::{Core, Request, media::Action};
+use anyhow::Result;
+use bytes::Bytes;
+use peerlink::{Store, lan_auth};
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, mpsc},
+    time::Duration,
+};
+use stream_host::{
+    CaptureConfig, EncodedFrame, InputInjector, InputTarget, PipelineEvent, VideoPipeline,
+    VideoPipelineFactory, run_host_session,
+};
+use stream_proto::{InputEvent, LanServer, MonitorInfo, VideoProfile};
+
+struct Pipeline;
+impl VideoPipeline for Pipeline {
+    fn update_profile(
+        &self,
+        _: VideoProfile,
+        _: Option<u32>,
+        _: Option<i32>,
+        _: u32,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn force_keyframe(&self) -> Result<()> {
+        Ok(())
+    }
+    fn set_bitrate_kbps(&self, _: u32) -> Result<()> {
+        Ok(())
+    }
+    fn current_bitrate_kbps(&self) -> u32 {
+        12_000
+    }
+}
+#[derive(Clone)]
+struct TestHost(mpsc::Sender<InputEvent>);
+impl InputInjector for TestHost {
+    fn inject(&mut self, event: InputEvent, _: InputTarget) {
+        let _ = self.0.send(event);
+    }
+    fn release_all(&mut self) {
+        let _ = self.0.send(InputEvent::ReleaseAll);
+    }
+}
+impl VideoPipelineFactory for TestHost {
+    fn enumerate_monitors(&self) -> Vec<MonitorInfo> {
+        vec![MonitorInfo {
+            index: 0,
+            name: "Test".into(),
+            width: 1920,
+            height: 1080,
+            is_primary: true,
+        }]
+    }
+    fn display_layout_fingerprint(&self) -> Vec<(isize, i32, i32, i32, i32)> {
+        vec![(1, 0, 0, 1920, 1080)]
+    }
+    fn create_input_injector(&self) -> Option<Box<dyn InputInjector>> {
+        Some(Box::new(self.clone()))
+    }
+    fn create(
+        &self,
+        _: &CaptureConfig,
+        tx: tokio::sync::mpsc::Sender<PipelineEvent>,
+    ) -> Result<Box<dyn VideoPipeline>> {
+        tokio::spawn(async move {
+            let clock = stream_proto::clock::MonotonicClock::new();
+            loop {
+                let frame = EncodedFrame {
+                    data: Bytes::from(vec![0x56; 8_192]),
+                    is_keyframe: true,
+                    capture_ts_us: clock.now_us(),
+                    capture_us: 100,
+                    encode_us: 100,
+                };
+                if tx.send(PipelineEvent::Frame(frame)).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        });
+        Ok(Box::new(Pipeline))
+    }
+}
+
+fn connect(target: Value, control: bool) -> Request {
+    serde_json::from_value(json!({"op":"start","id":11,"task":{
+        "kind":"connect","name":"Android","target":target,"control":control,"codecs":["h264"],
+        "preset":{"height":1080,"fps":60,"quality":"standard","follow":false,"latency":"low_latency","audio":false,"offset":0}
+    }})).unwrap()
+}
+
+#[test]
+fn cancelling_a_probe_frees_the_slot_before_the_next_event_poll() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let core = Core::open(dir.path().to_owned())?;
+    // 无效 ID 和地址保证不发起网络请求。即使任务已产生错误，名额也要到 close 才释放。
+    core.request(Request::Start {
+        id: 22,
+        task: crate::network::Task::Probe {
+            name: "Android".into(),
+            device: "?".into(),
+        },
+    })?;
+    let old_events = core.jobs.lock()[&22].events.clone();
+    let connection = || connect(json!({"kind":"lan","addr":"invalid-address"}), true);
+    assert!(core.request(connection()).is_err());
+    core.request(Request::Close { id: 22 })?;
+    core.request(connection())?;
+    core.request(Request::Close { id: 22 })?;
+    assert!(core.media(11).is_some());
+    assert!(old_events.next().is_none());
+    core.request(Request::Close { id: 11 })?;
+    Ok(())
+}
+
+#[test]
+fn closing_wakes_a_blocked_event_consumer_and_discards_late_events() -> Result<()> {
+    let events = Arc::new(crate::Events::default());
+    let reader = events.clone();
+    let (tx, rx) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        // 持锁报到，确保 close 一定在消费者进入 wait 之后才有机会拿到锁。
+        let mut queue = reader.queue.lock();
+        tx.send(()).unwrap();
+        let result = reader.ready.wait_for(&mut queue, Duration::from_secs(3));
+        assert!(!result.timed_out() && queue.closed);
+    });
+    rx.recv()?;
+    events.close();
+    events.send(json!({"kind":"progress"}));
+    thread.join().unwrap();
+    assert!(events.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn authenticated_lan_video_input_and_release() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = Store::at(dir.path().join("host"))?;
+    let core = Core::open(dir.path().join("client"))?;
+    let host_id = host.secret_key()?.public();
+    core.network.store.add_device("Test", host_id)?;
+    host.add_device("Android", core.network.store.secret_key()?.public())?;
+    let server = core
+        .runtime
+        .block_on(async { LanServer::bind("127.0.0.1:0".parse()?) })?;
+    let addr = server.local_addr();
+    let (tx, rx) = mpsc::channel();
+    let host_task = core.runtime.spawn(async move {
+        let conn = server.accept().await.unwrap().await?;
+        let handshake = lan_auth::identify(&conn, &host, "Test").await?;
+        handshake.finish(true, "").await?;
+        let summary = run_host_session(conn, Arc::new(TestHost(tx)), Default::default()).await?;
+        Ok::<_, anyhow::Error>(summary.frames_sent)
+    });
+    core.request(connect(
+        json!({"kind":"lan","addr":addr,"expected":host_id.to_string()}),
+        false,
+    ))?;
+    let session = core.media(11).unwrap();
+    let key = InputEvent::Key {
+        hid: 0xe0,
+        down: true,
+    };
+    session.action(Action::Foreground { enabled: true })?;
+    session.action(Action::Surface { enabled: true })?;
+    assert!(!session.send(key));
+    let packet = session
+        .take(false, Duration::from_secs(5))
+        .expect("timeout receiving reassembled video");
+    assert_eq!(packet.data, vec![0x56; 8192]);
+    session.action(Action::Displayed {
+        epoch: packet.meta[4],
+    })?;
+    assert!(!session.send(key), "仅观看不可操作");
+    session.action(Action::Control { enabled: true })?;
+    assert!(session.send(key));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2))?, key);
+    session.action(Action::Foreground { enabled: false })?;
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2))?,
+        InputEvent::ReleaseAll
+    );
+    assert!(!session.send(key));
+    session.action(Action::Foreground { enabled: true })?;
+    session.action(Action::Surface { enabled: false })?;
+    session.action(Action::Surface { enabled: true })?;
+    assert!(!session.action(Action::Displayed {
+        epoch: packet.meta[4],
+    })?);
+    assert!(!session.send(key), "重建前的过期回调不能恢复输入");
+    let probe = Request::Start {
+        id: 22,
+        task: crate::network::Task::Probe {
+            name: "Android".into(),
+            device: host_id.to_string(),
+        },
+    };
+    assert!(core.request(probe).is_err());
+    core.request(Request::Close { id: 11 })?;
+    let sent = core
+        .runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(4), host_task).await })???;
+    assert!(sent > 0);
+    Ok(())
+}
+
+#[test]
+fn malformed_discovered_identity_does_not_fall_back_to_manual_ip() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let core = Core::open(dir.path().to_owned())?;
+    core.request(connect(
+        json!({"kind":"lan","addr":"127.0.0.1:50680","expected":"?"}),
+        true,
+    ))?;
+    let events = core.jobs.lock()[&11].events.clone();
+    let failure = events
+        .next()
+        .expect("invalid identity must fail before attempting network I/O");
+    assert_eq!(failure["kind"], "error");
+    assert!(failure["message"].as_str().unwrap().contains("ID"));
+    Ok(())
+}
+
+#[test]
+fn private_store_survives_restart_and_forget_uses_exact_id() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let remote = Store::at(dir.path().join("remote"))?.secret_key()?.public();
+    let path = dir.path().join("app");
+    let core = Core::open(path.clone())?;
+    core.network.store.add_device("Test", remote)?;
+    let info = core.request(Request::Info)?;
+    drop(core);
+    let core = Core::open(path)?;
+    assert_eq!(info, core.request(Request::Info)?);
+    assert!(
+        core.request(Request::Forget {
+            device: "Test".into()
+        })
+        .is_err()
+    );
+    core.request(Request::Rename {
+        device: remote.to_string(),
+        name: "工作站".into(),
+    })?;
+    assert_eq!(core.request(Request::Info)?["devices"][0]["name"], "工作站");
+    core.request(Request::Forget {
+        device: remote.to_string(),
+    })?;
+    assert_eq!(core.request(Request::Info)?["devices"], json!([]));
+    Ok(())
+}

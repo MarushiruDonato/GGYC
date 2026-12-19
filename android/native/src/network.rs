@@ -1,0 +1,353 @@
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use peerlink::{Event, Sink, code::ShortCode, doctor, lan_auth, pair, punch::Tunnel, tunnel};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use stream_client::{ClientOptions, RouteKind, run_client_session};
+use stream_proto::{
+    ChainHop, Codec, LatencyMode, Quality, VideoProfile, discovery, probe, stream_transport_config,
+};
+use tokio::task::JoinSet;
+
+use crate::{Events, Job, Network, media::AndroidSink, parse_id, report};
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Task {
+    Listen {
+        name: String,
+    },
+    Join {
+        name: String,
+        code: String,
+    },
+    Discover,
+    Online {
+        active: Option<String>,
+    },
+    Doctor,
+    Probe {
+        name: String,
+        device: String,
+    },
+    Connect {
+        name: String,
+        target: Target,
+        control: bool,
+        preset: Preset,
+        codecs: Vec<Codec>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Target {
+    Device {
+        device: String,
+    },
+    Lan {
+        addr: String,
+        expected: Option<String>,
+    },
+    Temp {
+        code: String,
+    },
+}
+
+#[derive(Deserialize, Clone, Copy)]
+pub(crate) struct Preset {
+    pub height: u16,
+    pub fps: u8,
+    pub quality: Quality,
+    pub codec: Option<Codec>,
+    pub follow: bool,
+    pub latency: LatencyMode,
+    pub audio: bool,
+    pub offset: i32,
+}
+
+impl Preset {
+    pub fn profile(self) -> Result<VideoProfile> {
+        let profile = VideoProfile {
+            height: self.height,
+            fps: self.fps,
+            quality: self.quality,
+            codec: self.codec.unwrap_or(Codec::H264),
+        };
+        ensure!(
+            profile.is_valid() && matches!(profile.codec, Codec::H264 | Codec::Hevc),
+            "画面档位不受支持"
+        );
+        Ok(profile)
+    }
+}
+
+fn address(raw: &str) -> Result<SocketAddr> {
+    let raw = raw.trim();
+    let addr = raw
+        .parse::<IpAddr>()
+        .map(|ip| SocketAddr::new(ip, 50680))
+        .or_else(|_| raw.parse::<SocketAddr>())
+        .context("请输入有效的 IP 地址，可附加端口")?;
+    ensure!(
+        addr.port() != 0 && !addr.ip().is_multicast() && !addr.ip().is_unspecified(),
+        "无效的主机地址"
+    );
+    Ok(addr)
+}
+
+impl Events {
+    fn progress(&self, step: u8, text: impl AsRef<str>) {
+        self.send(json!({"kind":"progress","step":step,"text":text.as_ref()}));
+    }
+
+    fn sink(self: &Arc<Self>, rounds: Arc<AtomicU32>) -> Sink {
+        let events = self.clone();
+        Arc::new(move |e| match e {
+            Event::PairCode {
+                code,
+                expires_in_secs,
+            } => events.send(json!({"kind":"code","code":code,"seconds":expires_in_secs})),
+            Event::PairRejected { failures, max } => {
+                events.progress(0, format!("口令错误 {failures}/{max} 次"))
+            }
+            Event::PairError { error } => events.progress(0, error),
+            Event::SignalingOffline => events.progress(0, "信令还未上线，对方可能找不到此设备"),
+            Event::Connecting { device } => events.progress(0, format!("正在联系 {device}…")),
+            Event::AwaitingApproval => events.progress(0, "等待对方允许，最多 30 秒…"),
+            Event::Exchanging => events.progress(1, "正在交换候选地址…"),
+            Event::PunchRound { round, max } => {
+                rounds.store(round, Ordering::Relaxed);
+                events.progress(2, format!("第 {round} / {max} 轮 UDP 打洞直连"))
+            }
+            Event::Retrying { error } => events.progress(2, error),
+            Event::Connected { .. } => events.progress(3, "直连已建立"),
+            _ => {}
+        })
+    }
+}
+
+impl Network {
+    async fn endpoint(&self) -> Result<&tunnel::Endpoint> {
+        self.endpoint
+            .get_or_try_init(|| tunnel::bind_client(&self.store))
+            .await
+    }
+
+    fn chain(&self, name: &str) -> Result<Vec<ChainHop>> {
+        Ok(vec![ChainHop {
+            name: stream_proto::chain::display_name(name),
+            ids: vec![self.store.secret_key()?.public().to_string()],
+        }])
+    }
+
+    async fn paired(
+        &self,
+        device: &str,
+        sink: &Sink,
+    ) -> Result<(Tunnel, peerlink::punch::PunchReport)> {
+        let id = parse_id(device)?;
+        ensure!(
+            self.store.devices()?.iter().any(|d| d.id == id),
+            "此设备已取消配对"
+        );
+        let (peer, tunnel, report) = tunnel::connect(
+            self.endpoint().await?,
+            &self.store,
+            &id.to_string(),
+            stream_transport_config(),
+            sink,
+        )
+        .await?;
+        ensure!(peer.id == id, "已配对设备身份不符");
+        Ok((tunnel, report))
+    }
+
+    async fn connect(
+        &self,
+        target: Target,
+        name: &str,
+        job: &Job,
+        rounds: Arc<AtomicU32>,
+    ) -> Result<Tunnel> {
+        let sink = job.events.sink(rounds.clone());
+        let (tunnel, verified, warning) = match target {
+            Target::Lan { addr, expected } => {
+                let addr = address(&addr)?;
+                // 发现报文带有 ID 时绝不回退为手填 IP。
+                let expected = expected.as_deref().map(parse_id).transpose()?;
+                job.events.progress(1, format!("与 {addr} 建立 QUIC 连接…"));
+                let (endpoint, conn) = stream_proto::connect_lan(addr).await?;
+                job.events
+                    .progress(2, "正在核对身份，未配对时需要对方允许…");
+                let host = lan_auth::prove_expect(&conn, &self.store.secret_key()?, name, expected)
+                    .await?;
+                let paired = host.paired(&self.store)?.is_some();
+                let warning = (!paired && expected.is_none()).then(|| {
+                    format!(
+                        "手动地址 {addr} 未配对，请核对电脑 ID {}…",
+                        &host.id.to_string()[..8]
+                    )
+                });
+                (
+                    Tunnel { conn, endpoint },
+                    paired && expected.is_some(),
+                    warning,
+                )
+            }
+            Target::Device { device } => (self.paired(&device, &sink).await?.0, true, None),
+            Target::Temp { code } => {
+                let code = ShortCode::parse(&code)?;
+                (
+                    tunnel::connect_temp(
+                        self.endpoint().await?,
+                        code.as_str(),
+                        name,
+                        stream_transport_config(),
+                        &sink,
+                    )
+                    .await?
+                    .0,
+                    false,
+                    None,
+                )
+            }
+        };
+        job.events.send(json!({"kind":"linked","verified":verified,"warning":warning,"rounds":rounds.load(Ordering::Relaxed),"route":RouteKind::from_ip(tunnel.peer_addr().ip()).label()}));
+        job.events.progress(3, "正在等待第一帧画面…");
+        Ok(tunnel)
+    }
+
+    pub(super) async fn run(&self, job: &Job, task: Task) -> Result<Value> {
+        let rounds = Arc::new(AtomicU32::new(0));
+        let events = &job.events;
+        match task {
+            Task::Discover => {
+                let hosts = discovery::discover(Duration::from_millis(850)).await?;
+                let hosts: Vec<_> = hosts
+                    .into_iter()
+                    .filter_map(|h| {
+                        let addr = h.addrs.first()?;
+                        Some(json!({"name":h.name,"id":h.device_id,"addr":addr.to_string()}))
+                    })
+                    .collect();
+                Ok(json!({"hosts":hosts}))
+            }
+            Task::Online { active } => {
+                let mut checks = JoinSet::new();
+                let mut online = Vec::new();
+                for peer in self.store.devices()? {
+                    if active.as_ref().is_some_and(|id| id == &peer.id.to_string()) {
+                        continue;
+                    }
+                    let endpoint = self.endpoint().await?.clone();
+                    checks.spawn(async move {
+                        (peer.id, tunnel::probe_online(&endpoint, peer.id).await)
+                    });
+                }
+                while let Some(check) = checks.join_next().await {
+                    let (id, available) = check?;
+                    if available {
+                        online.push(id.to_string())
+                    }
+                }
+                Ok(json!({"online":online}))
+            }
+            Task::Listen { name } => {
+                let saved = pair::listen(&self.store, None, &name, &events.sink(rounds)).await?;
+                Ok(json!({"name":saved}))
+            }
+            Task::Join { name, code } => {
+                let code = ShortCode::parse(&code)?;
+                let saved = pair::join_with(
+                    self.endpoint().await?,
+                    &self.store,
+                    None,
+                    code.as_str(),
+                    &name,
+                )
+                .await?;
+                Ok(json!({"name":saved}))
+            }
+            Task::Doctor => Ok(report::doctor(
+                doctor::run_with(self.endpoint().await?).await,
+            )),
+            Task::Probe { name, device } => {
+                let (tunnel, punch) = self.paired(&device, &events.sink(rounds.clone())).await?;
+                events.send(report::route(
+                    tunnel.peer_addr(),
+                    &punch,
+                    rounds.load(Ordering::Relaxed),
+                ));
+                let results = probe::run_client(&tunnel.conn, &self.chain(&name)?, false, &|p| {
+                    events.send(report::probe(&p.results, p.phase, &p.detail));
+                })
+                .await;
+                tunnel.close().await;
+                Ok(report::probe(
+                    &results?,
+                    probe::ProbePhase::Up,
+                    "网络测试完成",
+                ))
+            }
+            Task::Connect {
+                name,
+                target,
+                preset,
+                codecs,
+                ..
+            } => {
+                ensure!(
+                    !codecs.is_empty()
+                        && codecs
+                            .iter()
+                            .all(|c| matches!(c, Codec::H264 | Codec::Hevc)),
+                    "本机没有可用的视频解码器"
+                );
+                let options = ClientOptions {
+                    desired_profile: preset.profile()?,
+                    preferred_codec: preset.codec,
+                    follow_host_resolution: preset.follow,
+                    latency_mode: preset.latency,
+                    audio: preset.audio,
+                    audio_offset_ms: stream_client::clamp_audio_offset(preset.offset),
+                    chain: self.chain(&name)?,
+                    ..Default::default()
+                };
+                let tunnel = self.connect(target, &name, job, rounds.clone()).await?;
+                let media = job.media.as_ref().context("会话未就绪")?;
+                let sink = AndroidSink::new(media.clone(), events.clone(), codecs, preset);
+                let result = run_client_session(tunnel.conn.clone(), Box::new(sink), options).await;
+                let ended = matches!(tunnel.conn.close_reason(),Some(quinn::ConnectionError::ApplicationClosed(ref close)) if stream_proto::host_ended_on_purpose(&close.reason));
+                tunnel.close().await;
+                if ended || result.as_ref().is_ok_and(|s| s.host_ended) {
+                    return Ok(json!({"ended":true,"message":result.err().map(|e|e.to_string())}));
+                }
+                let summary = result?;
+                Ok(json!({"ended":false,"closed":summary.user_closed}))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn numeric_addresses_only() {
+        assert_eq!(address(" 192.168.1.1 ").unwrap().port(), 50680);
+        assert_eq!(address("::1").unwrap().port(), 50680);
+        assert_eq!(address("[::1]:54321").unwrap().port(), 54321);
+        for bad in ["host", "0.0.0.0", "192.168.1.2:0", "224.0.0.1", ""] {
+            assert!(address(bad).is_err())
+        }
+    }
+}

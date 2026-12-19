@@ -2358,6 +2358,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "ggyc-android"
+version = "0.1.2"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
+ "jni 0.22.4",
+ "ndk-context",
+ "parking_lot",
+ "peerlink",
+ "quinn",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "stream-client",
+ "stream-host",
+ "stream-proto",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "ghash"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

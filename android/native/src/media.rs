@@ -1,0 +1,629 @@
+//! 网络线程不能等待 MediaCodec 或 AudioTrack。每个消费者有一个有界队列，
+//! 视频落后时丢弃整组依赖帧，由共享的关键帧退避器恢复。
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use crate::{Events, network::Preset};
+use anyhow::{Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use parking_lot::{Condvar, Mutex};
+use serde::Deserialize;
+use serde_json::json;
+use stream_client::{
+    DecodeSample, HudSnapshot, LocalInputReceiver, LocalInputSender, UiAction, VideoSink,
+    input_channel,
+};
+use stream_proto::{Codec, CompletedFrame, CursorShape, InputEvent};
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Action {
+    Control { enabled: bool },
+    Foreground { enabled: bool },
+    Surface { enabled: bool },
+    Preparing { epoch: i64 },
+    Displayed { epoch: i64 },
+    Keyframe,
+    Preset { preset: Preset },
+    Monitor { index: i32 },
+}
+
+pub(crate) struct Packet {
+    pub data: Bytes,
+    /// 编码（0 AVC/1 HEVC/2 Opus）、序号、采集时间、关键帧、画面代次、档位高度。
+    pub meta: [i64; 6],
+    due: Instant,
+}
+
+#[derive(Default)]
+struct Queue {
+    packets: Mutex<VecDeque<Packet>>,
+    ready: Condvar,
+}
+
+impl Queue {
+    fn take(&self, timeout: Duration) -> Option<Packet> {
+        let deadline = Instant::now() + timeout;
+        let mut packets = self.packets.lock();
+        loop {
+            let now = Instant::now();
+            if packets.front().is_some_and(|p| p.due <= now) {
+                return packets.pop_front();
+            }
+            if now >= deadline {
+                return None;
+            }
+            let due = packets.front().map_or(deadline, |p| p.due.min(deadline));
+            self.ready.wait_until(&mut packets, due);
+        }
+    }
+}
+
+struct Input {
+    tx: LocalInputSender,
+    control: bool,
+    foreground: bool,
+    surface: bool,
+    rendered: bool,
+    released: bool,
+    epoch: i64,
+    waiting_key: bool,
+}
+
+impl Input {
+    fn release(&mut self) {
+        if !self.released {
+            self.tx.send(InputEvent::ReleaseAll);
+            self.released = true;
+        }
+    }
+    fn enabled(&self) -> bool {
+        self.control && self.foreground && self.surface && self.rendered
+    }
+    fn invalidate(&mut self) {
+        if self.rendered {
+            self.release()
+        }
+        self.rendered = false;
+        self.waiting_key = true;
+        self.epoch += 1;
+    }
+}
+
+pub(crate) struct Media {
+    input: Mutex<Input>,
+    receiver: Mutex<Option<LocalInputReceiver>>,
+    actions: Mutex<VecDeque<UiAction>>,
+    preset: Mutex<Preset>,
+    events: Arc<Events>,
+    samples: Mutex<Vec<DecodeSample>>,
+    keyframe: AtomicBool,
+    video: Queue,
+    audio: Queue,
+}
+
+impl Media {
+    pub fn new(control: bool, preset: Preset, events: Arc<Events>) -> Self {
+        let (tx, rx) = input_channel();
+        Self {
+            input: Mutex::new(Input {
+                tx,
+                control,
+                foreground: false,
+                surface: false,
+                rendered: false,
+                released: false,
+                epoch: 0,
+                waiting_key: true,
+            }),
+            receiver: Mutex::new(Some(rx)),
+            actions: Mutex::new(VecDeque::from([UiAction::SetControl(control)])),
+            preset: Mutex::new(preset),
+            events,
+            samples: Mutex::default(),
+            keyframe: AtomicBool::new(false),
+            video: Queue::default(),
+            audio: Queue::default(),
+        }
+    }
+
+    pub fn started(&self) -> bool {
+        self.receiver.lock().is_none()
+    }
+
+    pub fn send(&self, event: InputEvent) -> bool {
+        let mut input = self.input.lock();
+        if event == InputEvent::ReleaseAll {
+            input.release();
+            return true;
+        }
+        if input.enabled() {
+            input.released = false;
+            input.tx.send(event);
+            return true;
+        }
+        false
+    }
+
+    pub fn take(&self, audio: bool, timeout: Duration) -> Option<Packet> {
+        if audio {
+            self.audio.take(timeout)
+        } else {
+            self.video.take(timeout)
+        }
+    }
+
+    pub fn decoded(&self, frame_id: u32, capture_ts_us: u64, elapsed_us: u64) {
+        let mut samples = self.samples.lock();
+        if samples.len() < 512 {
+            samples.push(DecodeSample {
+                frame_id,
+                capture_ts_us,
+                decode_ms: elapsed_us as f64 / 1000.,
+                decoded_at: Instant::now(),
+            });
+        }
+    }
+
+    fn reset(&self, surface: Option<bool>, recovering: Option<bool>) {
+        let mut input = self.input.lock();
+        if let Some(on) = surface {
+            input.surface = on
+        }
+        let was_rendered = input.rendered;
+        input.invalidate();
+        self.video.packets.lock().clear();
+        // 首次开流已从关键帧开始。恢复 Surface 才需要额外向宿主请求。
+        self.keyframe
+            .store(input.surface && self.started(), Ordering::Release);
+        if surface.is_none() && (was_rendered || recovering.is_some()) {
+            self.events.send(json!({"kind":"recovering","epoch":input.epoch,"active":recovering.unwrap_or(false)}));
+        }
+    }
+
+    pub fn stop(&self) {
+        self.reset(Some(false), None);
+        self.audio.packets.lock().clear();
+        let mut actions = self.actions.lock();
+        actions.clear();
+        actions.push_back(UiAction::Quit);
+    }
+
+    pub fn action(&self, action: Action) -> Result<bool> {
+        match action {
+            Action::Control { enabled } => {
+                let mut input = self.input.lock();
+                if !enabled {
+                    input.release()
+                }
+                input.control = enabled;
+                self.actions.lock().push_back(UiAction::SetControl(enabled));
+            }
+            Action::Foreground { enabled } => {
+                let mut input = self.input.lock();
+                if !enabled {
+                    input.release()
+                }
+                input.foreground = enabled;
+            }
+            Action::Surface { enabled } => self.reset(Some(enabled), None),
+            Action::Keyframe => self.reset(None, None),
+            Action::Preparing { epoch } | Action::Displayed { epoch } => {
+                let mut input = self.input.lock();
+                if input.epoch != epoch || !input.surface || input.waiting_key {
+                    return Ok(false);
+                }
+                let ready = matches!(action, Action::Displayed { .. });
+                if !ready && input.rendered {
+                    input.release();
+                }
+                input.rendered = ready;
+            }
+            Action::Monitor { index } => {
+                ensure!(index >= -1, "无效的显示器");
+                self.actions.lock().push_back(UiAction::SetMonitor(index));
+                self.reset(None, None);
+            }
+            Action::Preset { preset: p } => {
+                let profile = p.profile()?;
+                let mut previous = self.preset.lock();
+                let mut actions = self.actions.lock();
+                // 切换声音、延迟等选项时保留协商出的帧率、编码和跟随状态。
+                let changed_profile = previous.height != p.height
+                    || previous.fps != p.fps
+                    || previous.quality != p.quality
+                    || (previous.follow && !p.follow);
+                if changed_profile {
+                    actions.push_back(UiAction::SetProfile(profile));
+                }
+                if previous.follow != p.follow || (p.follow && changed_profile) {
+                    actions.push_back(UiAction::SetFollowHostResolution(p.follow));
+                }
+                if p.codec != previous.codec
+                    && let Some(codec) = p.codec
+                {
+                    actions.push_back(UiAction::SetCodec(codec))
+                }
+                if previous.latency != p.latency {
+                    actions.push_back(UiAction::SetLatencyMode(p.latency));
+                }
+                if previous.offset != p.offset {
+                    actions.push_back(UiAction::SetAudioOffset(p.offset));
+                }
+                if previous.audio != p.audio {
+                    actions.push_back(UiAction::SetAudio(p.audio));
+                    self.audio.packets.lock().clear();
+                }
+                *previous = p;
+            }
+        }
+        Ok(true)
+    }
+}
+
+pub(crate) struct AndroidSink {
+    media: Arc<Media>,
+    events: Arc<Events>,
+    codecs: Vec<Codec>,
+    height: u16,
+    offset: i32,
+    delay: Duration,
+    next_audio: Option<u32>,
+    recovering: bool,
+}
+
+impl AndroidSink {
+    pub fn new(media: Arc<Media>, events: Arc<Events>, codecs: Vec<Codec>, preset: Preset) -> Self {
+        Self {
+            media,
+            events,
+            codecs,
+            height: preset.height,
+            offset: 0,
+            delay: Duration::ZERO,
+            next_audio: None,
+            recovering: false,
+        }
+    }
+
+    fn push_audio_at(&mut self, seq: u32, payload: &[u8], now: Instant) {
+        let preset = self.media.preset.lock();
+        if !preset.audio {
+            return;
+        }
+        let mut queue = self.media.audio.packets.lock();
+        drop(preset);
+        // 一包 10 ms，除有意播放延迟外最多积压 60 ms。降低延迟后也一次裁掉多余旧包。
+        let hold = self.delay + Duration::from_millis(self.offset.max(0) as u64);
+        let capacity = 6 + (hold.as_millis() / 10).min(58) as usize;
+        let gap = self
+            .next_audio
+            .map_or(0, |next| seq.wrapping_sub(next) as i32);
+        if gap < 0 && (queue.is_empty() || gap.unsigned_abs() > capacity as u32) {
+            return;
+        }
+        // 队列只跨几十个序号，用回绕差排序。重复包不占用容量，也不挤掉有效的队首。
+        let at = queue.partition_point(|p| seq.wrapping_sub(p.meta[1] as u32) as i32 > 0);
+        if queue.get(at).is_some_and(|p| p.meta[1] == i64::from(seq)) {
+            return;
+        }
+        if gap >= 0 {
+            self.next_audio = Some(seq.wrapping_add(1));
+        }
+        // 只有跳号时才为迟到的相邻包留出 3 ms，正常低延迟路径不额外等待。
+        let wait = if gap > 0 {
+            hold.max(Duration::from_millis(3))
+        } else {
+            hold
+        };
+        let due = now + wait;
+        let due = queue.get(at).map_or(due, |next| due.min(next.due));
+        queue.insert(
+            at,
+            Packet {
+                data: Bytes::copy_from_slice(payload),
+                due,
+                meta: [2, seq.into(), 0, 0, 0, 0],
+            },
+        );
+        while queue.len() > capacity {
+            queue.pop_front();
+        }
+        self.media.audio.ready.notify_one();
+    }
+}
+
+impl VideoSink for AndroidSink {
+    fn supported_codecs(&self) -> Vec<Codec> {
+        self.codecs.clone()
+    }
+    fn take_input_events(&mut self) -> Option<LocalInputReceiver> {
+        self.media.receiver.lock().take()
+    }
+    fn poll_ui_action(&mut self) -> Option<UiAction> {
+        let mut action = self.media.actions.lock().pop_front()?;
+        if let UiAction::SetProfile(profile) = &mut action {
+            // 跟随时切换帧率或画质不应先跳回原来的固定分辨率。
+            if self.media.preset.lock().follow {
+                profile.height = self.height;
+            } else {
+                self.height = profile.height;
+            }
+        }
+        Some(action)
+    }
+    fn take_keyframe_request(&mut self) -> bool {
+        self.media.keyframe.swap(false, Ordering::AcqRel)
+    }
+    fn drain_decode_samples(&mut self) -> Vec<DecodeSample> {
+        std::mem::take(&mut *self.media.samples.lock())
+    }
+    fn set_playout_delay(&mut self, delay: Option<Duration>) {
+        self.delay = delay.unwrap_or_default()
+    }
+    fn set_audio_offset(&mut self, ms: i32) {
+        self.offset = stream_client::clamp_audio_offset(ms)
+    }
+
+    fn check_video_health(&mut self, recovering: bool) -> Result<()> {
+        if self.recovering != recovering {
+            self.recovering = recovering;
+            self.media.reset(None, Some(recovering));
+        }
+        Ok(())
+    }
+
+    fn push_encoded(&mut self, frame: &CompletedFrame) -> Result<()> {
+        self.push_encoded_at(frame, None)
+    }
+    fn push_encoded_at(&mut self, frame: &CompletedFrame, due: Option<Instant>) -> Result<()> {
+        let mut input = self.media.input.lock();
+        if !input.surface || self.recovering {
+            return Ok(());
+        }
+        let mut queue = self.media.video.packets.lock();
+        let now = Instant::now();
+        // 预留 144 fps 下最多 350 ms 有意缓冲，额外只允许 8 帧积压。
+        let extra = Duration::from_millis((-self.offset).max(0) as u64);
+        let due = due.unwrap_or(now) + extra;
+        let capacity =
+            8 + (due.saturating_duration_since(now).as_secs_f64() * 144.).ceil() as usize;
+        if queue.len() >= capacity.min(64)
+            || queue.iter().map(|p| p.data.len()).sum::<usize>() > 24 * 1024 * 1024
+        {
+            queue.clear();
+            input.invalidate();
+            self.events
+                .send(json!({"kind":"recovering","epoch":input.epoch,"active":false}));
+            self.media
+                .keyframe
+                .store(!frame.is_keyframe, Ordering::Release);
+        }
+        if input.waiting_key && !frame.is_keyframe {
+            return Ok(());
+        }
+        input.waiting_key = false;
+        queue.push_back(Packet {
+            data: frame.payload.clone(),
+            due,
+            meta: [
+                frame.codec as i64,
+                frame.frame_id.into(),
+                frame.capture_ts_us as i64,
+                frame.is_keyframe.into(),
+                input.epoch,
+                self.height.into(),
+            ],
+        });
+        self.media.video.ready.notify_one();
+        Ok(())
+    }
+
+    fn push_audio(&mut self, seq: u32, payload: &[u8]) {
+        self.push_audio_at(seq, payload, Instant::now());
+    }
+
+    fn set_remote_cursor(&mut self, shape: &CursorShape, width: u32) {
+        if shape.is_valid() {
+            self.events.send(json!({"kind":"cursor","w":shape.width,"h":shape.height,"x":shape.hot_x,"y":shape.hot_y,
+                "scale":shape.scale_percent,"source":width,"rgba":STANDARD.encode(&shape.rgba)}));
+        }
+    }
+    fn set_remote_cursor_visible(&mut self, visible: bool) {
+        self.events
+            .send(json!({"kind":"visible","visible":visible}));
+    }
+    fn update_hud(&mut self, h: &HudSnapshot) {
+        self.height = h.active_profile.height;
+        self.events.send(json!({"kind":"hud","label":h.profile_label,"profile":h.active_profile,"follow":h.follow_host_resolution,
+            "monitors":h.monitors,"monitor":h.active_monitor,"route":h.route_kind.label(),"codecs":h.available_codecs,
+            "fps":h.fps,"rx":h.rx_mbps,"kbps":h.encoder_kbps,"limited":h.bandwidth_limited,"time":h.elapsed_secs,
+            "rtt":h.rtt_ms,"history":h.rtt_history,"loss":h.net_loss_pct,"finalLoss":h.final_loss_pct,
+            "capture":h.capture_ms,"encode":h.encode_ms,"decode":h.decode_ms,"endToEnd":h.capture_to_decode_ms,
+            "playout":h.playout_ms,"offset":h.audio_offset_ms,"audio":h.audio_enabled,"latency":h.latency_mode}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stream_proto::{LatencyMode, Quality};
+
+    fn sink() -> (Arc<Media>, AndroidSink) {
+        let preset = Preset {
+            height: 1080,
+            fps: 60,
+            follow: true,
+            quality: Quality::Standard,
+            codec: None,
+            audio: true,
+            latency: LatencyMode::LowLatency,
+            offset: 0,
+        };
+        let events = Arc::new(Events::default());
+        let media = Arc::new(Media::new(true, preset, events.clone()));
+        let mut sink = AndroidSink::new(media.clone(), events, vec![Codec::H264], preset);
+        assert_eq!(sink.poll_ui_action(), Some(UiAction::SetControl(true)));
+        (media, sink)
+    }
+
+    fn frame(key: bool) -> CompletedFrame {
+        CompletedFrame {
+            frame_id: 10,
+            capture_ts_us: 1,
+            codec: Codec::H264,
+            is_keyframe: key,
+            payload: Bytes::from_static(b"frame"),
+        }
+    }
+
+    const KEY: InputEvent = InputEvent::Key { hid: 4, down: true };
+
+    #[test]
+    fn only_a_newly_rendered_keyframe_can_restore_input() -> Result<()> {
+        let (media, mut sink) = sink();
+        let _receiver = sink.take_input_events().unwrap();
+        media.action(Action::Surface { enabled: true })?;
+        media.action(Action::Foreground { enabled: true })?;
+        sink.push_encoded(&frame(false))?;
+        assert!(media.take(false, Duration::ZERO).is_none());
+        sink.push_encoded(&frame(true))?;
+        let epoch = media.take(false, Duration::ZERO).unwrap().meta[4];
+        assert!(!media.send(KEY));
+        assert!(media.action(Action::Displayed { epoch })?);
+        assert!(media.send(KEY));
+        assert!(media.action(Action::Preparing { epoch })?);
+        assert!(!media.send(KEY));
+        assert!(media.action(Action::Displayed { epoch })?);
+        sink.check_video_health(true)?;
+        sink.push_encoded(&frame(true))?;
+        assert!(media.take(false, Duration::ZERO).is_none());
+        assert!(!media.send(KEY));
+        sink.check_video_health(false)?;
+        assert!(sink.take_keyframe_request());
+        assert!(!sink.take_keyframe_request());
+        sink.push_encoded(&frame(true))?;
+        let fresh = media.take(false, Duration::ZERO).unwrap().meta[4];
+        assert_ne!(epoch, fresh);
+        assert!(!media.action(Action::Displayed { epoch })?);
+        assert!(!media.send(KEY));
+        assert!(media.action(Action::Displayed { epoch: fresh })?);
+        assert!(media.send(KEY));
+        media.action(Action::Monitor { index: 1 })?;
+        assert!(!media.send(KEY));
+        assert_eq!(sink.poll_ui_action(), Some(UiAction::SetMonitor(1)));
+        Ok(())
+    }
+
+    #[test]
+    fn video_backpressure_drops_dependencies_and_requests_a_keyframe() -> Result<()> {
+        let (media, mut sink) = sink();
+        media.action(Action::Surface { enabled: true })?;
+        sink.push_encoded(&frame(true))?;
+        for _ in 0..10 {
+            sink.push_encoded(&frame(false))?;
+        }
+        assert!(media.take(false, Duration::ZERO).is_none());
+        assert!(sink.take_keyframe_request());
+        sink.push_encoded(&frame(true))?;
+        assert_eq!(media.take(false, Duration::ZERO).unwrap().meta[3], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn mute_does_not_renegotiate_video_and_follow_uses_actual_height() -> Result<()> {
+        let (media, mut sink) = sink();
+        let mut preset = *media.preset.lock();
+        sink.height = 1440;
+        sink.push_audio(0, b"sample");
+        preset.audio = false;
+        media.action(Action::Preset { preset })?;
+        assert_eq!(sink.poll_ui_action(), Some(UiAction::SetAudio(false)));
+        assert_eq!(sink.poll_ui_action(), None);
+        sink.push_audio(1, b"late sample");
+        assert!(media.take(true, Duration::ZERO).is_none());
+        preset.fps = 90;
+        media.action(Action::Preset { preset })?;
+        let Some(UiAction::SetProfile(profile)) = sink.poll_ui_action() else {
+            panic!("missing profile update")
+        };
+        assert_eq!((profile.height, profile.fps), (1440, 90));
+        assert_eq!(
+            sink.poll_ui_action(),
+            Some(UiAction::SetFollowHostResolution(true))
+        );
+        assert_eq!(sink.poll_ui_action(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn low_latency_audio_has_six_slots_and_corrects_adjacent_reordering() {
+        let (media, mut sink) = sink();
+        let now = Instant::now();
+        for seq in 0..1000 {
+            sink.push_audio_at(seq, b"audio", now);
+        }
+        sink.push_audio_at(1001, b"after", now);
+        sink.push_audio_at(1000, b"missing", now + Duration::from_millis(1));
+        sink.push_audio_at(1000, b"duplicate", now + Duration::from_millis(2));
+        sink.push_audio_at(600, b"obsolete", now);
+        let queue = media.audio.packets.lock();
+        assert_eq!(queue.len(), 6);
+        assert_eq!(
+            queue.iter().map(|p| p.meta[1]).collect::<Vec<_>>(),
+            (996..=1001).collect::<Vec<_>>()
+        );
+        assert_eq!(queue[4].data, &b"missing"[..]);
+        assert_eq!(queue[0].due, now);
+        assert_eq!(queue[4].due, now + Duration::from_millis(1));
+        assert_eq!(queue[5].due, now + Duration::from_millis(3));
+    }
+
+    #[test]
+    fn audio_reordering_crosses_wrap_and_reduces_buffer_after_offset_change() {
+        let (media, mut sink) = sink();
+        sink.set_playout_delay(Some(Duration::from_millis(30)));
+        sink.set_audio_offset(55);
+        for seq in u32::MAX - 20..u32::MAX {
+            sink.push_audio(seq, b"normal");
+        }
+        sink.push_audio(0, b"after");
+        sink.push_audio(u32::MAX, b"before");
+        sink.push_audio(0, b"duplicate");
+        {
+            let queue = media.audio.packets.lock();
+            assert_eq!(queue.len(), 14);
+            assert_eq!(queue[12].meta[1], i64::from(u32::MAX));
+            assert_eq!(queue[13].meta[1], 0);
+            assert_eq!(queue[13].data, &b"after"[..]);
+        }
+        sink.set_playout_delay(None);
+        sink.set_audio_offset(-100);
+        sink.push_audio(1, b"fresh");
+        let queue = media.audio.packets.lock();
+        assert_eq!(queue.len(), 6);
+        assert_eq!(queue.back().unwrap().meta[1], 1);
+    }
+
+    #[test]
+    fn bounded_audio_keeps_latest_packets_and_respects_delay() {
+        let (media, mut sink) = sink();
+        sink.set_audio_offset(100);
+        for i in 0..80 {
+            sink.push_audio(i, b"audio");
+        }
+        assert_eq!(media.audio.packets.lock().len(), 16);
+        assert_eq!(media.audio.packets.lock().front().unwrap().meta[1], 64);
+        assert!(media.take(true, Duration::ZERO).is_none());
+        assert!(media.take(true, Duration::from_millis(350)).is_some());
+        media.stop();
+        assert!(media.audio.packets.lock().is_empty());
+    }
+}
