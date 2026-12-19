@@ -1,0 +1,63 @@
+package io.ggyc.android
+
+import android.content.Context
+import android.os.Build
+import androidx.core.content.edit
+import org.json.JSONObject
+
+internal class Preferences(app: Context) {
+    private val data = app.getSharedPreferences("ggyc", Context.MODE_PRIVATE)
+
+    private inline fun <reified T : Enum<T>> enum(key: String, default: T) =
+        enumValues<T>().firstOrNull { it.name == data.getString(key, null) } ?: default
+
+    private fun json(key: String): JSONObject? =
+        data.getString(key, null)?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+    fun settings() = Settings(
+        name = data.getString("name", null) ?: Build.MODEL.takeIf { it.isNotBlank() } ?: "Android",
+        preset = preset(null) ?: Preset(),
+        mode = enum("mode", ControlMode.Pad),
+        sensitivity = data.getFloat("sensitivity", 1f).coerceIn(.5f, 3f),
+        natural = data.getBoolean("natural", true),
+        pinchZoom = data.getBoolean("pinchZoom", true),
+        vibrate = data.getBoolean("vibrate", true),
+        keyHaptics = data.getBoolean("keyHaptics", true),
+        dock = enum("dock", Dock.Right),
+        volume = enum("volume", VolumeKeys.Local),
+        hardwareInput = data.getBoolean("hardwareInput", true),
+        scale = enum("scale", ScaleMode.Fit),
+        stayAwake = data.getBoolean("stayAwake", true),
+        hardwareVideo = data.getBoolean("hardwareVideo", true),
+        idleMinutes = data.getInt("idle", 0),
+    )
+
+    fun save(settings: Settings) = with(settings) {
+        data.edit {
+            putString("name", name).putString("preset", preset.toJson().toString())
+                .putString("mode", mode.name).putFloat("sensitivity", sensitivity)
+                .putBoolean("natural", natural).putBoolean("vibrate", vibrate)
+                .putBoolean("pinchZoom", pinchZoom).putBoolean("keyHaptics", keyHaptics)
+                .putString("dock", dock.name).putString("volume", volume.name)
+                .putBoolean("hardwareInput", hardwareInput).putString("scale", scale.name)
+                .putBoolean("stayAwake", stayAwake).putBoolean("hardwareVideo", hardwareVideo)
+                .putInt("idle", idleMinutes)
+        }
+    }
+
+    fun preset(id: String?) = json(if (id == null) "preset" else "preset/$id")?.let(Preset::parse)
+
+    fun savePreset(id: String, value: Preset) =
+        data.edit { putString("preset/$id", value.toJson().toString()) }
+
+    fun lastLink(id: String) = json("last/$id")?.let {
+        LastLink(it.text("route"), it.number("rtt"), it.optInt("rounds"), it.optInt("height"), it.optInt("fps"))
+    }
+
+    fun saveLink(id: String, link: LastLink) = with(link) {
+        val json = obj("route" to route, "rtt" to rtt, "rounds" to rounds, "height" to height, "fps" to fps)
+        data.edit { putString("last/$id", json.toString()) }
+    }
+
+    fun clear(id: String) = data.edit { remove("preset/$id").remove("last/$id") }
+}
