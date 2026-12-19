@@ -7,3 +7,13 @@
 /dist
 /third_party/gstreamer
 /third_party/gstreamer.new
+/android/.gradle/
+/android/.kotlin/
+/android/.idea/
+/android/local.properties
+/android/build/
+/android/app/build/
+/android/app/release/
+/android/**/*.jks
+/android/**/*.keystore
+/android/**/keystore.properties
