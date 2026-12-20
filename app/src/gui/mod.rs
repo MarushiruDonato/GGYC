@@ -620,7 +620,7 @@ impl GgycApp {
                             )
                             .child(pixel_dot(6.0, host_dot_col)),
                     )
-                    .when(cfg!(target_os = "windows"), |el| {
+                    .when(cfg!(any(target_os = "windows", target_os = "macos")), |el| {
                         let backend = self.backend.clone();
                         el.child(
                             div().on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -632,7 +632,7 @@ impl GgycApp {
                                     .color(c_blue())
                                     .on_click(move |checked, _, _| {
                                         let v = *checked;
-                                        backend.update_settings(|s| s.allow_host = v);
+                                        backend.set_host_enabled(v);
                                     }),
                             ),
                         )
@@ -1275,7 +1275,7 @@ impl Render for GgycApp {
             .flex()
             .bg(gpui_kit::transparent_black())
             .text_color(c_ink())
-            .font_family("Microsoft YaHei UI")
+            .font_family(if cfg!(target_os = "macos") { "PingFang SC" } else { "Microsoft YaHei UI" })
             .child(self.render_sidebar(cx))
             .child(
                 div()
@@ -1515,5 +1515,7 @@ pub fn run_gui(start_in_tray: bool) -> Result<()> {
         });
 
     backend.stop_host();
+    #[cfg(target_os = "macos")]
+    backend.wait_for_host_shutdown();
     backend.flush_settings()
 }

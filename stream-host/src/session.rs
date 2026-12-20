@@ -51,9 +51,11 @@ const RTX_MAX_BACKLOG: Duration = Duration::from_millis(50);
 /// 线路突然变窄时（码率还没降下来），队列里一度积了 2 秒多的画面，全部发完画面就晚 2 秒。
 const PACE_MAX_QUEUE_AGE: Duration = Duration::from_millis(250);
 
-/// 视频数据报的发送节奏：一次最多连着发这么多字节（且不超过 10 ms 的量），超出的部分按限定的速率匀着发。
+/// 一次最多连发这么多字节。通常攒 10 ms 额度，定时器晚醒时最多补到 20 ms。
 /// 线路很窄时（比如 10 Mbps）一口气发 64 KB 也会超过运营商限速的余量。
 const PACE_BURST_BYTES: f64 = 384.0 * 1024.0;
+// 队列从空闲转为积压时，避免用刚调高的速率给整段空闲时间补额度。
+const IDLE_BURST: f64 = 64.0 * 1024.0;
 const PACE_QUEUE_PACKETS: usize = 16_384;
 const PACE_BURST_MIN_BYTES: f64 = 8.0 * 1024.0;
 /// 限速至少这么高（字节每秒）。
@@ -98,6 +100,41 @@ fn pace_rate_limited(bitrate_kbps: u32, rate: &RateController, input_bytes_per_s
         None => base,
     };
     capped.max((input_bytes_per_sec * 1.15) as u64).max(PACE_MIN_RATE)
+}
+
+/// 私有地址只是候选条件。无线网络、VPN 等还要看实测延迟、拥塞窗口和丢包。
+fn local_peer(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unique_local() || v6.is_loopback() || v6.is_unicast_link_local(),
+    }
+}
+
+fn may_drain(local: bool, rate: &RateController, mode: LatencyMode) -> bool {
+    local && mode != LatencyMode::Smooth && rate.pace_cap_kbps().is_none()
+        && rate.last_loss() < crate::rate::CLEAN_LOSS
+}
+
+/// 大帧已进队时，再等下一次 500 ms 的码率采样就晚了（队列 250 ms 过期）。
+/// 只在短 RTT、无拥塞反馈时借用发送窗口，单帧重新判断。窗口只是上界，不把它当实测带宽。
+fn drain_rate(base: u64, pending: u64, rtt: Duration, cwnd: u64, quic_pending: usize) -> u64 {
+    if rtt.is_zero() || rtt > Duration::from_millis(5) || quic_pending > 128 * 1024 {
+        return base;
+    }
+    // 目标用 16 ms 排空，大帧最多加速到基础节奏的 4 倍、240 Mbps，仍由 QUIC 拥塞控制。
+    let window_rate = cwnd.saturating_mul(750_000) / (rtt.as_micros() as u64).max(1000);
+    let demand = pending.saturating_mul(1000) / 16;
+    demand.min(window_rate).min(base.saturating_mul(4)).min(30_000_000).max(base)
+}
+
+/// 定时器晚醒时，保留这次补回的额度直到消耗完。下一包只隔几微秒，
+/// 若每包都重算上限，15.6 ms 补的额度会在第二包被截回 10 ms。
+fn refill(tokens: f64, elapsed: Duration, per_sec: f64) -> f64 {
+    let dt = elapsed.as_secs_f64();
+    let burst = (per_sec * dt.clamp(0.010, 0.020)).clamp(PACE_BURST_MIN_BYTES, PACE_BURST_BYTES);
+    let carry = tokens.min((per_sec * 0.020).clamp(PACE_BURST_MIN_BYTES, PACE_BURST_BYTES));
+    (tokens + dt * per_sec).min(burst.max(carry))
 }
 
 /// 这个进程里放弃过的编码器。GUI 常驻，下次连接直接跳过，不用再黑屏试三次（重启程序后重新试）。
@@ -163,6 +200,8 @@ impl DatagramSink for quinn::Connection {
 struct PacerCounters {
     /// 交出去（或丢掉）的字节数，和进队的字节数一减就是正在排队的量
     sent_bytes: Arc<AtomicU64>,
+    /// 上一个统计周期内的最长队列等待时间（微秒）。
+    max_wait_us: Arc<AtomicU64>,
     /// 排太久丢掉的包
     stale_dropped: Arc<AtomicU64>,
     /// 主机自己丢掉的首发包（排太久的、超过连接允许大小的）：接收报告里的丢包要扣掉这部分
@@ -197,10 +236,13 @@ async fn run_pacer<S: DatagramSink>(
     rate: Arc<AtomicU64>,
     counters: PacerCounters,
 ) -> PacerExit {
-    let mut tokens = PACE_BURST_BYTES;
+    let initial = rate.load(Ordering::Relaxed).max(PACE_MIN_RATE) as f64;
+    let mut tokens = refill(0.0, Duration::from_millis(10), initial).min(IDLE_BURST);
     let mut last = Instant::now();
     while let Some((queued_at, packet, primary)) = rx.recv().await {
-        if queued_at.elapsed() > PACE_MAX_QUEUE_AGE {
+        let waited = queued_at.elapsed();
+        counters.max_wait_us.fetch_max(waited.as_micros() as u64, Ordering::Relaxed);
+        if waited > PACE_MAX_QUEUE_AGE {
             // 不发也算“发过了”，排队量的统计才对得上
             counters.sent_bytes.fetch_add(packet.len() as u64, Ordering::Relaxed);
             counters.stale_dropped.fetch_add(1, Ordering::Relaxed);
@@ -213,10 +255,10 @@ async fn run_pacer<S: DatagramSink>(
         loop {
             let per_sec = rate.load(Ordering::Relaxed).max(PACE_MIN_RATE) as f64;
             let now = Instant::now();
-            // Carry one delayed timer tick, but never accumulate an unbounded burst.
-            let tick = now.saturating_duration_since(last).as_secs_f64().clamp(0.010, 0.020);
-            let burst = (per_sec * tick).clamp(PACE_BURST_MIN_BYTES, PACE_BURST_BYTES);
-            tokens = (tokens + now.saturating_duration_since(last).as_secs_f64() * per_sec).min(burst);
+            tokens = refill(tokens, now.saturating_duration_since(last), per_sec);
+            if queued_at > last && per_sec > 12_500_000. {
+                tokens = tokens.min(IDLE_BURST);
+            }
             last = now;
             if tokens >= need {
                 break;
@@ -633,6 +675,7 @@ pub async fn run_host_session_with(
     // 只算新的画面（视频包和冗余包，不含重传）：发送节奏的下限按它定
     let video_queued = Arc::new(AtomicU64::new(0));
     let pacer_counters = PacerCounters::default();
+    let pace_wait = pacer_counters.max_wait_us.clone();
     let pace_sent = pacer_counters.sent_bytes.clone();
     let pace_stale = pacer_counters.stale_dropped.clone();
     // 其中首发包的个数：接收报告里的丢包要扣掉这部分（主机自己丢的，不是线路丢的）
@@ -718,20 +761,15 @@ pub async fn run_host_session_with(
     // 自动调码率：上限是档位码率，按控制端的接收报告往下调
     let mut rate = RateController::new(active_profile.target_bitrate_kbps(config.bitrate_override_kbps), Instant::now());
     // 交给发送队列的平均速率（字节每秒，平滑过），发送节奏不能低于它
+    let local = local_peer(conn.remote_address().ip());
+    let mut peak_pace = 0u64;
     let mut input_rate = 0.0f64;
     let mut input_mark = (Instant::now(), 0u64);
     let mut streaming = false;
     // 因心跳超时暂停（而不是控制端主动 StopStream）：心跳恢复后自动重新开流
     let mut paused_by_timeout = false;
     let mut active_api = match config.capture_api {
-        CaptureApi::Auto => {
-            if config.source == CaptureSource::Desktop && config.capture_mode == CaptureMode::Event
-            {
-                CaptureApi::Wgc
-            } else {
-                CaptureApi::Dxgi
-            }
-        }
+        CaptureApi::Auto => factory.automatic_capture_api(config.source, config.capture_mode),
         other => other,
     };
     // 换显示器时回到最初的采集方式重新判断（那块屏可能 WGC 也能采，DXGI 全屏场景要慢约 20 ms）
@@ -903,6 +941,11 @@ pub async fn run_host_session_with(
                         slot.stop();
                         rebuild_at = Some(Instant::now());
                     }
+                }
+                Err(err) if !factory.retry_capture_errors() => {
+                    diag::warn!("host: capture unavailable, ending session: {err:#}");
+                    conn.close(0u32.into(), &stream_proto::host_ended_reason("capture-unavailable"));
+                    break;
                 }
                 Err(err) => {
                     video.failed();
@@ -1199,6 +1242,18 @@ pub async fn run_host_session_with(
                                 keyframe_pending = true;
                                 continue;
                             };
+                            // 统计首发视频和冗余包。只改发包间隔，编码码率、丢弃期限和帧率保持不变。
+                            let base = pace_rate_limited(rate.current_kbps(), &rate, input_rate, latency_mode);
+                            let pending = pace_queued.load(Ordering::Relaxed)
+                                .saturating_sub(pace_sent.load(Ordering::Relaxed))
+                                .saturating_add(frame.data.len() as u64 + fecs.len() as u64 * max_payload as u64);
+                            let speed = if pending * 1000 > base * 16 && may_drain(local, &rate, latency_mode) {
+                                let path = conn.stats().path;
+                                let queued = stream_proto::quic::DATAGRAM_BUFFER_BYTES.saturating_sub(conn.datagram_send_buffer_space());
+                                drain_rate(base, pending, path.rtt, path.cwnd, queued)
+                            } else { base };
+                            peak_pace = peak_pace.max(speed);
+                            pace_rate.store(speed, Ordering::Relaxed);
                             let mut cache = send_cache.lock().unwrap_or_else(|e| e.into_inner());
                             let packets = shards.iter().filter_map(|s| s.encode().ok()).chain(fecs.iter().map(|f| f.encode()));
                             for (permit, packet) in permits.zip(packets) {
@@ -1223,8 +1278,12 @@ pub async fn run_host_session_with(
                         }
                     }
                     Some(PipelineEvent::Error { source, message }) => {
-                        video.failed();
                         diag::warn!("host: pipeline error [{source}]: {message}");
+                        if !factory.retry_capture_errors() {
+                            conn.close(0u32.into(), &stream_proto::host_ended_reason("capture-stopped"));
+                            break;
+                        }
+                        video.failed();
                         let mut switched = false;
                         if !frame_since_start
                             && let Some(next) = note_dead_start(&mut dead_starts, &running_encoder, &mut given_up_encoders, &host_caps.encoders, active_profile.codec)
@@ -1257,6 +1316,10 @@ pub async fn run_host_session_with(
                         }
                     }
                     Some(PipelineEvent::Eos) => {
+                        if !factory.retry_capture_errors() {
+                            conn.close(0u32.into(), &stream_proto::host_ended_reason("capture-ended"));
+                            break;
+                        }
                         video.failed();
                         diag::warn!("host: capture pipeline ended (EOS), rebuilding");
                         if !frame_since_start
@@ -1274,6 +1337,10 @@ pub async fn run_host_session_with(
                         rebuild_at = Some(Instant::now() + Duration::from_millis(500));
                     }
                     None => {
+                        if !factory.retry_capture_errors() {
+                            conn.close(0u32.into(), &stream_proto::host_ended_reason("capture-closed"));
+                            break;
+                        }
                         video.failed();
                         slot.stop();
                         rebuild_at = Some(Instant::now() + Duration::from_millis(500));
@@ -1326,6 +1393,11 @@ pub async fn run_host_session_with(
                 }
                 if streaming && let Some(p) = slot.pipeline.as_ref() {
                     if config.source == CaptureSource::Desktop && last_frame_at.elapsed() >= config.stall_timeout {
+                        if !factory.retry_capture_errors() {
+                            diag::warn!("host: desktop capture stalled, ending session");
+                            conn.close(0u32.into(), &stream_proto::host_ended_reason("capture-stalled"));
+                            break;
+                        }
                         video.failed();
                         diag::warn!("host: desktop capture stalled for {:?}, rebuilding pipeline", config.stall_timeout);
                         slot.stop();
@@ -1424,13 +1496,15 @@ pub async fn run_host_session_with(
                     let backlog = pace_queued.load(Ordering::Relaxed).saturating_sub(pace_sent.load(Ordering::Relaxed));
                     let backlog_ms = backlog as f64 * 1000.0 / pace_rate.load(Ordering::Relaxed).max(1) as f64;
                     diag::log!(
-                        "host: stats send_fps={:.0} tx_mbps={:.2} enc_kbps={} ceiling_kbps={} link_est_kbps={} pace_mbps={:.1} backlog_ms={backlog_ms:.0} stale_drop={} too_large={} keyframes={stat_keyframes} kf_req={stat_kf_requests} rtx_total={} link_rtt_ms={:.1} cwnd={} link_lost={}/{} congestion={} streaming={streaming}",
+                        "host: stats send_fps={:.0} tx_mbps={:.2} enc_kbps={} ceiling_kbps={} link_est_kbps={} pace_mbps={:.1} backlog_ms={backlog_ms:.0} peak_pace_mbps={:.1} max_wait_ms={:.1} stale_drop={} too_large={} keyframes={stat_keyframes} kf_req={stat_kf_requests} rtx_total={} link_rtt_ms={:.1} cwnd={} link_lost={}/{} congestion={} streaming={streaming}",
                         stat_frames as f64 / secs,
                         stat_bytes as f64 * 8.0 / 1e6 / secs,
                         rate.current_kbps(),
                         rate.ceiling_kbps(),
                         rate.capacity_kbps().map_or("-".to_string(), |c| c.to_string()),
                         pace_rate.load(Ordering::Relaxed) as f64 * 8.0 / 1e6,
+                        std::mem::take(&mut peak_pace) as f64 * 8.0 / 1e6,
+                        pace_wait.swap(0, Ordering::Relaxed) as f64 / 1000.,
                         pace_stale.load(Ordering::Relaxed),
                         pace_too_large.load(Ordering::Relaxed),
                         rtx_count.load(Ordering::Relaxed),
@@ -1548,6 +1622,45 @@ mod tests {
         let rate = Arc::new(AtomicU64::new(100_000_000));
         let (tx, task) = spawn_pacer(FakeSink { limit, lost, sent: sent.clone() }, rate, counters.clone());
         (tx, task, counters, sent)
+    }
+
+    #[test]
+    fn delayed_timer_keeps_credit_for_more_than_one_packet() {
+        let rate = 9_000_000.;
+        let mut tokens = refill(0., Duration::from_micros(15_625), rate);
+        for _ in 0..120 {
+            assert!(tokens >= 1150.);
+            tokens = refill(tokens - 1150., Duration::ZERO, rate);
+        }
+        assert!(refill(tokens, Duration::from_secs(2), rate) <= 180_000.);
+        assert!(refill(0., Duration::from_secs(2), 50_000_000.) <= PACE_BURST_BYTES);
+        assert!(refill(150_000., Duration::ZERO, 1_000_000.) <= 20_000.);
+    }
+
+    #[test]
+    fn backlog_drains_only_on_healthy_local_links() {
+        let now = Instant::now();
+        let mut rate = RateController::new(48_000, now);
+        let local = local_peer("::ffff:192.168.1.1".parse().unwrap());
+        assert!(may_drain(local, &rate, LatencyMode::LowLatency));
+        assert!(!may_drain(local, &rate, LatencyMode::Smooth));
+        for ip in ["8.8.8.8", "2001:db8::1"] {
+            assert!(!may_drain(local_peer(ip.parse().unwrap()), &rate, LatencyMode::LowLatency));
+        }
+        rate.on_report(now, 900, 100, 0, 30_000, 72_000);
+        assert!(!may_drain(local, &rate, LatencyMode::LowLatency));
+    }
+
+    #[test]
+    fn large_frame_respects_window_rtt_and_quic_queue() {
+        let base = pace_rate_for(48_000);
+        let ms = Duration::from_millis(1);
+        assert_eq!(drain_rate(base, 100_000, ms, 100_000, 0), base);
+        assert_eq!(drain_rate(base, 2_000_000, ms, 100_000, 0), 30_000_000);
+        assert_eq!(drain_rate(base, 2_000_000, ms, 20_000, 0), 15_000_000);
+        assert_eq!(drain_rate(base, 2_000_000, ms, 8_000, 0), base);
+        assert_eq!(drain_rate(base, 2_000_000, ms * 12, 100_000, 0), base);
+        assert_eq!(drain_rate(base, 2_000_000, ms, 100_000, 200_000), base);
     }
 
     #[tokio::test]
@@ -1684,6 +1797,7 @@ mod tests {
         audio_generation: AtomicU64,
         audio_starts: AtomicUsize,
         fail_wgc: bool,
+        stop_on_failure: bool,
         created: Arc<Mutex<Vec<(CaptureApi, i32, VideoProfile)>>>,
         layout_version: Arc<AtomicUsize>,
         emit_frames: Arc<AtomicBool>,
@@ -1706,6 +1820,8 @@ mod tests {
     }
 
     impl VideoPipelineFactory for MockFactory {
+        fn retry_capture_errors(&self) -> bool { !self.stop_on_failure }
+
         fn supported_codecs(&self) -> Vec<Codec> {
             if self.codecs.is_empty() { vec![Codec::H264] } else { self.codecs.clone() }
         }
@@ -2131,6 +2247,33 @@ mod tests {
         assert_eq!((last.0, last.1), (CaptureApi::Wgc, 0));
         c.conn.close(0u32.into(), b"done");
         let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+    }
+
+    #[tokio::test]
+    async fn capture_denied_revoked_or_stalled_ends_without_reopening() {
+        for case in ["denied", "revoked", "stalled"] {
+            let factory = Arc::new(MockFactory {
+                stop_on_failure: true,
+                fail_wgc: case == "denied",
+                dead_encoder: (case == "revoked").then(|| "native".into()),
+                encoder_list: vec![stream_proto::EncoderOption {
+                    id: "native".into(), label: "test".into(), codecs: vec![Codec::H264],
+                }],
+                ..Default::default()
+            });
+            let cfg = HostSessionConfig { stall_timeout: Duration::from_millis(300), ..Default::default() };
+            let (mut c, host) = start(factory.clone(), cfg).await;
+            write_control(&mut c.tx,
+                &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 }
+            ).await.unwrap();
+            let summary = tokio::time::timeout(Duration::from_secs(3), host).await.unwrap().unwrap();
+            assert_eq!(factory.created.lock().unwrap().len(), 1, "{case}");
+            assert_eq!(summary.rebuild_count, 0, "{case}");
+            assert!(!summary.fell_back_to_dxgi);
+            let close = tokio::time::timeout(Duration::from_secs(2), c.conn.closed()).await.unwrap();
+            assert!(matches!(&close, quinn::ConnectionError::ApplicationClosed(c)
+                     if stream_proto::host_ended_on_purpose(&c.reason)), "{case}: {close:?}");
+        }
     }
 
     #[tokio::test]

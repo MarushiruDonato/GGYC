@@ -147,20 +147,7 @@ impl ToolbarAnim {
     }
 }
 
-/// 线路带不动当前档位时建议降到哪一档：先降分辨率，已经是 720p 就降到 30 帧。
-fn lower_profile(p: VideoProfile) -> Option<(VideoProfile, String)> {
-    let height = match p.height {
-        h if h > 1440 => Some(1440),
-        h if h > 1080 => Some(1080),
-        h if h > 720 => Some(720),
-        _ => None,
-    };
-    if let Some(height) = height {
-        let lower = VideoProfile { height, ..p };
-        return Some((lower, lower.resolution_label().to_string()));
-    }
-    (p.fps > 30).then(|| (VideoProfile { fps: 30, ..p }, "30 帧".to_string()))
-}
+use stream_client::window::lower_profile;
 
 /// 降档提示在工具条上留多久；提示过一次之后这么久里不再提示（用户没理会就别一直打扰）。
 const SUGGEST_SHOW: Duration = Duration::from_secs(10);
@@ -2330,15 +2317,9 @@ impl Drop for Chain {
     }
 }
 
-/// 控制端的声音播放：一个会自己调深浅的小抖动缓冲，Opus 解码后交给 WASAPI。
-///
-/// 每个包按序号打时间戳（不是按到达时间）：定好起点后，第 n 个包在“起点 + n 帧”播放，
-/// 起点比定起点那一刻晚 `target`，用来吸收网络抖动。播放按声卡自己的时钟走。
-/// - 序号跳了说明真丢了包，时间戳里留出空当，由解码器的丢包补偿（PLC）补上。
-/// - 包来得太晚（抖动超过缓冲，或者对方时钟比声卡慢）：以这个包重新定起点，断一下，缓冲加深一档。
-/// - 积压比目标多（对方时钟比声卡快，或者缓冲刚变浅）：丢掉一个包，后面的时间戳整体前移一帧，不留空当。
-/// - 一段时间没有来晚的包，缓冲变浅一档。网络稳的时候保持在最浅。
-///
+use stream_client::audio::{AudioJitter, AudioLimits, opus_packet_duration};
+
+/// 控制端声音播放，使用与 Mac 共用的按序号排期的缓冲。
 /// 管线延迟设成 0：声卡输出本身的延迟不计入同步，否则 GStreamer 会在缓冲之外再推迟约 20 ms。
 ///
 /// 2026-12-09 之前是按到达时间打时间戳（`do-timestamp`）且不同步播放：网络一抖，解码器就以为丢了包，
@@ -2350,62 +2331,6 @@ struct AudioPlayback {
     jitter: AudioJitter,
 }
 
-/// 抖动缓冲的排期部分（不碰 GStreamer，可以单独测试）：决定每个包丢掉还是在什么时刻播放。
-struct AudioJitter {
-    target: Duration,
-    /// 缓冲最浅到多少：画面有播放缓冲时（均衡、流畅模式）声音攒同样多，不然声音比画面早；
-    /// 再加上用户设的声音延后量
-    floor: Duration,
-    /// 画面的播放缓冲（均衡、流畅模式）
-    video_delay: Option<Duration>,
-    /// 用户设的声音延后量（声音偏移为正时）
-    extra: Duration,
-    /// (起点序号, 起点时间戳)
-    base: Option<(u32, gst::ClockTime)>,
-    /// 最后推进去（或主动丢掉）的包相对起点的帧序号
-    last_index: Option<i64>,
-    discont: bool,
-    /// 最近一次来晚的时刻；隔够 [`AUDIO_TARGET_DECAY_AFTER`] 才让缓冲变浅
-    last_late: Instant,
-    stats: AudioJitterStats,
-}
-
-/// 抖动缓冲的调整次数。
-#[derive(Debug, Default, Clone, Copy)]
-struct AudioJitterStats {
-    pushed: u64,
-    rebased_late: u64,
-    dropped_backlog: u64,
-    dropped_old: u64,
-    /// 序号乱跳（大幅往前或往回）后重新定起点的次数
-    resynced: u64,
-    max_target_ms: u64,
-}
-
-/// 缓冲最浅（也是一开始）的深度。
-const AUDIO_TARGET_MIN: Duration = Duration::from_millis(20);
-/// 缓冲最深的深度。
-const AUDIO_TARGET_MAX: Duration = Duration::from_millis(100);
-/// 跟着画面的播放缓冲，声音缓冲最多攒这么深。
-const AUDIO_FLOOR_MAX: Duration = Duration::from_millis(160);
-/// 每次来晚加深这么多。
-const AUDIO_TARGET_STEP_UP: Duration = Duration::from_millis(10);
-/// 每次变浅这么多。
-const AUDIO_TARGET_STEP_DOWN: Duration = Duration::from_millis(5);
-/// 这么久没有来晚的包，缓冲变浅一档。
-const AUDIO_TARGET_DECAY_AFTER: Duration = Duration::from_secs(15);
-/// 包离播放时刻不足这么多就当作来晚了：声卡按 10 ms 一块提前取数据，再晚就赶不上，
-/// 会被截掉一截（实测 8 ms 时 10 ms 抖动下就有约 1 成片段不干净）。
-const AUDIO_MIN_LEAD: Duration = Duration::from_millis(15);
-/// 积压超过“目标 × 2 + 这么多”就丢包追上。上限跟着目标放宽：抖动大时，
-/// 早到的包本来就会比目标多出将近一个目标的量，不该当成积压去丢。
-const AUDIO_MAX_EXTRA: Duration = Duration::from_millis(10);
-/// 包的播放时刻比“积压上限”还晚这么多：不是积压，是序号往前乱跳了（对方重新开始计数、包被改坏等），
-/// 按这个包重新定起点。以前这种包被当成积压丢掉，却把“最后的序号”记成了极大值，之后正常的包全被当成旧包丢掉，永久静音。
-const AUDIO_RESYNC_AHEAD: Duration = Duration::from_secs(1);
-/// 包比最后推进去的那个还早这么多：不是乱序晚到，是序号往回跳了（对方重新开始计数），按这个包重新定起点。
-const AUDIO_RESYNC_BACK: Duration = Duration::from_millis(500);
-
 /// 声音偏移为正时声音缓冲要多攒的量。
 fn audio_extra(offset_ms: i32) -> Duration {
     Duration::from_millis(offset_ms.max(0) as u64)
@@ -2413,23 +2338,6 @@ fn audio_extra(offset_ms: i32) -> Duration {
 
 fn ct(d: Duration) -> gst::ClockTime {
     gst::ClockTime::from_nseconds(d.as_nanos() as u64)
-}
-
-/// 从 Opus 包的 TOC 字节算出这一包的时长（RFC 6716 第 3.1 节）。
-fn opus_packet_duration(packet: &[u8]) -> Option<Duration> {
-    let toc = *packet.first()?;
-    let config = toc >> 3;
-    let frame_us: u64 = match config {
-        0..=11 => [10_000, 20_000, 40_000, 60_000][(config & 3) as usize],
-        12..=15 => [10_000, 20_000][(config & 1) as usize],
-        _ => [2_500, 5_000, 10_000, 20_000][(config & 3) as usize],
-    };
-    let frames: u64 = match toc & 3 {
-        0 => 1,
-        1 | 2 => 2,
-        _ => u64::from(*packet.get(1)? & 0x3F),
-    };
-    (frames > 0).then(|| Duration::from_micros(frame_us * frames))
 }
 
 impl AudioPlayback {
@@ -2449,7 +2357,7 @@ impl AudioPlayback {
             .map_err(|_| anyhow::anyhow!("src 不是 AppSrc"))?;
         pipeline.set_latency(Some(gst::ClockTime::ZERO));
         crate::start_pipeline(&pipeline).context("启动声音播放失败")?;
-        Ok(Self { pipeline, appsrc, jitter: AudioJitter::new() })
+        Ok(Self { pipeline, appsrc, jitter: AudioJitter::new(AudioLimits::WASAPI) })
     }
 
     fn set_floor(&mut self, video_delay: Option<Duration>) {
@@ -2467,17 +2375,17 @@ impl AudioPlayback {
         {
             bail!("声音播放出错: {}", e.error());
         }
-        let dur = ct(opus_packet_duration(payload).unwrap_or(Duration::from_millis(10)));
+        let dur = opus_packet_duration(payload).unwrap_or(Duration::from_millis(10));
         let now = self.pipeline.current_running_time().unwrap_or(gst::ClockTime::ZERO);
-        let Some((pts, discont)) = self.jitter.place(seq, dur, now) else {
+        let Some((pts, discont)) = self.jitter.place(seq, dur, Duration::from_nanos(now.nseconds())) else {
             return Ok(());
         };
 
         let mut buffer = gst::Buffer::from_slice(payload.to_vec());
         {
             let b = buffer.get_mut().unwrap();
-            b.set_pts(pts);
-            b.set_duration(dur);
+            b.set_pts(ct(pts));
+            b.set_duration(ct(dur));
             if discont {
                 b.set_flags(gst::BufferFlags::DISCONT);
             }
@@ -2489,138 +2397,9 @@ impl AudioPlayback {
     }
 }
 
-impl AudioJitter {
-    fn new() -> Self {
-        Self {
-            target: AUDIO_TARGET_MIN,
-            floor: AUDIO_TARGET_MIN,
-            video_delay: None,
-            extra: Duration::ZERO,
-            base: None,
-            last_index: None,
-            discont: true,
-            last_late: Instant::now(),
-            stats: AudioJitterStats { max_target_ms: AUDIO_TARGET_MIN.as_millis() as u64, ..Default::default() },
-        }
-    }
-
-    /// 画面的播放缓冲变了。变深了马上按新深度重新定起点（断一下）；
-    /// 变浅了只放低下限，多出来的积压由“丢包追上”慢慢消化，不断音。
-    fn set_floor(&mut self, video_delay: Option<Duration>) {
-        self.video_delay = video_delay;
-        let floor = self.floor_now();
-        if floor > self.target {
-            self.target = floor;
-            self.base = None;
-            self.stats.max_target_ms = self.stats.max_target_ms.max(floor.as_millis() as u64);
-        }
-        self.floor = floor;
-    }
-
-    fn floor_now(&self) -> Duration {
-        self.video_delay.unwrap_or(Duration::ZERO).clamp(AUDIO_TARGET_MIN, AUDIO_FLOOR_MAX) + self.extra
-    }
-
-    /// 用户把声音延后量改了：马上按新深度重新定起点（断一下），调的时候立刻听得出差别。
-    fn set_extra(&mut self, extra: Duration) {
-        if extra == self.extra {
-            return;
-        }
-        self.extra = extra;
-        self.floor = self.floor_now();
-        self.target = self.floor;
-        self.base = None;
-        diag::log!("win-client: audio buffer now {} ms (user delay {} ms)", self.target.as_millis(), extra.as_millis());
-        self.stats.max_target_ms = self.stats.max_target_ms.max(self.target.as_millis() as u64);
-    }
-
-    fn rebase(&mut self, seq: u32, now: gst::ClockTime) {
-        self.base = Some((seq, now + ct(self.target)));
-        self.last_index = None;
-        self.discont = true;
-    }
-
-    /// 序号乱跳：按这个包重新定起点（不加深缓冲，这不是网络抖动）。
-    fn resync(&mut self, seq: u32, now: gst::ClockTime, why: &str) {
-        self.stats.resynced += 1;
-        // 只记前几次，序号一直乱跳时不刷屏
-        if self.stats.resynced <= 5 {
-            diag::warn!("win-client: audio sequence jumped ({why}), resyncing at seq {seq}");
-        }
-        self.rebase(seq, now);
-    }
-
-    /// 第 `seq` 号包（时长 `dur`）现在（管线运行时间 `now`）到了：返回它的播放时间戳和是否要标 DISCONT；
-    /// 该丢掉时返回 None。
-    ///
-    /// 序号按“相对起点的有符号差”比较（`wrapping_sub` 后当 i32），`u32` 绕回 0 时照样连续。
-    fn place(&mut self, seq: u32, dur: gst::ClockTime, now: gst::ClockTime) -> Option<(gst::ClockTime, bool)> {
-        // 一段时间没有来晚的包：缓冲变浅一档（多出来的积压由下面的“丢包追上”消化）
-        if self.target > self.floor && self.last_late.elapsed() >= AUDIO_TARGET_DECAY_AFTER {
-            self.target = self.target.saturating_sub(AUDIO_TARGET_STEP_DOWN).max(self.floor);
-            self.last_late = Instant::now();
-        }
-
-        if self.base.is_none() {
-            self.rebase(seq, now);
-        }
-        let (base_seq, base_pts) = self.base.unwrap();
-        // 序号差按有符号算：比起点还早的（乱序晚到）是负数
-        let index = i64::from(seq.wrapping_sub(base_seq) as i32);
-        if index < 0 || self.last_index.is_some_and(|last| index <= last) {
-            // 比最后推进去的早多少帧（没推过时和起点比）
-            let back = self.last_index.unwrap_or(0).max(0) - index;
-            if dur.nseconds().saturating_mul(back.unsigned_abs()) <= AUDIO_RESYNC_BACK.as_nanos() as u64 {
-                self.stats.dropped_old += 1;
-                return None;
-            }
-            // 往回跳了一大截：对方重新开始计数了，不然之后的包要等很久才会被当成新包
-            self.resync(seq, now, "backward");
-        } else {
-            // 起点 + index 帧；算溢出了也当作序号乱跳
-            let pts = dur
-                .nseconds()
-                .checked_mul(index as u64)
-                .and_then(|off| base_pts.nseconds().checked_add(off))
-                .map(gst::ClockTime::from_nseconds);
-            let backlog_limit = now + ct(self.target * 2 + AUDIO_MAX_EXTRA);
-            match pts {
-                Some(pts) if pts < now + ct(AUDIO_MIN_LEAD) => {
-                    // 来晚了：缓冲加深一档，按这个包重新定起点
-                    self.stats.rebased_late += 1;
-                    self.target =
-                        (self.target + AUDIO_TARGET_STEP_UP).min(AUDIO_TARGET_MAX.max(self.floor + AUDIO_TARGET_STEP_UP * 4));
-                    self.stats.max_target_ms = self.stats.max_target_ms.max(self.target.as_millis() as u64);
-                    self.last_late = Instant::now();
-                    self.rebase(seq, now);
-                }
-                Some(pts) if pts <= backlog_limit => {}
-                Some(pts) if pts <= backlog_limit + ct(AUDIO_RESYNC_AHEAD) => {
-                    // 积压太多：丢掉这一包，起点前移一帧，后面的包接上不留空当
-                    self.stats.dropped_backlog += 1;
-                    self.base = Some((base_seq, base_pts.saturating_sub(dur)));
-                    self.last_index = Some(index);
-                    return None;
-                }
-                _ => {
-                    // 比积压上限还晚一大截：序号往前乱跳了
-                    self.resync(seq, now, "forward");
-                }
-            }
-        }
-        let (base_seq, base_pts) = self.base.unwrap();
-        let index = i64::from(seq.wrapping_sub(base_seq) as i32);
-        self.last_index = Some(index);
-        let pts = base_pts + dur * index as u64;
-        let discont = std::mem::take(&mut self.discont);
-        self.stats.pushed += 1;
-        Some((pts, discont))
-    }
-}
-
 impl Drop for AudioPlayback {
     fn drop(&mut self) {
-        let s = self.jitter.stats;
+        let s = self.jitter.stats();
         diag::log!(
             "win-client: audio jitter buffer pushed={} late_rebase={} backlog_drop={} old_drop={} resync={} max_target_ms={} final_target_ms={}",
             s.pushed,
@@ -2629,7 +2408,7 @@ impl Drop for AudioPlayback {
             s.dropped_old,
             s.resynced,
             s.max_target_ms,
-            self.jitter.target.as_millis()
+            self.jitter.target().as_millis()
         );
         let _ = self.pipeline.set_state(gst::State::Null);
     }
@@ -3035,115 +2814,6 @@ impl Drop for WinVideoSink {
     }
 }
 
-
-#[cfg(test)]
-mod opus_toc_tests {
-    use super::opus_packet_duration;
-    use std::time::Duration;
-
-    #[test]
-    fn reads_frame_length_from_toc() {
-        // CELT 全频带 10 ms（config 30），单帧
-        assert_eq!(opus_packet_duration(&[0xF0, 0]), Some(Duration::from_millis(10)));
-        // CELT 全频带 5 ms（config 29）
-        assert_eq!(opus_packet_duration(&[0xE8, 0]), Some(Duration::from_millis(5)));
-        // SILK 窄带 20 ms（config 1），两帧
-        assert_eq!(opus_packet_duration(&[0x09, 0]), Some(Duration::from_millis(40)));
-        // 任意帧数（code 3），3 帧 × 10 ms
-        assert_eq!(opus_packet_duration(&[0xF3, 0x03]), Some(Duration::from_millis(30)));
-        assert_eq!(opus_packet_duration(&[]), None);
-    }
-}
-
-#[cfg(test)]
-mod audio_jitter_tests {
-    use super::*;
-
-    const DUR: gst::ClockTime = gst::ClockTime::from_mseconds(10);
-
-    /// 依次送 `seqs`，每个包隔 10 ms 到达（从 `t0` 开始），返回每个包是否被推进去。
-    fn feed(j: &mut AudioJitter, t0: u64, seqs: impl IntoIterator<Item = u32>) -> Vec<bool> {
-        seqs.into_iter()
-            .enumerate()
-            .map(|(i, seq)| j.place(seq, DUR, gst::ClockTime::from_mseconds(t0 + i as u64 * 10)).is_some())
-            .collect()
-    }
-
-    #[test]
-    fn steady_stream_is_pushed_with_increasing_pts() {
-        let mut j = AudioJitter::new();
-        let mut last = None;
-        for i in 0..50u32 {
-            let (pts, discont) = j.place(100 + i, DUR, gst::ClockTime::from_mseconds(u64::from(i) * 10)).unwrap();
-            assert_eq!(discont, i == 0);
-            assert!(last.is_none_or(|l| pts > l));
-            last = Some(pts);
-        }
-        assert_eq!(j.stats.pushed, 50);
-    }
-
-    #[test]
-    fn slightly_reordered_packet_is_dropped_as_old() {
-        let mut j = AudioJitter::new();
-        assert_eq!(feed(&mut j, 0, [10, 11, 12, 11, 13]), [true, true, true, false, true]);
-        assert_eq!(j.stats.dropped_old, 1);
-        assert_eq!(j.stats.resynced, 0);
-    }
-
-    #[test]
-    fn huge_forward_jump_resyncs_instead_of_muting() {
-        let mut j = AudioJitter::new();
-        assert!(feed(&mut j, 0, 0..20).iter().all(|&ok| ok));
-        // 序号往前跳了一大截，然后按新序号继续
-        let jumped: Vec<u32> = (0..50).map(|i| 1_000_000 + i).collect();
-        let pushed = feed(&mut j, 200, jumped);
-        assert!(pushed.iter().all(|&ok| ok), "{pushed:?}");
-        assert_eq!(j.stats.resynced, 1);
-    }
-
-    #[test]
-    fn single_bogus_forward_packet_does_not_mute_following_packets() {
-        let mut j = AudioJitter::new();
-        assert!(feed(&mut j, 0, 0..20).iter().all(|&ok| ok));
-        // 一个序号坏掉的包，之后接着原来的序号：后面的包不能全被当成旧包丢掉
-        let mut seqs = vec![0x7FFF_0000u32];
-        seqs.extend(20..60);
-        let pushed = feed(&mut j, 200, seqs);
-        assert!(pushed.iter().skip(1).all(|&ok| ok), "{pushed:?}");
-        assert!(j.stats.dropped_old == 0, "{:?}", j.stats);
-    }
-
-    #[test]
-    fn sequence_restart_resyncs() {
-        let mut j = AudioJitter::new();
-        assert!(feed(&mut j, 0, 5000..5020).iter().all(|&ok| ok));
-        // 对方重新从 0 开始计数
-        let pushed = feed(&mut j, 200, 0..30);
-        assert!(pushed.iter().all(|&ok| ok), "{pushed:?}");
-        assert_eq!(j.stats.resynced, 1);
-    }
-
-    #[test]
-    fn sequence_wraparound_is_continuous() {
-        let mut j = AudioJitter::new();
-        let seqs: Vec<u32> = (0..40u32).map(|i| (u32::MAX - 19).wrapping_add(i)).collect();
-        let pushed = feed(&mut j, 0, seqs);
-        assert!(pushed.iter().all(|&ok| ok), "{pushed:?}");
-        assert_eq!(j.stats.resynced, 0);
-        assert_eq!(j.stats.rebased_late, 0);
-    }
-
-    #[test]
-    fn moderate_backlog_is_still_dropped_to_catch_up() {
-        let mut j = AudioJitter::new();
-        assert!(j.place(0, DUR, gst::ClockTime::ZERO).is_some());
-        // 一下子来了一串（对方时钟快 / 突发）：超出积压上限的那些丢掉追上，不算序号乱跳
-        let burst: Vec<bool> = (1..12).map(|seq| j.place(seq, DUR, gst::ClockTime::ZERO).is_some()).collect();
-        assert!(burst.iter().any(|&ok| !ok), "{burst:?}");
-        assert!(j.stats.dropped_backlog > 0);
-        assert_eq!(j.stats.resynced, 0);
-    }
-}
 
 #[test]
 fn retain_capture_until_the_last_mouse_button_is_up() {

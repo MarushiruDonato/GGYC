@@ -45,7 +45,7 @@ use windows_sys::Win32::{
 
 pub const SERVICE_NAME: &str = "GGYC";
 pub(crate) const VIDEO_RESTART_EXIT: u32 = 75;
-pub(crate) const VIDEO_RESTART_COOLDOWN: Duration = Duration::from_secs(120);
+pub(crate) use crate::host::VIDEO_RESTART_COOLDOWN;
 const DISPLAY_NAME: &str = "GG远程 服务";
 const DESCRIPTION: &str = "让本机在开机未登录、锁屏和 UAC 确认框时也能被已配对的设备远程控制。停止后只能在登录后由 GG远程 主程序被控。";
 

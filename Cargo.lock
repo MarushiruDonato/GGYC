@@ -4647,10 +4647,14 @@ name = "media-mac"
 version = "0.1.2"
 dependencies = [
  "anyhow",
+ "bytes",
  "cc",
+ "diag",
  "gstreamer",
  "gstreamer-app",
+ "serde_json",
  "stream-client",
+ "stream-host",
  "stream-proto",
  "tokio",
 ]
@@ -5949,6 +5953,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "tokio-util",
 ]
@@ -7675,6 +7680,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "tokio-util",
 ]

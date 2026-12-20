@@ -1,0 +1,552 @@
+//! ScreenCaptureKit 采集和 VideoToolbox 编码。原始像素留在系统的 CVPixelBuffer 中，
+//! 跨到 Rust 的只有压缩后的 Annex B 访问单元。
+
+use std::{
+    ffi::{CStr, c_char, c_int, c_void},
+    ptr::NonNull,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use bytes::Bytes;
+use stream_host::{
+    CaptureApi, CaptureConfig, CaptureMode, CaptureSource, EncodedFrame, PipelineEvent,
+    VideoPipeline, VideoPipelineFactory,
+};
+use stream_proto::{Codec, EncoderOption, MonitorInfo, VideoProfile};
+use tokio::sync::mpsc;
+
+mod input;
+pub use input::{input_access, request_input_access};
+use stream_host::{InputInjector, InputTarget};
+
+const ENCODER_ID: &str = "videotoolbox";
+pub const SCREEN_ACCESS_HELP: &str =
+    "请在「系统设置 → 隐私与安全性 → 屏幕与系统录音」中允许 GG远程 录制屏幕，按提示重新打开应用。";
+
+// 对应 native/mac-host/GGMacCapture.h
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Display {
+    id: u32,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    points_w: i32,
+    points_h: i32,
+}
+
+#[repr(C)]
+struct Params {
+    display: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    kbps: u32,
+    key_interval: u32,
+    hevc: c_int,
+    test: c_int,
+    keep_awake: c_int,
+}
+
+type FrameHandler =
+    unsafe extern "C" fn(*const c_void, *const u8, usize, c_int, u32, u32, *const c_char) -> c_int;
+
+unsafe extern "C" {
+    fn gg_displays(out: *mut Display, capacity: usize) -> usize;
+    fn gg_screen_access(request: c_int) -> c_int;
+    fn gg_desktop_active() -> c_int;
+    fn gg_hardware_encoder(hevc: c_int) -> c_int;
+    fn gg_capture_create(
+        params: *const Params,
+        handler: FrameHandler,
+        context: *const c_void,
+        error: *mut c_char,
+        size: usize,
+    ) -> *mut c_void;
+    fn gg_capture_keyframe(handle: *mut c_void);
+    fn gg_capture_bitrate(handle: *mut c_void, kbps: u32) -> c_int;
+    fn gg_capture_stop(handle: *mut c_void);
+}
+
+/// 只检查，不触发系统授权窗口。
+pub fn screen_access() -> bool {
+    unsafe { gg_screen_access(0) != 0 }
+}
+
+/// 只从用户主动开启被控端的操作调用。
+pub fn request_screen_access() -> bool {
+    unsafe { gg_screen_access(1) != 0 }
+}
+
+pub fn desktop_active() -> bool {
+    unsafe { gg_desktop_active() != 0 }
+}
+
+fn displays() -> Vec<Display> {
+    let mut list = [Display::default(); 32];
+    let n = unsafe { gg_displays(list.as_mut_ptr(), list.len()) };
+    list[..n].to_vec()
+}
+
+pub fn enumerate_monitors() -> Vec<MonitorInfo> {
+    displays()
+        .into_iter()
+        .enumerate()
+        .map(|(i, d)| MonitorInfo {
+            index: i as u32,
+            name: format!("显示器 {}", i + 1),
+            width: d.width,
+            height: d.height,
+            is_primary: i == 0,
+        })
+        .collect()
+}
+
+pub fn hardware_codecs() -> &'static [Codec] {
+    static CODECS: OnceLock<Vec<Codec>> = OnceLock::new();
+    CODECS.get_or_init(|| {
+        [Codec::H264, Codec::Hevc]
+            .into_iter()
+            .filter(|codec| unsafe { gg_hardware_encoder((*codec == Codec::Hevc).into()) != 0 })
+            .collect()
+    })
+}
+
+pub fn check_host(source: CaptureSource) -> Result<()> {
+    ensure!(
+        hardware_codecs().contains(&Codec::H264),
+        "当前 Mac 无可用的 H.264 硬件编码器"
+    );
+    if source == CaptureSource::Desktop {
+        ensure!(screen_access(), "{SCREEN_ACCESS_HELP}");
+        ensure!(desktop_active(), "请解锁 Mac 后再共享屏幕");
+        ensure!(!displays().is_empty(), "未检测到可用的显示器");
+    }
+    Ok(())
+}
+
+struct Callback {
+    tx: mpsc::Sender<PipelineEvent>,
+    need_key: AtomicBool,
+    control: Option<(input::Input, Display, InputTarget)>,
+}
+
+impl Callback {
+    fn frame(&self, data: &[u8], key: bool, capture_us: u32, encode_us: u32) -> bool {
+        // 丢了参考帧后，已经在硬件中排队的 P 帧也不能再发。永远为停止事件留一个位置。
+        if !key && self.need_key.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.tx.capacity() <= 1 {
+            self.need_key.store(true, Ordering::Relaxed);
+            return false;
+        }
+        let ok = self
+            .tx
+            .try_send(PipelineEvent::Frame(EncodedFrame {
+                data: Bytes::copy_from_slice(data),
+                is_keyframe: key,
+                capture_ts_us: 0, // 发送端按自己的单调时钟减去采集、编码耗时
+                capture_us,
+                encode_us,
+            }))
+            .is_ok();
+        if ok
+            && key
+            && let Some((control, display, target)) = &self.control
+        {
+            control.activate(*display, *target);
+        }
+        self.need_key.store(!ok, Ordering::Relaxed);
+        ok
+    }
+}
+
+// 由原生串行队列调用。SCStream/VTCompressionSession 的借用数据仅在本次调用有效。
+unsafe extern "C" fn on_frame(
+    context: *const c_void,
+    data: *const u8,
+    len: usize,
+    key: c_int,
+    capture_us: u32,
+    encode_us: u32,
+    error: *const c_char,
+) -> c_int {
+    std::panic::catch_unwind(|| {
+        let cb = unsafe { &*context.cast::<Callback>() };
+        if !error.is_null() {
+            if let Some((input, ..)) = &cb.control {
+                input.stop();
+            }
+            let message = unsafe { CStr::from_ptr(error) }
+                .to_string_lossy()
+                .into_owned();
+            let _ = cb.tx.try_send(PipelineEvent::Error {
+                source: "macOS".into(),
+                message,
+            });
+            return 0;
+        }
+        if data.is_null() || len == 0 {
+            return 0;
+        }
+        let data = unsafe { std::slice::from_raw_parts(data, len) };
+        cb.frame(data, key != 0, capture_us, encode_us).into()
+    })
+    .unwrap_or(0)
+}
+
+struct Pipeline {
+    handle: NonNull<c_void>,
+    callback: Arc<Callback>,
+    profile: VideoProfile,
+    kbps: AtomicU32,
+}
+
+// SAFETY: 所有原生状态都由同一个 GCD 串行队列保护。stop 返回后，回调不会再访问 Rust。
+unsafe impl Send for Pipeline {}
+unsafe impl Sync for Pipeline {}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        unsafe { gg_capture_stop(self.handle.as_ptr()) }
+        if let Some((input, ..)) = &self.callback.control {
+            input.stop();
+        }
+    }
+}
+
+impl VideoPipeline for Pipeline {
+    fn update_profile(
+        &self,
+        profile: VideoProfile,
+        bitrate: Option<u32>,
+        _: Option<i32>,
+        _: u32,
+    ) -> Result<()> {
+        ensure!(
+            profile.height == self.profile.height
+                && profile.fps == self.profile.fps
+                && profile.codec == self.profile.codec,
+            "分辨率、帧率或编码格式变化，需重建采集管线"
+        );
+        self.set_bitrate_kbps(profile.target_bitrate_kbps(bitrate))?;
+        self.force_keyframe()
+    }
+
+    fn force_keyframe(&self) -> Result<()> {
+        unsafe { gg_capture_keyframe(self.handle.as_ptr()) }
+        Ok(())
+    }
+
+    fn set_bitrate_kbps(&self, kbps: u32) -> Result<()> {
+        ensure!(kbps > 0, "码率必须大于 0");
+        let status = unsafe { gg_capture_bitrate(self.handle.as_ptr(), kbps) };
+        ensure!(status == 0, "VideoToolbox 更新码率失败 ({status})");
+        self.kbps.store(kbps, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn current_bitrate_kbps(&self) -> u32 {
+        self.kbps.load(Ordering::Relaxed)
+    }
+
+    fn encoder_id(&self) -> Option<String> {
+        Some(ENCODER_ID.into())
+    }
+}
+
+/// 每次会话独立创建，默认仅观看。模拟画面不会激活键鼠注入器。
+#[derive(Default)]
+pub struct MacPipelineFactory {
+    input: Option<input::Input>,
+    keep_awake: bool,
+}
+
+impl MacPipelineFactory {
+    pub fn new(allow_input: bool, keep_awake: bool) -> Self {
+        Self {
+            input: (allow_input && input_access()).then(input::Input::default),
+            keep_awake,
+        }
+    }
+}
+
+impl VideoPipelineFactory for MacPipelineFactory {
+    fn create_input_injector(&self) -> Option<Box<dyn InputInjector>> {
+        self.input
+            .clone()
+            .map(|i| Box::new(i) as Box<dyn InputInjector>)
+    }
+
+    fn automatic_capture_api(&self, _: CaptureSource, _: CaptureMode) -> CaptureApi {
+        CaptureApi::ScreenCaptureKit
+    }
+
+    fn retry_capture_errors(&self) -> bool {
+        false
+    }
+
+    fn enumerate_monitors(&self) -> Vec<MonitorInfo> {
+        enumerate_monitors()
+    }
+
+    fn display_layout_fingerprint(&self) -> Vec<(isize, i32, i32, i32, i32)> {
+        displays()
+            .into_iter()
+            .map(|d| (d.id as isize, d.x, d.y, d.width as i32, d.height as i32))
+            .collect()
+    }
+
+    fn supported_codecs(&self) -> Vec<Codec> {
+        hardware_codecs().to_vec()
+    }
+
+    fn encoders(&self) -> Vec<EncoderOption> {
+        vec![EncoderOption {
+            id: ENCODER_ID.into(),
+            label: "Apple VideoToolbox".into(),
+            codecs: self.supported_codecs(),
+        }]
+    }
+
+    fn create(
+        &self,
+        config: &CaptureConfig,
+        tx: mpsc::Sender<PipelineEvent>,
+    ) -> Result<Box<dyn VideoPipeline>> {
+        let profile = config.profile;
+        ensure!(profile.is_valid(), "无效的视频档位");
+        ensure!(
+            hardware_codecs().contains(&profile.codec),
+            "不支持 {} 硬件编码",
+            profile.codec
+        );
+        ensure!(
+            config
+                .encoder_id
+                .as_deref()
+                .is_none_or(|id| id == ENCODER_ID),
+            "未知的 Mac 编码器"
+        );
+        ensure!(tx.max_capacity() >= 2, "视频队列至少需要两个位置");
+        let test = config.source == CaptureSource::Test;
+        let display = if test {
+            Display::default()
+        } else {
+            let i = config.monitor_index.max(0) as usize;
+            *displays().get(i).context("所选显示器已断开")?
+        };
+        let kbps = profile.target_bitrate_kbps(config.bitrate_override_kbps);
+        ensure!(kbps > 0, "码率必须大于 0");
+        let params = Params {
+            display: display.id,
+            width: profile.width().unwrap().into(),
+            height: profile.height.into(),
+            fps: profile.fps.into(),
+            kbps,
+            key_interval: config.keyframe_interval_secs,
+            hevc: (profile.codec == Codec::Hevc).into(),
+            test: test.into(),
+            keep_awake: self.keep_awake.into(),
+        };
+        let cb = Arc::new(Callback {
+            control: self.input.clone().filter(|_| !test).map(|input| {
+                (
+                    input,
+                    display,
+                    InputTarget {
+                        monitor_index: config.monitor_index,
+                        video_width: params.width as u16,
+                        video_height: profile.height,
+                    },
+                )
+            }),
+            tx,
+            need_key: AtomicBool::new(true),
+        });
+        let mut error = [0; 1024];
+        let handle = unsafe {
+            gg_capture_create(
+                &params,
+                on_frame,
+                Arc::as_ptr(&cb).cast(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        let Some(handle) = NonNull::new(handle) else {
+            if let Some((input, ..)) = &cb.control {
+                input.stop();
+            }
+            let error = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+            bail!("Mac 画面采集启动失败：{error}");
+        };
+        diag::log!(
+            "mac-host: {} {} kbps display={} source={:?}",
+            profile.log_label(),
+            kbps,
+            display.id,
+            config.source
+        );
+        Ok(Box::new(Pipeline {
+            handle,
+            callback: cb,
+            profile,
+            kbps: AtomicU32::new(kbps),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn full_queue_requires_keyframe_and_still_delivers_errors() {
+        let (tx, mut rx) = mpsc::channel(3);
+        let cb = Callback {
+            control: None,
+            tx,
+            need_key: AtomicBool::new(true),
+        };
+        assert!(!cb.frame(&[1], false, 1, 2));
+        assert!(cb.frame(&[2], true, 1, 2));
+        assert!(cb.frame(&[3], false, 1, 2));
+        assert!(!cb.frame(&[4], false, 1, 2));
+        rx.try_recv().unwrap();
+        assert!(!cb.frame(&[5], false, 1, 2));
+        assert!(cb.frame(&[6], true, 1, 2));
+        unsafe {
+            on_frame(
+                (&raw const cb).cast(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                c"stopped".as_ptr(),
+            );
+        }
+        rx.try_recv().unwrap();
+        let PipelineEvent::Frame(f) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(f.is_keyframe);
+        assert_eq!(f.data.as_ref(), &[6]);
+        assert!(
+            matches!(rx.try_recv(), Ok(PipelineEvent::Error {message, ..}) if message == "stopped")
+        );
+    }
+
+    #[test]
+    fn invalid_profile_cannot_start_capture() {
+        let mut cfg = CaptureConfig::default();
+        cfg.profile.fps = 0;
+        assert!(
+            MacPipelineFactory::default()
+                .create(&cfg, mpsc::channel(16).0)
+                .is_err()
+        );
+        assert!(!MacPipelineFactory::default().retry_capture_errors());
+        assert!(
+            MacPipelineFactory::default()
+                .create_input_injector()
+                .is_none()
+        );
+    }
+
+    fn next_frame(rx: &mut mpsc::Receiver<PipelineEvent>, want_key: bool) -> EncodedFrame {
+        let start = Instant::now();
+        loop {
+            match rx.try_recv() {
+                Ok(PipelineEvent::Frame(f)) if !want_key || f.is_keyframe => return f,
+                Ok(PipelineEvent::Frame(_)) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                other => panic!("unexpected capture result {other:?}"),
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "capture timed out"
+            );
+        }
+    }
+
+    fn exercise(source: CaptureSource, height: u16) {
+        check_host(source).unwrap();
+        for &codec in hardware_codecs() {
+            let profile = VideoProfile {
+                codec,
+                height,
+                ..Default::default()
+            };
+            let cfg = CaptureConfig {
+                source,
+                profile,
+                ..Default::default()
+            };
+            let (tx, mut rx) = mpsc::channel(16);
+            let pipeline = MacPipelineFactory::default().create(&cfg, tx).unwrap();
+            let first = next_frame(&mut rx, false);
+            assert!(first.is_keyframe);
+            assert!(first.data.starts_with(&[0, 0, 0, 1]));
+            let kinds: Vec<_> = first
+                .data
+                .windows(5)
+                .filter(|w| w[..4] == [0, 0, 0, 1])
+                .map(|w| {
+                    if codec == Codec::Hevc {
+                        (w[4] >> 1) & 63
+                    } else {
+                        w[4] & 31
+                    }
+                })
+                .collect();
+            if codec == Codec::Hevc {
+                assert!([32, 33, 34].iter().all(|k| kinds.contains(k)));
+                assert!(kinds.iter().any(|k| (16..=21).contains(k)));
+            } else {
+                assert!([7, 8, 5].iter().all(|k| kinds.contains(k)));
+            }
+            let _ = next_frame(&mut rx, false);
+            pipeline.set_bitrate_kbps(3500).unwrap();
+            assert_eq!(pipeline.current_bitrate_kbps(), 3500);
+            pipeline.force_keyframe().unwrap();
+            let kf = next_frame(&mut rx, true);
+            eprintln!(
+                "{source:?} {} keyframe={} bytes encode={}us",
+                profile.log_label(),
+                kf.data.len(),
+                kf.encode_us
+            );
+            let mut changed = profile;
+            changed.height = if height == 720 { 1080 } else { 720 };
+            assert!(pipeline.update_profile(changed, None, None, 0).is_err());
+            drop(pipeline);
+            assert!(rx.is_closed());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires VideoToolbox hardware encoding"]
+    fn hardware_encode_and_restart() {
+        exercise(CaptureSource::Test, 720);
+        exercise(CaptureSource::Test, 2160);
+        exercise(CaptureSource::Test, 1080);
+    }
+
+    #[test]
+    #[ignore = "requires unlocked desktop and screen recording permission, no networking or files"]
+    fn local_desktop_encode() {
+        exercise(CaptureSource::Desktop, 720);
+        exercise(CaptureSource::Desktop, 2160);
+    }
+}

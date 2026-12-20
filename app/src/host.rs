@@ -1,4 +1,4 @@
-//! Windows 被控端的主循环：等局域网直连、已配对设备的打洞直连、临时连接码连接，一次服务一个会话。
+//! Windows 和 macOS 被控端的主循环：等局域网直连、已配对设备的打洞直连、临时连接码连接，一次服务一个会话。
 //!
 //! 图形界面（没装系统服务时）和系统服务的代理进程（`ggyc agent`，SYSTEM 身份）共用这一份。
 //! 两边不同的地方由 [`HostHooks`] 提供：设置从哪来、状态报给谁、临时连接码存哪、怎么问本机用户、
@@ -27,6 +27,9 @@ use crate::{
     backend::HostStatus,
     state::{HostConfig, TempCodeRotation, now_unix_secs},
 };
+
+/// 被控服务重启代理和主控端自动重连共用的冷却时间。
+pub(crate) const VIDEO_RESTART_COOLDOWN: Duration = Duration::from_secs(120);
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -126,6 +129,7 @@ impl Drop for ExitGuard {
 }
 
 /// 加载被控端要用的 GStreamer 插件（采集和编码）。
+#[cfg(target_os = "windows")]
 pub fn init_plugins() -> Result<()> {
     let dir = crate::resolve_plugin_dir(None)?;
     media_win::init_gstreamer(&dir)
@@ -164,8 +168,10 @@ pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(3);
 
 // Keep the named kernel object alive for the whole session. No thread ownership:
 // the Tokio future can migrate between workers. A crash releases the handle too.
+#[cfg(target_os = "windows")]
 pub(crate) struct SessionLease { _handle: std::os::windows::io::OwnedHandle }
 
+#[cfg(target_os = "windows")]
 impl SessionLease {
     pub fn claim() -> Result<Self, String> {
         Self::named(r"Global\GGYC.Host.Active")
@@ -184,6 +190,25 @@ impl SessionLease {
             if exists { return Err(busy()); }
             Ok(guard)
         }
+    }
+}
+
+// GUI 和 CLI 共用当前用户的数据目录。关闭文件或进程退出均会释放内核文件锁。
+#[cfg(target_os = "macos")]
+pub(crate) struct SessionLease { _file: std::fs::File }
+
+#[cfg(target_os = "macos")]
+impl SessionLease {
+    pub fn claim() -> Result<Self, String> {
+        let store = Store::open().map_err(|e| e.to_string())?;
+        Self::lock(store.dir().join("host-session.lock"))
+    }
+
+    fn lock(path: std::path::PathBuf) -> Result<Self, String> {
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+            .open(path).map_err(|e| e.to_string())?;
+        file.try_lock().map_err(|_| "对方电脑正在被控制或测速，请稍后再试".to_string())?;
+        Ok(Self { _file: file })
     }
 }
 
@@ -241,12 +266,21 @@ async fn run(
     cancel: CancellationToken,
     disconnect_peer: Arc<Mutex<Option<quinn::Connection>>>,
 ) -> Result<()> {
-    use media_win::WinPipelineFactory;
+    #[cfg(target_os = "windows")]
+    use media_win::WinPipelineFactory as PlatformPipelineFactory;
+    #[cfg(target_os = "macos")]
+    use media_mac::host::MacPipelineFactory as PlatformPipelineFactory;
     use stream_host::{HostSessionConfig, run_host_session_with};
     use stream_proto::LanServer;
 
+    #[cfg(target_os = "windows")]
     init_plugins()?;
+    #[cfg(target_os = "macos")]
+    media_mac::host::check_host(stream_host::CaptureSource::Desktop)?;
     let config = hooks.config();
+    // 这次监听期间只允许降权。打开键鼠会重启监听，旧的观看确认不能升级成控制授权。
+    #[cfg(target_os = "macos")]
+    let allow_input = config.mac_allow_input;
 
     // 局域网监听和发现、临时连接码端点由 hooks 决定开不开（装了系统服务时，界面里的兼容被控端
     // 一个都不开，默认端口全归服务）；这些开关只在启动时读一次
@@ -295,7 +329,8 @@ async fn run(
         _ => None,
     };
 
-    let factory = Arc::new(WinPipelineFactory);
+    #[cfg(target_os = "windows")]
+    let factory = Arc::new(PlatformPipelineFactory);
     let cfg = HostSessionConfig {
         default_monitor: config.monitor,
         default_profile: config.default_preset.to_video_profile(),
@@ -344,7 +379,7 @@ async fn run(
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut gpu_check = tokio::time::interval(Duration::from_secs(10));
     gpu_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut gpu_probes = JoinSet::new();
+    let mut gpu_probes = JoinSet::<Option<String>>::new();
     let mut changed_gpu = None;
     while !cancel.is_cancelled() {
         if temp_on {
@@ -387,10 +422,11 @@ async fn run(
             _ = temp_changed.notified() => continue,
             _ = refresh.tick() => continue,
             // DXGI 枚举可能被重载中的驱动阻塞。只在空闲时发起一次，不影响接入和停止。
-            _ = gpu_check.tick() => {
+            _ = gpu_check.tick(), if cfg!(target_os = "windows") => {
                 if gpu_probes.is_empty() && lan_pending.is_empty() && confirm_gate.available_permits() > 0
                     && hooks.video_restart_at().is_some_and(|at| Instant::now() >= at)
                 {
+                    #[cfg(target_os = "windows")]
                     gpu_probes.spawn_blocking(media_win::changed_adapter_fingerprint);
                 } else {
                     changed_gpu = None;
@@ -550,6 +586,8 @@ async fn run(
             conn.close(0u32.into(), b"probe done");
         } else {
             cfg.video_restart_at = hooks.video_restart_at();
+            #[cfg(target_os = "macos")]
+            let factory = Arc::new(PlatformPipelineFactory::new(allow_input && config.mac_allow_input, config.mac_keep_awake));
             let mut session = tokio::spawn(run_host_session_with(conn.clone(), opened, factory.clone(), cfg));
             tokio::select! {
                 _ = refuse_while_busy(server.as_ref()) => unreachable!(),
@@ -764,6 +802,7 @@ mod tests {
     }
 
     /// 关掉“临时连接要本机确认”也不能放过未配对的局域网来客：要么拒绝，要么问本机用户。
+    #[cfg(target_os = "windows")]
     #[test]
     fn session_lease_is_exclusive_and_released_on_drop() {
         let name = format!(r"Local\GGYC.Test.{}", std::process::id());
@@ -771,6 +810,17 @@ mod tests {
         assert!(SessionLease::named(&name).is_err());
         drop(guard);
         assert!(SessionLease::named(&name).is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_session_lease_is_exclusive_and_released_on_drop() {
+        let path = std::env::temp_dir().join(format!("ggyc-lease-{}", std::process::id()));
+        let lease = SessionLease::lock(path.clone()).unwrap();
+        assert!(SessionLease::lock(path.clone()).is_err());
+        drop(lease);
+        assert!(SessionLease::lock(path.clone()).is_ok());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

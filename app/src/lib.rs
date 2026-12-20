@@ -11,7 +11,7 @@ const DEFAULT_HOST_PORT: u16 = 50680;
 
 #[cfg(target_os = "windows")]
 mod agent;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 mod host;
 #[cfg(target_os = "windows")]
 mod service;
@@ -193,7 +193,7 @@ enum Command {
         #[arg(long, default_value_t = 8)]
         seconds: u64,
     },
-    /// 启动 Windows 主机端：等待局域网直连，以及已配对设备经打洞建立的直连。
+    /// 启动主机端：等待局域网直连，以及已配对设备经打洞建立的直连。
     Host {
         #[arg(long, default_value_t = format!("0.0.0.0:{DEFAULT_HOST_PORT}"))]
         bind: String,
@@ -223,8 +223,8 @@ enum Command {
         /// 只接受局域网 IP 直连，不上线等待已配对设备
         #[arg(long)]
         no_p2p: bool,
-        /// 调试用：允许没配对的设备经局域网 IP 直连（不弹窗确认，局域网里谁都能连上并控制本机，只在可信网络里临时打开）。
-        /// 默认只放行已配对设备
+        /// 调试用，跳过局域网配对检查。Windows 会允许网络中的任何设备控制本机。
+        /// Mac 只对 --source test 的合成画面开放此选项。默认只放行已配对设备
         #[arg(long)]
         allow_unpaired_lan: bool,
         /// 调试用：把收到的键鼠事件追加写到这个文件（会记录每一次按键，排查完就关掉）
@@ -613,12 +613,12 @@ fn fmt_opt(v: Option<f64>) -> String {
 }
 
 /// 命令行主机核对过、只差答复的局域网连接：连接、显示用的对方名字、待答复的握手。
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 type CliLanAdmitted = host::Accepted;
 
 /// 命令行主机的局域网准入：完成握手、双向核对身份。已配对设备通过；没配对的默认拒绝，
 /// 只有 `--allow-unpaired-lan` 时放行（命令行主机没有确认窗口）。拒绝时已经答复并断开。
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn cli_admit_lan(inc: quinn::Incoming, allow_unpaired: bool, store: Store) -> Option<CliLanAdmitted> {
     let addr = inc.remote_address();
     let conn = match tokio::time::timeout(std::time::Duration::from_secs(10), inc).await {
@@ -659,11 +659,12 @@ async fn cli_admit_lan(inc: quinn::Incoming, allow_unpaired: bool, store: Store)
     host::open_control(conn, peer, None, false).await
 }
 
-#[cfg(target_os = "windows")]
-fn run_windows_command(cmd: Command) -> Result<()> {
-    use media_win::{WinPipelineFactory, WinVideoDecoder, init_gstreamer, verify_plugins_loaded};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn run_host_command(cmd: Command) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    use media_win::{WinPipelineFactory, init_gstreamer, verify_plugins_loaded};
     use stream_host::{
-        CaptureApi, CaptureMode, CaptureSource, HostSessionConfig, run_host_session,
+        CaptureApi, CaptureMode, CaptureSource, HostSessionConfig,
     };
     use stream_proto::LanServer;
 
@@ -690,6 +691,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             input_log,
             json,
         } => {
+            #[cfg(target_os = "windows")]
             media_win::init_dpi_awareness();
             // --json 时 stdout 只输出 JSON 行，人类可读的提示改走 stderr
             let info = |msg: String| {
@@ -706,15 +708,34 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                 }
             };
 
-            let pdir = resolve_plugin_dir(plugin_dir)?;
-            // init_gstreamer 内部已校验两个元素都来自自建插件，不一致会直接报错
-            init_gstreamer(&pdir)?;
-            let (sc_path, amf_path) = verify_plugins_loaded()?;
-            info(format!("plugins loaded\n  capture: {}\n  encoder: {}", sc_path.display(), amf_path.display()));
+            #[cfg(target_os = "windows")]
+            let factory = {
+                let pdir = resolve_plugin_dir(plugin_dir)?;
+                init_gstreamer(&pdir)?;
+                let (sc_path, amf_path) = verify_plugins_loaded()?;
+                info(format!("plugins loaded\n  capture: {}\n  encoder: {}", sc_path.display(), amf_path.display()));
+                Arc::new(WinPipelineFactory)
+            };
+            #[cfg(target_os = "macos")]
+            let factory = {
+                if !matches!(capture_api, CaptureApiArg::Auto) || !matches!(capture_mode, CaptureModeArg::Event)
+                    || plugin_dir.is_some() || max_qp.is_some() || input_log.is_some() {
+                    bail!("Mac 使用 ScreenCaptureKit 和 VideoToolbox，不支持 Windows 采集、插件、QP 或输入日志选项");
+                }
+                let src = match source {
+                    SourceArg::Test => CaptureSource::Test,
+                    SourceArg::Desktop => CaptureSource::Desktop,
+                };
+                if allow_unpaired_lan && src == CaptureSource::Desktop {
+                    bail!("Mac 命令行共享真实桌面只接受已配对设备；临时连接请在图形界面确认");
+                }
+                media_mac::host::check_host(src)?;
+                info("ScreenCaptureKit + Apple VideoToolbox".into());
+                Arc::new(media_mac::host::MacPipelineFactory::default())
+            };
 
             let profile = build_profile(height, fps, quality)?;
             let bind_addr = parse_target_addr(&bind, DEFAULT_HOST_PORT)?;
-            let factory = Arc::new(WinPipelineFactory);
             let monitors = stream_host::VideoPipelineFactory::enumerate_monitors(factory.as_ref());
             info(format!("monitors found: {}", monitors.len()));
             for m in &monitors {
@@ -769,6 +790,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                     Err(err) => return Err(err),
                 };
                 info(format!("host ready, listening on {} (Ctrl+C to stop)", server.local_addr()));
+                #[cfg(target_os = "windows")]
                 if !media_win::input::is_elevated() {
                     info(
                         "note: host is not elevated; remote input cannot reach admin windows or apps running as admin. Start the host from an elevated terminal if needed"
@@ -809,7 +831,10 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                     "monitors": monitors,
                 }));
                 if allow_unpaired_lan {
+                    #[cfg(target_os = "windows")]
                     diag::warn!("host: --allow-unpaired-lan is on: any device on the LAN can connect and control this machine");
+                    #[cfg(target_os = "macos")]
+                    diag::warn!("host: --allow-unpaired-lan is on: unpaired devices can view the test pattern");
                 }
                 let mut lan_pending: tokio::task::JoinSet<Option<CliLanAdmitted>> = tokio::task::JoinSet::new();
                 let mut paired_wait = None;
@@ -914,6 +939,24 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             Ok(())
         }
 
+        _ => unreachable!("仅处理 host"),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_command(cmd: Command) -> Result<()> {
+    use media_win::{WinPipelineFactory, WinVideoDecoder, init_gstreamer};
+    use stream_host::{
+        CaptureApi, CaptureMode, CaptureSource, HostSessionConfig, run_host_session,
+    };
+    use stream_proto::LanServer;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    match cmd {
+        Command::Host { .. } => unreachable!("host 已在 run_platform_command 处理"),
         Command::Connect {
             target,
             height,
@@ -1152,8 +1195,9 @@ fn run_macos_command(cmd: Command) -> Result<()> {
             })?;
             print_summary(&summary, json)
         }
-        Command::Host { .. } | Command::Bench { .. } | Command::ProbeEncoders { .. } => {
-            bail!("目前只有 Windows 支持 host 与 bench，Mac 端请使用 `ggyc connect <设备名或 IP>`")
+        Command::Host { .. } => unreachable!("host 已在 run_platform_command 处理"),
+        Command::Bench { .. } | Command::ProbeEncoders { .. } => {
+            bail!("bench 与 probe-encoders 仅适用于 Windows。Mac 可用 host --source test 测试编码")
         }
         Command::Gui
         | Command::ScanGstPlugins
@@ -1180,6 +1224,9 @@ pub fn run() -> Result<()> {
     // 打洞用的 UDP 不经过 HTTP 代理，而信令请求走系统代理时常常失败。
     // SAFETY: 此时还没有创建任何其他线程。
     unsafe { peerlink::ignore_system_proxy() };
+    #[cfg(target_os = "macos")]
+    // SAFETY: 同上，必须在 AppKit、Tokio 和 GStreamer 启动前设置。
+    unsafe { media_mac::prepare_bundle_env()? };
     let cli = Cli::parse();
     let mut to_tray = cli.tray;
     // 不带参数启动（双击、开始菜单、开机自启）；终端里明确写 `ggyc gui` 的不换成管理员进程
@@ -1188,8 +1235,14 @@ pub fn run() -> Result<()> {
     if matches!(cmd, Command::ScanGstPlugins) {
         #[cfg(target_os = "windows")]
         return unsafe { media_win::scan_gst_plugins() };
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        return media_mac::check_plugins();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(cmd, Command::Service { .. } | Command::Agent { .. } | Command::ElevationTask { .. }) {
+        bail!("Mac 的被控功能在当前登录用户的应用里运行，不支持 Windows 系统服务");
     }
     if let Command::PromptAllow { peer, timeout } = &cmd {
         start_log(&cmd);
@@ -1323,6 +1376,10 @@ fn start_log(cmd: &Command) {
 }
 
 fn run_platform_command(cmd: Command) -> Result<()> {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    if matches!(cmd, Command::Host { .. }) {
+        return run_host_command(cmd);
+    }
     #[cfg(target_os = "windows")]
     return run_windows_command(cmd);
     #[cfg(target_os = "macos")]

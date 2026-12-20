@@ -18,5 +18,8 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+socket2 = "0.6"
+
 [dev-dependencies]
 bytes.workspace = true

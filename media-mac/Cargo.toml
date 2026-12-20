@@ -8,11 +8,15 @@ license.workspace = true
 anyhow.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+bytes.workspace = true
+diag = { path = "../diag" }
 gstreamer = "0.25"
 gstreamer-app = "0.25"
 stream-client = { path = "../stream-client" }
+stream-host = { path = "../stream-host" }
 stream-proto = { path = "../stream-proto" }
 tokio.workspace = true
+serde_json.workspace = true
 
 [build-dependencies]
 cc = "1.1"

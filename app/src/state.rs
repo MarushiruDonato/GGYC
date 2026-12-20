@@ -52,6 +52,10 @@ fn default_fps() -> u8 {
 fn default_quality() -> Quality {
     Quality::Standard
 }
+fn default_allow_host() -> bool {
+    cfg!(target_os = "windows")
+}
+
 fn default_host_monitor() -> i32 {
     -1
 }
@@ -170,8 +174,16 @@ pub struct AppSettings {
     pub temp_require_confirm: bool,
 
     // 本机被控配置
-    #[serde(default = "default_true")]
+    #[serde(default = "default_allow_host")]
+    // 旧版 Mac 没有启用入口，不能把旧配置或从 Windows 复制来的开关当作授权。
+    #[cfg_attr(target_os = "macos", serde(rename = "mac_allow_host"))]
     pub allow_host: bool,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub mac_allow_input: bool,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub mac_keep_awake: bool,
     #[serde(default = "default_host_monitor")]
     pub host_monitor: i32,
     #[serde(default = "default_host_port")]
@@ -191,7 +203,11 @@ impl Default for AppSettings {
             idle_disconnect_mins: 0,
             temp_code_rotation: TempCodeRotation::default(),
             temp_require_confirm: true,
-            allow_host: cfg!(target_os = "windows"),
+            allow_host: default_allow_host(),
+            #[cfg(target_os = "macos")]
+            mac_allow_input: false,
+            #[cfg(target_os = "macos")]
+            mac_keep_awake: false,
             host_monitor: -1,
             host_port: default_host_port(),
         }
@@ -203,6 +219,10 @@ impl AppSettings {
     pub fn host_config(&self) -> HostConfig {
         HostConfig {
             enabled: self.allow_host,
+            #[cfg(target_os = "macos")]
+            mac_allow_input: self.mac_allow_input,
+            #[cfg(target_os = "macos")]
+            mac_keep_awake: self.mac_keep_awake,
             monitor: self.host_monitor,
             port: self.host_port,
             default_preset: self.default_preset.clone(),
@@ -217,8 +237,14 @@ impl AppSettings {
 /// 服务存在自己的数据目录里，开机还没人登录时也照着用。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HostConfig {
-    #[serde(default = "default_true")]
+    #[serde(default = "default_allow_host")]
     pub enabled: bool,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub mac_allow_input: bool,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub mac_keep_awake: bool,
     #[serde(default = "default_host_monitor")]
     pub monitor: i32,
     #[serde(default = "default_host_port")]
@@ -468,6 +494,18 @@ pub fn now_unix_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_host_and_input_require_an_explicit_opt_in() {
+        let old: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!old.allow_host && !old.mac_allow_input && old.temp_require_confirm);
+        assert!(!AppSettings::default().host_config().enabled);
+        let legacy: AppSettings = serde_json::from_str(r#"{"allow_host":true,"prevent_sleep":true}"#).unwrap();
+        assert!(!legacy.allow_host && !legacy.mac_allow_input && !legacy.mac_keep_awake);
+        let view: AppSettings = serde_json::from_str(r#"{"mac_allow_host":true}"#).unwrap();
+        assert!(view.host_config().enabled && !view.host_config().mac_allow_input);
+    }
 
     #[test]
     fn ui_state_roundtrip_and_history() {

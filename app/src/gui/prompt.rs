@@ -58,6 +58,7 @@ pub(crate) fn open_prompt_window(req: PromptRequest, display: Option<DisplayId>,
     let title = match &req.kind {
         #[cfg(target_os = "windows")]
         PromptKind::RestartService => "重启被控服务",
+        PromptKind::AllowIncoming { view_only: true, .. } => "屏幕共享请求",
         PromptKind::AllowIncoming { .. } => "远程控制请求",
         PromptKind::Loop { .. } => "回环连接",
     };
@@ -167,21 +168,21 @@ impl Render for PromptDialog {
                 "取消",
                 "确认重启".into(),
             ),
-            PromptKind::AllowIncoming { peer, .. } => (
+            PromptKind::AllowIncoming { peer, view_only, .. } => (
                 IconName::Shield,
                 c_blue(),
                 c_blue_soft(),
-                "远程控制请求".into(),
+                if *view_only { "屏幕共享请求" } else { "远程控制请求" }.into(),
                 vec![
                     div()
                         .text_sm()
                         .text_color(c_ink())
-                        .child(format!("“{}”请求控制本机。", prompt_label(peer)))
+                        .child(format!("“{}”请求{}。", prompt_label(peer), if *view_only { "查看本机屏幕" } else { "控制本机" }))
                         .into_any_element(),
                     div()
                         .text_sm()
                         .text_color(c_ink_sub())
-                        .child("允许后对方能看到本机画面并操作键鼠。不认识的请求请拒绝。")
+                        .child(if *view_only { "对方只能观看屏幕，不能操作键鼠。不认识的请求请拒绝。" } else { "允许后对方能看到本机画面并操作键鼠。不认识的请求请拒绝。" })
                         .into_any_element(),
                     div()
                         .text_xs()
@@ -190,7 +191,7 @@ impl Render for PromptDialog {
                         .into_any_element(),
                 ],
                 "拒绝",
-                "允许控制".into(),
+                if *view_only { "允许观看" } else { "允许控制" }.into(),
             ),
             PromptKind::Loop { found, what } => {
                 let effect = if found.is_self() { "连到的是本机自己" } else { "这条连接会绕回本机" };
@@ -317,7 +318,7 @@ impl Render for PromptDialog {
 /// 只开这一个弹窗（主屏幕中间），选完就退出，返回用户是否允许。
 pub fn run_prompt_allow(peer: String, timeout_secs: u32) -> bool {
     let (reply, mut rx) = oneshot::channel();
-    let req = PromptRequest { kind: PromptKind::AllowIncoming { peer, timeout_secs }, reply };
+    let req = PromptRequest { kind: PromptKind::AllowIncoming { peer, timeout_secs, view_only: false }, reply };
     gpui_kit::application().with_assets(super::AppAssets).run(move |cx| {
         gpui_kit::init(cx);
         gpui_kit::component::Theme::update(cx, |theme| {
@@ -350,7 +351,7 @@ mod tests {
         assert!(!label.contains(['\n', '\u{202e}']));
         assert!(label.ends_with("（局域网，未配对）"));
         let raw = "界".repeat(500);
-        let direct = PromptKind::AllowIncoming { peer: raw.clone(), timeout_secs: 30 };
+        let direct = PromptKind::AllowIncoming { peer: raw.clone(), timeout_secs: 30, view_only: false };
         assert_eq!(dialog_height(&direct), 296.0);
         for (len, height) in [(0, 304.0), (1, 326.0), (5, 414.0), (1000, 414.0)] {
             let found = stream_proto::LoopDetected { path: vec![raw.clone(); len] };

@@ -22,6 +22,8 @@ pub enum CaptureApi {
     Auto,
     Wgc,
     Dxgi,
+    #[cfg(target_os = "macos")]
+    ScreenCaptureKit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +129,18 @@ pub trait VideoPipeline: Send + Sync {
 
 /// 平台后端工厂：负责枚举显示器、检测显示布局变化并构建采集编码管线。
 pub trait VideoPipelineFactory: Send + Sync {
+    /// 自动选择平台采集器。只有 Windows 的 WGC 需要在启动失败时回退到 DXGI。
+    fn automatic_capture_api(&self, source: CaptureSource, mode: CaptureMode) -> CaptureApi {
+        if source == CaptureSource::Desktop && mode == CaptureMode::Event {
+            CaptureApi::Wgc
+        } else {
+            CaptureApi::Dxgi
+        }
+    }
+
+    /// 平台的停止事件可能代表用户已撤销共享。此时必须结束会话，不能自动重新采集。
+    fn retry_capture_errors(&self) -> bool { true }
+
     fn enumerate_monitors(&self) -> Vec<MonitorInfo>;
 
     /// 本机能编码的格式。

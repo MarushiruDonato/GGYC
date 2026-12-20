@@ -1061,6 +1061,12 @@ pub fn open_url(url: &str) {
 pub fn third_party_notices_path() -> Option<std::path::PathBuf> {
     const NAME: &str = "THIRD-PARTY-NOTICES.txt";
     let beside_exe = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join(NAME)));
+    #[cfg(target_os = "macos")]
+    if let Some(resources) = std::env::current_exe().ok().and_then(|exe| {
+        Some(exe.parent()?.parent()?.join("Resources").join(NAME))
+    }).filter(|path| path.is_file()) {
+        return Some(resources);
+    }
     let in_repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(NAME);
     beside_exe.into_iter().chain(std::iter::once(in_repo)).find(|p| p.is_file())
 }

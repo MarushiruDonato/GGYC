@@ -1,0 +1,31 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+    uint32_t id, width, height;
+    int32_t x, y, points_w, points_h;
+} GGDisplay;
+
+typedef struct {
+    uint32_t display, width, height, fps, kbps, key_interval;
+    int32_t hevc, test, keep_awake;
+} GGStreamParams;
+
+// The data pointer is borrowed for the duration of the call. A false result
+// means the video queue overflowed and the next frame must be independent.
+typedef int (*GGFrameHandler)(void *context, const uint8_t *bytes, size_t length,
+                              int keyframe, uint32_t capture_us, uint32_t encode_us,
+                              const char *error);
+
+size_t gg_displays(GGDisplay *displays, size_t capacity);
+int gg_screen_access(int request);
+int gg_desktop_active(void);
+int gg_hardware_encoder(int hevc);
+void *gg_capture_create(const GGStreamParams *params, GGFrameHandler handler, void *context,
+                        char *error, size_t errorSize);
+int gg_capture_bitrate(void *handle, uint32_t kbps);
+void gg_capture_keyframe(void *handle);
+// Synchronous callback barrier. The caller can free context on return.
+void gg_capture_stop(void *handle);

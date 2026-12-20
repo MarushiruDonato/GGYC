@@ -34,3 +34,4 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globa
 
 [target.'cfg(target_os = "macos")'.dependencies]
 media-mac = { path = "../media-mac" }
+stream-host = { path = "../stream-host" }

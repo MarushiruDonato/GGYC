@@ -209,6 +209,39 @@ fn short_device_id(id: &str) -> String {
 impl GgycApp {
     // ─── 1. 本机被控页（glass_02_host） ──────────────────────────────────────
 
+    #[cfg(target_os = "macos")]
+    fn mac_host_permissions(&self) -> Div {
+        let backend = self.backend.clone();
+        let input = self.snap.ui_state.settings.mac_allow_input;
+        let capture_hint = if media_mac::host::screen_access() {
+            "已允许录屏。开启后已配对设备可直接连接，锁屏或退出应用会结束共享。"
+        } else {
+            "首次共享需允许录制屏幕。授权后如果系统提示，请重新打开 GG远程。"
+        };
+        let input_hint = if input && !media_mac::host::input_access() {
+            "辅助功能权限已失效，目前仅可观看。重新授权后请重连。"
+        } else if matches!(self.snap.host_status, HostStatus::Controlled { .. }) {
+            "更改此项会断开当前连接，重新连接后生效。"
+        } else {
+            "关闭时对方只能观看。开启需要允许辅助功能。"
+        };
+        div().flex().flex_col().gap(px(12.0))
+            .child(div().flex().items_center().gap(px(12.0))
+                .child(div().flex_1().text_xs().text_color(c_ink_muted()).child(capture_hint))
+                .child(small_white_btn("mac-screen-permission", IconName::Settings, "录屏权限", |_, _, _| {
+                    platform::open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
+                })))
+            .child(tonal_block().flex().items_center().gap(px(12.0))
+                .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(c_ink()).child("允许远程操作键鼠"))
+                    .child(div().text_xs().text_color(c_ink_muted()).child(input_hint)))
+                .child(small_white_btn("mac-input-permission", IconName::Settings, "辅助功能", |_, _, _| {
+                    platform::open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
+                }))
+                .child(Switch::new("mac-host-input").checked(input).color(c_blue())
+                    .on_click(move |value, _, _| backend.set_mac_input(*value))))
+    }
+
     pub(crate) fn render_local_host_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = &self.snap.ui_state.settings;
         let allow_host = settings.allow_host;
@@ -216,6 +249,14 @@ impl GgycApp {
         let device_id = self.snap.local_device_id.clone();
         let short_id = short_device_id(&device_id);
         let backend_sw = self.backend.clone();
+        #[cfg(target_os = "macos")]
+        let view_only = !settings.mac_allow_input || !media_mac::host::input_access();
+        #[cfg(not(target_os = "macos"))]
+        let view_only = false;
+        #[cfg(target_os = "macos")]
+        let mac_permissions = Some(self.mac_host_permissions());
+        #[cfg(not(target_os = "macos"))]
+        let mac_permissions = None::<Div>;
 
         let (badge_bg, badge_fg, badge_label, status_line, controlled) =
             match &self.snap.host_status {
@@ -242,7 +283,7 @@ impl GgycApp {
                 } => (
                     c_rose_soft(),
                     c_rose(),
-                    if *is_probe { "正在测速" } else { "正在被控" }.to_string(),
+                    if *is_probe { "正在测速" } else if view_only { "正在共享" } else { "正在被控" }.to_string(),
                     format!("{lan_addr}  ·  {}", if *p2p_online { "P2P 在线" } else { "仅局域网" }),
                     Some((peer.clone(), *since_unix, *is_probe)),
                 ),
@@ -304,7 +345,11 @@ impl GgycApp {
         let show_temp = self.show_temp_code;
 
         let monitors = self.snap.monitors.clone();
-        let (enc_name, enc_ok) = short_encoder_name(&self.snap.encoder_label);
+        let (enc_name, enc_ok) = if cfg!(target_os = "macos") {
+            (self.snap.encoder_label.as_str(), self.snap.encoder_label == "VideoToolbox")
+        } else {
+            short_encoder_name(&self.snap.encoder_label)
+        };
 
         div()
             .flex()
@@ -371,7 +416,7 @@ impl GgycApp {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c_ink())
-                                    .child("允许远程控制"),
+                                    .child(if cfg!(target_os = "macos") { "允许共享这台 Mac 的屏幕" } else { "允许远程控制" }),
                             )
                             .child(
                                 div()
@@ -380,18 +425,19 @@ impl GgycApp {
                                     .child(status_line),
                             ),
                     )
-                    .when(cfg!(target_os = "windows"), |el| {
+                    .when(cfg!(any(target_os = "windows", target_os = "macos")), |el| {
                         el.child(
                             Switch::new("local-host-master-switch")
                                 .checked(allow_host)
                                 .color(c_blue())
                                 .on_click(move |checked, _, _| {
                                     let v = *checked;
-                                    backend_sw.update_settings(|s| s.allow_host = v);
+                                    backend_sw.set_host_enabled(v);
                                 }),
                         )
                     }),
             )
+            .children(mac_permissions)
             // 临时连接码
             .when_some(temp_code, |el, code| {
                 let shown = if show_temp { code.clone() } else { "••••-••••".to_string() };
@@ -490,7 +536,7 @@ impl GgycApp {
                                         .text_color(c_ink())
                                         .child(format!(
                                             "{peer} {} · {}",
-                                            if is_probe { "正在测速" } else { "正在控制" },
+                                            if is_probe { "正在测速" } else if view_only { "正在观看" } else { "正在控制" },
                                             elapsed_label(crate::state::now_unix_secs().saturating_sub(since))
                                         )),
                                 ),
@@ -501,7 +547,7 @@ impl GgycApp {
                 )
             })
             // 采集屏幕（极简扁平编号瓷砖）
-            .child(
+            .when(cfg!(any(target_os = "windows", target_os = "macos")), |el| el.child(
                 div()
                     .flex()
                     .flex_col()
@@ -638,7 +684,7 @@ impl GgycApp {
                                     )
                             })),
                     ),
-            )
+            ))
             // 底部三列极简状态块：设备 ID / 硬件编码 / 运行权限
             .child(
                 div()
@@ -710,7 +756,7 @@ impl GgycApp {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(c_ink())
                                             .truncate()
-                                            .child(enc_name),
+                                            .child(enc_name.to_owned()),
                                     ),
                             ),
                     )
@@ -1965,7 +2011,10 @@ impl GgycApp {
                                     .child(format!("版本 {}　·　低延迟远程桌面", env!("CARGO_PKG_VERSION"))),
                             ),
                     )
-                    .child(div().ml_auto().child(self.render_update_check(cx))),
+                    .when(cfg!(target_os = "windows"), |el| el.child(div().ml_auto().child(self.render_update_check(cx))))
+                    .when(cfg!(target_os = "macos"), |el| el.child(
+                        div().ml_auto().text_xs().text_color(c_ink_muted()).child("macOS · 手动更新"),
+                    )),
             )
             // 第三方开源软件
             .child(
@@ -2230,6 +2279,18 @@ impl GgycApp {
             .flex_col()
             .gap(px(14.0))
             // 分组 1：基础开关
+            .when(cfg!(target_os = "macos"), |el| {
+                #[cfg(target_os = "macos")]
+                let el = {
+                    let b = self.backend.clone();
+                    el.child(tonal_block().p(px(0.0)).child(setting_toggle_row(
+                        "mac-keep-awake", IconName::Moon,
+                        "共享期间保持屏幕唤醒（下次连接生效）", s.mac_keep_awake, false,
+                        move |v| b.update_settings(|st| st.mac_keep_awake = v),
+                    )))
+                };
+                el
+            })
             .when(cfg!(target_os = "windows"), |el| el.child(
                 tonal_block()
                     .p(px(0.0))
@@ -2340,7 +2401,7 @@ impl GgycApp {
                         }),
                     )),
             )
-            .when(cfg!(target_os = "windows"), |el| el.child(
+            .child(
                 tonal_block()
                     .p(px(0.0))
                     .flex()
@@ -2353,7 +2414,7 @@ impl GgycApp {
                         false,
                         move |v| b4.update_settings(|st| st.toolbar_handle = v),
                     )),
-            ))
+            )
     }
 
     fn render_settings_keyboard(&self) -> impl IntoElement {
@@ -2371,7 +2432,7 @@ impl GgycApp {
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .child(
+            .when(cfg!(any(target_os = "windows", target_os = "macos")), |el| el.child(
                 tonal_block()
                     .p(px(0.0))
                     .flex()
@@ -2417,9 +2478,9 @@ impl GgycApp {
                                     }),
                             )),
                     ),
-            )
+            ))
             // 临时连接码
-            .when(cfg!(target_os = "windows"), |el| el.child(
+            .when(cfg!(any(target_os = "windows", target_os = "macos")), |el| el.child(
                 tonal_block()
                     .p(px(0.0))
                     .flex()
@@ -2933,6 +2994,7 @@ fn setting_toggle_row(
 }
 
 fn render_shortcuts_block() -> impl IntoElement {
+    let alt = if cfg!(target_os = "macos") { "Option" } else { "Alt" };
     tonal_block()
         .p(px(0.0))
         .flex()
@@ -2956,17 +3018,22 @@ fn render_shortcuts_block() -> impl IntoElement {
         .child(shortcut_row(
             IconName::ArrowLeftRight,
             "切换控制 / 仅观看",
-            &["Ctrl", "Alt", "Shift", "Z"],
+            &["Ctrl", alt, "Shift", "Z"],
         ))
+        .when(cfg!(target_os = "macos"), |el| el.child(shortcut_row(
+            IconName::Settings, "串流设置", &["Ctrl", alt, "Shift", "S"],
+        )).child(shortcut_row(
+            IconName::PanelTopOpen, "固定 / 取消固定工具条", &["Ctrl", alt, "Shift", "T"],
+        )))
         .child(shortcut_row(
             IconName::Maximize2,
             "进入 / 退出全屏",
-            &["Ctrl", "Alt", "Shift", "F"],
+            &["Ctrl", alt, "Shift", "F"],
         ))
         .child(shortcut_row(
             IconName::Unlink,
             "断开会话",
-            &["Ctrl", "Alt", "Shift", "Q"],
+            &["Ctrl", alt, "Shift", "Q"],
         ))
 }
 
