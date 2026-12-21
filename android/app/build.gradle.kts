@@ -19,7 +19,7 @@ android {
         applicationId = "io.ggyc.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
+        versionCode = 4
         versionName = workspaceVersion
         ndk { abiFilters += nativeAbis }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
