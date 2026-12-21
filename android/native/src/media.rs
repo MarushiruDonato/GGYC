@@ -25,6 +25,7 @@ use stream_proto::{Codec, CompletedFrame, CursorShape, InputEvent};
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Action {
+    Text { text: String },
     Control { enabled: bool },
     Foreground { enabled: bool },
     Surface { enabled: bool },
@@ -68,6 +69,7 @@ impl Queue {
 
 struct Input {
     tx: LocalInputSender,
+    unicode_input: bool,
     control: bool,
     foreground: bool,
     surface: bool,
@@ -78,6 +80,37 @@ struct Input {
 }
 
 impl Input {
+    fn commit_text(&mut self, text: &str) -> bool {
+        if !self.unicode_input || !self.enabled() || text.len() > 4096 {
+            return false;
+        }
+        let mut events = Vec::new();
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            let hid = match c {
+                '\r' => {
+                    chars.next_if_eq(&'\n');
+                    40
+                }
+                '\n' => 40,
+                '\t' => 43,
+                '\u{8}' => 42,
+                c if c.is_control() => return false,
+                _ => {
+                    events.push(InputEvent::Text(c));
+                    continue;
+                }
+            };
+            events.push(InputEvent::Key { hid, down: true });
+            events.push(InputEvent::Key { hid, down: false });
+        }
+        if !self.tx.try_send_batch(&events) {
+            return false;
+        }
+        self.released = false;
+        true
+    }
+
     fn release(&mut self) {
         if !self.released {
             self.tx.send(InputEvent::ReleaseAll);
@@ -115,6 +148,7 @@ impl Media {
         Self {
             input: Mutex::new(Input {
                 tx,
+                unicode_input: false,
                 control,
                 foreground: false,
                 surface: false,
@@ -198,6 +232,7 @@ impl Media {
 
     pub fn action(&self, action: Action) -> Result<bool> {
         match action {
+            Action::Text { text } => return Ok(self.input.lock().commit_text(&text)),
             Action::Control { enabled } => {
                 let mut input = self.input.lock();
                 if !enabled {
@@ -341,6 +376,11 @@ impl AndroidSink {
 }
 
 impl VideoSink for AndroidSink {
+    fn set_unicode_input_supported(&mut self, supported: bool) {
+        self.media.input.lock().unicode_input = supported;
+        self.events.send(json!({"kind":"input_capabilities","unicode":supported}));
+    }
+
     fn supported_codecs(&self) -> Vec<Codec> {
         self.codecs.clone()
     }
@@ -485,6 +525,28 @@ mod tests {
     }
 
     const KEY: InputEvent = InputEvent::Key { hid: 4, down: true };
+
+    #[test]
+    fn text_needs_an_advertised_capability_and_a_live_control_surface() -> Result<()> {
+        let (media, mut sink) = sink();
+        let _receiver = sink.take_input_events().unwrap();
+        let text = || Action::Text { text: "手机输入法".into() };
+        media.action(Action::Surface { enabled: true })?;
+        media.action(Action::Foreground { enabled: true })?;
+        sink.push_encoded(&frame(true))?;
+        let epoch = media.take(false, Duration::ZERO).unwrap().meta[4];
+        assert!(media.action(Action::Displayed { epoch })?);
+        assert!(!media.action(text())?);
+        sink.set_unicode_input_supported(false);
+        assert!(!media.action(text())?);
+        assert!(media.send(KEY));
+        sink.set_unicode_input_supported(true);
+        assert!(media.action(text())?);
+        assert!(!media.action(Action::Text { text: "字".repeat(2000) })?);
+        media.action(Action::Surface { enabled: false })?;
+        assert!(!media.action(text())?);
+        Ok(())
+    }
 
     #[test]
     fn only_a_newly_rendered_keyframe_can_restore_input() -> Result<()> {

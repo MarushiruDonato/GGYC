@@ -38,6 +38,10 @@ impl VideoPipeline for Pipeline {
 #[derive(Clone)]
 struct TestHost(mpsc::Sender<InputEvent>);
 impl InputInjector for TestHost {
+    fn supports_unicode_input(&self) -> bool {
+        true
+    }
+
     fn inject(&mut self, event: InputEvent, _: InputTarget) {
         let _ = self.0.send(event);
     }
@@ -179,6 +183,7 @@ fn stream_on_loopback(automatic: bool) -> Result<()> {
     };
     core.request(connect(target, false))?;
     let session = core.media(11).unwrap();
+    let commit = |text: &str| session.action(Action::Text { text: text.into() });
     let key = InputEvent::Key {
         hid: 0xe0,
         down: true,
@@ -191,14 +196,27 @@ fn stream_on_loopback(automatic: bool) -> Result<()> {
         .expect("timeout receiving reassembled video");
     assert_eq!(packet.data, vec![0x56; 8192]);
     assert!(core.network.endpoint.get().is_none());
+    assert!(!commit("首帧前")?);
     session.action(Action::Displayed {
         epoch: packet.meta[4],
     })?;
     assert!(!session.send(key), "仅观看不可操作");
+    assert!(!commit("仅观看")?);
     session.action(Action::Control { enabled: true })?;
+    assert!(!commit("禁止部分发送\u{0}")?);
+    assert!(commit("你好你好，A🦀\r\n\t")?);
     assert!(session.send(key));
+    for c in "你好你好，A🦀".chars() {
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2))?, InputEvent::Text(c));
+    }
+    for hid in [40, 43] {
+        for down in [true, false] {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2))?, InputEvent::Key { hid, down });
+        }
+    }
     assert_eq!(rx.recv_timeout(Duration::from_secs(2))?, key);
     session.action(Action::Foreground { enabled: false })?;
+    assert!(!commit("后台")?);
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(2))?,
         InputEvent::ReleaseAll
