@@ -23,6 +23,10 @@ internal class RemotePad(
             field = value
         }
     var direct = false
+        set(value) {
+            if (field != value) reset()
+            field = value
+        }
     var padOnly = false
     var controlling = false
         set(value) {
@@ -45,6 +49,7 @@ internal class RemotePad(
     private var fingers = 0
     private var lifting = false
     private var moved = false
+    private var secondTap = false
     private var dragging = false
     private var rightClicked = false
     private var lastTap = 0L
@@ -61,13 +66,25 @@ internal class RemotePad(
         isFocusableInTouchMode = true
     }
 
+    private fun rightClick() {
+        // 直触以第一根手指为准。另一根手指放在哪一侧、谁先抬起，都不会改变落点。
+        if (direct) router.direct(downX, downY)
+        router.click(1)
+        rightClicked = true
+        if (direct) onRightClick(downX, downY)
+    }
+
     private val longPress = Runnable {
         if (controlling && direct && fingers == 1 && !dragging && !moved) {
-            router.direct(downX, downY)
-            router.click(1)
-            rightClicked = true
+            rightClick()
             if (settings.vibrate) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            onRightClick(lastX, lastY)
+        }
+    }
+    // 第二次点按先留出双指落下的时间。确实按住或移动后才按下左键，起点与第一击完全相同。
+    private val holdSecondTap = Runnable {
+        if (controlling && fingers == 1 && secondTap && !dragging) {
+            router.button(0, true)
+            dragging = true
         }
     }
     private val middleTap = Runnable {
@@ -77,9 +94,11 @@ internal class RemotePad(
 
     private fun reset() {
         removeCallbacks(longPress)
+        removeCallbacks(holdSecondTap)
         removeCallbacks(middleTap)
         if (dragging) router.button(0, false)
         dragging = false
+        secondTap = false
         fingers = 0
         lastTap = 0
         lastTriple = 0
@@ -104,19 +123,23 @@ internal class RemotePad(
                 moved = false
                 lifting = false
                 rightClicked = false
-                val sameSpot = hypot(e.x - tapX, e.y - tapY) < 36 * density
-                dragging = controlling && lastTap != 0L && start - lastTap < 300 && sameSpot
+                val radius = if (direct) 16 * density else 36 * density
+                val sameSpot = hypot(e.x - tapX, e.y - tapY) <= radius
+                secondTap = controlling && lastTap != 0L && start - lastTap in 0..300 && sameSpot
                 lastTap = 0
                 // 单击等到 UP 再定位，双指滚动或侧滑返回的首指不会先把远端光标移走。
-                if (dragging) {
-                    if (direct) router.direct(e.x, e.y)
-                    router.button(0, true)
-                } else if (direct && controlling) postDelayed(longPress, 400)
+                if (secondTap) postDelayed(holdSecondTap, 120)
+                else if (direct && controlling) postDelayed(longPress, 400)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (lifting) return true
                 removeCallbacks(longPress)
-                if (dragging) router.button(0, false)
+                removeCallbacks(holdSecondTap)
+                secondTap = false
+                if (dragging) {
+                    router.button(0, false)
+                    moved = true
+                }
                 dragging = false
                 fingers = maxOf(fingers, e.pointerCount)
                 if (e.pointerCount == 2) {
@@ -138,8 +161,9 @@ internal class RemotePad(
                     if (!moved && hypot(e.x - downX, e.y - downY) > slop) {
                         moved = true
                         removeCallbacks(longPress)
+                        if (secondTap) holdSecondTap.run()
                     }
-                    if (fingers == 1 && controlling && (moved || dragging)) {
+                    if (fingers == 1 && controlling && moved) {
                         if (direct) router.direct(e.x, e.y)
                         else router.relative(e.x - lastX, e.y - lastY, density)
                         lastX = e.x
@@ -147,20 +171,28 @@ internal class RemotePad(
                     }
                 }
             }
-            MotionEvent.ACTION_POINTER_UP -> lifting = true
+            MotionEvent.ACTION_POINTER_UP -> {
+                // 有的设备把最后一段位移合并到抬手事件，不能把这类滑动当成轻点。
+                if (!lifting && fingers == 2 && !moved && !rightClicked) twoFingers(e)
+                lifting = true
+            }
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(longPress)
+                removeCallbacks(holdSecondTap)
                 if (dragging) router.button(0, false)
                 else if (!moved && !rightClicked && e.eventTime - start <= 350) {
                     when (fingers) {
                         1 -> if (controlling) {
-                            if (direct) router.direct(e.x, e.y)
+                            // Windows 按屏幕像素判断双击。忽略第二击在指腹范围内的轻微偏移。
+                            if (direct && !secondTap) router.direct(e.x, e.y)
                             router.click(0)
-                            lastTap = e.eventTime
-                            tapX = e.x
-                            tapY = e.y
+                            if (!secondTap) {
+                                lastTap = e.eventTime
+                                tapX = e.x
+                                tapY = e.y
+                            }
                         }
-                        2 -> if (controlling && !direct) router.click(1)
+                        2 -> if (controlling) rightClick()
                         3 -> if (lastTriple != 0L && e.eventTime - lastTriple < 320) {
                             removeCallbacks(middleTap)
                             lastTriple = 0
@@ -172,6 +204,7 @@ internal class RemotePad(
                     }
                 }
                 dragging = false
+                secondTap = false
                 fingers = 0
             }
             MotionEvent.ACTION_CANCEL -> {

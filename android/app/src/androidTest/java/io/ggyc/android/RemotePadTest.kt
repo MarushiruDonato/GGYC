@@ -126,6 +126,82 @@ class RemotePadTest {
         assertEquals(listOf(1, 0), sent.filter { it.first == 2 }.map { it.third })
     }
 
+    @Test fun directRightTapUsesFirstFingerEvenIfItLiftsFirstAndZoomIsOff() = usePad {
+        pad.direct = true
+        val rings = mutableListOf<Pair<Float, Float>>()
+        pad.onRightClick = { x, y -> rings.add(x to y) }
+        val a = 400 to 225
+        val b = 1050 to 470
+        for (firstUp in listOf(true, false)) {
+            pad.settings = pad.settings.copy(pinchZoom = firstUp)
+            touch(MotionEvent.ACTION_DOWN, a)
+            touch(MotionEvent.ACTION_POINTER_DOWN or (1 shl 8), a, b)
+            touch(MotionEvent.ACTION_MOVE, 401 to 226, 1049 to 471)
+            touch(MotionEvent.ACTION_POINTER_UP or (if (firstUp) 0 else (1 shl 8)), a, b)
+            touch(MotionEvent.ACTION_UP, if (firstUp) b else a)
+            assertEquals(listOf(Triple(2, 1, 1), Triple(2, 1, 0)), sent.filter { it.first == 2 })
+            assertEquals(Triple(1, 16384, 16384), sent.first())
+            assertEquals(400f to 225f, rings.last())
+            sent.clear()
+        }
+        assertEquals(2, rings.size)
+    }
+
+    @Test fun directDoubleTapStaysOnFirstPixelAndRepeatedPairsStillWork() = usePad {
+        pad.direct = true
+        repeat(2) {
+            touch(MotionEvent.ACTION_DOWN, 400 to 225)
+            touch(MotionEvent.ACTION_UP, 400 to 225)
+            touch(MotionEvent.ACTION_DOWN, 409 to 229)
+            touch(MotionEvent.ACTION_MOVE, 407 to 228)
+            touch(MotionEvent.ACTION_UP, 408 to 227)
+        }
+        assertEquals(List(4) { listOf(1, 0) }.flatten(), sent.filter { it.first == 2 }.map { it.third })
+        assertTrue(sent.filter { it.first == 1 }.all { it == Triple(1, 16384, 16384) })
+        touch(MotionEvent.ACTION_DOWN, 1200 to 450)
+        touch(MotionEvent.ACTION_UP, 1200 to 450)
+        assertEquals(Triple(1, 49151, 32768), sent.filter { it.first == 1 }.last())
+    }
+
+    @Test fun secondTapCanTurnIntoRightClickScrollOrDragWithoutExtraClicks() = usePad {
+        pad.direct = true
+        val a = 400 to 400
+        fun firstTap() {
+            touch(MotionEvent.ACTION_DOWN, a)
+            touch(MotionEvent.ACTION_UP, a)
+            sent.clear()
+        }
+        firstTap()
+        twoFingers()
+        assertEquals(listOf(Triple(2, 1, 1), Triple(2, 1, 0)), sent.filter { it.first == 2 })
+        firstTap()
+        twoFingers(listOf(400 to 600, 600 to 600))
+        assertEquals(3, sent.single().first)
+        firstTap()
+        touch(MotionEvent.ACTION_DOWN, 402 to 400)
+        touch(MotionEvent.ACTION_MOVE, 790 to 450)
+        touch(MotionEvent.ACTION_UP, 790 to 450)
+        assertEquals(listOf(1, 2, 1, 2), sent.map { it.first })
+        assertEquals(16384, sent.first().second)
+        assertEquals(Triple(2, 0, 0), sent.last())
+    }
+
+    @Test fun directCancelledOrMovingTwoFingerTapDoesNotRightClick() = usePad {
+        pad.direct = true
+        val a = 400 to 400
+        val b = 600 to 400
+        touch(MotionEvent.ACTION_DOWN, a)
+        touch(MotionEvent.ACTION_POINTER_DOWN or (1 shl 8), a, b)
+        touch(MotionEvent.ACTION_CANCEL, a, b)
+        touch(MotionEvent.ACTION_DOWN, a)
+        touch(MotionEvent.ACTION_POINTER_DOWN or (1 shl 8), a, b)
+        touch(MotionEvent.ACTION_POINTER_UP or (1 shl 8), 400 to 600, 600 to 600)
+        touch(MotionEvent.ACTION_UP, 400 to 600)
+        pad.controlling = false
+        twoFingers()
+        assertEquals(listOf(5, 3), sent.map { it.first })
+    }
+
     @Test fun eitherEdgeGoesBackWithoutMovingClickingOrDraggingTheDesktop() = usePad {
         pad.layout(0, 0, 2000, 910)
         sideBack = SideBackGesture(pad.context)
