@@ -269,6 +269,10 @@ pub struct UpdateChecker {
 impl UpdateChecker {
     pub fn start(wake: Arc<Notify>) -> Self {
         let status = Arc::new(Mutex::new(UpdateStatus::NotChecked));
+        // 当前 Release 与 Atom 回退都只提供 Inno Setup，不能让 Mac 下载、执行 .exe。
+        if !cfg!(target_os = "windows") {
+            return Self { status, commands: None };
+        }
         if std::env::var_os("GGYC_NO_UPDATE_CHECK").is_some() {
             diag::log!("update: disabled by GGYC_NO_UPDATE_CHECK");
             return Self { status, commands: None };

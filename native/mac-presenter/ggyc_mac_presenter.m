@@ -5,14 +5,14 @@
 //     decoded GstBuffer is wrapped with CVMetalTextureCache (zero copy); fallback = upload mapped NV12.
 //   * HEVC: VideoToolbox callbacks hand NV12 pixel buffers to the same texture cache.
 // A dedicated render thread owns a one-slot mailbox: the newest frame replaces any not-yet-rendered one,
-// is drawn (YCbCr -> RGB + stats overlay) and presented immediately (displaySyncEnabled = NO by default).
+// is drawn (YCbCr -> RGB) and presented immediately (displaySyncEnabled = NO by default).
 // Per-frame presentation times come from -[MTLDrawable addPresentedHandler:].
 //
 // GStreamer / GLib are NOT linked: every symbol is resolved at runtime (dlsym).
 
 #import <Cocoa/Cocoa.h>
 #import <CoreMedia/CoreMedia.h>
-#import <CoreText/CoreText.h>
+#import "GGSessionView.h"
 #import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -166,35 +166,11 @@ static void pwp_resolve_once(void)
 
 // ---- Public structs (mirrored in media-mac) --------------------------------------------------
 enum { PWP_CODEC_NONE = 0, PWP_CODEC_H264 = 1, PWP_CODEC_HEVC = 3 };
-enum { PWP_EVENT_NONE = 0, PWP_EVENT_SETTINGS = 1, PWP_EVENT_QUIT = 2 };
-enum {
-    GGYC_ACTION_NONE = 0,
-    GGYC_ACTION_SET_PROFILE = 1,
-    GGYC_ACTION_SET_MONITOR = 2,
-    GGYC_ACTION_QUIT = 3,
-    GGYC_ACTION_SET_CONTROL = 4  // arg1 = 1 开始控制 / 0 仅观看
-};
-
-typedef struct {
-    int32_t kind;
-    int32_t arg1; // height or monitor_index
-    int32_t arg2; // fps
-    int32_t arg3; // quality (0=standard, 1=high)
-} GgycMenuAction;
-
+enum { PWP_EVENT_NONE = 0, PWP_EVENT_QUIT = 2 };
 // 键鼠事件回调（主线程调用）。kind: 1 = 移动 (x, y 归一化到 0..65535)，2 = 鼠标键 (键号, 按下)，
-// 3 = 滚轮 (dx, dy，单位 1/120 格)，4 = 按键 (macOS 虚拟键码, 按下)，5 = 全部抬起。
+// 3 = 滚轮 (dx, dy，单位 1/120 格)，4 = 按键 (macOS 虚拟键码, 按下)，5 = 全部抬起，6 = 特殊按键（USB HID）。
 typedef void (*GgycInputCallback)(void *ctx, int32_t kind, int32_t a, int32_t b);
 enum { GGYC_IN_MOVE = 1, GGYC_IN_BUTTON = 2, GGYC_IN_WHEEL = 3, GGYC_IN_KEY = 4, GGYC_IN_RELEASE_ALL = 5 };
-
-#define GGYC_MAX_MONITORS 16
-typedef struct {
-    int32_t index;
-    int32_t width;
-    int32_t height;
-    int32_t is_primary;
-    char name[64];
-} GgycMonitorEntry;
 
 typedef struct {
     uint64_t pts;
@@ -243,8 +219,7 @@ static NSString *const kShaderSource = @
     "    texture2d<float> ty [[texture(0)]], texture2d<float> tc [[texture(1)]]) {\n"
     "  float y = ty.sample(smp, in.uv).r; float2 c = tc.sample(smp, in.uv).rg;\n"
     "  return float4(ycc(y, c.x, c.y, u), 1); }\n"
-    "fragment float4 fs_overlay(V in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
-    "  return t.sample(smp, in.uv); }\n";
+;
 
 typedef struct {
     float rect[4];
@@ -312,22 +287,22 @@ typedef struct {
 @implementation PwpPend
 @end
 
-@interface PwpPresenter : NSObject <NSWindowDelegate> {
+@interface PwpPresenter : NSObject <NSWindowDelegate, GGSessionDelegate> {
 @public
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLRenderPipelineState> psNV12, psOverlay;
+    id<MTLRenderPipelineState> psNV12;
     CVMetalTextureCacheRef cache;
     CAMetalLayer *layer;
     NSWindow *window;
     PwpView *view;
+    GGSessionView *sessionView;
+    uint32_t normal_w, normal_h;  // 普通窗口尺寸（点），读写受 lock 保护
 
     pthread_mutex_t lock;
     pthread_cond_t cond;
     PwpFrame *pending;
     PwpFrame *last;
-    id<MTLTexture> overlay;
-    int overlay_w, overlay_h;
     int redraw;
     int stop;
     pthread_t render_thread;
@@ -335,9 +310,6 @@ typedef struct {
     int initialized;
     atomic_int cancelled;
     atomic_int window_phase;  // 0 = queued, 1 = started, 2 = timed out
-    atomic_int hud_busy;
-    CTFontRef hud_fonts[3];
-
     _Atomic int active;
     _Atomic int events[16];
     _Atomic uint32_t ev_head, ev_tail;
@@ -347,12 +319,9 @@ typedef struct {
     uint32_t ring_head, ring_count;
     uint64_t dec_pts[PWP_DEC_RING], dec_done[PWP_DEC_RING];  // 受 ring_lock 保护
     uint32_t dec_head, dec_count;
-    uint64_t overlay_seen_presented;  // 上次更新 HUD 时的 c.presented
-
     PwpCounters c;
     PwpSource sources[1];
     int n_sources;
-    int sized_once;
     _Atomic int src_stop;
     int fit_w, fit_h;
     int display_sync;
@@ -363,9 +332,6 @@ typedef struct {
     uint64_t cache_flush_n;  // 受 cache_lock 保护
 
     // GGYC menu state & action queue
-    int menu_height, menu_fps, menu_quality, menu_monitor;
-    GgycMonitorEntry menu_monitors[GGYC_MAX_MONITORS];
-    int menu_monitor_count;
     pthread_mutex_t action_lock;
     GgycMenuAction action_ring[32];
     uint32_t action_head, action_count;
@@ -504,7 +470,7 @@ typedef struct {
     [self sendMove:event clamp:YES];
     [self.presenter emitInput:GGYC_IN_BUTTON a:button b:down ? 1 : 0];
 }
-// 本地快捷键 ⌃⌥⇧ + Z / S / F / Q：切换控制、打开设置、全屏、退出。控制远程时其余按键全部转发。
+// 本地快捷键 ⌃⌥⇧ + Z / S / T / F / Q：切换控制、打开设置、固定工具条、全屏、退出。控制远程时其余按键全部转发。
 - (BOOL)handleLocalChord:(NSEvent *)event
 {
     NSEventModifierFlags need = NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift;
@@ -524,8 +490,13 @@ typedef struct {
     case 0x01:  // S
         if (!event.isARepeat) {
             [p releaseAllInput];
-            [p pushEvent:PWP_EVENT_SETTINGS];
             [p showSettingsMenuAt:NSMakePoint(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5)];
+        }
+        return YES;
+    case 0x11:  // T
+        if (!event.isARepeat) {
+            [p releaseAllInput];
+            [p->sessionView togglePin];
         }
         return YES;
     case 0x03:  // F
@@ -577,7 +548,6 @@ typedef struct {
     NSString *chars = event.charactersIgnoringModifiers;
     if (chars.length == 1 && [chars.lowercaseString isEqualToString:@"s"] &&
         !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) {
-        [self.presenter pushEvent:PWP_EVENT_SETTINGS];
         [self.presenter showSettingsMenuAt:NSMakePoint(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5)];
     } else if (![event isARepeat]) {
         [super keyDown:event];
@@ -681,7 +651,6 @@ typedef struct {
         [self sendButton:1 down:YES event:event];
         return;
     }
-    [self.presenter pushEvent:PWP_EVENT_SETTINGS];
     NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
     [self.presenter showSettingsMenuAt:loc];
 }
@@ -700,7 +669,6 @@ typedef struct {
         }
         return;
     }
-    [self.presenter pushEvent:PWP_EVENT_SETTINGS];
     NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
     [self.presenter showSettingsMenuAt:loc];
 }
@@ -756,9 +724,6 @@ static void set_qos_interactive(void)
     // Render completions and queued blocks retain self. Destroy the locks only
     // after they and the last producer have released their references.
     if (cache) CFRelease(cache);
-    for (int i = 0; i < 3; ++i) {
-        if (hud_fonts[i]) CFRelease(hud_fonts[i]);
-    }
     if (initialized >= 5) pthread_mutex_destroy(&cache_lock);
     if (initialized >= 4) pthread_mutex_destroy(&action_lock);
     if (initialized >= 3) pthread_mutex_destroy(&ring_lock);
@@ -772,6 +737,8 @@ static void set_qos_interactive(void)
         [NSEvent removeMonitor:keyMonitor];
         keyMonitor = nil;
     }
+    [sessionView invalidate];
+    sessionView = nil;
     view.presenter = nil;
     window.delegate = nil;
     [window orderOut:nil];
@@ -854,7 +821,7 @@ static void set_qos_interactive(void)
 // ---- 键鼠控制（主线程） ----
 - (BOOL)controlling
 {
-    return atomic_load(&control_enabled) && window.isKeyWindow;
+    return sessionView.streaming && atomic_load(&control_enabled) && window.isKeyWindow;
 }
 
 - (void)emitInput:(int)kind a:(int)a b:(int)b
@@ -909,7 +876,7 @@ static void set_qos_interactive(void)
         return;
     }
     NSPoint m = [view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
-    if (NSPointInRect(m, view.bounds)) {
+    if (NSPointInRect(m, view.bounds) && ![sessionView overControls:m]) {
         NSCursor *cursor = [self cursorForViewWidth:[view videoWidthPoints]];
         [(cursor ?: [NSCursor arrowCursor]) set];
     }
@@ -919,18 +886,18 @@ static void set_qos_interactive(void)
 {
     BOOL on = atomic_load(&control_enabled) != 0;
     controlItem.state = on ? NSControlStateValueOn : NSControlStateValueOff;
-    window.title = [NSString stringWithFormat:@"%@ — %@", baseTitle ?: @"GGYC",
-                                              on ? @"控制中（⌃⌥⇧Z 仅观看）" : @"仅观看（⌃⌥⇧Z 开始控制）"];
+    sessionView.control = on;
     [window invalidateCursorRectsForView:view];
 }
 
 - (void)setControl:(BOOL)on
 {
+    if (!sessionView.streaming) return;
     atomic_store(&control_enabled, on ? 1 : 0);
     [self releaseAllInput];
     [self refreshControlUI];
     // 通知会话：控制时由本地绘制光标，仅观看时让主机把光标画进视频
-    [self pushMenuAction:(GgycMenuAction){GGYC_ACTION_SET_CONTROL, on ? 1 : 0, 0, 0}];
+    [self pushMenuAction:(GgycMenuAction){GGControl, on ? 1 : 0, 0, 0}];
 }
 
 - (void)toggleControlAction:(id)sender
@@ -953,6 +920,7 @@ static void set_qos_interactive(void)
 - (void)windowDidEnterFullScreen:(NSNotification *)note
 {
     atomic_store(&fs_transition, 0);
+    [self refreshControlUI];
     [self requestRedraw];
 }
 
@@ -974,12 +942,14 @@ static void set_qos_interactive(void)
     layer.opaque = YES;
     layer.displaySyncEnabled = display_sync ? YES : NO;
     atomic_store(&fs_transition, 0);
+    [self refreshControlUI];
     [self requestRedraw];
 }
 
 - (void)windowDidFailToExitFullScreen:(NSWindow *)w
 {
     atomic_store(&fs_transition, 0);
+    [self refreshControlUI];
     [self requestRedraw];
 }
 
@@ -998,7 +968,8 @@ static void set_qos_interactive(void)
 - (BOOL)windowShouldClose:(NSWindow *)sender
 {
     [self pushEvent:PWP_EVENT_QUIT];
-    return YES;
+    [window orderOut:nil];
+    return NO;
 }
 
 - (void)windowWillClose:(NSNotification *)note
@@ -1019,125 +990,41 @@ static void set_qos_interactive(void)
     pthread_mutex_unlock(&action_lock);
 }
 
-- (void)onSelectProfileItem:(NSMenuItem *)sender
+- (void)sendShortcut:(NSArray<NSNumber *> *)keys
 {
-    int64_t packed = sender.tag;
-    int32_t h = (int32_t)((packed >> 16) & 0xffff);
-    int32_t fps = (int32_t)((packed >> 8) & 0xff);
-    int32_t q = (int32_t)(packed & 0xff);
-    [self pushMenuAction:(GgycMenuAction){GGYC_ACTION_SET_PROFILE, h, fps, q}];
-}
-
-- (void)onSelectMonitorItem:(NSMenuItem *)sender
-{
-    [self pushMenuAction:(GgycMenuAction){GGYC_ACTION_SET_MONITOR, (int32_t)sender.tag, 0, 0}];
+    if (![self controlling]) return;
+    [self releaseAllInput];
+    for (NSNumber *key in keys) [self emitInput:6 a:key.intValue b:1];
+    for (NSNumber *key in keys.reverseObjectEnumerator) [self emitInput:6 a:key.intValue b:0];
 }
 
 - (void)showSettingsMenuAt:(NSPoint)loc
 {
+    [sessionView showQualityAt:loc];
+}
+
+- (void)windowDidResize:(NSNotification *)notification { [self rememberSize]; }
+
+- (void)rememberSize
+{
+    if (window.isMiniaturized || atomic_load(&fs_transition) ||
+        (window.styleMask & NSWindowStyleMaskFullScreen)) return;
+    NSSize size = window.contentView.bounds.size;
+    if (size.width < 1 || size.height < 1) return;
     pthread_mutex_lock(&lock);
-    int curH = menu_height > 0 ? menu_height : 1080;
-    int curFps = menu_fps > 0 ? menu_fps : 60;
-    int curQ = menu_quality;
-    int curMon = menu_monitor;
-    int monCount = menu_monitor_count;
-    GgycMonitorEntry mons[GGYC_MAX_MONITORS];
-    if (monCount > 0) {
-        memcpy(mons, menu_monitors, sizeof(GgycMonitorEntry) * monCount);
-    }
+    normal_w = (uint32_t)lround(size.width);
+    normal_h = (uint32_t)lround(size.height);
     pthread_mutex_unlock(&lock);
-
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"GGYC 设置"];
-    NSMenuItem *resTitle = [[NSMenuItem alloc] initWithTitle:@"分辨率" action:nil keyEquivalent:@""];
-    resTitle.enabled = NO;
-    [menu addItem:resTitle];
-    const int heights[4] = {720, 1080, 1440, 2160};
-    NSString *hLabels[4] = {@"720p (1280×720)", @"1080p (1920×1080)", @"2K (2560×1440)", @"4K (3840×2160)"};
-    for (int i = 0; i < 4; i++) {
-        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:hLabels[i]
-                                                    action:@selector(onSelectProfileItem:)
-                                             keyEquivalent:@""];
-        it.target = self;
-        it.tag = ((int64_t)heights[i] << 16) | ((int64_t)curFps << 8) | (int64_t)curQ;
-        it.state = (curH == heights[i]) ? NSControlStateValueOn : NSControlStateValueOff;
-        [menu addItem:it];
-    }
-
-    [menu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *fpsTitle = [[NSMenuItem alloc] initWithTitle:@"帧率" action:nil keyEquivalent:@""];
-    fpsTitle.enabled = NO;
-    [menu addItem:fpsTitle];
-    const int fpsList[3] = {30, 60, 90};
-    for (int i = 0; i < 3; i++) {
-        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"%d fps", fpsList[i]]
-                                                    action:@selector(onSelectProfileItem:)
-                                             keyEquivalent:@""];
-        it.target = self;
-        it.tag = ((int64_t)curH << 16) | ((int64_t)fpsList[i] << 8) | (int64_t)curQ;
-        it.state = (curFps == fpsList[i]) ? NSControlStateValueOn : NSControlStateValueOff;
-        [menu addItem:it];
-    }
-
-    [menu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *qTitle = [[NSMenuItem alloc] initWithTitle:@"画质" action:nil keyEquivalent:@""];
-    qTitle.enabled = NO;
-    [menu addItem:qTitle];
-    NSString *qLabels[2] = {@"标准", @"高清 (1.5× 码率)"};
-    for (int q = 0; q < 2; q++) {
-        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:qLabels[q]
-                                                    action:@selector(onSelectProfileItem:)
-                                             keyEquivalent:@""];
-        it.target = self;
-        it.tag = ((int64_t)curH << 16) | ((int64_t)curFps << 8) | (int64_t)q;
-        it.state = (curQ == q) ? NSControlStateValueOn : NSControlStateValueOff;
-        [menu addItem:it];
-    }
-
-    [menu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *monTitle = [[NSMenuItem alloc] initWithTitle:@"主机显示器" action:nil keyEquivalent:@""];
-    monTitle.enabled = NO;
-    [menu addItem:monTitle];
-    NSMenuItem *pri = [[NSMenuItem alloc] initWithTitle:@"跟随主显示器"
-                                                 action:@selector(onSelectMonitorItem:)
-                                          keyEquivalent:@""];
-    pri.target = self;
-    pri.tag = -1;
-    pri.state = (curMon < 0) ? NSControlStateValueOn : NSControlStateValueOff;
-    [menu addItem:pri];
-    for (int i = 0; i < monCount; i++) {
-        // %s 按系统 C 字符串编码解释，中文会乱码；用 %@ 传 NSString
-        NSString *lbl = [NSString stringWithFormat:@"显示器 %d (%dx%d)%@",
-                         mons[i].index + 1, mons[i].width, mons[i].height,
-                         mons[i].is_primary ? @" [主]" : @""];
-        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:lbl
-                                                    action:@selector(onSelectMonitorItem:)
-                                             keyEquivalent:@""];
-        it.target = self;
-        it.tag = mons[i].index;
-        it.state = (curMon == mons[i].index) ? NSControlStateValueOn : NSControlStateValueOff;
-        [menu addItem:it];
-    }
-
-    [menu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *fs = [[NSMenuItem alloc] initWithTitle:@"切换全屏" action:@selector(toggleFS) keyEquivalent:@""];
-    fs.target = self;
-    [menu addItem:fs];
-    NSMenuItem *qt = [[NSMenuItem alloc] initWithTitle:@"断开连接" action:@selector(quitAction:) keyEquivalent:@""];
-    qt.target = self;
-    [menu addItem:qt];
-
-    [menu popUpMenuPositioningItem:nil atLocation:loc inView:view];
 }
 
 - (void)quitAction:(id)sender
 {
     [self pushEvent:PWP_EVENT_QUIT];
-    [self pushMenuAction:(GgycMenuAction){GGYC_ACTION_QUIT, 0, 0, 0}];
+    [self pushMenuAction:(GgycMenuAction){GGQuit, 0, 0, 0}];
 }
 
 - (void)settingsAction:(id)sender
 {
-    [self pushEvent:PWP_EVENT_SETTINGS];
     if (view) {
         [self showSettingsMenuAt:NSMakePoint(view.bounds.size.width * 0.5, view.bounds.size.height * 0.5)];
     }
@@ -1152,29 +1039,21 @@ static void set_qos_interactive(void)
         return NO;
     }
     id<MTLFunction> vs = [lib newFunctionWithName:@"vs"];
-    NSString *frags[2] = {@"fs_nv12", @"fs_overlay"};
-    id<MTLRenderPipelineState> out[2] = {nil, nil};
-    for (int i = 0; i < 2; i++) {
-        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-        d.vertexFunction = vs;
-        d.fragmentFunction = [lib newFunctionWithName:frags[i]];
-        d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        if (i == 1) {
-            d.colorAttachments[0].blendingEnabled = YES;
-            d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
-            d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-            d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-            d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        }
-        out[i] = [device newRenderPipelineStateWithDescriptor:d error:&err];
-        if (!out[i]) {
-            pwp_set_error([NSString stringWithFormat:@"pipeline %@ failed: %@", frags[i], err].UTF8String);
-            return NO;
-        }
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = vs;
+    d.fragmentFunction = [lib newFunctionWithName:@"fs_nv12"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    psNV12 = [device newRenderPipelineStateWithDescriptor:d error:&err];
+    if (!psNV12) {
+        pwp_set_error([NSString stringWithFormat:@"pipeline failed: %@", err].UTF8String);
+        return NO;
     }
-    psNV12 = out[0];
-    psOverlay = out[1];
     return YES;
+}
+
+- (void)pinAction:(id)sender
+{
+    [sessionView togglePin];
 }
 
 - (void)buildMenu
@@ -1197,17 +1076,22 @@ static void set_qos_interactive(void)
     settings.keyEquivalentModifierMask = chord;
     settings.target = self;
     [appMenu addItem:settings];
-    NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"退出 GGYC" action:@selector(quitAction:)
+    NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"断开连接" action:@selector(quitAction:)
                                            keyEquivalent:@"q"];
     quit.target = self;
     [appMenu addItem:quit];
     appItem.submenu = appMenu;
     NSMenuItem *viewItem = [NSMenuItem new];
     [bar addItem:viewItem];
-    NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
-    NSMenuItem *fs = [[NSMenuItem alloc] initWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:)
+    NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"显示"];
+    NSMenuItem *fs = [[NSMenuItem alloc] initWithTitle:@"切换全屏" action:@selector(toggleFullScreen:)
                                          keyEquivalent:@"f"];
     fs.keyEquivalentModifierMask = chord;
+    NSMenuItem *pin = [[NSMenuItem alloc] initWithTitle:@"固定或取消固定工具条" action:@selector(pinAction:)
+                                          keyEquivalent:@"t"];
+    pin.keyEquivalentModifierMask = chord;
+    pin.target = self;
+    [viewMenu addItem:pin];
     [viewMenu addItem:fs];
     viewItem.submenu = viewMenu;
     previousMenu = NSApp.mainMenu;
@@ -1221,13 +1105,21 @@ static void set_qos_interactive(void)
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     [self buildMenu];
-    NSRect rect = NSMakeRect(0, 0, 1280, 720);
+    NSScreen *screen = NSScreen.mainScreen;
+    for (NSScreen *candidate in NSScreen.screens) {
+        if (NSPointInRect(NSEvent.mouseLocation, candidate.frame)) { screen = candidate; break; }
+    }
+    NSRect work = screen.visibleFrame;
+    CGFloat w = normal_w ?: 1120, h = normal_h ?: 630;
+    CGFloat scale = MIN(1, MIN(work.size.width/w, (work.size.height-40)/h));
+    NSRect rect = NSMakeRect(0, 0, MAX(440,round(w*scale)), MAX(270,round(h*scale)));
     window = [[NSWindow alloc] initWithContentRect:rect
                                          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                    NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
                                            backing:NSBackingStoreBuffered
                                              defer:NO];
     baseTitle = [NSString stringWithUTF8String:title ? title : "GGYC"];
+    window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
     window.title = baseTitle;
     window.delegate = self;
     window.acceptsMouseMovedEvents = YES;
@@ -1239,7 +1131,7 @@ static void set_qos_interactive(void)
     blankCursor = [[NSCursor alloc] initWithImage:blank hotSpot:NSZeroPoint];
     window.releasedWhenClosed = NO;
     window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
-    window.minSize = NSMakeSize(320, 180);
+    window.contentMinSize = NSMakeSize(440, 270);
     window.backgroundColor = NSColor.blackColor;
     view = [[PwpView alloc] initWithFrame:rect];
     view.presenter = self;
@@ -1252,8 +1144,12 @@ static void set_qos_interactive(void)
     layer.displaySyncEnabled = display_sync ? YES : NO;
     layer.presentsWithTransaction = NO;
     layer.maximumDrawableCount = max_drawables;
-    window.contentView = view;
-    [window center];
+    sessionView = [[GGSessionView alloc] initWithVideo:view name:baseTitle];
+    sessionView.delegate = self;
+    window.contentView = sessionView;
+    [window setFrameOrigin:NSMakePoint(round(NSMidX(work)-NSWidth(window.frame)/2),
+                                        round(NSMidY(work)-NSHeight(window.frame)/2))];
+    [self rememberSize];
     if (atomic_load(&cancelled)) return;
     [window makeKeyAndOrderFront:nil];
     [window makeFirstResponder:view];
@@ -1284,26 +1180,15 @@ static void set_qos_interactive(void)
 
 - (void)fitWindowToVideo:(int)w height:(int)h
 {
-    // Main thread. First frame: pick a sensible size; every frame size change: update the aspect lock.
+    // Main thread only.
     if (!window || w <= 0 || h <= 0 || atomic_load(&cancelled)) return;
-    window.contentAspectRatio = NSMakeSize(w, h);
-    if (sized_once || (window.styleMask & NSWindowStyleMaskFullScreen)) {
-        return;
-    }
-    NSScreen *screen = window.screen ?: NSScreen.mainScreen;
-    if (!screen) return;
-    NSRect vis = screen.visibleFrame;
-    CGFloat maxw = MIN(1600.0, vis.size.width * 0.85), maxh = MIN(900.0, vis.size.height * 0.85 - 28);
-    if (maxw < 1 || maxh < 1) return;
-    CGFloat scale = MIN(1.0, MIN(maxw / w, maxh / h));
-    sized_once = 1;
-    [window setContentSize:NSMakeSize(MAX(1, round(w * scale)), MAX(1, round(h * scale)))];
-    [window center];
+    // 窗口尺寸独立于串流档位，按视频实际比例放置角标。
+    sessionView.videoSize = NSMakeSize(w,h);
 }
 
 
 // ---- Rendering (render thread) ----------------------------------------------------------------------
-- (void)encodeFrame:(PwpFrame *)f overlay:(id<MTLTexture>)ov ow:(int)ow oh:(int)oh target:(id<MTLTexture>)target
+- (void)encodeFrame:(PwpFrame *)f target:(id<MTLTexture>)target
                 size:(CGSize)ds cb:(id<MTLCommandBuffer>)cb
 {
     @autoreleasepool {
@@ -1326,17 +1211,6 @@ static void set_qos_interactive(void)
         }
         [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 
-        if (ov) {
-            double dw = round(ow * (double)f->height / 1080.0), dh = round(oh * (double)f->height / 1080.0);
-            double px = f->width - dw - 18, py = f->height - dh - 18;
-            PwpUniforms uo = {{(float)(-hx + 2 * hx * px / f->width), (float)(hy - 2 * hy * (py + dh) / f->height),
-                               (float)(-hx + 2 * hx * (px + dw) / f->width), (float)(hy - 2 * hy * py / f->height)},
-                              {0, 0}, 0, 0};
-            [enc setRenderPipelineState:psOverlay];
-            [enc setVertexBytes:&uo length:sizeof(uo) atIndex:0];
-            [enc setFragmentTexture:ov atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-        }
         [enc endEncoding];
     }
 }
@@ -1347,14 +1221,6 @@ static void set_qos_interactive(void)
         if (atomic_load(&fs_transition)) {
             return;
         }
-        id<MTLTexture> ov;
-        int ow, oh;
-        pthread_mutex_lock(&lock);
-        ov = overlay;
-        ow = overlay_w;
-        oh = overlay_h;
-        pthread_mutex_unlock(&lock);
-
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         if (!drawable) {
             pthread_mutex_lock(&lock);
@@ -1367,7 +1233,7 @@ static void set_qos_interactive(void)
         CGSize ds = CGSizeMake(target.width, target.height);
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         if (!cb || ds.width < 1 || ds.height < 1) return;
-        [self encodeFrame:f overlay:ov ow:ow oh:oh target:target size:ds cb:cb];
+        [self encodeFrame:f target:target size:ds cb:cb];
         // 必须等命令缓冲被调度后再 present。立即 present 会让全屏显示管线先占
         // 住这张表面，提交卡在内核驱动并拖死 WindowServer（2026-12-06 实测）。
         uint64_t pts = f->pts, done = f->decode_done_ns;
@@ -1962,7 +1828,7 @@ static void *render_thread_main(void *arg)
     return NULL;
 }
 
-static void *create_presenter(int display_sync, int drawables, const char *title)
+static void *create_presenter(int display_sync, int drawables, const char *title, uint32_t w, uint32_t h, int control)
 {
     pthread_once(&g_resolve_once, pwp_resolve_once);
     if (!G.ok) {
@@ -1989,10 +1855,9 @@ static void *create_presenter(int display_sync, int drawables, const char *title
         pwp_set_error("CVMetalTextureCacheCreate failed");
         return NULL;
     }
-    p->menu_height = 1080;
-    p->menu_fps = 60;
-    p->menu_quality = 0;
-    p->menu_monitor = -1;
+    p->normal_w = w;
+    p->normal_h = h;
+    atomic_store(&p->control_enabled, control);
     p->display_sync = display_sync;
     p->max_drawables = drawables < 2 ? 2 : (drawables > 3 ? 3 : drawables);
     p->force_upload = getenv("PWP_FORCE_UPLOAD") != NULL;
@@ -2034,14 +1899,14 @@ static void *create_presenter(int display_sync, int drawables, const char *title
     return (void *)CFBridgingRetain(p);
 }
 
-PWP_EXPORT void *pwp_create(int display_sync, int drawables, const char *title)
+PWP_EXPORT void *pwp_create(int display_sync, int drawables, const char *title, uint32_t w, uint32_t h, int control)
 {
     @autoreleasepool {
         if (atomic_exchange(&g_presenter_busy, 1)) {
             pwp_set_error("presenter already exists");
             return NULL;
         }
-        void *handle = create_presenter(display_sync, drawables, title);
+        void *handle = create_presenter(display_sync, drawables, title, w, h, control);
         if (!handle) atomic_store(&g_presenter_busy, 0);
         return handle;
     }
@@ -2050,9 +1915,22 @@ PWP_EXPORT void *pwp_create(int display_sync, int drawables, const char *title)
 PWP_EXPORT int pwp_attach_sink(void *handle, void *appsink, int codec)
 {
     PwpPresenter *p = (__bridge PwpPresenter *)handle;
-    if (!p || !appsink || p->n_sources || codec != PWP_CODEC_H264 || atomic_load(&p->src_stop)) {
+    if (!p || !appsink || p->n_sources || codec != PWP_CODEC_H264 || atomic_load(&p->cancelled)) {
         return -1;
     }
+    // 旧解码器已由 pwp_stop_sources 完全停止。新一轮不能沿用旧帧、时间戳或操作。
+    atomic_store(&p->src_stop, 0);
+    pthread_mutex_lock(&p->lock);
+    p->last = p->pending = nil;
+    p->c.video_w = p->c.video_h = 0;
+    pthread_mutex_unlock(&p->lock);
+    pthread_mutex_lock(&p->ring_lock);
+    p->dec_count = p->ring_count = 0;
+    pthread_mutex_unlock(&p->ring_lock);
+    pthread_mutex_lock(&p->action_lock);
+    p->action_count = 0;
+    pthread_mutex_unlock(&p->action_lock);
+    [p pushMenuAction:(GgycMenuAction){GGControl,atomic_load(&p->control_enabled),0,0}];
     PwpSource *s = &p->sources[p->n_sources];
     s->sink = G.gst_object_ref(appsink);
     s->codec = codec;
@@ -2130,34 +2008,6 @@ PWP_EXPORT void pwp_set_active(void *handle, int codec)
         p->c.inactive_dropped++;
     }
     pthread_mutex_unlock(&p->lock);
-}
-
-static void pwp_set_overlay(void *handle, const void *bgra, int w, int h, int stride)
-{
-    PwpPresenter *p = (__bridge PwpPresenter *)handle;
-    if (!p || !bgra || w <= 0 || h <= 0 || w > 4096 || h > 4096 ||
-        stride < 4 * w || atomic_load(&p->cancelled)) {
-        return;
-    }
-    // 每次更新都写入一张新纹理再整体替换指针，不覆写旧纹理：旧纹理可能正被已提交、尚未完成的
-    // command buffer 采样（命令缓冲默认 retain 其引用的资源，旧纹理会在 GPU 用完后自然释放）。
-    // HUD 更新频率很低（远低于帧率），每次分配一张约 300 KB 的小纹理开销可忽略。
-    id<MTLTexture> tex = make_tex(p->device, MTLPixelFormatBGRA8Unorm, w, h);
-    if (!tex) {
-        return;
-    }
-    [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bgra bytesPerRow:stride];
-    pthread_mutex_lock(&p->lock);
-    p->overlay = tex;
-    p->overlay_w = w;
-    p->overlay_h = h;
-    // 自上次 HUD 更新以来没有新帧上屏（画面静止或卡住）时主动重绘，HUD 和 RTT 曲线才会继续刷新
-    int stale = p->c.presented == p->overlay_seen_presented;
-    p->overlay_seen_presented = p->c.presented;
-    pthread_mutex_unlock(&p->lock);
-    if (stale) {
-        [p requestRedraw];
-    }
 }
 
 PWP_EXPORT int pwp_poll_event(void *handle)
@@ -2241,26 +2091,37 @@ PWP_EXPORT void pwp_app_pump(double timeout_sec)
     }
 }
 
-PWP_EXPORT void pwp_set_menu_state(void *handle, int height, int fps, int quality,
-                                   int active_monitor, const GgycMonitorEntry *monitors,
-                                   int monitor_count)
+// 立即复制 Rust 的临时缓冲。AppKit 更新按发送顺序在主线程执行。
+PWP_EXPORT void pwp_update_ui(void *handle, const uint8_t *bytes, size_t len)
 {
     PwpPresenter *p = (__bridge PwpPresenter *)handle;
-    if (!p || height < 1 || height > 16384 || fps < 1 || fps > 255 ||
-        quality < 0 || quality > 1 || monitor_count < 0 ||
-        monitor_count > GGYC_MAX_MONITORS || (monitor_count && !monitors)) {
-        return;
+    if (!p || !bytes || !len) return;
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytes:bytes length:len];
+        NSDictionary *update = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![update isKindOfClass:NSDictionary.class]) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (atomic_load(&p->cancelled)) return;
+            if (update[@"close"]) [p->window orderOut:nil];
+            else if (update[@"activate"]) {
+                if (p->window.miniaturized) [p->window deminiaturize:nil];
+                [p->window makeKeyAndOrderFront:nil];
+                [NSApp activateIgnoringOtherApps:YES];
+            } else {
+                // 恢复画面期间不再转发键鼠，先释放已经按下的键。
+                if (update[@"stage"] && p->sessionView.streaming) [p releaseAllInput];
+                [p->sessionView apply:update];
+            }
+        });
     }
+}
+
+PWP_EXPORT void pwp_window_size(void *handle, uint32_t *w, uint32_t *h)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
     pthread_mutex_lock(&p->lock);
-    p->menu_height = height;
-    p->menu_fps = fps;
-    p->menu_quality = quality;
-    p->menu_monitor = active_monitor;
-    p->menu_monitor_count = monitor_count;
-    for (int i = 0; i < monitor_count; ++i) {
-        p->menu_monitors[i] = monitors[i];
-        p->menu_monitors[i].name[sizeof(p->menu_monitors[i].name) - 1] = '\0';
-    }
+    *w = p->normal_w;
+    *h = p->normal_h;
     pthread_mutex_unlock(&p->lock);
 }
 
@@ -2323,18 +2184,6 @@ PWP_EXPORT void pwp_set_input_callback(void *handle, GgycInputCallback cb, void 
     pthread_mutex_unlock(&p->action_lock);
 }
 
-// 打开 / 关闭"控制远程电脑"。可在任意线程调用。
-PWP_EXPORT void pwp_set_control_enabled(void *handle, int enabled)
-{
-    PwpPresenter *p = (__bridge PwpPresenter *)handle;
-    if (!p) {
-        return;
-    }
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!atomic_load(&p->cancelled)) [p setControl:enabled ? YES : NO];
-    });
-}
-
 PWP_EXPORT int pwp_poll_menu_action(void *handle, GgycMenuAction *out)
 {
     PwpPresenter *p = (__bridge PwpPresenter *)handle;
@@ -2351,267 +2200,4 @@ PWP_EXPORT int pwp_poll_menu_action(void *handle, GgycMenuAction *out)
     }
     pthread_mutex_unlock(&p->action_lock);
     return has;
-}
-
-static NSString *fmt_ms(double val)
-{
-    return val >= 0.0 ? [NSString stringWithFormat:@"%.1f ms", val] : @"—";
-}
-
-static NSString *fmt_loss(double val)
-{
-    return val >= 0.0 ? [NSString stringWithFormat:@"%.2f%%", val] : @"—";
-}
-
-// HUD 由非主线程调用，只能用线程安全的 CoreText / CoreGraphics 绘制，不能用 NSGraphicsContext、
-// NSFont、NSColor、-[NSString drawAtPoint:] 等 AppKit 接口。
-static CTFontRef hud_font(CGFloat size)
-{
-    NSDictionary *attrs = @{(__bridge id)kCTFontFamilyNameAttribute: @"PingFang SC"};
-    CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)attrs);
-    CTFontRef font = desc ? CTFontCreateWithFontDescriptor(desc, size, NULL) : NULL;
-    if (desc) {
-        CFRelease(desc);
-    }
-    if (font) {
-        // 找不到该字体族时 CoreText 会替换成别的字体，此时改用系统 UI 字体（中文自动回退到苹方）
-        NSString *family = CFBridgingRelease(CTFontCopyFamilyName(font));
-        if (![family isEqualToString:@"PingFang SC"]) {
-            CFRelease(font);
-            font = NULL;
-        }
-    }
-    if (!font) {
-        font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, size, NULL);
-    }
-    if (!font) {
-        font = CTFontCreateWithName(CFSTR("Helvetica"), size, NULL);
-    }
-    return font;
-}
-
-static CGColorRef hud_color(CGColorSpaceRef cs, CGFloat r, CGFloat g, CGFloat b)
-{
-    const CGFloat comps[4] = {r, g, b, 1.0};
-    return cs ? CGColorCreate(cs, comps) : NULL;
-}
-
-// 在已翻转为左上原点（y 向下）的上下文里绘制一行文字：(x, top) 为文字左上角；
-// align_right 非 0 时 x 为右边界。
-static void hud_draw_text(CGContextRef ctx, NSString *text, CTFontRef font, CGColorRef color, CGFloat x,
-                          CGFloat top, int align_right)
-{
-    if (!text || !font || !color) {
-        return;
-    }
-    NSDictionary *attrs = @{
-        (__bridge id)kCTFontAttributeName: (__bridge id)font,
-        (__bridge id)kCTForegroundColorAttributeName: (__bridge id)color,
-    };
-    NSAttributedString *as = [[NSAttributedString alloc] initWithString:text attributes:attrs];
-    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
-    if (!line) {
-        return;
-    }
-    double w = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
-    CGFloat px = align_right ? x - (CGFloat)w : x;
-    // 上下文的 CTM 已上下翻转，文字矩阵再翻一次字形才是正的；基线 = 顶部 + 字体 ascent
-    CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
-    CGContextSetTextPosition(ctx, px, top + CTFontGetAscent(font));
-    CTLineDraw(line, ctx);
-    CFRelease(line);
-}
-
-static void draw_hud(
-    void *handle,
-    double capture_ms,
-    double encode_ms,
-    double rtt_ms,
-    double decode_ms,
-    double cap_to_dec_ms,
-    double dec_to_present_ms,
-    int show_present_row,
-    double rx_mbps,
-    double net_loss_pct,
-    double final_loss_pct,
-    const float *rtt_ages_s,
-    const float *rtt_vals_ms,
-    int rtt_len,
-    const char *profile_label_utf8)
-{
-    PwpPresenter *p = (__bridge PwpPresenter *)handle;
-    if (!p) {
-        return;
-    }
-    @autoreleasepool {
-        int width = 276;
-        int shift = show_present_row ? 20 : 0;
-        int height = 272 + shift;
-        size_t stride = (size_t)width * 4;
-        uint8_t *buf = calloc((size_t)height, stride);
-        if (!buf) {
-            return;
-        }
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        if (!cs) { free(buf); return; }
-        CGContextRef ctx = CGBitmapContextCreate(
-            buf, (size_t)width, (size_t)height, 8, stride, cs,
-            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
-        CGColorSpaceRelease(cs);
-        if (!ctx) {
-            free(buf);
-            return;
-        }
-
-        // CoreGraphics 原点在左下，翻转为左上原点便于逐行绘制
-        CGContextTranslateCTM(ctx, 0, height);
-        CGContextScaleCTM(ctx, 1.0, -1.0);
-
-        // 背景 rgba(0.06, 0.095, 0.125, 0.76)
-        CGContextSetRGBFillColor(ctx, 0.06, 0.095, 0.125, 0.76);
-        CGContextFillRect(ctx, CGRectMake(0, 0, width, height));
-
-        if (!p->hud_fonts[0]) p->hud_fonts[0] = hud_font(13.0);
-        if (!p->hud_fonts[1]) p->hud_fonts[1] = hud_font(11.0);
-        if (!p->hud_fonts[2]) p->hud_fonts[2] = hud_font(12.5);
-        CTFontRef font14 = p->hud_fonts[0], font11 = p->hud_fonts[1], font13 = p->hud_fonts[2];
-        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        CGColorRef colLabel = hud_color(srgb, 0.82, 0.86, 0.89);
-        CGColorRef colValue = hud_color(srgb, 0.97, 0.98, 1.0);
-        CGColorRef colMuted = hud_color(srgb, 0.70, 0.76, 0.79);
-        CGColorRef colProf = hud_color(srgb, 0.94, 0.96, 1.0);
-        CGColorRef colHint = hud_color(srgb, 0.56, 0.88, 0.84);
-
-        NSArray<NSArray<NSString *> *> *rows = @[
-            @[@"采集时间", fmt_ms(capture_ms)],
-            @[@"编码输出", fmt_ms(encode_ms)],
-            @[@"网络延迟 RTT", fmt_ms(rtt_ms)],
-            @[@"解码输出", fmt_ms(decode_ms)],
-            @[@"采集 → 解码", fmt_ms(cap_to_dec_ms)],
-        ];
-        NSMutableArray<NSArray<NSString *> *> *allRows = [rows mutableCopy];
-        if (show_present_row) {
-            [allRows addObject:@[@"解码 → 上屏", fmt_ms(dec_to_present_ms)]];
-        }
-        [allRows addObject:@[@"接收带宽", [NSString stringWithFormat:@"%.2f Mbps", rx_mbps]]];
-        [allRows addObject:@[@"网络丢包", fmt_loss(net_loss_pct)]];
-        [allRows addObject:@[@"重传后丢包", fmt_loss(final_loss_pct)]];
-
-        for (NSUInteger i = 0; i < allRows.count; i++) {
-            CGFloat y = 6.0 + (CGFloat)i * 20.0;
-            hud_draw_text(ctx, allRows[i][0], font14, colLabel, 13, y, 0);
-            hud_draw_text(ctx, allRows[i][1], font14, colValue, width - 13, y, 1);
-        }
-
-        // RTT 折线图峰度计算
-        float peak = 0.0f;
-        for (int i = 0; i < rtt_len; i++) {
-            if (isfinite(rtt_vals_ms[i]) && rtt_vals_ms[i] <= 60000 && rtt_vals_ms[i] > peak) {
-                peak = rtt_vals_ms[i];
-            }
-        }
-        int ceiling = 5;
-        if (peak > 1.0f) {
-            int p2 = (int)pow(2.0, ceil(log2((double)peak)));
-            if (p2 > ceiling) ceiling = p2;
-        }
-
-        hud_draw_text(ctx, @"RTT · 最近 30 秒", font11, colMuted, 13, 172 + shift, 0);
-        NSString *ceilStr = [NSString stringWithFormat:@"0–%d ms", ceiling];
-        hud_draw_text(ctx, ceilStr, font11, colMuted, width - 13, 172 + shift, 1);
-
-        if (profile_label_utf8) {
-            NSString *prof = [NSString stringWithUTF8String:profile_label_utf8];
-            hud_draw_text(ctx, prof, font13, colProf, 13, 223 + shift, 0);
-        }
-        hud_draw_text(ctx, @"串流设置   S / 鼠标右键", font13, colHint, 13, 244 + shift, 0);
-
-        if (colLabel) CGColorRelease(colLabel);
-        if (colValue) CGColorRelease(colValue);
-        if (colMuted) CGColorRelease(colMuted);
-        if (colProf) CGColorRelease(colProf);
-        if (colHint) CGColorRelease(colHint);
-        if (srgb) CGColorSpaceRelease(srgb);
-
-        // 绘制 RTT 基线与折线（CoreGraphics Y 此时是向下的）
-        CGFloat left = 13.0, right = width - 13.0;
-        CGFloat top = 193.0 + shift, bottom = 217.0 + shift;
-        CGContextSetLineWidth(ctx, 1.0);
-        CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.2);
-        CGContextMoveToPoint(ctx, left, bottom);
-        CGContextAddLineToPoint(ctx, right, bottom);
-        CGContextStrokePath(ctx);
-
-        CGContextSetLineWidth(ctx, 2.0);
-        CGContextSetLineJoin(ctx, kCGLineJoinRound);
-        CGContextSetRGBStrokeColor(ctx, 0.38, 0.88, 0.83, 1.0);
-        int has_prev = 0;
-        float prev_age = 0.0f;
-        for (int i = 0; i < rtt_len; i++) {
-            float val = rtt_vals_ms[i];
-            float age = rtt_ages_s[i];
-            if (!isfinite(age) || !isfinite(val) || val < 0.0f || val > 60000) {
-                has_prev = 0;
-                continue;
-            }
-            CGFloat tnorm = 1.0 - fmin(fmax(age / 30.0, 0.0), 1.0);
-            CGFloat x = left + tnorm * (right - left);
-            CGFloat ynorm = fmin(fmax(val / (float)ceiling, 0.0), 1.0);
-            CGFloat y = bottom - ynorm * (bottom - top);
-            if (!has_prev || fabsf(prev_age - age) > 0.85f) {
-                CGContextMoveToPoint(ctx, x, y);
-            } else {
-                CGContextAddLineToPoint(ctx, x, y);
-            }
-            has_prev = 1;
-            prev_age = age;
-        }
-        CGContextStrokePath(ctx);
-
-        CGContextRelease(ctx);
-        pwp_set_overlay(handle, buf, width, height, (int)stride);
-        free(buf);
-    }
-}
-
-PWP_EXPORT void pwp_draw_hud(
-    void *handle,
-    double capture_ms,
-    double encode_ms,
-    double rtt_ms,
-    double decode_ms,
-    double cap_to_dec_ms,
-    double dec_to_present_ms,
-    int show_present_row,
-    double rx_mbps,
-    double net_loss_pct,
-    double final_loss_pct,
-    const float *rtt_ages_s,
-    const float *rtt_vals_ms,
-    int rtt_len,
-    const char *profile_label_utf8)
-{
-    PwpPresenter *p = (__bridge PwpPresenter *)handle;
-    if (!p || atomic_load(&p->cancelled) || rtt_len < 0 || rtt_len > 4096 ||
-        (rtt_len && (!rtt_ages_s || !rtt_vals_ms)) || atomic_exchange(&p->hud_busy, 1)) {
-        return;
-    }
-    // The Rust pointers are borrowed only until return. A slow GPU cannot
-    // accumulate unbounded draw jobs, and one job owns the font cache at a time.
-    @autoreleasepool {
-        size_t bytes = (size_t)rtt_len * sizeof(float);
-        NSData *ages = rtt_len ? [NSData dataWithBytes:rtt_ages_s length:bytes] : nil;
-        NSData *values = rtt_len ? [NSData dataWithBytes:rtt_vals_ms length:bytes] : nil;
-        NSString *label = profile_label_utf8 ? [NSString stringWithUTF8String:profile_label_utf8] : nil;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            @autoreleasepool {
-                if (!atomic_load(&p->cancelled) && (!rtt_len || (ages && values))) {
-                    draw_hud((__bridge void *)p, capture_ms, encode_ms, rtt_ms, decode_ms, cap_to_dec_ms,
-                             dec_to_present_ms, show_present_row, rx_mbps, net_loss_pct, final_loss_pct,
-                             ages.bytes, values.bytes, rtt_len, label.UTF8String);
-                }
-                atomic_store(&p->hud_busy, 0);
-            }
-        });
-    }
 }

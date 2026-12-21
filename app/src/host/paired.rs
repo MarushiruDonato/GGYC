@@ -111,7 +111,11 @@ impl PairedHost {
                     return result;
                 }
                 result = listener.next(|| occupied.unwrap_or_else(|| {
-                    if negotiating || SessionLease::exists(&self.lease_name) { Availability::Busy } else { Availability::Available }
+                    #[cfg(target_os = "windows")]
+                    let busy = || SessionLease::exists(&self.lease_name);
+                    #[cfg(target_os = "macos")]
+                    let busy = || SessionLease::busy(&self.store.dir().join(&self.lease_name));
+                    if negotiating || busy() { Availability::Busy } else { Availability::Available }
                 })) => {
                     let request = match result {
                         Ok(request) => request,

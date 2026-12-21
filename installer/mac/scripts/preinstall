@@ -1,0 +1,19 @@
+#!/bin/sh
+# 只在本机已有同标识应用时标记升级。标记随本次安装的临时脚本目录一起销毁。
+set -eu
+app='/Applications/GG远程.app'
+[ "${3:-}" = / ] || exit 0
+if [ -L "$app" ]; then
+    echo "安装位置是符号链接，请先检查 $app" >&2
+    exit 1
+fi
+[ -e "$app" ] || exit 0
+id=$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist" 2>/dev/null || :)
+if [ "$id" != com.github.marushirudonato.ggyc ]; then
+    echo "安装位置已有其他应用，请先检查 $app" >&2
+    exit 1
+fi
+
+uid=$(/usr/bin/stat -f %u /dev/console) || exit 0
+[ "$uid" -ge 501 ] || exit 0
+/bin/mkdir -m 700 "$(/usr/bin/dirname "$0")/.upgrade-$uid" || echo "无法记录升级状态，请在安装完成后手动打开 GG远程" >&2

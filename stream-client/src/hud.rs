@@ -170,6 +170,7 @@ mod tests {
     #[test]
     fn formats_and_renders_hud() {
         let hud = HudSnapshot {
+            host_max_fps: 144,
             capture_ms: Some(1.2),
             encode_ms: Some(3.3),
             rtt_ms: Some(2.4),

@@ -1,4 +1,4 @@
-//! 桌面界面后台调度层：托管 Tokio 运行时、Windows 主机端服务、设备在线探测、配对、诊断与远程会话生命周期。
+//! 桌面界面后台调度层：托管 Tokio 运行时、本机被控端、设备在线探测、配对、诊断与远程会话生命周期。
 
 use parking_lot::Mutex;
 use std::{
@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Context, Result};
 use peerlink::{Device, Event, Sink, Store, code::ShortCode};
 use stream_client::{ClientOptions, run_client_session};
-use stream_proto::{Codec, MonitorInfo, connect_lan, stream_transport_config};
+use stream_proto::{MonitorInfo, connect_lan, stream_transport_config};
 use tokio::sync::Notify;
 
 use crate::{
@@ -130,6 +130,34 @@ pub enum PairJoinStatus {
     Error(String),
 }
 
+/// 用户允许控制与 macOS 授权是两件事。只有两项都满足才向被控循环提供键鼠。
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MacInputState {
+    Off,
+    NeedsPermission,
+    Ready,
+}
+
+#[cfg(target_os = "macos")]
+impl MacInputState {
+    fn new(requested: bool, authorized: bool) -> Self {
+        match (requested, authorized) {
+            (false, _) => Self::Off,
+            (true, false) => Self::NeedsPermission,
+            (true, true) => Self::Ready,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "仅观看 · 键鼠控制已关闭",
+            Self::NeedsPermission => "仅观看 · 请授权辅助功能",
+            Self::Ready => "已允许键鼠控制",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BackendSnapshot {
     /// 装了系统服务：被控端在服务的代理进程里跑，这里只显示它的状态、把设置发给它
@@ -142,6 +170,8 @@ pub struct BackendSnapshot {
     pub encoder_label: String,
     pub monitors: Vec<MonitorInfo>,
     pub host_status: HostStatus,
+    #[cfg(target_os = "macos")]
+    mac_input_access: bool,
     pub devices: Vec<Device>,
     pub online_map: HashMap<String, DeviceOnline>,
     pub doctor: DoctorStatus,
@@ -172,6 +202,11 @@ impl BackendSnapshot {
         stream_proto::discovery::LanHint::find(&self.lan_found, id, self.lan_scanned_at?)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn mac_input(&self) -> MacInputState {
+        MacInputState::new(self.ui_state.settings.mac_allow_input, self.mac_input_access)
+    }
+
     /// 网络测试需独占带宽，安装更新也会断开所有主控和被控会话。
     pub(crate) fn has_session(&self) -> bool {
         !self.active_sessions.is_empty()
@@ -188,7 +223,16 @@ impl BackendSnapshot {
 mod persistence;
 mod sessions;
 
+#[cfg(target_os = "macos")]
+use media_mac::MacSessionHandle as SessionHandle;
+#[cfg(target_os = "windows")]
+use media_win::WinSessionHandle as SessionHandle;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use stream_client::window::{ConnectStep, SessionStage, SessionWindowEvent};
+
 pub struct Backend {
+    #[cfg(target_os = "macos")]
+    mac_share_audio: Arc<std::sync::atomic::AtomicBool>,
     writer: persistence::StateWriter,
     /// 本地取消配对要先持久化待撤销项再删设备。同步线程不得把中间状态误判成重新配对。
     device_sync: Mutex<()>,
@@ -201,10 +245,10 @@ pub struct Backend {
     store: Store,
     snap: Arc<Mutex<BackendSnapshot>>,
     /// 界面进程里的被控循环（没装服务时的被控端，或装了服务后的兼容被控端）
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     host: Arc<HostSlot>,
     /// 兼容被控端正被人连着（和服务那边的会话互斥用）
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     legacy_busy: std::sync::atomic::AtomicBool,
     /// 装了系统服务时到代理进程的连接
     #[cfg(target_os = "windows")]
@@ -292,7 +336,17 @@ impl Backend {
             };
             (elev, mons, enc)
         };
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        let (is_elevated, monitors, encoder_label) = (
+            false,
+            media_mac::host::enumerate_monitors(),
+            if media_mac::host::hardware_codecs().contains(&stream_proto::Codec::H264) {
+                "VideoToolbox".to_string()
+            } else {
+                "硬件编码不可用".to_string()
+            },
+        );
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let (is_elevated, monitors, encoder_label) = (
             false,
             Vec::new(),
@@ -318,16 +372,18 @@ impl Backend {
 
         let snap = BackendSnapshot {
             service_mode,
+            #[cfg(target_os = "macos")]
+            mac_input_access: ui_state.settings.mac_allow_input && media_mac::host::input_access(),
             agent_host_status: HostStatus::Starting,
             local_name,
             local_device_id,
             is_elevated,
             encoder_label,
             monitors,
-            host_status: if cfg!(target_os = "windows") {
+            host_status: if cfg!(any(target_os = "windows", target_os = "macos")) {
                 HostStatus::Off
             } else {
-                HostStatus::Unavailable("当前版本仅 Windows 支持作为主机被控".into())
+                HostStatus::Unavailable("此平台仅支持发起连接。".into())
             },
             devices,
             online_map: HashMap::new(),
@@ -350,6 +406,8 @@ impl Backend {
 
         let temp_code_changed = Arc::new(Notify::new());
         let backend = Arc::new(Self {
+            #[cfg(target_os = "macos")]
+            mac_share_audio: Arc::new(std::sync::atomic::AtomicBool::new(snap.ui_state.settings.mac_share_audio)),
             writer: persistence::StateWriter::new(store.dir())?,
             device_sync: Mutex::new(()),
             changed: Arc::new(Notify::new()),
@@ -360,9 +418,9 @@ impl Backend {
             rt,
             store,
             snap: Arc::new(Mutex::new(snap)),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             host: HostSlot::new(),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             legacy_busy: std::sync::atomic::AtomicBool::new(false),
             #[cfg(target_os = "windows")]
             agent: Mutex::new(None),
@@ -383,7 +441,7 @@ impl Backend {
         }
         // 启动时若开启了“允许被控”，自动拉起主机监听（装了系统服务时由服务负责，
         // 只有还没重新配对的设备要用旧身份连时才在界面里另起一个，见 needs_legacy_host）
-        if cfg!(target_os = "windows") && backend.snapshot().ui_state.settings.allow_host {
+        if backend.snapshot().ui_state.settings.allow_host {
             backend.start_host();
         }
         Ok(backend)
@@ -400,6 +458,12 @@ impl Backend {
 
     pub fn snapshot(&self) -> BackendSnapshot {
         self.snap.lock().clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn mac_tray_state(&self) -> (HostStatus, MacInputState, bool) {
+        let s = self.snap.lock();
+        (s.host_status.clone(), s.mac_input(), s.ui_state.settings.mac_share_audio)
     }
 
     pub fn take_open_diagnostics_flag(&self) -> bool {
@@ -470,11 +534,64 @@ impl Backend {
         self.writer.flush()
     }
 
+    /// 只从用户点开关的路径申请系统权限。启动时和收到远端请求时都不能弹授权窗口。
+    pub fn set_host_enabled(self: &Arc<Self>, enabled: bool) {
+        #[cfg(target_os = "macos")]
+        if enabled && !media_mac::host::request_screen_access() {
+            self.snap.lock().host_status = HostStatus::Error("尚未允许录制屏幕，授权后请重新开启".into());
+            self.set_banner(media_mac::host::SCREEN_ACCESS_HELP.to_owned());
+            return;
+        }
+        self.update_settings(|s| s.allow_host = enabled);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn set_mac_input(self: &Arc<Self>, enabled: bool) {
+        if self.snap.lock().ui_state.settings.mac_allow_input == enabled {
+            return;
+        }
+        // 系统授权经常在请求返回后才完成。记住本机用户的选择，授权前仍只允许观看。
+        if enabled {
+            let access = media_mac::host::request_input_access();
+            self.snap.lock().mac_input_access = access;
+        }
+        self.update_settings(|s| s.mac_allow_input = enabled);
+        if enabled && self.snap.lock().mac_input() == MacInputState::NeedsPermission {
+            self.flash_banner("请在系统设置的“辅助功能”中允许 GG远程。授权后从控制端重新连接。");
+        }
+    }
+
+    /// 即使主窗口已隐藏也要发现授权变化。只做预检，不主动弹系统授权窗口。
+    #[cfg(target_os = "macos")]
+    pub fn refresh_mac_input(self: &Arc<Self>) {
+        if !self.snap.lock().ui_state.settings.mac_allow_input {
+            return;
+        }
+        let access = media_mac::host::input_access();
+        let restart = {
+            let mut s = self.snap.lock();
+            if s.mac_input_access == access || !s.ui_state.settings.mac_allow_input {
+                return;
+            }
+            s.mac_input_access = access;
+            s.ui_state.settings.allow_host
+        };
+        diag::log!("mac: keyboard/mouse accessibility changed, authorized={access}");
+        // 不升级已经按“仅观看”确认的会话，包括正在等待确认的请求。
+        if restart {
+            self.stop_host();
+            self.start_host();
+        }
+        self.bump();
+    }
+
     pub fn update_settings(self: &Arc<Self>, f: impl FnOnce(&mut AppSettings)) {
         let (old, new) = {
             let mut s = self.snap.lock();
             let old = s.ui_state.settings.clone();
             f(&mut s.ui_state.settings);
+            #[cfg(target_os = "macos")]
+            self.mac_share_audio.store(s.ui_state.settings.mac_share_audio, Ordering::Release);
             self.writer.save(&s.ui_state);
             (old, s.ui_state.settings.clone())
         };
@@ -488,13 +605,19 @@ impl Backend {
         if old.temp_code_rotation != new.temp_code_rotation {
             self.temp_code_changed.notify_one();
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if old.host_config() != new.host_config() {
             let restart = old.host_monitor != new.host_monitor || old.host_config().port != new.host_config().port;
+            #[cfg(target_os = "windows")]
             if self.send_agent_config() {
                 if restart && self.host.is_running() { self.stop_host(); }
                 self.sync_legacy_host();
-            } else if !new.allow_host {
+                self.bump();
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            let restart = restart || (old.mac_allow_input != new.mac_allow_input && self.snap.lock().mac_input_access);
+            if !new.allow_host {
                 if old.allow_host { self.stop_host(); }
             } else if !old.allow_host || restart {
                 if old.allow_host { self.stop_host(); }
@@ -597,9 +720,12 @@ impl Backend {
     }
 
     pub fn refresh_monitors(&self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
+            #[cfg(target_os = "windows")]
             let mons = media_win::enumerate_monitors();
+            #[cfg(target_os = "macos")]
+            let mons = media_mac::host::enumerate_monitors();
             self.snap.lock().monitors = mons;
             self.bump();
         }
@@ -777,7 +903,7 @@ impl Backend {
     pub fn start_link_test(self: &Arc<Self>, device: Device) {
         let cancel = tokio_util::sync::CancellationToken::new();
         let generation;
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let lease;
         {
             let mut s = self.snap.lock();
@@ -789,7 +915,7 @@ impl Backend {
             if s.link_test.as_ref().is_some_and(|t| t.outcome == LinkTestOutcome::Running) {
                 return;
             }
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             {
                 let Ok(guard) = crate::host::SessionLease::claim() else {
                     drop(s);
@@ -818,7 +944,7 @@ impl Backend {
         let this = self.clone();
         self.rt.spawn(async move {
             let outcome = this.run_link_test(generation, &device, &cancel).await;
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             drop(lease);
             diag::log!("gui: network test with {} ended: {outcome:?}", device.name);
             this.update_link_test(generation, |t| {
@@ -1270,7 +1396,9 @@ impl Backend {
         let Some(ask) = want else { return };
         let id = ask.id;
         let asked =
-            self.ask_user(crate::prompt::PromptKind::AllowIncoming { peer: ask.peer, timeout_secs: ask.timeout_secs });
+            self.ask_user(crate::prompt::PromptKind::AllowIncoming {
+                peer: ask.peer, timeout_secs: ask.timeout_secs, view_only: false, system_audio: true,
+            });
         let weak = Arc::downgrade(self);
         let task = self.rt.spawn(async move {
             let allow = asked.await;
@@ -1323,7 +1451,7 @@ impl Backend {
         true
     }
 
-    // ─── 本机主机端服务（Windows） ──────────────────────────────────────────
+    // ─── 本机被控端 ──────────────────────────────────────────
 
     #[cfg(target_os = "windows")]
     pub fn request_service_restart(self: &Arc<Self>) {
@@ -1354,20 +1482,23 @@ impl Backend {
         });
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub fn start_host(self: &Arc<Self>) {
+        #[cfg(target_os = "windows")]
         if self.agent.lock().is_some() && !self.needs_legacy_host() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        diag::log!("mac: starting host, keyboard/mouse={:?}", self.snap.lock().mac_input());
         // 上一个循环还没退出完时，HostSlot 会先等它退出（让出端口）再起新的
         self.host.start(self.rt.handle(), Arc::new(GuiHost(self.clone())));
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     pub fn start_host(self: &Arc<Self>) {}
 
     pub fn stop_host(&self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             self.host.stop_with(|| {
                 self.legacy_busy.store(false, Ordering::Relaxed);
@@ -1376,6 +1507,16 @@ impl Backend {
             });
             self.bump();
         }
+    }
+
+    /// 退出应用前给断开通知、释放远程按键和 ScreenCaptureKit 拆除留出时间。
+    #[cfg(target_os = "macos")]
+    pub fn wait_for_host_shutdown(&self) {
+        self.rt.block_on(async {
+            if tokio::time::timeout(Duration::from_secs(3), self.host.wait_stopped()).await.is_err() {
+                diag::warn!("gui: host teardown timed out on exit");
+            }
+        });
     }
 
     /// 当前的临时连接码，没有或到期就先换一个新的。
@@ -1408,7 +1549,7 @@ impl Backend {
         if let Some(link) = self.agent.lock().as_ref() {
             link.send(crate::agent::ToAgent::Disconnect);
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         self.host.disconnect_peer();
     }
 
@@ -1480,7 +1621,7 @@ impl Backend {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn launch_session(
         self: &Arc<Self>,
         target: ConnectTarget,
@@ -1492,6 +1633,13 @@ impl Backend {
             if s.link_test.as_ref().is_some_and(|t| t.outcome == LinkTestOutcome::Running) {
                 drop(s);
                 self.flash_banner("网络测试进行中，请等测试结束或取消后再连接");
+                return;
+            }
+            // Mac 的 Metal 展示器和 HEVC 解码器仍是进程单例，必须在建窗前占位。
+            #[cfg(target_os = "macos")]
+            if !s.active_sessions.is_empty() {
+                drop(s);
+                self.flash_banner("当前已有正在进行的远程会话，请先关闭当前会话窗口");
                 return;
             }
             match s.active_sessions.reserve(&target) {
@@ -1530,11 +1678,11 @@ impl Backend {
         }
         let guard = SessionGuard { backend: self.clone(), session };
         self.rt.spawn(async move {
-            guard.backend.run_windows_gui_session(&guard.session, target, preset, control).await;
+            guard.backend.run_gui_session(&guard.session, target, preset, control).await;
         });
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     fn launch_session(
         self: &Arc<Self>,
         _target: ConnectTarget,
@@ -1544,27 +1692,30 @@ impl Backend {
         self.set_banner("当前平台的图形会话窗口请使用命令行 `ggyc connect` 启动");
     }
 
-    #[cfg(target_os = "windows")]
-    async fn run_windows_gui_session(
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    async fn run_gui_session(
         self: &Arc<Self>,
         session: &sessions::ActiveSession,
         target: ConnectTarget,
         preset: ConnectionPreset,
         control: bool,
     ) {
-        use media_win::{ConnectStep, SessionStage, SessionWindowEvent, WinSessionHandle};
-
+        #[cfg(target_os = "windows")]
         media_win::init_dpi_awareness();
+        #[cfg(target_os = "windows")]
         if let Err(err) = media_win::init_gstreamer_client() {
             self.set_banner(format!("初始化 GStreamer 失败：{err:#}"));
             return;
         }
 
+        #[cfg(target_os = "windows")]
         let audio = preset.audio && !self.mute_to_avoid_echo();
+        #[cfg(target_os = "macos")]
+        let audio = preset.audio;
         let display_name = session.display_name.clone();
         let last_size = self.snap.lock().ui_state.session_window_size;
         // 建窗、建立解码管线和最终关窗都可能同步等待其他线程，让运行时继续调度其他会话。
-        let handle = match tokio::task::block_in_place(|| WinSessionHandle::open(
+        let handle = match tokio::task::block_in_place(|| SessionHandle::open(
             &display_name,
             control,
             audio,
@@ -1600,7 +1751,7 @@ impl Backend {
             });
         }
         if let Some(id) = &device_id {
-            if let Some(mode) = preset.stats_mode.as_deref().and_then(media_win::StatsMode::from_key) {
+            if let Some(mode) = preset.stats_mode.as_deref().and_then(stream_client::window::StatsMode::from_key) {
                 handle.set_initial_stats_mode(mode);
             }
             let this = self.clone();
@@ -1706,6 +1857,10 @@ impl Backend {
                         None => "直连已建立，正在协商视频参数并启动画面…".to_string(),
                     };
                     handle.set_connecting(ConnectStep::StartingStream, None, starting);
+                    if matches!(handle.poll_event(), Some(SessionWindowEvent::CancelOrClose)) {
+                        link.close().await;
+                        break 'session_loop;
+                    }
                     let sink = match tokio::task::block_in_place(|| handle.attach_sink()) {
                         Ok(s) => s,
                         Err(err) => {
@@ -1728,7 +1883,11 @@ impl Backend {
                         desired_profile: preset.to_video_profile(),
                         desired_monitor: -1,
                         // Windows 端默认优先 HEVC（D3D11 H.264 会多压一帧）
-                        preferred_codec: preset.codec.or(Some(Codec::Hevc)),
+                        #[cfg(target_os = "windows")]
+                        preferred_codec: preset.codec.or(Some(stream_proto::Codec::Hevc)),
+                        #[cfg(target_os = "macos")]
+                        preferred_codec: preset.codec,
+                        show_present_row: cfg!(target_os = "macos"),
                         audio,
                         follow_host_resolution: preset.follow_host_resolution,
                         latency_mode: preset.latency_mode,
@@ -1936,15 +2095,13 @@ impl Backend {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     async fn open_link_with_progress(
         &self,
         target: &ConnectTarget,
-        handle: &Arc<media_win::WinSessionHandle>,
+        handle: &Arc<SessionHandle>,
         punch_rounds: &Arc<std::sync::atomic::AtomicU32>,
     ) -> ConnectAttempt {
-        use media_win::{ConnectStep, SessionWindowEvent};
-
         let store = self.store.clone();
         let signal = self.signal.clone();
         let target_c = target.clone();
@@ -2130,13 +2287,13 @@ impl ConnectTarget {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 enum ReconnectCause {
     Network,
     VideoRestart,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl ReconnectCause {
     fn message(&self) -> &'static str {
         match self {
@@ -2154,13 +2311,13 @@ impl ReconnectCause {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn should_retry_video(failure: Option<stream_proto::VideoFailure>, paired: bool, last: Option<Instant>) -> bool {
     paired && failure == Some(stream_proto::VideoFailure::Restarting)
-        && last.is_none_or(|t| t.elapsed() >= crate::service::VIDEO_RESTART_COOLDOWN)
+        && last.is_none_or(|t| t.elapsed() >= crate::host::VIDEO_RESTART_COOLDOWN)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 struct GuiLink {
     /// 自动恢复只连回身份已经固定的已配对设备，避免换 IP 后连错主机或重复请求授权。
     paired: bool,
@@ -2170,30 +2327,29 @@ struct GuiLink {
     notice: Option<String>,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl GuiLink {
     async fn close(self) {
         self.tunnel.close().await;
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 enum ConnectAttempt {
     Connected(GuiLink),
     Failed { reason: String, diagnostics: String },
     Cancelled,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 enum FailureDecision {
     Retry,
     OpenDiagnostics,
     Close,
 }
 
-#[cfg(target_os = "windows")]
-async fn wait_failure_action(handle: &media_win::WinSessionHandle) -> FailureDecision {
-    use media_win::SessionWindowEvent;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+async fn wait_failure_action(handle: &SessionHandle) -> FailureDecision {
     loop {
         tokio::time::sleep(Duration::from_millis(80)).await;
         if let Some(ev) = handle.poll_event() {
@@ -2220,7 +2376,7 @@ fn normalize_addr_input(raw: &str) -> String {
         .collect()
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn fmt_opt(v: Option<f64>) -> String {
     v.map_or("—".into(), |m| format!("{m:.1}"))
 }
@@ -2235,18 +2391,23 @@ fn init_win_host_plugins() -> Result<()> {
 /// 装了系统服务时它是“兼容被控端”：只给服务装上之前配对、还记着本机原来身份的设备用
 /// （见 [`Backend::needs_legacy_host`]）。这时临时连接、局域网发现和 50680 端口都归服务，
 /// 兼容被控端不用服务的临时连接码、不占默认端口、不放没配对的人进来，也不和服务同时被人连着。
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 struct GuiHost(Arc<Backend>);
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl GuiHost {
     fn service_mode(&self) -> bool {
         self.0.snap.lock().service_mode
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl crate::host::HostHooks for GuiHost {
+    #[cfg(target_os = "macos")]
+    fn mac_share_audio(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.0.mac_share_audio.clone()
+    }
+
     fn store(&self) -> &Store {
         &self.0.store
     }
@@ -2255,7 +2416,13 @@ impl crate::host::HostHooks for GuiHost {
     }
     fn config(&self) -> crate::state::HostConfig {
         let s = self.0.snap.lock();
-        s.ui_state.settings.host_config()
+        let config = s.ui_state.settings.host_config();
+        #[cfg(target_os = "macos")]
+        let config = crate::state::HostConfig {
+            mac_allow_input: s.mac_input() == MacInputState::Ready,
+            ..config
+        };
+        config
     }
     fn set_status(&self, status: HostStatus) {
         let mut kick_self = false;
@@ -2311,6 +2478,10 @@ impl crate::host::HostHooks for GuiHost {
         !self.service_mode()
     }
     fn may_accept(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if !media_mac::host::desktop_active() || !media_mac::host::screen_access() {
+            return Err("对方 Mac 已锁定或未授权屏幕共享".into());
+        }
         let s = self.0.snap.lock();
         if s.service_mode && matches!(s.agent_host_status, HostStatus::Controlled { .. }) {
             // 一次只服务一个：服务那边已经有人连着
@@ -2323,11 +2494,24 @@ impl crate::host::HostHooks for GuiHost {
             // （服务模式下已没有未配对的接入口，这里只是兜底）没配对的人（临时连接码、没配对的局域网直连）由系统服务接待
             return Err("请用对方界面上显示的临时连接码连接".into());
         }
-        // 界面进程只在用户登录着的桌面上运行，锁屏时也截不到画面，不用另外拦
+        #[cfg(target_os = "macos")]
+        if !media_mac::host::desktop_active() {
+            return Err("对方 Mac 已锁定".into());
+        }
         Ok(())
     }
     fn ask_allow(&self, name: String) -> crate::host::BoxFuture<bool> {
-        let asked = self.0.ask_user(crate::prompt::PromptKind::AllowIncoming { peer: name, timeout_secs: TEMP_CONFIRM_SECS });
+        #[cfg(target_os = "macos")]
+        let view_only = !self.config().mac_allow_input;
+        #[cfg(target_os = "windows")]
+        let view_only = false;
+        #[cfg(target_os = "macos")]
+        let system_audio = self.0.mac_share_audio.load(Ordering::Acquire);
+        #[cfg(target_os = "windows")]
+        let system_audio = true;
+        let asked = self.0.ask_user(crate::prompt::PromptKind::AllowIncoming {
+            peer: name, timeout_secs: TEMP_CONFIRM_SECS, view_only, system_audio,
+        });
         Box::pin(async move {
             // 弹窗自己倒计时；这里多等两秒兜底，过了就当拒绝（丢掉等待，弹窗也跟着关）
             tokio::time::timeout(Duration::from_secs(u64::from(TEMP_CONFIRM_SECS) + 2), asked).await.unwrap_or(false)
@@ -2342,7 +2526,7 @@ impl crate::host::HostHooks for GuiHost {
 // ─── 被控循环的起停（界面和系统服务的代理共用） ────────────────────────────
 
 /// 等旧被控循环退出的最长时间。超过了也照样起新的（只是可能抢不到默认端口）。
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 const HOST_EXIT_WAIT: Duration = Duration::from_secs(8);
 
 /// 被控循环的起停管理。
@@ -2353,12 +2537,12 @@ const HOST_EXIT_WAIT: Duration = Duration::from_secs(8);
 ///
 /// 现在每次起停都换一个代际号，旧循环的回调代际号对不上就不算数；起新循环前先等旧循环真正退出
 /// （[`crate::host::HostExit`]，最多等 [`HOST_EXIT_WAIT`]）。
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) struct HostSlot {
     inner: Mutex<SlotInner>,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 #[derive(Default)]
 struct SlotInner {
     /// 每次起、停都加一
@@ -2368,7 +2552,7 @@ struct SlotInner {
     stopping: Option<crate::host::HostExit>,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 struct RunningHost {
     generation: u64,
     /// 还在等上一个循环退出时为空
@@ -2378,7 +2562,7 @@ struct RunningHost {
     waiting_on: Option<crate::host::HostExit>,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl HostSlot {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self { inner: Mutex::new(SlotInner::default()) })
@@ -2392,6 +2576,7 @@ impl HostSlot {
     }
 
     /// 有没有在运行（或正等着上一个退出后启动）的循环。
+    #[cfg(any(test, target_os = "windows"))]
     pub(crate) fn is_running(&self) -> bool {
         self.inner.lock().running.is_some()
     }
@@ -2471,6 +2656,17 @@ mod session_status_tests {
     use super::{extend_control_chain, HostStatus, LinkTestOutcome, LinkTestState};
     use stream_proto::ChainHop;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_input_needs_both_local_opt_in_and_os_permission() {
+        use super::MacInputState::*;
+        use super::MacInputState;
+        assert_eq!(MacInputState::new(false, false), Off);
+        assert_eq!(MacInputState::new(false, true), Off);
+        assert_eq!(MacInputState::new(true, false), NeedsPermission);
+        assert_eq!(MacInputState::new(true, true), Ready);
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn agent_session_end_clears_controlled_banner() {
@@ -2506,7 +2702,7 @@ mod session_status_tests {
 }
 
 /// 等旧循环退出（它退出前已显式关掉端点，端口随之释放），最多等 [`HOST_EXIT_WAIT`]。
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn wait_host_exit(exit: crate::host::HostExit) {
     if tokio::time::timeout(HOST_EXIT_WAIT, exit.clone().wait()).await.is_err() {
         diag::warn!("host: previous loop still stopping after {HOST_EXIT_WAIT:?}, waiting for port release");
@@ -2515,15 +2711,20 @@ async fn wait_host_exit(exit: crate::host::HostExit) {
 }
 
 /// 给一个被控循环的 hooks 套上代际号：循环被停掉（或换了新的）以后，它的状态回调不再算数。
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 struct GenHooks<H> {
     inner: Arc<H>,
     slot: std::sync::Weak<HostSlot>,
     generation: u64,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl<H: crate::host::HostHooks> crate::host::HostHooks for GenHooks<H> {
+    #[cfg(target_os = "macos")]
+    fn mac_share_audio(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.inner.mac_share_audio()
+    }
+
     fn video_restart_at(&self) -> Option<Instant> {
         self.inner.video_restart_at()
     }
@@ -2596,7 +2797,7 @@ impl<H: crate::host::HostHooks> crate::host::HostHooks for GenHooks<H> {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[test]
     fn only_retry_restarting_paired_hosts_once_per_cooldown() {
         use stream_proto::VideoFailure::{Restarting, Unavailable};
@@ -2605,7 +2806,7 @@ mod tests {
         assert!(!should_retry_video(Some(Unavailable), true, None));
         assert!(!should_retry_video(None, true, None));
         assert!(!should_retry_video(Some(Restarting), true, Some(Instant::now())));
-        let old = Instant::now().checked_sub(crate::service::VIDEO_RESTART_COOLDOWN);
+        let old = Instant::now().checked_sub(crate::host::VIDEO_RESTART_COOLDOWN);
         assert!(should_retry_video(Some(Restarting), true, old));
     }
 

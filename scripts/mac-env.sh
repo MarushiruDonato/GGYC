@@ -5,10 +5,30 @@
 # .cargo/config.toml 的 [env] 写的是 Windows 路径；Cargo 不会覆盖已存在的环境变量，
 # 所以这里必须把 PKG_CONFIG / PKG_CONFIG_LIBDIR / PKG_CONFIG_PATH 全部导出。
 
+GGYC_REPO="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 GST_FW="/Library/Frameworks/GStreamer.framework/Versions/1.0"
+if [ -d "$GGYC_REPO/target/mac-gstreamer/lib/pkgconfig" ]; then
+    GST_FW="$GGYC_REPO/target/mac-gstreamer"
+fi
+if ! command -v cargo >/dev/null 2>&1 && [ -f "$HOME/.cargo/env" ]; then
+    source "$HOME/.cargo/env"
+fi
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 if [ -d "$GST_FW/lib/pkgconfig" ]; then
     GGYC_PC_DIR="$GST_FW/lib/pkgconfig"
     GGYC_GST_LIB="$GST_FW/lib"
+    export GST_PLUGIN_SYSTEM_PATH_1_0="$GGYC_GST_LIB/gstreamer-1.0"
+    if [ "$GST_FW" = "$GGYC_REPO/target/mac-gstreamer" ]; then
+        # 避免扫描开发包中的无关插件（含 Python）。与独立应用使用相同的清单。
+        GGYC_DEV_PLUGINS="$GGYC_REPO/target/mac-work/client-plugins"
+        mkdir -p "$GGYC_DEV_PLUGINS"
+        while IFS= read -r plugin; do
+            ln -sf "$GGYC_GST_LIB/gstreamer-1.0/libgst$plugin.dylib" "$GGYC_DEV_PLUGINS/"
+        done < "$GGYC_REPO/scripts/mac-plugins.txt"
+        export GST_PLUGIN_SYSTEM_PATH_1_0="$GGYC_DEV_PLUGINS"
+        export GST_REGISTRY_1_0="$GGYC_REPO/target/mac-work/dev-registry.bin"
+    fi
+    export GST_REGISTRY_FORK=no
     if [ -x "$GST_FW/bin/pkg-config" ]; then
         GGYC_PKG_CONFIG="$GST_FW/bin/pkg-config"
     else

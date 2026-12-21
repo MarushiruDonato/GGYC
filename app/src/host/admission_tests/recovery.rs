@@ -97,7 +97,7 @@ async fn real_host_releases_its_lease_and_accepts_the_next_device() {
         cancel.clone(),
         disconnect.clone(),
         Some(server),
-        Arc::new(NoCapture),
+        |_| Arc::new(NoCapture),
         &lease,
     );
     let scenario = async {
@@ -105,7 +105,14 @@ async fn real_host_releases_its_lease_and_accepts_the_next_device() {
         let probe = || tunnel::probe_presence(&observer, ep.id());
         assert_eq!(probe().await, Responded(Available));
         // Simulate the second, legacy host sharing the machine-wide exclusion.
+        #[cfg(target_os = "windows")]
         let other_host = SessionLease::named(&lease).unwrap();
+        #[cfg(target_os = "macos")]
+        let other_host = SessionLease::lock(host.store.dir().join(&lease)).unwrap();
+        #[cfg(target_os = "windows")]
+        let busy = || SessionLease::exists(&lease);
+        #[cfg(target_os = "macos")]
+        let busy = || SessionLease::busy(&host.store.dir().join(&lease));
         assert_eq!(probe().await, Responded(Busy));
         drop(other_host);
 
@@ -118,7 +125,7 @@ async fn real_host_releases_its_lease_and_accepts_the_next_device() {
             read_control(&mut rx).await.unwrap(),
             ControlMessage::HostState { .. }
         ));
-        assert!(SessionLease::exists(&lease));
+        assert!(busy());
         assert!(disconnect.lock().unwrap().is_some());
         assert!(matches!(
             *host.status.lock().unwrap(),
@@ -130,7 +137,7 @@ async fn real_host_releases_its_lease_and_accepts_the_next_device() {
         assert!(matches!(lost, quinn::ConnectionError::ApplicationClosed(ref close)
             if close.reason.as_ref() == b"heartbeat timeout"));
         wait_for_idle(&host).await;
-        assert!(!SessionLease::exists(&lease));
+        assert!(!busy());
         assert!(disconnect.lock().unwrap().is_none());
         assert_eq!(probe().await, Responded(Available));
 
@@ -146,7 +153,7 @@ async fn real_host_releases_its_lease_and_accepts_the_next_device() {
         assert_eq!(probe().await, Responded(Busy));
         tx2.finish().unwrap();
         wait_for_idle(&host).await;
-        assert!(!SessionLease::exists(&lease));
+        assert!(!busy());
 
         let test = automatic_lan(&second, ep.id(), addr).await.unwrap();
         let (mut tx3, mut rx3) = test.conn.open_bi().await.unwrap();

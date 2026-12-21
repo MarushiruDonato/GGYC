@@ -219,13 +219,13 @@ pub struct GgycApp {
     pub(crate) confirm_update: bool,
 
     // 系统托盘句柄（随主视图生命周期存活）
-    _tray: Option<TrayHandle>,
+    _tray: TrayHandle,
 }
 
 impl GgycApp {
     fn new(backend: Arc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let snap = backend.snapshot();
         let last_version = backend.version();
+        let snap = backend.snapshot();
         let initial_nav = snap
             .devices
             .first()
@@ -241,27 +241,43 @@ impl GgycApp {
         });
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入新设备名"));
 
-        let tray_action = Arc::new(std::sync::Mutex::new(None::<TrayEvent>));
+        let tray_action = Arc::new(std::sync::Mutex::new(Vec::<TrayEvent>::new()));
         let tray_cb_slot = tray_action.clone();
         let tray_wake = backend.changed.clone();
-        let tray = Some(TrayHandle::start(Arc::new(move |ev| {
-            *tray_cb_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ev);
+        let tray = TrayHandle::start(Arc::new(move |ev| {
+            tray_cb_slot.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
             tray_wake.notify_one();
-        })));
+        }));
+        #[cfg(target_os = "macos")]
+        let mut tray = tray;
+        #[cfg(target_os = "macos")]
+        tray.update(&snap.host_status, snap.mac_input(), snap.ui_state.settings.mac_share_audio);
 
         crate::platform::remember_main_window(&*window);
+        #[cfg(target_os = "macos")]
+        if !tray.available() {
+            // 即使 --tray 启动时菜单栏不可用，也给用户留下能操作的窗口。
+            window.activate_window();
+        }
         let update = crate::update::UpdateChecker::start(backend.changed.clone());
         let backend_poll = backend.clone();
         let tray_poll = tray_action.clone();
         let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let mut last_probe_tick: Option<Instant> = None;
+            #[cfg(target_os = "macos")]
+            let (mut last_access_check, mut tray_version) = (Instant::now(), last_version);
             loop {
                 tokio::select! {
                     _ = backend_poll.changed.notified() => {}
                     _ = cx.background_executor().timer(Duration::from_secs(1)) => {}
                 }
-                let pending_tray = tray_poll.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let pending_tray = std::mem::take(&mut *tray_poll.lock().unwrap_or_else(|e| e.into_inner()));
+                #[cfg(target_os = "macos")]
+                if last_access_check.elapsed() >= Duration::from_secs(1) {
+                    last_access_check = Instant::now();
+                    backend_poll.refresh_mac_input();
+                }
                 // 要问用户的事：弹在主窗口所在的屏幕上（主窗口藏在托盘里时也是它所在的那块屏幕）
                 let prompts = backend_poll.take_prompts();
                 if !prompts.is_empty() {
@@ -276,11 +292,11 @@ impl GgycApp {
                 let ver = backend_poll.version();
                 let mut visible = win_handle.update(cx, |_, window, _| window_on_screen(window)).unwrap_or(true);
                 let mut bring_to_front = false;
-                let mut quit_for_update = false;
+                let mut quitting = false;
                 let stop = this
                     .update(cx, |view, cx| {
                         let mut changed = false;
-                        if let Some(ev) = pending_tray {
+                        for ev in pending_tray {
                             match ev {
                                 TrayEvent::ShowMain => {
                                     crate::platform::show_from_tray();
@@ -289,6 +305,25 @@ impl GgycApp {
                                     changed = true;
                                     visible = true;
                                 }
+                                #[cfg(target_os = "macos")]
+                                TrayEvent::ShowHost => {
+                                    view.nav = NavPage::LocalHost;
+                                    view.device_more_open = false;
+                                    view.backend.refresh_monitors();
+                                    crate::platform::show_from_tray();
+                                    cx.activate(true);
+                                    bring_to_front = true;
+                                    changed = true;
+                                    visible = true;
+                                }
+                                #[cfg(target_os = "macos")]
+                                TrayEvent::SetInput(enabled) => view.backend.set_mac_input(enabled),
+                                #[cfg(target_os = "macos")]
+                                TrayEvent::SetAudio(enabled) => view.backend.update_settings(|s| s.mac_share_audio = enabled),
+                                #[cfg(target_os = "macos")]
+                                TrayEvent::OpenAccessibility => crate::platform::open_accessibility_settings(),
+                                #[cfg(target_os = "macos")]
+                                TrayEvent::Disconnect => view.backend.disconnect_incoming_peer(),
                                 #[cfg(target_os = "windows")]
                                 TrayEvent::RestartService => {
                                     crate::platform::show_from_tray();
@@ -299,6 +334,7 @@ impl GgycApp {
                                     view.backend.request_service_restart();
                                 }
                                 TrayEvent::QuitApp => {
+                                    quitting = true;
                                     view.backend.stop_host();
                                     cx.quit();
                                     return;
@@ -311,8 +347,15 @@ impl GgycApp {
                             view.backend.stop_host();
                             cx.quit();
                             // 只退一次：stop_host 会唤醒本循环，不结束循环会一直空转
-                            quit_for_update = true;
+                            quitting = true;
                             return;
+                        }
+                        // 主窗口隐藏后仍反映新连接、断开和权限变动，不依赖主窗口重绘。
+                        #[cfg(target_os = "macos")]
+                        if ver != tray_version {
+                            tray_version = ver;
+                            let (host, input, audio) = view.backend.mac_tray_state();
+                            view._tray.update(&host, input, audio);
                         }
                         if !visible {
                             view.hidden = true;
@@ -404,7 +447,7 @@ impl GgycApp {
                         window.activate_window();
                     });
                 }
-                if stop || quit_for_update {
+                if stop || quitting {
                     break;
                 }
             }
@@ -634,7 +677,7 @@ impl GgycApp {
                             )
                             .child(pixel_dot(6.0, host_dot_col)),
                     )
-                    .when(cfg!(target_os = "windows"), |el| {
+                    .when(cfg!(any(target_os = "windows", target_os = "macos")), |el| {
                         let backend = self.backend.clone();
                         el.child(
                             div().on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -646,7 +689,7 @@ impl GgycApp {
                                     .color(c_blue())
                                     .on_click(move |checked, _, _| {
                                         let v = *checked;
-                                        backend.update_settings(|s| s.allow_host = v);
+                                        backend.set_host_enabled(v);
                                     }),
                             ),
                         )
@@ -1296,7 +1339,7 @@ impl Render for GgycApp {
             .flex()
             .bg(gpui_kit::transparent_black())
             .text_color(c_ink())
-            .font_family("Microsoft YaHei UI")
+            .font_family(if cfg!(target_os = "macos") { "PingFang SC" } else { "Microsoft YaHei UI" })
             .child(self.render_sidebar(cx))
             .child(
                 div()
@@ -1474,7 +1517,12 @@ fn window_on_screen(window: &Window) -> bool {
         }
         true
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window;
+        crate::platform::window_visible()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = window;
         true
@@ -1482,59 +1530,73 @@ fn window_on_screen(window: &Window) -> bool {
 }
 
 /// 启动 GG远程 桌面图形界面主窗口。
-/// `start_in_tray`：开机自启时只放托盘图标，主窗口建好但不显示，点托盘图标再出来（只在 Windows 上有托盘）。
+/// `start_in_tray`：只显示 Windows 托盘或 Mac 菜单栏图标，点图标再打开主窗口。
 pub fn run_gui(start_in_tray: bool) -> Result<()> {
-    let start_hidden = start_in_tray && cfg!(target_os = "windows");
+    let start_hidden = start_in_tray && cfg!(any(target_os = "windows", target_os = "macos"));
     let backend = Backend::new()?;
     let backend_for_app = backend.clone();
 
-    gpui_kit::application()
-        .with_assets(AppAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            // 组件库默认给整个窗口铺一层主题底色（白色），会把系统的磨玻璃完全盖住。
-            // 改成透明，各区域的底色由界面自己画：左栏半透明露出磨玻璃，右侧画布不透明。
-            gpui_kit::component::Theme::update(cx, |theme| {
-                theme.colors.background = gpui_kit::transparent_black();
-            });
-
-            let bounds = Bounds::centered(None, size(px(980.0), px(640.0)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(820.0), px(540.0))),
-                window_background: WindowBackgroundAppearance::Blurred,
-                titlebar: Some(TitlebarOptions {
-                    title: Some("GG远程".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(12.0), px(12.0))),
-                }),
-                show: !start_hidden,
-                focus: !start_hidden,
-                ..Default::default()
-            };
-
-            let backend_close = backend_for_app.clone();
-            if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
-                let b_should_close = backend_close.clone();
-                window.on_window_should_close(cx, move |window, cx| {
-                    if b_should_close.snapshot().ui_state.settings.minimize_to_tray
-                        && cfg!(target_os = "windows")
-                    {
-                        // 藏到托盘：窗口和任务栏按钮都消失，点托盘图标再出来
-                        crate::platform::hide_to_tray(&*window);
-                        return false;
-                    }
-                    b_should_close.stop_host();
-                    cx.quit();
-                    true
-                });
-                cx.new(|cx| GgycApp::new(backend_for_app, window, cx))
-            }) {
-                diag::warn!("gui: cannot open main window: {err:#}");
-                cx.quit();
-            }
+    let application = gpui_kit::application().with_assets(AppAssets);
+    #[cfg(target_os = "macos")]
+    application.on_reopen(|_| crate::platform::show_from_tray());
+    application.run(move |cx| {
+        gpui_kit::init(cx);
+        #[cfg(target_os = "macos")]
+        {
+            // AppKit 正常退出时不会返回 run 后面的代码。菜单、Dock 和安装器请求退出都走这里。
+            let exiting = backend_for_app.clone();
+            cx.on_app_quit(move |_| {
+                exiting.stop_host();
+                exiting.wait_for_host_shutdown();
+                if let Err(err) = exiting.flush_settings() {
+                    diag::warn!("gui: saving settings on exit failed: {err:#}");
+                }
+                std::future::ready(())
+            }).detach();
+        }
+        // 组件库默认给整个窗口铺一层主题底色（白色），会把系统的磨玻璃完全盖住。
+        // 改成透明，各区域的底色由界面自己画：左栏半透明露出磨玻璃，右侧画布不透明。
+        gpui_kit::component::Theme::update(cx, |theme| {
+            theme.colors.background = gpui_kit::transparent_black();
         });
 
+        let bounds = Bounds::centered(None, size(px(980.0), px(640.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(820.0), px(540.0))),
+            window_background: WindowBackgroundAppearance::Blurred,
+            titlebar: Some(TitlebarOptions {
+                title: Some("GG远程".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(12.0), px(12.0))),
+            }),
+            show: !start_hidden,
+            focus: !start_hidden,
+            ..Default::default()
+        };
+
+        let backend_close = backend_for_app.clone();
+        if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
+            let b_should_close = backend_close.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                if b_should_close.snapshot().ui_state.settings.minimize_to_tray
+                    && crate::platform::hide_to_tray(&*window)
+                {
+                    return false;
+                }
+                b_should_close.stop_host();
+                cx.quit();
+                true
+            });
+            cx.new(|cx| GgycApp::new(backend_for_app, window, cx))
+        }) {
+            diag::warn!("gui: cannot open main window: {err:#}");
+            cx.quit();
+        }
+    });
+
     backend.stop_host();
+    #[cfg(target_os = "macos")]
+    backend.wait_for_host_shutdown();
     backend.flush_settings()
 }

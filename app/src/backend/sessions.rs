@@ -12,8 +12,8 @@ pub(crate) struct ActiveSession {
     pub(crate) display_name: String,
     target: Target,
     // 快照不能延长窗口的寿命。窗口里的设置回调也持有 Backend。
-    #[cfg(target_os = "windows")]
-    window: std::sync::OnceLock<std::sync::Weak<media_win::WinSessionHandle>>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    window: std::sync::OnceLock<std::sync::Weak<super::SessionHandle>>,
 }
 
 #[derive(Debug)]
@@ -78,7 +78,7 @@ impl ActiveSessions {
         let session = Arc::new(ActiveSession {
             display_name: target.display_name(),
             target: key,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             window: Default::default(),
         });
         self.0.push(session.clone());
@@ -91,8 +91,8 @@ impl ActiveSessions {
 }
 
 impl ActiveSession {
-    #[cfg(target_os = "windows")]
-    pub(super) fn attach(&self, handle: &Arc<media_win::WinSessionHandle>) {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub(super) fn attach(&self, handle: &Arc<super::SessionHandle>) {
         let _ = self.window.set(Arc::downgrade(handle));
     }
 
@@ -117,7 +117,7 @@ impl ActiveSession {
     }
 
     pub(crate) fn activate(&self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Some(window) = self.window.get().and_then(std::sync::Weak::upgrade) {
             window.activate();
         }

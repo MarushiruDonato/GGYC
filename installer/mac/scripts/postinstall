@@ -1,0 +1,20 @@
+#!/bin/sh
+# 只恢复升级前已启用屏幕共享的登录用户。不得以 root 身份读取设置或运行应用。
+set -eu
+[ "${3:-}" = / ] || exit 0
+uid=$(/usr/bin/stat -f %u /dev/console) || exit 0
+[ "$uid" -ge 501 ] || exit 0
+[ -d "$(/usr/bin/dirname "$0")/.upgrade-$uid" ] || exit 0
+
+# asuser 选择图形会话，sudo 切换到该用户。失败时不把已完成的替换报为安装失败。
+/bin/launchctl asuser "$uid" /usr/bin/sudo -n -H -u "#$uid" -- /bin/sh -c '
+    [ "$(/usr/bin/id -u)" = "$1" ] || exit 1
+    state="$HOME/Library/Application Support/ggyc/ui-state.json"
+    [ -f "$state" ] || exit 0
+    enabled=$(/usr/bin/plutil -extract settings.mac_allow_host raw -expect bool -o - "$state" 2>/dev/null) || exit 0
+    [ "$enabled" = true ] || exit 0
+    app="/Applications/GG远程.app"
+    [ ! -L "$app" ] && /usr/bin/codesign --verify --deep --strict "$app" || exit 1
+    /usr/bin/open -g "$app"
+' ggyc-resume "$uid" || echo "请手动打开 GG远程并检查屏幕共享状态" >&2
+exit 0

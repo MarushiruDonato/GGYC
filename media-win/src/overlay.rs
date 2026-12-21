@@ -29,58 +29,7 @@ use windows_sys::Win32::{
 
 const CF_UNICODETEXT: u32 = 13;
 
-/// 连接进度的四个阶段。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectStep {
-    Contacting = 0,
-    Exchanging = 1,
-    Punching = 2,
-    StartingStream = 3,
-}
-
-impl ConnectStep {
-    pub const ALL: [(ConnectStep, &'static str); 4] = [
-        (ConnectStep::Contacting, "1. 联系对方"),
-        (ConnectStep::Exchanging, "2. 交换地址"),
-        (ConnectStep::Punching, "3. 打洞直连"),
-        (ConnectStep::StartingStream, "4. 建立画面"),
-    ];
-}
-
-/// 会话窗口当前所处的界面状态。
-#[derive(Debug, Clone)]
-pub enum SessionStage {
-    Connecting {
-        step: ConnectStep,
-        round: Option<(u32, u32)>,
-        detail: String,
-    },
-    Streaming,
-    Recovering {
-        detail: &'static str,
-    },
-    Reconnecting {
-        round: u32,
-        max: u32,
-        detail: String,
-    },
-    Failed {
-        reason: String,
-        diagnostics: String,
-    },
-    /// 对方主动结束了会话：不自动重连，也不给重试按钮。
-    Ended {
-        reason: String,
-    },
-}
-
-/// 会话窗口发回给主窗口 / 后台控制任务的事件。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionWindowEvent {
-    CancelOrClose,
-    Retry,
-    OpenDiagnostics,
-}
+pub use stream_client::window::{ConnectStep, SessionStage, SessionWindowEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainButtonKind {
@@ -106,51 +55,7 @@ pub enum ToolbarItemKind {
     LowerResolution,
 }
 
-/// 状态角标显示成什么样。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatsMode {
-    Hidden,
-    /// 一行：分辨率、帧率、编码、总延迟、丢包
-    Compact,
-    /// 七行加一条往返延迟走势
-    Detailed,
-}
-
-impl StatsMode {
-    pub fn to_u8(self) -> u8 {
-        match self {
-            Self::Hidden => 0,
-            Self::Compact => 1,
-            Self::Detailed => 2,
-        }
-    }
-
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            0 => Self::Hidden,
-            1 => Self::Compact,
-            _ => Self::Detailed,
-        }
-    }
-
-    /// 存设置用的名字。
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Hidden => "hidden",
-            Self::Compact => "compact",
-            Self::Detailed => "detailed",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<Self> {
-        match key {
-            "hidden" => Some(Self::Hidden),
-            "compact" => Some(Self::Compact),
-            "detailed" => Some(Self::Detailed),
-            _ => None,
-        }
-    }
-}
+pub use stream_client::window::StatsMode;
 
 #[derive(Clone)]
 pub struct HitRect<T> {
@@ -1587,16 +1492,7 @@ fn latency_menu_label(mode: LatencyMode) -> &'static str {
 }
 
 /// “限制带宽（测试）”子菜单的选项：(kbps, 显示文字)，第一项是不限。
-const BANDWIDTH_LIMITS: [(Option<u32>, &str); 8] = [
-    (None, "不限制"),
-    (Some(50_000), "50 Mbps"),
-    (Some(30_000), "30 Mbps"),
-    (Some(20_000), "20 Mbps"),
-    (Some(10_000), "10 Mbps"),
-    (Some(5_000), "5 Mbps"),
-    (Some(3_000), "3 Mbps"),
-    (Some(1_000), "1 Mbps"),
-];
+use stream_client::window::BANDWIDTH_LIMITS;
 
 /// 弹出“特殊按键”原生菜单，返回要依次发送给主机的输入事件。
 pub fn show_special_keys_menu(owner: HWND, screen_pt: POINT) -> Vec<InputEvent> {

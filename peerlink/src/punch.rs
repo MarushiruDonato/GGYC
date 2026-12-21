@@ -320,6 +320,20 @@ where
     }
 }
 
+/// 设备列表发起的局域网串流沿用打洞套接字，不经过按 IP 直连的 connect_lan。
+/// 在把该套接字交给 QUIC 前也留出接收关键帧突发的空间，失败保留系统默认值。
+#[cfg(target_os = "macos")]
+fn prepare_lan_receiver(socket: &UdpSocket) {
+    let socket = socket2::SockRef::from(socket);
+    let before = socket.recv_buffer_size().unwrap_or_default();
+    for size in [4 << 20, 2 << 20, 1 << 20] {
+        if before >= size || socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    diag::log!("punch: LAN UDP receive buffer {before} -> {} bytes", socket.recv_buffer_size().unwrap_or_default());
+}
+
 async fn establish_inner<W, R>(
     tx: &mut W,
     rx: &mut R,
@@ -403,6 +417,10 @@ where
     // 公网 IP 不同也可能在同一个局域网（路由器有多条出口时就是这样）。双方有同网段的
     // 地址时，局域网地址和公网地址一起试；碰巧同网段的两个不同局域网只是多发几个包。
     let try_lan = same_nat || shares_subnet(&mine.local, &peer.local);
+    #[cfg(target_os = "macos")]
+    if initiator && try_lan {
+        prepare_lan_receiver(&socket);
+    }
 
     // 双方都有公网 IPv6 时先试 IPv6 直连：地址和端口都是确定的，两边同时往对方发包，
     // 各自的防火墙就会放行回程，不需要猜端口。同一个局域网时不走这条路（局域网地址更直接）。
@@ -1374,6 +1392,22 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn paired_lan_socket_keeps_its_port_and_existing_buffer() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let before = socket2::SockRef::from(&socket).recv_buffer_size().unwrap();
+        prepare_lan_receiver(&socket);
+        let after = socket2::SockRef::from(&socket).recv_buffer_size().unwrap();
+        assert!(after >= before);
+        assert_eq!(socket.local_addr().unwrap(), addr);
+        socket.send_to(b"ok", addr).await.unwrap();
+        let mut bytes = [0; 2];
+        socket.recv_from(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ok");
+    }
 
     fn peer(fixed: bool, ports: Vec<u16>) -> Hello {
         Hello {

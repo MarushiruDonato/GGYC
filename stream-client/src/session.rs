@@ -696,7 +696,7 @@ async fn run_session(
 
     // QUIC 保活不代表主机能启动视频。等首条回复时也要能取消，且不能反复取消已读了一半的控制消息。
     let route_kind = RouteKind::from_ip(conn.remote_address().ip());
-    let mut early_actions = std::collections::VecDeque::new();
+    let mut early_actions = VecDeque::new();
     let host_state = {
         let reply = tokio::time::timeout(Duration::from_secs(15), read_control(&mut ctrl_rx));
         tokio::pin!(reply);
@@ -1378,6 +1378,7 @@ async fn run_session(
                 let rx_mbps = (recent_bytes as f64 * 8.0) / 1_000_000.0;
                 let loss = reassembler.stats(now);
                 let hud = HudSnapshot {
+                    host_max_fps,
                     capture_ms: latest_capture_ms,
                     encode_ms: latest_encode_ms,
                     rtt_ms: clock_sync.latest_rtt_ms(),
@@ -1917,6 +1918,38 @@ mod review_regressions {
             "queue returned {} events, dropped {dropped}, neither release survived",
             events.len()
         );
+    }
+
+    #[tokio::test]
+    async fn can_cancel_before_host_state() {
+        struct Waiting(tokio::sync::oneshot::Receiver<()>);
+        impl VideoSink for Waiting {
+            fn push_encoded(&mut self, _: &CompletedFrame) -> Result<()> {
+                panic!("未收到主机状态时不应该开流")
+            }
+            fn drain_decode_samples(&mut self) -> Vec<crate::DecodeSample> {
+                vec![]
+            }
+            fn poll_ui_action(&mut self) -> Option<UiAction> {
+                self.0.try_recv().ok().map(|_| UiAction::Quit)
+            }
+        }
+        let host = stream_proto::LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = host.local_addr();
+        let (cancel, event) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let conn = host.accept().await.unwrap().await.unwrap();
+            let (_tx, mut rx) = conn.accept_bi().await.unwrap();
+            assert!(matches!(read_control(&mut rx).await.unwrap(), ControlMessage::Hello { .. }));
+            cancel.send(()).unwrap();
+            conn.closed().await;
+        });
+        let (_endpoint, conn) = stream_proto::connect_lan(addr).await.unwrap();
+        let session = run_client_session(conn.clone(), Box::new(Waiting(event)), ClientOptions::default());
+        let summary = tokio::time::timeout(Duration::from_secs(2), session).await.unwrap().unwrap();
+        assert!(summary.user_closed);
+        conn.close(0u32.into(), b"done");
+        server.await.unwrap();
     }
 
     #[tokio::test]

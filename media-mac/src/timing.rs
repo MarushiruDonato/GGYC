@@ -7,11 +7,9 @@ pub(super) struct Timing {
 }
 
 impl Timing {
-    pub(super) fn audio_delay_ns(&self) -> i64 {
-        let delay = self
-            .playout
-            .saturating_add(Duration::from_millis(self.offset_ms.max(0) as u64));
-        delay.as_nanos().min(i64::MAX as u128) as i64
+    /// 抖动缓冲会跟随画面延迟。手动正偏移只追加一次，负偏移由 video_due 处理。
+    pub(super) fn audio_extra(&self) -> Duration {
+        Duration::from_millis(self.offset_ms.max(0) as u64)
     }
 
     pub(super) fn video_due(
@@ -79,10 +77,10 @@ mod tests {
             offset_ms: 15,
         };
         let now = Instant::now();
-        assert_eq!(timing.audio_delay_ns(), 95_000_000);
+        assert_eq!(timing.audio_extra(), Duration::from_millis(15));
         assert_eq!(timing.video_due(now, None, None), now);
         timing.offset_ms = -200;
-        assert_eq!(timing.audio_delay_ns(), 80_000_000);
+        assert_eq!(timing.audio_extra(), Duration::ZERO);
         assert_eq!(
             timing.video_due(now, Some(now + timing.playout), None),
             now + Duration::from_millis(280)

@@ -10,10 +10,12 @@ use serde::{Deserialize, Serialize};
 use stream_proto::{Codec, CompletedFrame, CursorShape, LatencyMode, MonitorInfo, VideoProfile};
 pub use session::{input_channel, LocalInputReceiver, LocalInputSender};
 
+pub mod audio;
 #[cfg(any(test, feature = "software-hud"))]
 pub mod hud;
 pub mod playout;
 pub mod session;
+pub mod window;
 
 #[cfg(any(test, feature = "software-hud"))]
 pub use hud::render_hud_bgra;
@@ -155,6 +157,7 @@ pub struct HudSnapshot {
     pub route_kind: RouteKind,
     pub audio_enabled: bool,
     pub available_codecs: Vec<Codec>,
+    pub host_max_fps: u8,
     pub elapsed_secs: u64,
     pub follow_host_resolution: bool,
     /// 主机编码器当前的码率（自动调码率后的值）；主机还没报告时为 None

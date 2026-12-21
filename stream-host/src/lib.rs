@@ -22,6 +22,8 @@ pub enum CaptureApi {
     Auto,
     Wgc,
     Dxgi,
+    #[cfg(target_os = "macos")]
+    ScreenCaptureKit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +40,8 @@ pub struct CaptureConfig {
     pub monitor_index: i32,
     pub profile: VideoProfile,
     pub bitrate_override_kbps: Option<u32>,
+    /// 启用公网渐进提速时的实际起始码率，已包含画质倍率，首帧提交前就应生效。
+    pub wan_initial_kbps: Option<u32>,
     pub max_qp_override: Option<i32>,
     pub keyframe_interval_secs: u32,
     /// 是否把光标画进视频。控制端在本地绘制光标时为 false。
@@ -57,6 +61,7 @@ impl Default for CaptureConfig {
             monitor_index: -1,
             profile: VideoProfile::default(),
             bitrate_override_kbps: None,
+            wan_initial_kbps: None,
             max_qp_override: None,
             keyframe_interval_secs: 0,
             cursor_embedded: true,
@@ -127,6 +132,24 @@ pub trait VideoPipeline: Send + Sync {
 
 /// 平台后端工厂：负责枚举显示器、检测显示布局变化并构建采集编码管线。
 pub trait VideoPipelineFactory: Send + Sync {
+    /// 对开流时连续几帧会过冲的编码器，在未知公网线路上先用较小的码率。
+    fn wan_startup_kbps(&self) -> Option<u32> { None }
+
+    /// 若编码器存在强制刷新的帧数上限，公网可提前按当前带宽安排一次小关键帧。
+    fn wan_refresh_after_frames(&self, _codec: stream_proto::Codec) -> Option<u32> { None }
+
+    /// 自动选择平台采集器。只有 Windows 的 WGC 需要在启动失败时回退到 DXGI。
+    fn automatic_capture_api(&self, source: CaptureSource, mode: CaptureMode) -> CaptureApi {
+        if source == CaptureSource::Desktop && mode == CaptureMode::Event {
+            CaptureApi::Wgc
+        } else {
+            CaptureApi::Dxgi
+        }
+    }
+
+    /// 平台的停止事件可能代表用户已撤销共享。此时必须结束会话，不能自动重新采集。
+    fn retry_capture_errors(&self) -> bool { true }
+
     fn enumerate_monitors(&self) -> Vec<MonitorInfo>;
 
     /// 本机能编码的格式。

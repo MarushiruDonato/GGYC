@@ -91,6 +91,26 @@ impl LanServer {
     }
 }
 
+// macOS 默认 UDP 接收缓冲小于一个 4K 关键帧。QUIC 的队列只能保护已从内核取走的包。
+// 只对本次会话申请更大的缓冲。系统不允许时保留原设置，不能因为调优失败阻止连接。
+#[cfg(target_os = "macos")]
+fn mac_client_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        let _ = socket.set_only_v6(false);
+    }
+    socket.bind(&addr.into())?;
+    let before = socket.recv_buffer_size().unwrap_or(0);
+    for size in [DATAGRAM_BUFFER_BYTES, DATAGRAM_BUFFER_BYTES / 2, DATAGRAM_BUFFER_BYTES / 4] {
+        if size <= before || socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    diag::log!("client: UDP receive buffer {} -> {} bytes", before, socket.recv_buffer_size().unwrap_or(0));
+    Ok(socket.into())
+}
+
 /// 局域网直连主机：自签名 TLS 1.3 加密。证书本身不说明对方是谁，所以不校验证书链，
 /// 但握手签名照常核对（对方必须持有所出示证书的私钥）。连上以后必须再用
 /// `peerlink::lan_auth::prove_expect` 双向核对身份，核对过之前不能用这条连接发输入。
@@ -119,7 +139,12 @@ async fn connect_lan_with(addr: SocketAddr, alpn: &[u8]) -> Result<(quinn::Endpo
     } else {
         SocketAddr::from(([0u8; 4], 0))
     };
+    #[cfg(not(target_os = "macos"))]
     let mut endpoint = quinn::Endpoint::client(bind_ip)?;
+    #[cfg(target_os = "macos")]
+    let mut endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(), None, mac_client_socket(bind_ip)?, Arc::new(quinn::TokioRuntime),
+    )?;
     endpoint.set_default_client_config(client_cfg);
     let conn = endpoint
         .connect(addr, "ggyc-lan")?

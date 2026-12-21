@@ -2,13 +2,16 @@
 //!
 //! 控制端每 500 ms 报告一次收到多少视频包、按序号算出丢了多少、实际收到的速率。
 //! - 丢包达到 [`CONGESTED_LOSS`]，分两种：
-//!   - **持续超速**：收到的速率接近当前码率（或者丢得很多）。这时收到的速率差不多就是线路能过的量，
+//!   - **持续超速**：收到的速率接近当前码率，或重丢包时计入缺口后仍有足够的负载。这时收到的速率差不多就是线路能过的量，
 //!     记下来当作“线路容量”，码率降到容量的 [`CAPACITY_SHARE`]（且至少降 15%），发送节奏也不超过容量。
 //!   - **突发超速**：平均速率远低于码率，丢包来自一阵一阵的大包（关键帧按很快的节奏摊开发，
 //!     瞬间超过线路）。这时收到的速率不代表线路容量，只把发送节奏压慢 20%，码率小降 15%。
 //!
 //!   降完等 [`DECREASE_HOLD`] 再看（丢得很重时只等 [`HEAVY_DECREASE_HOLD`]）。
-//! - 丢包低于 [`CLEAN_LOSS`] 持续 [`INCREASE_AFTER`]，并且画面确实用满了当前码率：往上加一档。
+//! - 公网开流、请求解码恢复时，可临时从较低的码率起步。桌面低流量时等到有实际负载才继续试探。
+//!   试探中或刚开始出现大流量时，若补发突然密集则提前降速。
+//!   若恢复帧排队，等恢复请求停止且低负载反馈正常后再继续试探。测出拥塞时立即交回常规控制。
+//! - 常规控制中，丢包低于 [`CLEAN_LOSS`] 持续 [`INCREASE_AFTER`]，并且画面确实用满了当前码率：往上加一档。
 //!   离已知的容量还远时加 10%；接近容量时要干净 [`PROBE_AFTER`] 才加 5%，小心试探；
 //!   画面基本不动时不加（没法验证线路过不过得了）。容量 [`CAPACITY_EXPIRY`] 没被验证就作废（线路可能变好了）。
 //! - 介于两者之间：不动，零星丢包交给冗余包和重传；但如果是刚加完一档就开始丢，说明这一档超过了线路，
@@ -30,7 +33,7 @@ pub const MIN_BITRATE_KBPS: u32 = 1_500;
 pub const CONGESTED_LOSS: f64 = 0.08;
 /// 丢包低于这个比例算干净。
 pub const CLEAN_LOSS: f64 = 0.02;
-/// 丢包达到这个比例时连重传也停掉：补发只会更堵。
+/// 满负载丢包达到这个比例时暂停重传，防止补发加重拥塞。
 pub const HEAVY_LOSS: f64 = 0.20;
 /// 一个周期里包太少（画面几乎不动）时，丢包比例不可靠，不据此降码率。
 const MIN_PACKETS: u32 = 30;
@@ -62,6 +65,9 @@ const CAPACITY_EXPIRY: Duration = Duration::from_secs(60);
 pub use stream_proto::profile::CAPACITY_SHARE;
 /// 收到的速率（含冗余包）不到码率的这个比例，就是画面没用满码率。
 const BUSY_SHARE: f64 = 0.6;
+/// 公网从 3.2 Mbps 起步后给出两档余量（4.8、7.2 Mbps）。桌面只有光标
+/// 等小范围变化时缺少带宽样本，不能靠这类报告把编码器一路推到最高档。
+const QUIET_RAMP_KBPS: u32 = 7_200;
 
 /// 码率调整的结果，用于写日志。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,11 +92,22 @@ impl RateChange {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ramp {
+    Off,
+    Active,
+    // 试探时收到连续的恢复请求，暂时后退，尚未测得线路容量。
+    Paused,
+}
+
 #[derive(Debug)]
 pub struct RateController {
     /// 档位本来的码率，不会超过它
     ceiling: u32,
     current: u32,
+    /// 开流和解码恢复期间，按接收报告逐步返回用户选择的档位。
+    ramp: Ramp,
+    last_rx_kbps: u32,
     /// 最近一次持续超速时实际通过的速率
     capacity: Option<(u32, Instant)>,
     /// 突发超速时压到的发送节奏上限
@@ -99,6 +116,8 @@ pub struct RateController {
     last_change: Instant,
     clean_since: Option<Instant>,
     last_loss: f64,
+    /// 低流量报告中的少量缺口不能证明线路已满。保留真实丢包率，单独判断能否补发。
+    suspend_rtx: bool,
     /// 最近一次往上加的时刻和加之前的码率：加完就开始丢包时退回去
     last_increase: Option<(Instant, u32)>,
     /// 退回之后这段时间里不再往上加
@@ -118,12 +137,15 @@ impl RateController {
         Self {
             ceiling: ceiling_kbps,
             current: ceiling_kbps,
+            ramp: Ramp::Off,
+            last_rx_kbps: 0,
             capacity: None,
             pace_limit: None,
             last_decrease: None,
             last_change: now,
             clean_since: None,
             last_loss: 0.0,
+            suspend_rtx: false,
             last_increase: None,
             no_increase_until: None,
             revert_streak: 0,
@@ -142,7 +164,8 @@ impl RateController {
     }
 
     fn note_level(&mut self, now: Instant) {
-        if f64::from(self.current) < f64::from(self.ceiling) * LIMITED_SHARE {
+        // 开流时等待有足够变化的画面，不代表线路带不动当前档位。
+        if self.ramp != Ramp::Active && f64::from(self.current) < f64::from(self.ceiling) * LIMITED_SHARE {
             self.low_since.get_or_insert(now);
         } else {
             self.low_since = None;
@@ -171,10 +194,16 @@ impl RateController {
         self.last_loss
     }
 
+    pub fn suspend_rtx(&self) -> bool {
+        self.suspend_rtx
+    }
+
     /// 档位变了（换分辨率、帧率、画质）：上限跟着变。已知线路容量时直接从容量允许的码率开始，
     /// 不再冲一次满档位。
     pub fn set_ceiling(&mut self, ceiling_kbps: u32, now: Instant) {
         self.ceiling = ceiling_kbps;
+        self.last_rx_kbps = 0;
+        self.ramp = Ramp::Off;
         // 测得太久的容量不用：停流很久后线路可能已经变好了，从低码率慢慢爬回去要很久
         if self.capacity.is_some_and(|(_, at)| now.saturating_duration_since(at) >= CAPACITY_EXPIRY) {
             self.capacity = None;
@@ -188,6 +217,8 @@ impl RateController {
         };
         self.last_change = now;
         self.clean_since = None;
+        self.suspend_rtx = false;
+        self.last_loss = 0.0;
         self.last_increase = None;
         self.no_increase_until = None;
         self.revert_streak = 0;
@@ -195,6 +226,97 @@ impl RateController {
         self.cuts.clear();
         self.low_since = None;
         self.count_cuts_from = now + LIMITED_SETTLE;
+    }
+
+    /// 仅在编码器需要、且未测出线路上限的公网开流阶段使用。
+    pub(crate) fn start_ramp(&mut self, initial: u32, now: Instant) {
+        if self.capacity.is_none() && initial < self.current {
+            self.current = initial.max(MIN_BITRATE_KBPS).min(self.ceiling);
+            // 一次突发只限制发包节奏，不能据此跳过切档后的慢启动。
+            // 保留刚才的限制，在收到恢复反馈前不快速提速。
+            self.ramp = if self.pace_limit.is_some() { Ramp::Paused } else { Ramp::Active };
+            // 进入恢复阶段后，之前一次常规上调的回退点可能比现在更高。
+            self.last_increase = None;
+            self.last_change = now;
+            self.clean_since = None;
+        }
+    }
+
+    /// 用最近收到的速率给恢复或定期刷新的关键帧和紧随的几帧留出余量。
+    /// 这只是短时调整，稀疏桌面的接收速率不能当成线路容量。
+    pub(crate) fn prepare_refresh(&mut self, initial: u32, backlogged: bool, now: Instant) -> Option<u32> {
+        if self.ramp == Ramp::Paused {
+            self.last_change = now;
+            return None;
+        }
+        if self.current <= initial || self.pace_cap_kbps().is_some() {
+            return None;
+        }
+        if self.ramp == Ramp::Active && backlogged {
+            // 还在试探时就发生排队和解码中断，退回两个启动档，暂停快速上调。
+            self.current = (self.current * 4 / 9).max(initial);
+            self.ramp = Ramp::Paused;
+            self.last_change = now;
+            self.clean_since = None;
+            self.last_decrease = Some(now);
+            self.pace_limit = Some((self.current * 3 / 2, now));
+        } else {
+            let target = initial.max(self.last_rx_kbps / 2);
+            if target >= self.current {
+                return None;
+            }
+            self.start_ramp(target, now);
+        }
+        Some(self.current)
+    }
+
+    /// 优先等控制端报告这一档的收包情况。旧控制端不反馈时由主机统计定时器兜底。
+    /// 开流期间若发生拥塞，立即转入常规反馈控制，不能在降码率后继续提速。
+    pub(crate) fn advance_ramp(&mut self, now: Instant, feedback: bool) -> Option<u32> {
+        let interval = Duration::from_millis(if feedback { 400 } else { 1200 });
+        if self.ramp != Ramp::Active || now.saturating_duration_since(self.last_change) < interval {
+            return None;
+        }
+        self.current = (self.current + self.current / 2).min(self.ceiling);
+        if self.current >= self.ceiling {
+            self.ramp = Ramp::Off;
+        }
+        self.last_change = now;
+        Some(self.current)
+    }
+
+    /// 公网试探带宽或达到档位上限后，连续补发会抢占新画面的发送额度。接收报告每 500 ms
+    /// 才到一次，期间队列可能已经过期。每 100 ms 检查一次补发数量，约占
+    /// 此档预期包量的 6%（按每包约 1100 字节估算）就暂退，不据此认定线路容量。
+    /// 低码率下至少要有 8 次补发，避免随机缺几片就提前停止提速。
+    pub(crate) fn back_off_for_repairs(
+        &mut self,
+        repairs: u64,
+        initial: u32,
+        last_keyframe: Instant,
+        now: Instant,
+    ) -> Option<u32> {
+        // 提速到顶后，开始滚动才可能第一次真正用满带宽。此时也应及时退让。
+        // 已经退过或已有容量估计时，交给正常的拥塞反馈，避免同一批补发连续降速。
+        let untested_ceiling = self.current == self.ceiling && self.pace_cap_kbps().is_none();
+        // 恢复帧已经单独预留了带宽。等一个接收报告周期和一个完整的补发样本，
+        // 避免同一张关键帧的补发再次降码率。正常的拥塞报告始终生效。
+        if now.saturating_duration_since(last_keyframe) < Duration::from_millis(600)
+            || (self.ramp != Ramp::Active && !untested_ceiling) || self.current <= initial
+            || repairs < u64::from((self.current / 1_400).max(8))
+            || self.last_rx_kbps < self.current / 3
+        {
+            return None;
+        }
+        // 用上一个有效报告留出冗余和补发空间，低流量桌面的零星重传不触发。
+        self.current = (self.last_rx_kbps.min(self.current) * 4 / 5).max(initial);
+        self.ramp = Ramp::Off;
+        self.last_increase = None;
+        self.last_change = now;
+        self.last_decrease = Some(now);
+        self.clean_since = None;
+        self.note_level(now);
+        Some(self.current)
     }
 
     /// 发送节奏的上限（kbps）：不能摊得比线路还快，否则关键帧的突发会被丢。
@@ -256,9 +378,43 @@ impl RateController {
         // 进而当成“只是节奏太紧”清掉限速，线路越发越堵
         let on_wire = total - own_drops;
         let link_reliable = on_wire >= MIN_PACKETS;
+        if link_reliable {
+            self.last_rx_kbps = rx_kbps;
+        }
         let loss = if on_wire > 0 { f64::from(lost) / f64::from(on_wire) } else { 0.0 };
+        // 桌面小包与关键帧交替出现。实测 16 Mbps 档的一个报告只收到 22 包，
+        // 缺 8 包，不能把这半秒的 324 kbps 当成线路上限。重丢包时还原发送
+        // 负载，真正的窄带瓶颈（如 24 Mbps 发往 5 Mbps）仍能在一次报告内降速。
+        let busy_kbps = f64::from(self.current) * BUSY_SHARE;
+        let busy = f64::from(rx_kbps) >= busy_kbps;
+        let offered_busy = received != 0
+            && f64::from(rx_kbps) * f64::from(on_wire) >= busy_kbps * f64::from(received);
+        self.suspend_rtx = link_reliable && loss >= HEAVY_LOSS && offered_busy;
         let hold = if loss >= HEAVY_LOSS { HEAVY_DECREASE_HOLD } else { DECREASE_HOLD };
         let own_share = if total > 0 { f64::from(own_drops) / f64::from(total) } else { 0.0 };
+        if (link_reliable && loss >= CONGESTED_LOSS) || (reliable && own_share >= CONGESTED_LOSS) {
+            self.ramp = Ramp::Off;
+        } else if self.ramp == Ramp::Paused && link_reliable && !busy && loss < CLEAN_LOSS
+            && own_share < CLEAN_LOSS && self.capacity.is_none()
+            && now.saturating_duration_since(self.last_change) >= INCREASE_AFTER
+        {
+            // 恢复帧排队只说明当时的突发太大。回到低流量桌面后，常规的满载提速
+            // 永远不会触发。等恢复请求停止且反馈正常，再从退回的档位重新试探。
+            self.pace_limit = None;
+            self.ramp = Ramp::Active;
+        }
+        if self.ramp == Ramp::Active {
+            // 持续收到低负载报告时，统计定时器也不能把它当成旧控制端没有反馈。
+            // 画面开始运动且用到当前预算的一半后，用下一个正常报告继续提速。
+            if loss >= CLEAN_LOSS || own_share >= CONGESTED_LOSS
+                || (self.current >= QUIET_RAMP_KBPS && rx_kbps < self.current / 2)
+            {
+                self.last_change = now;
+            } else if received > 0 && self.advance_ramp(now, true).is_some() {
+                self.last_loss = loss;
+                return Some(RateChange::Increase);
+            }
+        }
         if reliable && own_share >= CONGESTED_LOSS && loss < CONGESTED_LOSS {
             self.clean_since = None;
             self.last_increase = None;
@@ -280,7 +436,7 @@ impl RateController {
             self.last_change = now;
             return Some(RateChange::BurstDecrease);
         }
-        // 样本不足时不能靠局部的高接收速率推断链路干净，更不能清掉重丢包保护。
+        // 样本不足时不能靠局部的高接收速率推断链路干净。
         if !link_reliable {
             if loss >= CLEAN_LOSS || own_share >= CONGESTED_LOSS {
                 self.clean_since = None;
@@ -291,14 +447,13 @@ impl RateController {
             return None;
         }
         self.last_loss = loss;
-        let busy = f64::from(rx_kbps) >= f64::from(self.current) * BUSY_SHARE;
         // 收到的速率和发送节奏差不多：是主机自己摊得慢，收到的速率说明不了线路能过多少
         let pace_bound = f64::from(pace_kbps) <= f64::from(rx_kbps) * 1.15;
 
         if loss >= CONGESTED_LOSS {
             self.clean_since = None;
             self.last_increase = None;
-            let sustained = !pace_bound && (busy || loss >= HEAVY_LOSS);
+            let sustained = !pace_bound && (busy || (loss >= HEAVY_LOSS && offered_busy));
             if sustained {
                 // 塞满时收到的速率就是线路能过的量
                 self.capacity = Some((rx_kbps.max(MIN_BITRATE_KBPS), now));
@@ -372,6 +527,7 @@ impl RateController {
             return None;
         }
         let step = if near_capacity { self.current * 5 / 100 } else { self.current / 10 };
+        self.ramp = Ramp::Off;
         self.last_increase = Some((now, self.current));
         self.current = (self.current + step.max(100)).min(self.ceiling);
         self.last_change = now;
@@ -464,6 +620,249 @@ mod tests {
         // 画面静止：每周期只有几个包，丢一个就是 20%
         assert_eq!(rc.on_report(start, 4, 1, 0, 50, PACE), None);
         assert_eq!(rc.current_kbps(), 24_000);
+    }
+
+    #[test]
+    fn sparse_desktop_loss_does_not_set_the_capacity_or_disable_repair() {
+        let now = Instant::now();
+        let mut rc = RateController::new(16_213, now);
+        // A low-motion 1440p60 session: the next 120 KB refresh used to
+        // take longer than the entire send queue deadline after this report.
+        let change = rc.on_report(now, 22, 8, 0, 324, 30_720);
+        assert_eq!(change, Some(RateChange::BurstDecrease));
+        assert!(rc.current_kbps() > 13_000);
+        assert_eq!(rc.capacity_kbps(), None);
+        assert_eq!(rc.pace_cap_kbps(), Some(24_576));
+        assert!(!rc.suspend_rtx());
+        assert!((rc.last_loss() - 8. / 30.).abs() < 1e-9);
+        rc.on_report(now + Duration::from_secs(3), 0, 30, 0, 0, 24_576);
+        assert_eq!(rc.capacity_kbps(), None);
+    }
+
+    #[test]
+    fn startup_uses_clean_feedback_and_respects_the_selected_quality() {
+        let now = Instant::now();
+        let mut rc = RateController::new(24_000, now);
+        rc.start_ramp(3_200, now);
+        assert_eq!(rc.current_kbps(), 3_200);
+        for (i, next) in [4_800, 7_200, 10_800, 16_200, 24_000].into_iter().enumerate() {
+            let t = now + Duration::from_millis(500 * (1 + i as u64));
+            let (got, lost, rx) = link(rc.current_kbps(), 45_000);
+            assert_eq!(rc.on_report(t, got, lost, 0, rx, PACE), Some(RateChange::Increase));
+            assert_eq!(rc.current_kbps(), next);
+            assert_eq!(rc.advance_ramp(t, false), None);
+        }
+        assert!(!rc.bandwidth_limited(now + Duration::from_secs(31)));
+        rc.set_ceiling(2_000, now);
+        rc.start_ramp(3_200, now);
+        assert_eq!(rc.current_kbps(), 2_000);
+        assert_eq!(rc.advance_ramp(now + Duration::from_secs(2), false), None);
+    }
+
+    #[test]
+    fn idle_reports_do_not_prove_capacity_or_signal_a_bandwidth_limit() {
+        let start = Instant::now();
+        let mut rc = RateController::new(24_000, start);
+        rc.start_ramp(3_200, start);
+        let mut t = start;
+        for _ in 0..120 {
+            t += Duration::from_millis(500);
+            rc.on_report(t, 48, 0, 0, 780, 4_800);
+            assert_eq!(rc.advance_ramp(t, false), None);
+        }
+        assert_eq!(rc.current_kbps(), 7_200);
+        assert_eq!(rc.capacity_kbps(), None);
+        assert!(!rc.bandwidth_limited(t));
+        // 开始滚动后有了可信的较大流量，快速恢复探测，不必等 5 秒。
+        t += Duration::from_millis(500);
+        assert_eq!(rc.on_report(t, 220, 1, 0, 3_843, 5_573), Some(RateChange::Increase));
+        assert_eq!(rc.current_kbps(), 10_800);
+    }
+
+    #[test]
+    fn motion_at_the_ceiling_can_back_off_once_before_the_next_report() {
+        let t = Instant::now();
+        let mut rc = RateController::new(24_000, t);
+        let now = t + Duration::from_secs(5);
+        rc.on_report(now, 600, 5, 0, 11_850, 14_200);
+        assert_eq!(rc.back_off_for_repairs(7, 3_200, t, now), None);
+        assert_eq!(rc.back_off_for_repairs(23, 3_200, t, now), Some(9_480));
+        assert_eq!(rc.back_off_for_repairs(42, 3_200, t, now + Duration::from_millis(100)), None);
+        assert_eq!(rc.capacity_kbps(), None);
+        // 只移动指针时，一次小流量报告不能作为大幅降速的依据。
+        rc.set_ceiling(24_000, now);
+        rc.on_report(now, 50, 0, 0, 780, 4_800);
+        assert_eq!(rc.back_off_for_repairs(23, 3_200, t, now), None);
+    }
+
+    #[test]
+    fn burst_of_repairs_ends_a_busy_ramp_before_the_next_report() {
+        let mut t = Instant::now();
+        let start = t;
+        let mut rc = RateController::new(24_000, t);
+        rc.start_ramp(3_200, t);
+        for rx in [3_700, 4_600, 6_800] {
+            t += Duration::from_millis(500);
+            assert_eq!(rc.on_report(t, 300, 2, 0, rx, PACE), Some(RateChange::Increase));
+        }
+        assert_eq!(rc.current_kbps(), 10_800);
+        assert_eq!(rc.back_off_for_repairs(7, 3_200, start, t), None);
+        t += Duration::from_millis(100);
+        assert_eq!(rc.back_off_for_repairs(11, 3_200, start, t), Some(5_440));
+        assert_eq!(rc.capacity_kbps(), None);
+        assert_eq!(rc.back_off_for_repairs(40, 3_200, start, t), None);
+        assert_eq!(rc.advance_ramp(t + Duration::from_secs(2), false), None);
+        rc.set_ceiling(24_000, t);
+        rc.start_ramp(3_200, t);
+        t += Duration::from_millis(500);
+        rc.on_report(t, 44, 0, 0, 450, PACE);
+        assert_eq!(rc.back_off_for_repairs(9, 3_200, start, t), None);
+        assert_eq!(rc.current_kbps(), 4_800);
+    }
+
+    #[test]
+    fn refresh_repairs_do_not_cut_the_rate_twice() {
+        let t = Instant::now();
+        let mut rc = RateController::new(24_000, t);
+        rc.on_report(t, 740, 9, 0, 13_666, PACE);
+        assert_eq!(rc.prepare_refresh(3_200, false, t), Some(6_833));
+        // 2% 随机丢包，HEVC 刷新后第 332 ms 补发 11 片，后续仍能恢复原画质。
+        assert_eq!(rc.back_off_for_repairs(11, 3_200, t, t + Duration::from_millis(332)), None);
+        assert_eq!(rc.on_report(t + Duration::from_millis(500), 350, 5, 0, 6_070, PACE),
+                   Some(RateChange::Increase));
+        assert_eq!(rc.current_kbps(), 10_249);
+        assert_eq!(rc.back_off_for_repairs(8, 3_200, t, t + Duration::from_millis(550)), None);
+        assert_eq!(rc.back_off_for_repairs(10, 3_200, t, t + Duration::from_millis(700)), Some(4_856));
+
+        let mut rc = RateController::new(24_000, t);
+        rc.on_report(t, 740, 9, 0, 13_666, PACE);
+        rc.prepare_refresh(3_200, false, t);
+        assert_eq!(rc.on_report(t + Duration::from_millis(300), 200, 100, 0, 4_500, PACE),
+                   Some(RateChange::Decrease));
+        assert_eq!(rc.current_kbps(), 3_150);
+    }
+
+    #[test]
+    fn startup_fallback_does_not_undo_a_congestion_cut() {
+        let mut t = Instant::now();
+        let mut rc = RateController::new(24_000, t);
+        rc.start_ramp(3_200, t);
+        t += Duration::from_millis(500);
+        assert_eq!(rc.advance_ramp(t, false), None);
+        t += Duration::from_secs(1);
+        assert_eq!(rc.advance_ramp(t, false), Some(4_800));
+        t += Duration::from_millis(500);
+        assert_eq!(rc.on_report(t, 200, 100, 0, 3_000, 7_200), Some(RateChange::Decrease));
+        assert_eq!(rc.current_kbps(), 2_100);
+        assert_eq!(rc.advance_ramp(t + Duration::from_secs(2), false), None);
+        rc.set_ceiling(48_000, t);
+        rc.start_ramp(3_200, t);
+        assert_eq!(rc.current_kbps(), 2_100);
+        assert_eq!(rc.prepare_refresh(3_200, true, t), None);
+    }
+
+    #[test]
+    fn recovery_uses_headroom_and_stops_probing_if_the_queue_builds_up() {
+        let mut t = Instant::now();
+        let mut rc = RateController::new(24_000, t);
+        rc.on_report(t, 500, 0, 0, 9_600, PACE);
+        assert_eq!(rc.prepare_refresh(3_200, false, t), Some(4_800));
+        assert_eq!(rc.capacity_kbps(), None);
+        for _ in 0..2 {
+            t += Duration::from_millis(500);
+            rc.on_report(t, 500, 0, 0, 9_600, PACE);
+        }
+        assert_eq!(rc.current_kbps(), 10_800);
+        assert_eq!(rc.prepare_refresh(3_200, true, t), Some(4_800));
+        assert_eq!(rc.pace_cap_kbps(), Some(7_200));
+        assert_eq!(rc.prepare_refresh(3_200, true, t), None);
+        assert_eq!(rc.advance_ramp(t + Duration::from_secs(2), false), None);
+    }
+
+    #[test]
+    fn quiet_desktop_can_resume_after_a_temporary_refresh_backoff() {
+        let t = Instant::now();
+        let mut rc = RateController::new(24_000, t);
+        assert_eq!(rc.prepare_refresh(3_200, false, t), Some(3_200));
+        let t = t + Duration::from_millis(500);
+        assert_eq!(rc.on_report(t, 250, 0, 0, 4_000, 4_800), Some(RateChange::Increase));
+        assert_eq!(rc.prepare_refresh(3_200, true, t), Some(3_200));
+        assert_eq!(rc.pace_cap_kbps(), Some(4_800));
+        // 新请求应推迟试探。无反馈、样本太少或丢包仍多时也不能提速。
+        assert_eq!(rc.prepare_refresh(3_200, false, t + Duration::from_secs(3)), None);
+        assert_eq!(rc.on_report(t + INCREASE_AFTER, 60, 0, 0, 800, 4_800), None);
+        let t = t + Duration::from_secs(10);
+        assert_eq!(rc.advance_ramp(t, false), None);
+        assert_eq!(rc.on_report(t, 10, 0, 0, 160, 4_800), None);
+        assert_eq!(rc.on_report(t, 58, 2, 0, 800, 4_800), None);
+        assert_eq!(rc.on_report(t, 60, 0, 0, 800, 4_800), Some(RateChange::Increase));
+        assert_eq!(rc.pace_cap_kbps(), None);
+        assert_eq!(rc.current_kbps(), 4_800);
+        for i in 1..=4 {
+            rc.on_report(t + Duration::from_millis(500 * i), 60, 0, 0, 800, 4_800);
+        }
+        assert_eq!(rc.current_kbps(), 7_200);
+    }
+
+    #[test]
+    fn switching_profile_during_a_burst_does_not_jump_to_the_new_ceiling() {
+        let t = Instant::now();
+        let mut rc = RateController::new(24_000, t);
+        rc.prepare_refresh(3_200, false, t);
+        let t = t + Duration::from_millis(500);
+        rc.on_report(t, 250, 0, 0, 4_000, 4_800);
+        rc.prepare_refresh(3_200, true, t);
+        rc.set_ceiling(36_000, t);
+        rc.start_ramp(3_200, t);
+        assert_eq!(rc.current_kbps(), 3_200);
+        assert_eq!(rc.pace_cap_kbps(), Some(4_800));
+        assert_eq!(rc.advance_ramp(t + Duration::from_secs(2), false), None);
+        assert_eq!(rc.on_report(t + INCREASE_AFTER, 60, 0, 0, 800, 4_800), Some(RateChange::Increase));
+        assert_eq!(rc.current_kbps(), 4_800);
+    }
+
+    #[test]
+    fn loss_during_refresh_does_not_restore_a_higher_pre_probe_bitrate() {
+        let t = Instant::now();
+        let mut rc = RateController::new(24_000, t);
+        rc.on_report(t, 100, 12, 0, 1_600, 16_000);
+        // 突发限速已过期。连续满载 5 秒，触发常规的 10% 加档。
+        let t = t + CAPACITY_EXPIRY;
+        rc.on_report(t, 800, 0, 0, 16_000, PACE);
+        let t = t + INCREASE_AFTER;
+        assert_eq!(rc.on_report(t, 800, 0, 0, 16_000, PACE), Some(RateChange::Increase));
+        assert_eq!(rc.prepare_refresh(3_200, false, t), Some(8_000));
+        assert_eq!(rc.on_report(t + Duration::from_millis(500), 97, 3, 0, 1_600, PACE), None);
+        assert_eq!(rc.current_kbps(), 8_000);
+    }
+
+    #[test]
+    fn measured_congestion_cancels_temporary_refresh_backoff() {
+        let t = Instant::now();
+        let mut rc = RateController::new(24_000, t);
+        rc.prepare_refresh(3_200, false, t);
+        let t = t + Duration::from_millis(500);
+        rc.on_report(t, 250, 0, 0, 4_000, PACE);
+        rc.prepare_refresh(3_200, true, t);
+        let t = t + DECREASE_HOLD;
+        assert_eq!(rc.on_report(t, 200, 100, 0, 2_400, 4_800), Some(RateChange::Decrease));
+        let low = rc.current_kbps();
+        assert_eq!(rc.capacity_kbps(), Some(2_400));
+        assert_eq!(rc.on_report(t + INCREASE_AFTER * 2, 60, 0, 0, 800, 4_800), None);
+        assert_eq!(rc.current_kbps(), low);
+    }
+
+    #[test]
+    fn a_saturated_narrow_link_still_backs_off_immediately() {
+        let now = Instant::now();
+        let mut rc = RateController::new(24_000, now);
+        let (got, lost, rx) = link(24_000, 5_000);
+        assert_eq!(rc.on_report(now, got, lost, 0, rx, PACE), Some(RateChange::Decrease));
+        assert_eq!(rc.capacity_kbps(), Some(5_000));
+        assert_eq!(rc.current_kbps(), 3_500);
+        assert!(rc.suspend_rtx());
+        rc.on_report(now + Duration::from_millis(500), 12, 0, 0, 150, 4_750);
+        assert!(!rc.suspend_rtx());
     }
 
     #[test]

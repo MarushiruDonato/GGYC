@@ -1,4 +1,7 @@
-//! Mac 媒体与展示后端：VideoToolbox 硬件解码（vtdec_hw）+ Metal 零拷贝显示与原生中文 HUD。
+//! Mac 媒体后端：ScreenCaptureKit 采集、VideoToolbox 硬件编解码、Metal 显示与原生中文 HUD。
+
+#[cfg(target_os = "macos")]
+pub mod host;
 
 #[cfg(any(test, target_os = "macos"))]
 mod timing;
@@ -16,71 +19,9 @@ mod macos_impl {
     const MAX_DECODE_QUEUE: u64 = 30;
     /// 等待解码完成记录的帧数上限
     const MAX_PENDING_PUSH: usize = 240;
-    /// 声音的抖动缓冲：数据包到达时间的抖动在这个范围内不会断音，代价是声音晚这么久
-    const AUDIO_JITTER_MS: u64 = 40;
 
-    /// Opus 解码 + CoreAudio 播放。
-    ///
-    /// 帧按到达时间打时间戳（`do-timestamp`），播放端在"到达时间 + 抖动缓冲"的时刻播放；
-    /// 网络抖动后积压的声音由音频输出自己的漂移校正丢掉，延迟不会越积越大。
-    struct AudioPlayback {
-        pipeline: gst::Pipeline,
-        appsrc: gst_app::AppSrc,
-        output: gst::Element,
-    }
-
-    impl AudioPlayback {
-        fn new() -> Result<Self> {
-            // 10ms Opus 包。覆盖最长 150ms 播放缓冲、300ms 正偏移和额外抖动。
-            let desc = format!(
-                "appsrc name=asrc is-live=true do-timestamp=true format=time min-latency={jitter_ns} \
-                 max-buffers=64 leaky-type=downstream \
-                 caps=\"audio/x-opus,channel-mapping-family=(int)0,channels=(int)2,rate=(int)48000\" ! \
-                 opusdec plc=true ! audioconvert ! audioresample ! \
-                 osxaudiosink name=output buffer-time={jitter_us} latency-time=10000",
-                jitter_ns = AUDIO_JITTER_MS * 1_000_000,
-                jitter_us = AUDIO_JITTER_MS * 1_000,
-            );
-            let pipeline = gst::parse::launch(&desc)
-                .with_context(|| format!("创建音频播放管线失败: {desc}"))?
-                .downcast::<gst::Pipeline>()
-                .map_err(|_| anyhow::anyhow!("音频管线不是 GstPipeline"))?;
-            let appsrc = pipeline
-                .by_name("asrc")
-                .context("找不到音频 appsrc")?
-                .downcast::<gst_app::AppSrc>()
-                .map_err(|_| anyhow::anyhow!("asrc 不是 AppSrc"))?;
-            let output = pipeline.by_name("output").context("找不到音频输出")?;
-            if let Err(e) = pipeline.set_state(gst::State::Playing) {
-                let _ = pipeline.set_state(gst::State::Null);
-                bail!("启动音频播放失败: {e:?}");
-            }
-            Ok(Self { pipeline, appsrc, output })
-        }
-
-        fn sync_timing(&self, timing: &Timing) {
-            self.output.set_property("ts-offset", timing.audio_delay_ns());
-        }
-
-        fn push(&self, payload: &[u8]) -> Result<()> {
-            if let Some(bus) = self.pipeline.bus()
-                && let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
-                && let gst::MessageView::Error(e) = msg.view()
-            {
-                bail!("音频播放出错: {}", e.error());
-            }
-            self.appsrc
-                .push_buffer(gst::Buffer::from_slice(payload.to_vec()))
-                .map_err(|e| anyhow::anyhow!("音频 push_buffer 失败: {e:?}"))?;
-            Ok(())
-        }
-    }
-
-    impl Drop for AudioPlayback {
-        fn drop(&mut self) {
-            let _ = self.pipeline.set_state(gst::State::Null);
-        }
-    }
+    mod audio;
+    use audio::AudioPlayback;
 
     use anyhow::{Context, Result, bail};
     use gstreamer::{self as gst, glib::object::ObjectType, prelude::*};
@@ -91,13 +32,48 @@ mod macos_impl {
         input::mac_keycode_to_hid,
     };
 
+    /// 只扫描随 .app 签名的插件。命令行开发构建继续用本地 SDK。
+    ///
+    /// # Safety
+    /// 只能在进程尚未创建其他线程时调用。
+    pub unsafe fn prepare_bundle_env() -> Result<()> {
+        use std::env;
+        let exe = env::current_exe()?;
+        let Some(contents) = exe.parent().and_then(|p| p.parent()).filter(|p| p.ends_with("Contents")) else {
+            return Ok(());
+        };
+        let plugins = contents.join("PlugIns");
+        if !plugins.is_dir() {
+            bail!("应用缺少媒体插件目录 {}", plugins.display());
+        }
+        unsafe {
+            env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", env::join_paths([plugins])?);
+            env::set_var("GST_PLUGIN_PATH_1_0", "");
+            // 内置插件不需要在另一台 Mac 上寻找开发机的 gst-plugin-scanner。
+            env::set_var("GST_REGISTRY_FORK", "no");
+            if let Some(home) = env::var_os("HOME") {
+                let cache = std::path::PathBuf::from(home).join("Library/Caches/GGYC");
+                env::set_var("GST_REGISTRY_1_0", cache.join("gst-registry.bin"));
+            }
+        }
+        Ok(())
+    }
+
+    /// 打包自检。单独验证音频插件，避免会话已开始才发现无声。
+    pub fn check_plugins() -> Result<()> {
+        gst::init().context("GStreamer 初始化失败")?;
+        for name in ["appsrc", "appsink", "h264parse", "vtdec_hw", "capsfilter",
+                     "opusdec", "audioconvert", "audioresample", "osxaudiosink"] {
+            gst::ElementFactory::make(name).build().with_context(|| format!("加载媒体组件 {name} 失败"))?;
+        }
+        Ok(())
+    }
+
     const PWP_CODEC_H264: c_int = 1;
     const PWP_CODEC_HEVC: c_int = 3;
     const PWP_EVENT_QUIT: c_int = 2;
-    const GGYC_ACTION_SET_PROFILE: i32 = 1;
-    const GGYC_ACTION_SET_MONITOR: i32 = 2;
-    const GGYC_ACTION_QUIT: i32 = 3;
-    const GGYC_ACTION_SET_CONTROL: i32 = 4;
+    mod session;
+    pub use session::MacSessionHandle;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -120,21 +96,11 @@ mod macos_impl {
         arg3: i32,
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct GgycMonitorEntry {
-        index: i32,
-        width: i32,
-        height: i32,
-        is_primary: i32,
-        name: [u8; 64],
-    }
-
     unsafe extern "C" {
         fn pwp_app_init();
         fn pwp_app_pump(timeout_sec: c_double);
         fn pwp_last_error() -> *const c_char;
-        fn pwp_create(display_sync: c_int, drawables: c_int, title: *const c_char) -> *mut c_void;
+        fn pwp_create(display_sync: c_int, drawables: c_int, title: *const c_char, w:u32, h:u32, control:c_int) -> *mut c_void;
         fn pwp_attach_sink(handle: *mut c_void, appsink: *mut c_void, codec: c_int) -> c_int;
         fn pwp_set_active(handle: *mut c_void, codec: c_int);
         fn pwp_hevc_supported() -> c_int;
@@ -152,22 +118,14 @@ mod macos_impl {
         fn pwp_drain_decoded(handle: *mut c_void, pts: *mut u64, done: *mut u64, max: c_int) -> c_int;
         fn pwp_now() -> u64;
         fn pwp_stat_size() -> c_int;
-        fn pwp_set_menu_state(
-            handle: *mut c_void,
-            height: c_int,
-            fps: c_int,
-            quality: c_int,
-            active_monitor: c_int,
-            monitors: *const GgycMonitorEntry,
-            monitor_count: c_int,
-        );
+        fn pwp_update_ui(handle:*mut c_void, bytes:*const u8, len:usize);
+        fn pwp_window_size(handle:*mut c_void, width:*mut u32, height:*mut u32);
         fn pwp_poll_menu_action(handle: *mut c_void, out: *mut GgycMenuAction) -> c_int;
         fn pwp_set_input_callback(
             handle: *mut c_void,
             cb: Option<unsafe extern "C" fn(*mut c_void, i32, i32, i32)>,
             ctx: *mut c_void,
         );
-        fn pwp_set_control_enabled(handle: *mut c_void, enabled: c_int);
         fn pwp_set_remote_cursor(
             handle: *mut c_void,
             rgba: *const u8,
@@ -179,24 +137,6 @@ mod macos_impl {
             source_width_px: c_int,
         );
         fn pwp_set_remote_cursor_visible(handle: *mut c_void, visible: c_int);
-        #[allow(clippy::too_many_arguments)]
-        fn pwp_draw_hud(
-            handle: *mut c_void,
-            capture_ms: f64,
-            encode_ms: f64,
-            rtt_ms: f64,
-            decode_ms: f64,
-            cap_to_dec_ms: f64,
-            dec_to_present_ms: f64,
-            show_present_row: c_int,
-            rx_mbps: f64,
-            net_loss_pct: f64,
-            final_loss_pct: f64,
-            rtt_ages_s: *const f32,
-            rtt_vals_ms: *const f32,
-            rtt_len: c_int,
-            profile_label_utf8: *const c_char,
-        );
     }
 
     fn last_pwp_error() -> String {
@@ -226,6 +166,7 @@ mod macos_impl {
                 None => return,
             },
             5 => InputEvent::ReleaseAll,
+            6 => InputEvent::Key { hid: a as u16, down: b != 0 },
             _ => return,
         };
         tx.send(event);
@@ -303,6 +244,11 @@ mod macos_impl {
         scheduled_bytes: usize,
         schedule_gate: ScheduleGate,
         presenter: *mut c_void,
+        window: std::sync::Arc<session::Presenter>,
+        encoders: Vec<String>,
+        queued_action: Option<UiAction>,
+        waiting_for_frame: bool,
+        host_recovering: bool,
         /// pts → (frame_id, capture_ts_us, 推入解码器的时刻 [pwp_now 纳秒])
         pending_push: BTreeMap<u64, (u32, u64, u64)>,
         decode_samples: VecDeque<DecodeSample>,
@@ -325,31 +271,13 @@ mod macos_impl {
     impl MacVideoSink {
         /// `control`：启动后是否立刻把键鼠转发给主机（之后可用 ⌃⌥⇧Z 或菜单切换）。
         pub fn new(title: &str, display_sync: bool, control: bool) -> Result<Self> {
-            let native_stat = unsafe { pwp_stat_size() } as usize;
-            if native_stat != std::mem::size_of::<PwpStat>() {
-                bail!(
-                    "Metal 展示器 FFI 结构不匹配: PwpStat C={} Rust={}",
-                    native_stat,
-                    std::mem::size_of::<PwpStat>()
-                );
-            }
-            gst::init().context("GStreamer 初始化失败")?;
+            MacSessionHandle::create(title, display_sync, control, true,
+                stream_client::window::SessionStage::Streaming, None)?.attach_sink()
+        }
 
-            let c_title = CString::new(title).unwrap_or_else(|_| CString::new("GGYC").unwrap());
-            let presenter = unsafe {
-                pwp_create(if display_sync { 1 } else { 0 }, 2, c_title.as_ptr())
-            };
-            if presenter.is_null() {
-                bail!("创建 Metal 渲染窗口失败: {}", last_pwp_error());
-            }
-
-            let h264 = match H264Chain::start(presenter) {
-                Ok(chain) => chain,
-                Err(err) => {
-                    unsafe { pwp_destroy(presenter) };
-                    return Err(err);
-                }
-            };
+        fn attach(window: std::sync::Arc<session::Presenter>) -> Result<Self> {
+            let presenter = window.raw;
+            let h264 = H264Chain::start(presenter)?;
             unsafe { pwp_set_active(presenter, PWP_CODEC_H264) };
             let hevc_supported = unsafe { pwp_hevc_supported() } != 0;
 
@@ -357,7 +285,6 @@ mod macos_impl {
             let input_tx = Box::into_raw(Box::new(tx));
             unsafe {
                 pwp_set_input_callback(presenter, Some(input_trampoline), input_tx as *mut c_void);
-                pwp_set_control_enabled(presenter, c_int::from(control));
             }
 
             Ok(Self {
@@ -373,6 +300,11 @@ mod macos_impl {
                 scheduled_bytes: 0,
                 schedule_gate: ScheduleGate::default(),
                 presenter,
+                window,
+                encoders: Vec::new(),
+                queued_action: None,
+                waiting_for_frame: true,
+                host_recovering: false,
                 pending_push: BTreeMap::new(),
                 decode_samples: VecDeque::new(),
                 present_samples: VecDeque::new(),
@@ -450,6 +382,15 @@ mod macos_impl {
     }
 
     impl VideoSink for MacVideoSink {
+        fn check_video_health(&mut self, host_recovering: bool) -> Result<()> {
+            self.check_bus()?;
+            if host_recovering && !self.host_recovering {
+                self.show_recovery();
+            }
+            self.host_recovering = host_recovering;
+            Ok(())
+        }
+
         fn supported_codecs(&self) -> Vec<Codec> {
             let mut codecs = vec![Codec::H264];
             if self.hevc_supported {
@@ -550,14 +491,14 @@ mod macos_impl {
 
         fn set_playout_delay(&mut self, delay: Option<Duration>) {
             self.timing.playout = delay.unwrap_or_default();
-            if let Some(playback) = &self.audio {
+            if let Some(playback) = &mut self.audio {
                 playback.sync_timing(&self.timing);
             }
         }
 
         fn set_audio_offset(&mut self, ms: i32) {
             self.timing.offset_ms = stream_client::clamp_audio_offset(ms);
-            if let Some(playback) = &self.audio {
+            if let Some(playback) = &mut self.audio {
                 playback.sync_timing(&self.timing);
             }
         }
@@ -603,6 +544,10 @@ mod macos_impl {
 
         fn drain_decode_samples(&mut self) -> Vec<DecodeSample> {
             self.poll_presenter_stats();
+            if self.waiting_for_frame && !self.decode_samples.is_empty() {
+                self.waiting_for_frame = false;
+                self.window.update(serde_json::json!({"streaming":true}));
+            }
             self.decode_samples.drain(..).collect()
         }
 
@@ -612,102 +557,11 @@ mod macos_impl {
         }
 
         fn update_hud(&mut self, hud: &HudSnapshot) {
-            let mut entries = Vec::with_capacity(hud.monitors.len().min(16));
-            for m in hud.monitors.iter().take(16) {
-                let mut name_buf = [0u8; 64];
-                let bytes = m.name.as_bytes();
-                let copy_len = m.name.floor_char_boundary(bytes.len().min(63));
-                name_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
-                entries.push(GgycMonitorEntry {
-                    index: m.index as i32,
-                    width: m.width as i32,
-                    height: m.height as i32,
-                    is_primary: i32::from(m.is_primary),
-                    name: name_buf,
-                });
-            }
-            unsafe {
-                pwp_set_menu_state(
-                    self.presenter,
-                    i32::from(hud.active_profile.height),
-                    i32::from(hud.active_profile.fps),
-                    hud.active_profile.quality as i32,
-                    hud.active_monitor,
-                    if entries.is_empty() {
-                        std::ptr::null()
-                    } else {
-                        entries.as_ptr()
-                    },
-                    entries.len() as c_int,
-                );
-            }
-
-            let ages: Vec<f32> = hud.rtt_history.iter().map(|(a, _)| *a).collect();
-            let vals: Vec<f32> = hud
-                .rtt_history
-                .iter()
-                .map(|(_, v)| v.unwrap_or(-1.0))
-                .collect();
-            let c_label = CString::new(hud.profile_label.as_str()).unwrap_or_default();
-            unsafe {
-                pwp_draw_hud(
-                    self.presenter,
-                    hud.capture_ms.unwrap_or(-1.0),
-                    hud.encode_ms.unwrap_or(-1.0),
-                    hud.rtt_ms.unwrap_or(-1.0),
-                    hud.decode_ms.unwrap_or(-1.0),
-                    hud.capture_to_decode_ms.unwrap_or(-1.0),
-                    hud.decode_to_present_ms.unwrap_or(-1.0),
-                    i32::from(hud.show_present_row),
-                    hud.rx_mbps,
-                    hud.net_loss_pct.unwrap_or(-1.0),
-                    hud.final_loss_pct.unwrap_or(-1.0),
-                    if ages.is_empty() {
-                        std::ptr::null()
-                    } else {
-                        ages.as_ptr()
-                    },
-                    if vals.is_empty() {
-                        std::ptr::null()
-                    } else {
-                        vals.as_ptr()
-                    },
-                    ages.len() as c_int,
-                    c_label.as_ptr(),
-                );
-            }
+            self.update_controls(hud);
         }
 
         fn poll_ui_action(&mut self) -> Option<UiAction> {
-            loop {
-                let ev = unsafe { pwp_poll_event(self.presenter) };
-                if ev == 0 {
-                    break;
-                }
-                if ev == PWP_EVENT_QUIT {
-                    return Some(UiAction::Quit);
-                }
-            }
-            let mut act = GgycMenuAction::default();
-            if unsafe { pwp_poll_menu_action(self.presenter, &mut act) } != 0 {
-                match act.kind {
-                    GGYC_ACTION_SET_PROFILE => {
-                        let quality = Quality::from_u8(act.arg3 as u8).unwrap_or(Quality::Standard);
-                        return Some(UiAction::SetProfile(VideoProfile {
-                            height: act.arg1 as u16,
-                            fps: act.arg2 as u8,
-                            quality,
-                            // 会话按协商结果保留编码，只有 SetCodec 能切换。
-                            codec: self.active,
-                        }));
-                    }
-                    GGYC_ACTION_SET_MONITOR => return Some(UiAction::SetMonitor(act.arg1)),
-                    GGYC_ACTION_QUIT => return Some(UiAction::Quit),
-                    GGYC_ACTION_SET_CONTROL => return Some(UiAction::SetControl(act.arg1 != 0)),
-                    _ => {}
-                }
-            }
-            None
+            self.next_action()
         }
 
         fn take_keyframe_request(&mut self) -> bool {
@@ -718,27 +572,26 @@ mod macos_impl {
             self.input_rx.take()
         }
 
-        fn push_audio(&mut self, _seq: u32, payload: &[u8]) {
+        fn push_audio(&mut self, seq: u32, payload: &[u8]) {
             if self.audio_failed || self.finished {
                 return;
             }
             if self.audio.is_none() {
-                match AudioPlayback::new() {
+                match AudioPlayback::new(&self.timing) {
                     Ok(playback) => {
-                        playback.sync_timing(&self.timing);
                         self.audio = Some(playback);
                     }
                     Err(err) => {
-                        eprintln!("mac: {err:#}，本次会话没有声音");
+                        diag::warn!("mac-client: {err:#}，本次会话没有声音");
                         self.audio_failed = true;
                         return;
                     }
                 }
             }
-            if let Some(playback) = &self.audio
-                && let Err(err) = playback.push(payload)
+            if let Some(playback) = &mut self.audio
+                && let Err(err) = playback.push(seq, payload)
             {
-                eprintln!("mac: {err:#}，停止播放声音");
+                diag::warn!("mac-client: {err:#}，停止播放声音");
                 self.audio = None;
                 self.audio_failed = true;
             }
@@ -791,7 +644,6 @@ mod macos_impl {
             if !self.presenter.is_null() {
                 // 先注销回调（返回后保证没有回调在执行），再释放发送端
                 unsafe { pwp_set_input_callback(self.presenter, None, std::ptr::null_mut()) };
-                unsafe { pwp_destroy(self.presenter) };
                 self.presenter = std::ptr::null_mut();
             }
             if !self.input_tx.is_null() {
@@ -803,7 +655,7 @@ mod macos_impl {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos_impl::{MacVideoSink, run_with_appkit};
+pub use macos_impl::{MacSessionHandle, MacVideoSink, check_plugins, prepare_bundle_env, run_with_appkit};
 
 #[cfg(not(target_os = "macos"))]
 pub fn run_with_appkit<T, F>(worker: F) -> anyhow::Result<T>
