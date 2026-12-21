@@ -1,5 +1,5 @@
 //! ScreenCaptureKit 采集和 VideoToolbox 编码。原始像素留在系统的 CVPixelBuffer 中，
-//! 跨到 Rust 的只有压缩后的 Annex B 访问单元。
+//! 跨到 Rust 的只有压缩后的 Annex B 访问单元和按需编码的 Opus 包。
 
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
@@ -19,6 +19,9 @@ use stream_host::{
 use stream_proto::{Codec, EncoderOption, MonitorInfo, VideoProfile};
 use tokio::sync::mpsc;
 
+mod audio;
+#[cfg(test)]
+mod audio_loopback;
 mod input;
 pub use input::{input_access, request_input_access};
 use stream_host::{InputInjector, InputTarget};
@@ -51,10 +54,12 @@ struct Params {
     hevc: c_int,
     test: c_int,
     keep_awake: c_int,
+    compact_refresh: c_int,
 }
 
 type FrameHandler =
     unsafe extern "C" fn(*const c_void, *const u8, usize, c_int, u32, u32, *const c_char) -> c_int;
+type AudioHandler = unsafe extern "C" fn(*const c_void, u64, *const u8, usize) -> u64;
 
 unsafe extern "C" {
     fn gg_displays(out: *mut Display, capacity: usize) -> usize;
@@ -64,6 +69,8 @@ unsafe extern "C" {
     fn gg_capture_create(
         params: *const Params,
         handler: FrameHandler,
+        audio: Option<AudioHandler>,
+        diagnostic: unsafe extern "C" fn(*const c_char),
         context: *const c_void,
         error: *mut c_char,
         size: usize,
@@ -134,6 +141,38 @@ struct Callback {
     tx: mpsc::Sender<PipelineEvent>,
     need_key: AtomicBool,
     control: Option<(input::Input, Display, InputTarget)>,
+    audio: Option<audio::Audio>,
+}
+
+unsafe extern "C" fn on_diagnostic(message: *const c_char) {
+    let _ = std::panic::catch_unwind(|| {
+        if !message.is_null() {
+            diag::log!(
+                "mac-host: {}",
+                unsafe { CStr::from_ptr(message) }.to_string_lossy()
+            );
+        }
+    });
+}
+
+// 和 on_frame 共用 context。原生串行队列在 gg_capture_stop 返回前停止访问它。
+unsafe extern "C" fn on_audio(
+    context: *const c_void,
+    generation: u64,
+    packet: *const u8,
+    len: usize,
+) -> u64 {
+    std::panic::catch_unwind(|| {
+        let cb = unsafe { &*context.cast::<Callback>() };
+        let Some(audio) = &cb.audio else { return 0 };
+        let data = if packet.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(packet, len) }
+        };
+        audio.packet(generation, data)
+    })
+    .unwrap_or(0)
 }
 
 impl Callback {
@@ -266,18 +305,49 @@ impl VideoPipeline for Pipeline {
 pub struct MacPipelineFactory {
     input: Option<input::Input>,
     keep_awake: bool,
+    audio: Option<audio::Audio>,
 }
 
 impl MacPipelineFactory {
     pub fn new(allow_input: bool, keep_awake: bool) -> Self {
+        let input = (allow_input && input_access()).then(input::Input::default);
+        diag::log!(
+            "mac-host: keyboard/mouse injector enabled={}",
+            input.is_some()
+        );
         Self {
-            input: (allow_input && input_access()).then(input::Input::default),
+            input,
             keep_awake,
+            audio: None,
         }
+    }
+
+    pub fn with_system_audio(mut self, allowed: Arc<AtomicBool>) -> Self {
+        self.audio = Some(audio::Audio::new(allowed));
+        self
     }
 }
 
 impl VideoPipelineFactory for MacPipelineFactory {
+    fn wan_startup_kbps(&self) -> Option<u32> {
+        // VideoToolbox 在第一次接收报告之前就可能连续输出几百 KB。
+        Some(3_200)
+    }
+
+    fn wan_refresh_after_frames(&self, codec: Codec) -> Option<u32> {
+        // GGMacCapture 对 HEVC 设了 1800 帧的安全上限。留 50 帧给在途帧和编码器切换，
+        // 避免 VideoToolbox 自行插入一个未经过码率调整的大关键帧。
+        (codec == Codec::Hevc).then_some(1_750)
+    }
+
+    fn start_audio_capture(&self, tx: mpsc::Sender<Bytes>) -> Option<Box<dyn Send>> {
+        if let Some(audio) = &self.audio {
+            return Some(audio.subscribe(tx));
+        }
+        diag::log!("mac-host: system audio sharing is off on this Mac");
+        None
+    }
+
     fn create_input_injector(&self) -> Option<Box<dyn InputInjector>> {
         self.input
             .clone()
@@ -342,7 +412,8 @@ impl VideoPipelineFactory for MacPipelineFactory {
             let i = config.monitor_index.max(0) as usize;
             *displays().get(i).context("所选显示器已断开")?
         };
-        let kbps = profile.target_bitrate_kbps(config.bitrate_override_kbps);
+        let target = profile.target_bitrate_kbps(config.bitrate_override_kbps);
+        let kbps = config.wan_initial_kbps.unwrap_or(target).min(target);
         ensure!(kbps > 0, "码率必须大于 0");
         let params = Params {
             display: display.id,
@@ -354,8 +425,10 @@ impl VideoPipelineFactory for MacPipelineFactory {
             hevc: (profile.codec == Codec::Hevc).into(),
             test: test.into(),
             keep_awake: self.keep_awake.into(),
+            compact_refresh: config.wan_initial_kbps.is_some().into(),
         };
         let cb = Arc::new(Callback {
+            audio: self.audio.clone().filter(|_| !test),
             control: self.input.clone().filter(|_| !test).map(|input| {
                 (
                     input,
@@ -375,6 +448,8 @@ impl VideoPipelineFactory for MacPipelineFactory {
             gg_capture_create(
                 &params,
                 on_frame,
+                cb.audio.as_ref().map(|_| on_audio as AudioHandler),
+                on_diagnostic,
                 Arc::as_ptr(&cb).cast(),
                 error.as_mut_ptr(),
                 error.len(),
@@ -409,9 +484,17 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn wan_refresh_precedes_the_hevc_encoder_limit_only() {
+        let factory = MacPipelineFactory::default();
+        assert_eq!(factory.wan_refresh_after_frames(Codec::H264), None);
+        assert_eq!(factory.wan_refresh_after_frames(Codec::Hevc), Some(1_750));
+    }
+
+    #[test]
     fn full_queue_requires_keyframe_and_still_delivers_errors() {
         let (tx, mut rx) = mpsc::channel(3);
         let cb = Callback {
+            audio: None,
             control: None,
             tx,
             need_key: AtomicBool::new(true),
@@ -480,6 +563,29 @@ mod tests {
         }
     }
 
+    fn assert_random_access(first: &EncodedFrame, codec: Codec) {
+        assert!(first.is_keyframe);
+        assert!(first.data.starts_with(&[0, 0, 0, 1]));
+        let kinds: Vec<_> = first
+            .data
+            .windows(5)
+            .filter(|w| w[..4] == [0, 0, 0, 1])
+            .map(|w| {
+                if codec == Codec::Hevc {
+                    (w[4] >> 1) & 63
+                } else {
+                    w[4] & 31
+                }
+            })
+            .collect();
+        if codec == Codec::Hevc {
+            assert!([32, 33, 34].iter().all(|k| kinds.contains(k)));
+            assert!(kinds.iter().any(|k| (16..=21).contains(k)));
+        } else {
+            assert!([7, 8, 5].iter().all(|k| kinds.contains(k)));
+        }
+    }
+
     fn exercise(source: CaptureSource, height: u16) {
         check_host(source).unwrap();
         for &codec in hardware_codecs() {
@@ -491,36 +597,29 @@ mod tests {
             let cfg = CaptureConfig {
                 source,
                 profile,
+                wan_initial_kbps: (source == CaptureSource::Test && height == 1080)
+                    .then_some(3_200),
                 ..Default::default()
             };
             let (tx, mut rx) = mpsc::channel(16);
             let pipeline = MacPipelineFactory::default().create(&cfg, tx).unwrap();
             let first = next_frame(&mut rx, false);
-            assert!(first.is_keyframe);
-            assert!(first.data.starts_with(&[0, 0, 0, 1]));
-            let kinds: Vec<_> = first
-                .data
-                .windows(5)
-                .filter(|w| w[..4] == [0, 0, 0, 1])
-                .map(|w| {
-                    if codec == Codec::Hevc {
-                        (w[4] >> 1) & 63
-                    } else {
-                        w[4] & 31
-                    }
-                })
-                .collect();
-            if codec == Codec::Hevc {
-                assert!([32, 33, 34].iter().all(|k| kinds.contains(k)));
-                assert!(kinds.iter().any(|k| (16..=21).contains(k)));
-            } else {
-                assert!([7, 8, 5].iter().all(|k| kinds.contains(k)));
+            assert_random_access(&first, codec);
+            if let Some(initial) = cfg.wan_initial_kbps {
+                assert_eq!(pipeline.current_bitrate_kbps(), initial);
             }
             let _ = next_frame(&mut rx, false);
             pipeline.set_bitrate_kbps(3500).unwrap();
             assert_eq!(pipeline.current_bitrate_kbps(), 3500);
             pipeline.force_keyframe().unwrap();
             let kf = next_frame(&mut rx, true);
+            assert_random_access(&kf, codec);
+            if cfg.wan_initial_kbps.is_some() {
+                pipeline.set_bitrate_kbps(3_200).unwrap();
+                pipeline.force_keyframe().unwrap();
+                assert_random_access(&next_frame(&mut rx, true), codec);
+                assert_eq!(pipeline.current_bitrate_kbps(), 3_200);
+            }
             eprintln!(
                 "{source:?} {} keyframe={} bytes encode={}us",
                 profile.log_label(),

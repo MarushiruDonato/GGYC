@@ -35,6 +35,11 @@ pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// 被控循环需要外面提供的东西。
 pub trait HostHooks: Send + Sync + 'static {
+    #[cfg(target_os = "macos")]
+    fn mac_share_audio(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::new(std::sync::atomic::AtomicBool::new(false))
+    }
+
     /// 只有被系统服务托管的代理可以重启，冷却期限按故障发生的时刻判断。
     fn video_restart_at(&self) -> Option<Instant> {
         None
@@ -587,7 +592,10 @@ async fn run(
         } else {
             cfg.video_restart_at = hooks.video_restart_at();
             #[cfg(target_os = "macos")]
-            let factory = Arc::new(PlatformPipelineFactory::new(allow_input && config.mac_allow_input, config.mac_keep_awake));
+            let factory = Arc::new(
+                PlatformPipelineFactory::new(allow_input && config.mac_allow_input, config.mac_keep_awake)
+                    .with_system_audio(hooks.mac_share_audio()),
+            );
             let mut session = tokio::spawn(run_host_session_with(conn.clone(), opened, factory.clone(), cfg));
             tokio::select! {
                 _ = refuse_while_busy(server.as_ref()) => unreachable!(),

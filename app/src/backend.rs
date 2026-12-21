@@ -136,6 +136,34 @@ pub enum PairJoinStatus {
     Error(String),
 }
 
+/// 用户允许控制与 macOS 授权是两件事。只有两项都满足才向被控循环提供键鼠。
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MacInputState {
+    Off,
+    NeedsPermission,
+    Ready,
+}
+
+#[cfg(target_os = "macos")]
+impl MacInputState {
+    fn new(requested: bool, authorized: bool) -> Self {
+        match (requested, authorized) {
+            (false, _) => Self::Off,
+            (true, false) => Self::NeedsPermission,
+            (true, true) => Self::Ready,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "仅观看 · 键鼠控制已关闭",
+            Self::NeedsPermission => "仅观看 · 请授权辅助功能",
+            Self::Ready => "已允许键鼠控制",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BackendSnapshot {
     /// 装了系统服务：被控端在服务的代理进程里跑，这里只显示它的状态、把设置发给它
@@ -148,6 +176,8 @@ pub struct BackendSnapshot {
     pub encoder_label: String,
     pub monitors: Vec<MonitorInfo>,
     pub host_status: HostStatus,
+    #[cfg(target_os = "macos")]
+    mac_input_access: bool,
     pub devices: Vec<Device>,
     pub online_map: HashMap<String, DeviceOnline>,
     pub doctor: DoctorStatus,
@@ -173,6 +203,11 @@ pub struct BackendSnapshot {
 }
 
 impl BackendSnapshot {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn mac_input(&self) -> MacInputState {
+        MacInputState::new(self.ui_state.settings.mac_allow_input, self.mac_input_access)
+    }
+
     /// 网络测试需独占带宽，安装更新也会断开所有主控和被控会话。
     pub(crate) fn has_session(&self) -> bool {
         !self.active_sessions.is_empty()
@@ -197,6 +232,8 @@ use media_win::WinSessionHandle as SessionHandle;
 use stream_client::window::{ConnectStep, SessionStage, SessionWindowEvent};
 
 pub struct Backend {
+    #[cfg(target_os = "macos")]
+    mac_share_audio: Arc<std::sync::atomic::AtomicBool>,
     writer: persistence::StateWriter,
     /// 本地取消配对要先持久化待撤销项再删设备。同步线程不得把中间状态误判成重新配对。
     device_sync: Mutex<()>,
@@ -336,6 +373,8 @@ impl Backend {
 
         let snap = BackendSnapshot {
             service_mode,
+            #[cfg(target_os = "macos")]
+            mac_input_access: ui_state.settings.mac_allow_input && media_mac::host::input_access(),
             agent_host_status: HostStatus::Starting,
             local_name,
             local_device_id,
@@ -367,6 +406,8 @@ impl Backend {
 
         let temp_code_changed = Arc::new(Notify::new());
         let backend = Arc::new(Self {
+            #[cfg(target_os = "macos")]
+            mac_share_audio: Arc::new(std::sync::atomic::AtomicBool::new(snap.ui_state.settings.mac_share_audio)),
             writer: persistence::StateWriter::new(store.dir())?,
             device_sync: Mutex::new(()),
             changed: Arc::new(Notify::new()),
@@ -419,6 +460,12 @@ impl Backend {
 
     pub fn snapshot(&self) -> BackendSnapshot {
         self.snap.lock().clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn mac_tray_state(&self) -> (HostStatus, MacInputState, bool) {
+        let s = self.snap.lock();
+        (s.host_status.clone(), s.mac_input(), s.ui_state.settings.mac_share_audio)
     }
 
     pub fn take_open_diagnostics_flag(&self) -> bool {
@@ -502,11 +549,42 @@ impl Backend {
 
     #[cfg(target_os = "macos")]
     pub fn set_mac_input(self: &Arc<Self>, enabled: bool) {
-        if enabled && !media_mac::host::request_input_access() {
-            self.set_banner("请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 GG远程，然后重新打开键鼠开关。");
+        if self.snap.lock().ui_state.settings.mac_allow_input == enabled {
             return;
         }
+        // 系统授权经常在请求返回后才完成。记住本机用户的选择，授权前仍只允许观看。
+        if enabled {
+            let access = media_mac::host::request_input_access();
+            self.snap.lock().mac_input_access = access;
+        }
         self.update_settings(|s| s.mac_allow_input = enabled);
+        if enabled && self.snap.lock().mac_input() == MacInputState::NeedsPermission {
+            self.flash_banner("请在系统设置的“辅助功能”中允许 GG远程。授权后从控制端重新连接。");
+        }
+    }
+
+    /// 即使主窗口已隐藏也要发现授权变化。只做预检，不主动弹系统授权窗口。
+    #[cfg(target_os = "macos")]
+    pub fn refresh_mac_input(self: &Arc<Self>) {
+        if !self.snap.lock().ui_state.settings.mac_allow_input {
+            return;
+        }
+        let access = media_mac::host::input_access();
+        let restart = {
+            let mut s = self.snap.lock();
+            if s.mac_input_access == access || !s.ui_state.settings.mac_allow_input {
+                return;
+            }
+            s.mac_input_access = access;
+            s.ui_state.settings.allow_host
+        };
+        diag::log!("mac: keyboard/mouse accessibility changed, authorized={access}");
+        // 不升级已经按“仅观看”确认的会话，包括正在等待确认的请求。
+        if restart {
+            self.stop_host();
+            self.start_host();
+        }
+        self.bump();
     }
 
     pub fn update_settings(self: &Arc<Self>, f: impl FnOnce(&mut AppSettings)) {
@@ -514,6 +592,8 @@ impl Backend {
             let mut s = self.snap.lock();
             let old = s.ui_state.settings.clone();
             f(&mut s.ui_state.settings);
+            #[cfg(target_os = "macos")]
+            self.mac_share_audio.store(s.ui_state.settings.mac_share_audio, Ordering::Release);
             self.writer.save(&s.ui_state);
             (old, s.ui_state.settings.clone())
         };
@@ -538,7 +618,7 @@ impl Backend {
                 return;
             }
             #[cfg(target_os = "macos")]
-            let restart = restart || old.mac_allow_input != new.mac_allow_input;
+            let restart = restart || (old.mac_allow_input != new.mac_allow_input && self.snap.lock().mac_input_access);
             if !new.allow_host {
                 if old.allow_host { self.stop_host(); }
             } else if !old.allow_host || restart {
@@ -1277,7 +1357,9 @@ impl Backend {
         let Some(ask) = want else { return };
         let id = ask.id;
         let asked =
-            self.ask_user(crate::prompt::PromptKind::AllowIncoming { peer: ask.peer, timeout_secs: ask.timeout_secs, view_only: false });
+            self.ask_user(crate::prompt::PromptKind::AllowIncoming {
+                peer: ask.peer, timeout_secs: ask.timeout_secs, view_only: false, system_audio: true,
+            });
         let weak = Arc::downgrade(self);
         let task = self.rt.spawn(async move {
             let allow = asked.await;
@@ -1367,6 +1449,8 @@ impl Backend {
         if self.agent.lock().is_some() && !self.needs_legacy_host() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        diag::log!("mac: starting host, keyboard/mouse={:?}", self.snap.lock().mac_input());
         // 上一个循环还没退出完时，HostSlot 会先等它退出（让出端口）再起新的
         self.host.start(self.rt.handle(), Arc::new(GuiHost(self.clone())));
     }
@@ -1386,7 +1470,7 @@ impl Backend {
         }
     }
 
-    /// 图形界面事件循环已退出。给断开通知、释放远程按键和 ScreenCaptureKit 拆除留出时间。
+    /// 退出应用前给断开通知、释放远程按键和 ScreenCaptureKit 拆除留出时间。
     #[cfg(target_os = "macos")]
     pub fn wait_for_host_shutdown(&self) {
         self.rt.block_on(async {
@@ -2268,6 +2352,11 @@ impl GuiHost {
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 impl crate::host::HostHooks for GuiHost {
+    #[cfg(target_os = "macos")]
+    fn mac_share_audio(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.0.mac_share_audio.clone()
+    }
+
     fn store(&self) -> &Store {
         &self.0.store
     }
@@ -2276,7 +2365,13 @@ impl crate::host::HostHooks for GuiHost {
     }
     fn config(&self) -> crate::state::HostConfig {
         let s = self.0.snap.lock();
-        s.ui_state.settings.host_config()
+        let config = s.ui_state.settings.host_config();
+        #[cfg(target_os = "macos")]
+        let config = crate::state::HostConfig {
+            mac_allow_input: s.mac_input() == MacInputState::Ready,
+            ..config
+        };
+        config
     }
     fn set_status(&self, status: HostStatus) {
         let mut kick_self = false;
@@ -2359,8 +2454,12 @@ impl crate::host::HostHooks for GuiHost {
         let view_only = !self.config().mac_allow_input;
         #[cfg(target_os = "windows")]
         let view_only = false;
+        #[cfg(target_os = "macos")]
+        let system_audio = self.0.mac_share_audio.load(Ordering::Acquire);
+        #[cfg(target_os = "windows")]
+        let system_audio = true;
         let asked = self.0.ask_user(crate::prompt::PromptKind::AllowIncoming {
-            peer: name, timeout_secs: TEMP_CONFIRM_SECS, view_only,
+            peer: name, timeout_secs: TEMP_CONFIRM_SECS, view_only, system_audio,
         });
         Box::pin(async move {
             // 弹窗自己倒计时；这里多等两秒兜底，过了就当拒绝（丢掉等待，弹窗也跟着关）
@@ -2506,6 +2605,17 @@ mod session_status_tests {
     use super::{extend_control_chain, HostStatus, LinkTestOutcome, LinkTestState};
     use stream_proto::ChainHop;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_input_needs_both_local_opt_in_and_os_permission() {
+        use super::MacInputState::*;
+        use super::MacInputState;
+        assert_eq!(MacInputState::new(false, false), Off);
+        assert_eq!(MacInputState::new(false, true), Off);
+        assert_eq!(MacInputState::new(true, false), NeedsPermission);
+        assert_eq!(MacInputState::new(true, true), Ready);
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn agent_session_end_clears_controlled_banner() {
@@ -2559,6 +2669,11 @@ struct GenHooks<H> {
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 impl<H: crate::host::HostHooks> crate::host::HostHooks for GenHooks<H> {
+    #[cfg(target_os = "macos")]
+    fn mac_share_audio(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.inner.mac_share_audio()
+    }
+
     fn video_restart_at(&self) -> Option<Instant> {
         self.inner.video_restart_at()
     }

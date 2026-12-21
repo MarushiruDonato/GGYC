@@ -1,4 +1,5 @@
 #import "GGMacCapture.h"
+#import "GGMacAudio.h"
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -112,21 +113,34 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     dispatch_queue_t queue, encodeQueue;
     GGStreamParams params;
     GGFrameHandler handler;
+    GGAudioHandler audioHandler;
+    GGDiagnosticHandler diagnostic;
+    GGMacAudio *audio;
+    SCStreamConfiguration *configuration;
+    BOOL audioChanging, audioEnabled;
+    uint64_t audioGeneration;
+    double nextAudioCheck;
     void *context;
     VTCompressionSessionRef encoder;
     SCStream *stream;
     id activity;
-    dispatch_source_t timer;
+    dispatch_source_t timer, videoDeadline;
     CVPixelBufferRef latest;
     uint64_t frameNumber;
     double latestTime, lastSubmitted, lastAccessCheck, lastKey;
+    double nextVideoTime, statsSince;
+    uint32_t fresh, idle, coalesced, busy, refreshes, encoded, vtDrops, keyframes;
+    size_t largestKey;
+    uint64_t totalCaptureUs, totalEncodeUs;
     int inFlight;
-    BOOL forceKey, closed, failed, pending, lowLatency;
+    BOOL forceKey, closed, failed, pending, lowLatency, deadlineArmed;
 }
 - (NSString *)start;
 - (void)stop;
 - (OSStatus)bitrate:(uint32_t)kbps;
 - (void)submit:(CVPixelBufferRef)image captured:(double)captured;
+- (void)drainDesktop;
+- (void)requestKeyframe;
 @end
 
 @implementation GGMacCapture
@@ -137,11 +151,59 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     handler(context, NULL, 0, 0, 0, 0, error.UTF8String);
 }
 
+// SetAudio is independent of video creation and may arrive during a rebuild.
+// The same SCStream owns both outputs. Never start a second screen capture.
+- (void)updateAudio:(double)now {
+    if (!audio || audioChanging || now < nextAudioCheck) return;
+    nextAudioCheck = now + 0.04;
+    uint64_t wanted = audioHandler(context, 0, NULL, 0);
+    if (audioEnabled == (wanted != 0)) {
+        audioGeneration = wanted;
+        return;
+    }
+    audioGeneration = 0;
+    audioChanging = YES;
+    configuration.capturesAudio = wanted != 0;
+    [stream updateConfiguration:configuration completionHandler:^(NSError *error) {
+        dispatch_async(self->queue, ^{
+            if (self->closed || self->failed) return;
+            self->audioChanging = NO;
+            if (error) {
+                self->nextAudioCheck = CACurrentMediaTime() + 2;
+                if (self->diagnostic) self->diagnostic([NSString stringWithFormat:
+                    @"audio: ScreenCaptureKit configuration failed (%ld)", (long)error.code].UTF8String);
+                return;
+            }
+            self->audioEnabled = wanted != 0;
+            self->audioGeneration = wanted;
+            if (self->diagnostic) self->diagnostic(wanted ? "audio: system output enabled, excluding GGYC" :
+                                                           "audio: system output muted");
+        });
+    }];
+}
+
+- (void)report:(double)now {
+    double seconds = now - statsSince;
+    if (!diagnostic || seconds < 3.0) return;
+    diagnostic([NSString stringWithFormat:
+        @"target_fps=%u source_fps=%.1f idle=%u coalesced=%u encoder_busy=%u refresh=%u "
+         "encoded_fps=%.1f vt_drops=%u capture_ms=%.2f encode_ms=%.2f audio=%d keys=%u max_key_bytes=%zu",
+        params.fps, fresh / seconds, idle, coalesced, busy, refreshes, encoded / seconds, vtDrops,
+        totalCaptureUs / (1000.0 * MAX(1u, encoded)), totalEncodeUs / (1000.0 * MAX(1u, encoded)),
+        audioEnabled, keyframes, largestKey].UTF8String);
+    statsSince = now;
+    fresh = idle = coalesced = busy = refreshes = encoded = vtDrops = 0;
+    keyframes = 0;
+    largestKey = 0;
+    totalCaptureUs = totalEncodeUs = 0;
+}
+
 - (OSStatus)bitrate:(uint32_t)kbps {
     OSStatus status = VTSessionSetProperty(encoder, kVTCompressionPropertyKey_AverageBitRate,
                                            (__bridge CFTypeRef)@(kbps * 1000ULL));
     // Short burst allowance for large IDRs. The transport still paces packets.
     if (!status) {
+        params.kbps = kbps;
         NSArray *limit = @[ @(kbps * 1000ULL * 3 / 16), @1 ];
         VTSessionSetProperty(encoder, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limit);
     }
@@ -156,9 +218,9 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
         (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}
     };
-    // 4K H.264 can otherwise buffer several frames. Other profiles are faster
-    // on the normal real-time path, especially HEVC on Apple Silicon.
-    lowLatency = !params.hevc && params.height >= 2160 && params.fps >= 60;
+    // At 1440p60 and above, H.264 can otherwise queue several frames and
+    // miss capture deadlines. HEVC keeps normal rate control and its GOP limit.
+    lowLatency = !params.hevc && params.height >= 1440 && params.fps >= 60;
     if (lowLatency) {
         NSMutableDictionary *fast = [spec mutableCopy];
         fast[(__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
@@ -177,11 +239,31 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     VTSessionSetProperty(encoder, kVTCompressionPropertyKey_ProfileLevel,
                         params.hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel);
     VTSessionSetProperty(encoder, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFTypeRef)@(params.fps));
-    VTSessionSetProperty(encoder, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFTypeRef)@1);
-    if (params.key_interval) {
-        VTSessionSetProperty(encoder, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-                             (__bridge CFTypeRef)@(params.key_interval));
+    if (@available(macOS 15.0, *)) {
+        VTSessionSetProperty(encoder, kVTCompressionPropertyKey_MaximumRealTimeFrameRate,
+                             (__bridge CFTypeRef)@(params.fps));
     }
+    VTSessionSetProperty(encoder, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFTypeRef)@1);
+    // On M4 the default 4K HEVC encoder can take ~60 ms per frame when
+    // a quiet desktop resumes at 60 Hz. Apply this optional hint on every
+    // session creation, including compact refreshes after a bitrate cut.
+    if (params.hevc && params.height >= 2160 && params.fps >= 60) {
+        OSStatus speed = VTSessionSetProperty(encoder, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                                              kCFBooleanTrue);
+        if (diagnostic) {
+            diagnostic([NSString stringWithFormat:@"VideoToolbox: hevc_speed_priority=%d status=%d",
+                        speed == noErr, speed].UTF8String);
+        }
+    }
+    // Leaving this unset inserts a large IDR every 120 frames. On Apple HEVC
+    // the 11-bit picture order count wraps after 2048 pictures. Long test
+    // streams lose their reference chain there, so refresh before the wrap.
+    // H.264 and explicit recovery requests do not need this HEVC safeguard.
+    OSStatus gop = VTSessionSetProperty(encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                                       (__bridge CFTypeRef)@(params.hevc ? 1800 : 1000000));
+    if (gop && diagnostic) diagnostic("VideoToolbox: long GOP unavailable, using encoder default");
+    // submit: owns the explicit time interval. A second VT duration timer
+    // can expire one source frame earlier and cause two adjacent IDRs.
     status = [self bitrate:params.kbps];
     if (!status) status = VTCompressionSessionPrepareToEncodeFrames(encoder);
     if (status) return [NSString stringWithFormat:@"VideoToolbox 启动编码失败 (%d)", status];
@@ -189,8 +271,39 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     return nil;
 }
 
+// A forced IDR can still use the old rate-control history after a large
+// bitrate cut. A fresh encoder starts at the new budget. Use it for WAN
+// recovery and scheduled HEVC refreshes, never for ordinary frame drops.
+// Both queues are serialized here. Completion handlers post back asynchronously.
+- (void)requestKeyframe {
+    if (closed || failed || forceKey) return;
+    forceKey = YES;
+    if (!params.compact_refresh || !lastSubmitted) return;
+    dispatch_sync(encodeQueue, ^{
+        VTCompressionSessionRef previous = self->encoder;
+        if (self->inFlight && VTCompressionSessionCompleteFrames(previous, kCMTimeInvalid)) return;
+        BOOL oldMode = self->lowLatency;
+        self->encoder = NULL;
+        NSString *error = [self makeEncoder];
+        if (error) {
+            // Keep the capture, audio and working encoder alive. The normal
+            // ForceKeyFrame request will still run on the next submission.
+            if (self->encoder) {
+                VTCompressionSessionInvalidate(self->encoder);
+                CFRelease(self->encoder);
+            }
+            self->encoder = previous;
+            self->lowLatency = oldMode;
+            if (self->diagnostic) self->diagnostic("compact refresh unavailable, using regular IDR");
+            return;
+        }
+        VTCompressionSessionInvalidate(previous);
+        CFRelease(previous);
+    });
+}
+
 - (void)finish:(CMSampleBufferRef)sample status:(OSStatus)result flags:(VTEncodeInfoFlags)flags
-       captured:(uint32_t)captureUs submitted:(double)sent {
+       captured:(uint32_t)captureUs submitted:(double)sent requestedKey:(BOOL)requestedKey {
     --inFlight;
     if (closed || failed) return;
     if (result) {
@@ -204,12 +317,52 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
             [self fail:@"VideoToolbox 输出格式无效"];
             return;
         }
-        if (!handler(context, data.bytes, data.length, key, captureUs,
-                     micros(CACurrentMediaTime() - sent), NULL)) forceKey = YES;
+        uint32_t encodeUs = micros(CACurrentMediaTime() - sent);
+        encoded++;
+        if (key) {
+            keyframes++;
+            largestKey = MAX(largestKey, data.length);
+        }
+        totalCaptureUs += captureUs;
+        totalEncodeUs += encodeUs;
+        if (!handler(context, data.bytes, data.length, key, captureUs, encodeUs, NULL)) forceKey = YES;
     } else {
-        forceKey = YES;
+        vtDrops++;
+        // A frame dropped inside VT never entered the reference chain. Turning
+        // each rate-control drop into an IDR can starve all subsequent frames.
+        // A requested refresh still has to reach the receiver.
+        if (requestedKey) forceKey = YES;
     }
-    if (pending && latest) [self submit:latest captured:latestTime];
+    if (pending && latest) {
+        if (params.test) [self submit:latest captured:latestTime];
+        else [self drainDesktop];
+    }
+}
+
+// A display at 144 Hz does not divide evenly into 60 Hz. Keep only the newest
+// real surface until each deadline. A late frame never incurs a catch-up burst.
+- (void)drainDesktop {
+    if (closed || failed || !pending || !latest) return;
+    double now = CACurrentMediaTime();
+    double remaining = nextVideoTime - now;
+    if (remaining > 0.00025 && !forceKey) {
+        if (!deadlineArmed) {
+            deadlineArmed = YES;
+            dispatch_source_set_timer(videoDeadline,
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * NSEC_PER_SEC)),
+                DISPATCH_TIME_FOREVER, 150 * NSEC_PER_USEC);
+        }
+        return;
+    }
+    if (inFlight >= (lowLatency ? 1 : 2)) {
+        busy++;
+        return;
+    }
+    double interval = 1.0 / params.fps;
+    // Allow a late surface to keep its place in the display cadence, but
+    // never follow it with a catch-up frame less than half an interval later.
+    nextVideoTime = (remaining < -interval || forceKey ? now : MAX(nextVideoTime, now - interval * 0.5)) + interval;
+    [self submit:latest captured:latestTime];
 }
 
 // State and callbacks live on queue. Some hardware modes block inside
@@ -226,7 +379,8 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     lastSubmitted = CACurrentMediaTime();
     if (params.key_interval && lastSubmitted - lastKey >= params.key_interval) forceKey = YES;
     if (forceKey) lastKey = lastSubmitted;
-    NSDictionary *options = forceKey ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil;
+    BOOL requestedKey = forceKey;
+    NSDictionary *options = requestedKey ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil;
     forceKey = NO;
     ++inFlight;
     CVPixelBufferRetain(image);
@@ -241,7 +395,8 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
                     if (sample) CFRetain(sample);
                     dispatch_async(self->queue, ^{
                         @autoreleasepool {
-                            [self finish:sample status:result flags:flags captured:captureUs submitted:sent];
+                            [self finish:sample status:result flags:flags captured:captureUs submitted:sent
+                             requestedKey:requestedKey];
                             if (sample) CFRelease(sample);
                         }
                     });
@@ -259,12 +414,17 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
 
 - (void)stream:(SCStream *)sender didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
     @autoreleasepool {
-        if (closed || failed || type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sample)) return;
+        if (closed || failed || !CMSampleBufferIsValid(sample)) return;
+        if (type == SCStreamOutputTypeAudio) {
+            if (audioGeneration) [audio consume:sample generation:audioGeneration];
+            return;
+        }
+        if (type != SCStreamOutputTypeScreen) return;
         NSArray *info = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
         NSNumber *state = info.firstObject[SCStreamFrameInfoStatus];
         if (!state) return;
         switch (state.integerValue) {
-            case SCFrameStatusIdle: return;
+            case SCFrameStatusIdle: idle++; return;
             case SCFrameStatusBlank:
             case SCFrameStatusSuspended:
             case SCFrameStatusStopped:
@@ -285,7 +445,11 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
         double captured = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
         double now = CACurrentMediaTime();
         if (!isfinite(captured) || fabs(now - captured) > 2.0) captured = now;
-        [self submit:image captured:captured];
+        fresh++;
+        if (pending) coalesced++;
+        latestTime = captured;
+        pending = YES;
+        [self drainDesktop];
     }
 }
 
@@ -345,12 +509,29 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     [self submit:image captured:CACurrentMediaTime()];
 }
 
+- (void)prepareDesktopClock {
+    __weak GGMacCapture *weakSelf = self;
+    videoDeadline = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    dispatch_source_set_event_handler(videoDeadline, ^{
+        @autoreleasepool {
+            GGMacCapture *capture = weakSelf;
+            if (!capture || capture->closed) return;
+            capture->deadlineArmed = NO;
+            [capture drainDesktop];
+        }
+    });
+    dispatch_resume(videoDeadline);
+}
+
 - (NSString *)start {
     if (!params.test && !gg_desktop_active()) return @"请解锁 Mac 后再共享屏幕";
     if (!params.test && !gg_screen_access(0)) return @"请在系统设置中允许 GG远程 录制屏幕";
     NSString *error = [self makeEncoder];
     if (error) return error;
+    __weak GGMacCapture *weakSelf = self;
+    statsSince = CACurrentMediaTime();
     if (!params.test) {
+        [self prepareDesktopClock];
         dispatch_semaphore_t wait = dispatch_semaphore_create(0);
         __block SCShareableContent *content;
         __block NSError *failure;
@@ -372,7 +553,11 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
         SCStreamConfiguration *cfg = [SCStreamConfiguration new];
         cfg.width = params.width;
         cfg.height = params.height;
-        cfg.minimumFrameInterval = CMTimeMake(1, params.fps);
+        // ScreenCaptureKit rounds non-integral intervals to display ticks.
+        // On a 144 Hz desktop even a 120 Hz limit can miss entire updates.
+        // At interactive rates sample the actual compositor clock, then pace
+        // only complete surfaces. Keep the capture budget for low-fps modes.
+        cfg.minimumFrameInterval = params.fps >= 60 ? kCMTimeZero : CMTimeMake(1, params.fps * 2);
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         cfg.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
         cfg.queueDepth = 5;
@@ -385,10 +570,24 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
         double h = round(display.height * scale / 2) * 2;
         cfg.destinationRect = CGRectMake((params.width-w)/2, (params.height-h)/2, w, h);
         cfg.capturesAudio = NO;
+        if (audioHandler) {
+            cfg.sampleRate = 48000;
+            cfg.channelCount = 2;
+            cfg.excludesCurrentProcessAudio = YES;
+            configuration = cfg;
+        }
         stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:self];
         NSError *addError = nil;
         if (![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&addError])
             return addError.localizedDescription ?: @"无法添加屏幕采集输出";
+        if (audioHandler) {
+            audio = [[GGMacAudio alloc] initWithHandler:audioHandler context:context diagnostic:diagnostic];
+            if (!audio || ![stream addStreamOutput:self type:SCStreamOutputTypeAudio
+                                 sampleHandlerQueue:queue error:&addError]) {
+                if (diagnostic) diagnostic("audio: cannot attach system audio, continuing with video");
+                audio = nil;
+            }
+        }
         [stream startCaptureWithCompletionHandler:^(NSError *err) {
             failure = err;
             dispatch_semaphore_signal(wait);
@@ -407,13 +606,13 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
     uint64_t interval = params.test ? NSEC_PER_SEC / params.fps : 50 * NSEC_PER_MSEC;
     dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, interval, NSEC_PER_MSEC);
-    __weak GGMacCapture *weakSelf = self;
     dispatch_source_set_event_handler(timer, ^{
         @autoreleasepool {
             GGMacCapture *capture = weakSelf;
             if (!capture || capture->closed || capture->failed) return;
-            if (!capture->params.test && CACurrentMediaTime() - capture->lastAccessCheck >= 0.5) {
-                capture->lastAccessCheck = CACurrentMediaTime();
+            double now = CACurrentMediaTime();
+            if (!capture->params.test && now - capture->lastAccessCheck >= 0.5) {
+                capture->lastAccessCheck = now;
                 if (!gg_desktop_active() || !gg_screen_access(0)) {
                     [capture fail:@"桌面已锁定或录屏权限已撤销"];
                     return;
@@ -421,8 +620,16 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
             }
             if (capture->params.test) {
                 [capture pattern];
-            } else if (capture->latest && (capture->forceKey || CACurrentMediaTime() - capture->lastSubmitted >= 0.25)) {
-                [capture submit:capture->latest captured:CACurrentMediaTime()];
+            } else {
+                [capture updateAudio:now];
+                [capture report:now];
+                if (capture->latest && !capture->pending &&
+                    (capture->forceKey || now - capture->lastSubmitted >= 0.25)) {
+                    capture->refreshes++;
+                    capture->latestTime = now;
+                    capture->pending = YES;
+                    [capture drainDesktop];
+                }
             }
         }
     });
@@ -436,6 +643,10 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
         if (self->timer) {
             dispatch_source_cancel(self->timer);
             self->timer = nil;
+        }
+        if (self->videoDeadline) {
+            dispatch_source_cancel(self->videoDeadline);
+            self->videoDeadline = nil;
         }
         if (self->latest) { CVPixelBufferRelease(self->latest); self->latest = NULL; }
     });
@@ -456,6 +667,7 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
         SCStream *old = stream;
         stream = nil;
         [old removeStreamOutput:self type:SCStreamOutputTypeScreen error:nil];
+        if (audio) [old removeStreamOutput:self type:SCStreamOutputTypeAudio error:nil];
         dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
         [old stopCaptureWithCompletionHandler:^(NSError *error) { (void)error; dispatch_semaphore_signal(stopped); }];
         dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
@@ -463,7 +675,8 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
 }
 @end
 
-void *gg_capture_create(const GGStreamParams *params, GGFrameHandler handler, void *context,
+void *gg_capture_create(const GGStreamParams *params, GGFrameHandler handler, GGAudioHandler audio,
+                        GGDiagnosticHandler diagnostic, void *context,
                         char *error, size_t errorSize) {
     @autoreleasepool {
         GGMacCapture *capture = [GGMacCapture new];
@@ -473,6 +686,8 @@ void *gg_capture_create(const GGStreamParams *params, GGFrameHandler handler, vo
                                              DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         capture->params = *params;
         capture->handler = handler;
+        capture->audioHandler = params->test ? NULL : audio;
+        capture->diagnostic = diagnostic;
         capture->context = context;
         NSString *failure = [capture start];
         if (failure) {
@@ -497,7 +712,7 @@ int gg_capture_bitrate(void *handle, uint32_t kbps) {
 
 void gg_capture_keyframe(void *handle) {
     GGMacCapture *capture = (__bridge GGMacCapture *)handle;
-    dispatch_async(capture->queue, ^{ capture->forceKey = YES; });
+    dispatch_async(capture->queue, ^{ [capture requestKeyframe]; });
 }
 
 void gg_capture_stop(void *handle) {

@@ -199,6 +199,10 @@ enum Command {
         bind: String,
         #[arg(long, value_enum, default_value = "desktop")]
         source: SourceArg,
+        /// 允许已配对的控制端接收 Mac 系统声音，不采集麦克风。
+        #[cfg(target_os = "macos")]
+        #[arg(long)]
+        system_audio: bool,
         #[arg(long, default_value_t = -1)]
         monitor: i32,
         #[arg(long, value_enum, default_value = "auto")]
@@ -676,6 +680,8 @@ fn run_host_command(cmd: Command) -> Result<()> {
         Command::Host {
             bind,
             source,
+            #[cfg(target_os = "macos")]
+            system_audio,
             monitor,
             capture_api,
             capture_mode,
@@ -729,9 +735,16 @@ fn run_host_command(cmd: Command) -> Result<()> {
                 if allow_unpaired_lan && src == CaptureSource::Desktop {
                     bail!("Mac 命令行共享真实桌面只接受已配对设备；临时连接请在图形界面确认");
                 }
+                if system_audio && src != CaptureSource::Desktop {
+                    bail!("合成测试画面不能采集 Mac 系统声音");
+                }
                 media_mac::host::check_host(src)?;
                 info("ScreenCaptureKit + Apple VideoToolbox".into());
-                Arc::new(media_mac::host::MacPipelineFactory::default())
+                let mut factory = media_mac::host::MacPipelineFactory::default();
+                if system_audio {
+                    factory = factory.with_system_audio(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+                }
+                Arc::new(factory)
             };
 
             let profile = build_profile(height, fps, quality)?;

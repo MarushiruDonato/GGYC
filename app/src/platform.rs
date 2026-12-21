@@ -869,7 +869,9 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use std::{path::Path, sync::Arc};
+    use std::path::Path;
+    #[cfg(not(target_os = "macos"))]
+    use std::sync::Arc;
 
     use anyhow::Result;
 
@@ -905,12 +907,15 @@ mod imp {
         Ok(())
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub enum TrayEvent {
         ShowMain,
         QuitApp,
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub struct TrayHandle;
+    #[cfg(not(target_os = "macos"))]
     impl TrayHandle {
         pub fn start(_on_event: Arc<dyn Fn(TrayEvent) + Send + Sync>) -> Self {
             Self
@@ -918,6 +923,13 @@ mod imp {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod mac_tray;
+#[cfg(target_os = "macos")]
+pub use mac_tray::{TrayEvent, TrayHandle};
+#[cfg(target_os = "macos")]
+pub(crate) use mac_tray::window_visible;
+#[cfg(not(target_os = "macos"))]
 pub use imp::{TrayEvent, TrayHandle};
 
 /// 图形界面启动时，把系统专门为本程序开的那个黑色命令行窗口关掉。
@@ -981,6 +993,7 @@ pub fn set_elevated_task(install: bool) -> Result<()> {
 }
 
 /// 主窗口的句柄，启动时记下，藏到托盘和恢复时用。
+#[cfg(target_os = "windows")]
 static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// 记下主窗口句柄。
@@ -991,16 +1004,17 @@ pub fn remember_main_window(window: &impl raw_window_handle::HasWindowHandle) {
     {
         MAIN_HWND.store(h.hwnd.get(), std::sync::atomic::Ordering::Relaxed);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    mac_tray::bind(window);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = window;
 }
 
-/// 把主窗口藏到托盘：窗口和任务栏按钮都消失，只留托盘图标。
-/// （界面库只有“最小化”，最小化后任务栏上还有按钮。）
-pub fn hide_to_tray(window: &impl raw_window_handle::HasWindowHandle) {
+/// 隐藏主窗口并保留后台运行；没有可用的恢复入口时让调用方正常退出。
+pub fn hide_to_tray(window: &impl raw_window_handle::HasWindowHandle) -> bool {
     #[cfg(target_os = "windows")]
     {
-        let Ok(handle) = window.window_handle() else { return };
+        let Ok(handle) = window.window_handle() else { return false };
         if let raw_window_handle::RawWindowHandle::Win32(h) = handle.as_raw() {
             let hwnd = h.hwnd.get();
             MAIN_HWND.store(hwnd, std::sync::atomic::Ordering::Relaxed);
@@ -1010,14 +1024,22 @@ pub fn hide_to_tray(window: &impl raw_window_handle::HasWindowHandle) {
                     windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
                 );
             }
+            return true;
         }
+        false
     }
     #[cfg(not(target_os = "windows"))]
     let _ = window;
+    #[cfg(target_os = "macos")]
+    { mac_tray::hide() }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    { false }
 }
 
 /// 把主窗口显示回来（藏在托盘、最小化或被别的窗口挡住都行）并放到前台。
 pub fn show_from_tray() {
+    #[cfg(target_os = "macos")]
+    mac_tray::show();
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -1034,6 +1056,11 @@ pub fn show_from_tray() {
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn open_accessibility_settings() {
+    open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
 }
 
 /// 用系统默认程序打开一个文件（比如用记事本打开第三方许可声明）。

@@ -35,11 +35,12 @@ struct DecodeChain {
     worker: Option<JoinHandle<()>>,
 }
 
-/// (媒体类型, 解析器, 解码器)
-fn decode_elements(codec: Codec) -> Option<(&'static str, &'static str, &'static str)> {
+/// 窗口和无界面测试共用同一组媒体类型、解析器、解码器和属性。
+/// H.264 用默认合规模式解 Apple 的实时流时，解码器可能多缓存十几帧。
+pub(crate) fn decode_elements(codec: Codec) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
     match codec {
-        Codec::H264 => Some(("video/x-h264", "h264parse", "d3d11h264dec")),
-        Codec::Hevc => Some(("video/x-h265", "h265parse", "d3d11h265dec")),
+        Codec::H264 => Some(("video/x-h264", "h264parse", "d3d11h264dec", "compliance=flexible")),
+        Codec::Hevc => Some(("video/x-h265", "h265parse", "d3d11h265dec", "")),
         _ => None,
     }
 }
@@ -59,12 +60,12 @@ impl WinVideoDecoder {
     }
 
     fn build_chain(&self, codec: Codec) -> Result<DecodeChain> {
-        let (media, parser, dec) =
+        let (media, parser, dec, dec_props) =
             decode_elements(codec).with_context(|| format!("Windows 端不支持解码 {codec}"))?;
         let pipe_str = format!(
             "appsrc name=src is-live=true format=time \
              caps=\"{media},stream-format=byte-stream,alignment=au\" ! \
-             {parser} ! {dec} name=decoder ! \
+             {parser} ! {dec} name=decoder {dec_props} ! \
              appsink name=sink sync=false async=false max-buffers=4 drop=false emit-signals=false"
         );
         let element = gst::parse::launch(&pipe_str)
@@ -195,7 +196,7 @@ impl VideoSink for WinVideoDecoder {
         [Codec::H264, Codec::Hevc]
             .into_iter()
             .filter(|c| {
-                decode_elements(*c).is_some_and(|(_, parser, dec)| {
+                decode_elements(*c).is_some_and(|(_, parser, dec, _)| {
                     gst::ElementFactory::find(parser).is_some() && gst::ElementFactory::find(dec).is_some()
                 })
             })

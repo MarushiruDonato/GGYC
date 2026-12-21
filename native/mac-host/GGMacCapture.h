@@ -10,7 +10,7 @@ typedef struct {
 
 typedef struct {
     uint32_t display, width, height, fps, kbps, key_interval;
-    int32_t hevc, test, keep_awake;
+    int32_t hevc, test, keep_awake, compact_refresh;
 } GGStreamParams;
 
 // The data pointer is borrowed for the duration of the call. A false result
@@ -19,11 +19,18 @@ typedef int (*GGFrameHandler)(void *context, const uint8_t *bytes, size_t length
                               int keyframe, uint32_t capture_us, uint32_t encode_us,
                               const char *error);
 
+// A null packet queries the current subscription (0 = muted). A packet is
+// accepted only for the same subscription that supplied the PCM samples.
+typedef uint64_t (*GGAudioHandler)(void *context, uint64_t generation,
+                                   const uint8_t *packet, size_t length);
+typedef void (*GGDiagnosticHandler)(const char *message);
+
 size_t gg_displays(GGDisplay *displays, size_t capacity);
 int gg_screen_access(int request);
 int gg_desktop_active(void);
 int gg_hardware_encoder(int hevc);
-void *gg_capture_create(const GGStreamParams *params, GGFrameHandler handler, void *context,
+void *gg_capture_create(const GGStreamParams *params, GGFrameHandler handler, GGAudioHandler audio,
+                        GGDiagnosticHandler diagnostic, void *context,
                         char *error, size_t errorSize);
 int gg_capture_bitrate(void *handle, uint32_t kbps);
 void gg_capture_keyframe(void *handle);

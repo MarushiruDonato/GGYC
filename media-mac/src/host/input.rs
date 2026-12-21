@@ -183,6 +183,32 @@ impl Pressed {
 struct State {
     screen: Option<(Display, InputTarget)>,
     pressed: Pressed,
+    sent_input: bool,
+}
+
+impl State {
+    fn dispatch(
+        &mut self,
+        event: InputEvent,
+        target: InputTarget,
+        can_control: impl FnOnce() -> bool,
+        mut send: impl FnMut(Event, u8),
+    ) {
+        let Some((display, active)) = self.screen else {
+            return;
+        };
+        if active != target || event == InputEvent::ReleaseAll || !can_control() {
+            self.pressed.release(send);
+            return;
+        }
+        if let Some(out) = self.pressed.translate(event, display, target) {
+            send(out, self.pressed.modifiers());
+            if !self.sent_input {
+                self.sent_input = true;
+                diag::log!("mac-host: first remote input posted to macOS");
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -203,20 +229,7 @@ impl Input {
 impl InputInjector for Input {
     fn inject(&mut self, event: InputEvent, target: InputTarget) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((display, active)) = state.screen else {
-            return;
-        };
-        if active != target
-            || !desktop_active()
-            || !input_access()
-            || event == InputEvent::ReleaseAll
-        {
-            state.pressed.release(post);
-            return;
-        }
-        if let Some(out) = state.pressed.translate(event, display, target) {
-            post(out, state.pressed.modifiers());
-        }
+        state.dispatch(event, target, || desktop_active() && input_access(), post);
     }
 
     fn release_all(&mut self) {
@@ -314,6 +327,47 @@ mod tests {
             ]
         );
         p.release(|_, _| panic!("duplicate release"));
+    }
+
+    #[test]
+    fn windows_wire_events_require_permission_and_release_on_revocation() {
+        // 直接用主控端的五字节线格式。把输出收进内存，不能触发实际桌面输入。
+        let mut state = State::default();
+        let target = InputTarget {
+            monitor_index: -1,
+            ..TARGET
+        };
+        let mut sent = Vec::new();
+        let mut record = |event, mods| sent.push((event, mods));
+        let decode = |bytes| InputEvent::decode(&bytes).unwrap();
+        let win = decode([4, 0, 0xe3, 1, 0]);
+        let key = decode([4, 0, 4, 1, 0]);
+        let movement = decode([1, 0, 0, 0, 0]);
+        let left = decode([2, 0, 1, 0, 0]);
+        let wheel = decode([3, 0, 0, 0, 120]);
+        state.dispatch(key, target, || true, &mut record);
+        state.screen = Some((retina(), target));
+        state.dispatch(key, target, || false, &mut record);
+        state.dispatch(movement, TARGET, || true, &mut record);
+        assert!(!state.sent_input);
+        for ev in [movement, left, wheel, win, key] {
+            state.dispatch(ev, target, || true, &mut record);
+        }
+        state.dispatch(movement, target, || false, &mut record);
+        state.dispatch(key, target, || false, &mut record);
+        assert_eq!(
+            sent,
+            vec![
+                (Event::Pointer(-1920., -200., -1, 0, 0), 0),
+                (Event::Pointer(-1920., -200., 0, 1, 1), 0),
+                (Event::Wheel(-1920., -200., 0, 40), 0),
+                (Event::Key(0x37, true, false), 8),
+                (Event::Key(0, true, false), 8),
+                (Event::Pointer(-1920., -200., 0, 2, 1), 8),
+                (Event::Key(0, false, false), 8),
+                (Event::Key(0x37, false, false), 0),
+            ]
+        );
     }
 
     #[test]

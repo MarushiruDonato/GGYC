@@ -181,6 +181,10 @@ pub struct AppSettings {
     #[cfg(target_os = "macos")]
     #[serde(default)]
     pub mac_allow_input: bool,
+    /// 不能把主控端是否播放对方声音的预设当作共享本机声音的授权。
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub mac_share_audio: bool,
     #[cfg(target_os = "macos")]
     #[serde(default)]
     pub mac_keep_awake: bool,
@@ -206,6 +210,8 @@ impl Default for AppSettings {
             allow_host: default_allow_host(),
             #[cfg(target_os = "macos")]
             mac_allow_input: false,
+            #[cfg(target_os = "macos")]
+            mac_share_audio: false,
             #[cfg(target_os = "macos")]
             mac_keep_awake: false,
             host_monitor: -1,
@@ -499,12 +505,15 @@ mod tests {
     #[test]
     fn mac_host_and_input_require_an_explicit_opt_in() {
         let old: AppSettings = serde_json::from_str("{}").unwrap();
-        assert!(!old.allow_host && !old.mac_allow_input && old.temp_require_confirm);
+        assert!(!old.allow_host && !old.mac_allow_input && !old.mac_share_audio && old.temp_require_confirm);
         assert!(!AppSettings::default().host_config().enabled);
         let legacy: AppSettings = serde_json::from_str(r#"{"allow_host":true,"prevent_sleep":true}"#).unwrap();
         assert!(!legacy.allow_host && !legacy.mac_allow_input && !legacy.mac_keep_awake);
         let view: AppSettings = serde_json::from_str(r#"{"mac_allow_host":true}"#).unwrap();
         assert!(view.host_config().enabled && !view.host_config().mac_allow_input);
+        assert!(!view.mac_share_audio);
+        let audio: AppSettings = serde_json::from_str(r#"{"mac_share_audio":true}"#).unwrap();
+        assert!(audio.mac_share_audio && !audio.mac_allow_input && !audio.allow_host);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! - 媒体管线由 [`WinVideoSink`] 持有，连上后绑定到同一窗口并在断开时拆除。
 //! - 快捷键（Ctrl+Alt+Shift 加一个键）：Z 开关控制，F 切换全屏，Q 退出。
 
+use crate::decoder::decode_elements;
 use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -2291,14 +2292,6 @@ fn sink_tail(prefer_d3d11: bool) -> &'static str {
 
 const MAX_DECODE_BACKLOG: usize = 24;
 const MAX_DECODE_WAIT: Duration = Duration::from_millis(400);
-
-fn decode_elements(codec: Codec) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
-    match codec {
-        Codec::H264 => Some(("video/x-h264", "h264parse", "d3d11h264dec", "compliance=flexible")),
-        Codec::Hevc => Some(("video/x-h265", "h265parse", "d3d11h265dec", "")),
-        _ => None,
-    }
-}
 
 struct Chain {
     codec: Codec,

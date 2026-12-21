@@ -211,19 +211,31 @@ impl GgycApp {
 
     #[cfg(target_os = "macos")]
     fn mac_host_permissions(&self) -> Div {
+        use crate::backend::MacInputState;
         let backend = self.backend.clone();
-        let input = self.snap.ui_state.settings.mac_allow_input;
+        let audio = self.backend.clone();
+        let input = self.snap.mac_input();
         let capture_hint = if media_mac::host::screen_access() {
             "已允许录屏。开启后已配对设备可直接连接，锁屏或退出应用会结束共享。"
         } else {
             "首次共享需允许录制屏幕。授权后如果系统提示，请重新打开 GG远程。"
         };
-        let input_hint = if input && !media_mac::host::input_access() {
-            "辅助功能权限已失效，目前仅可观看。重新授权后请重连。"
-        } else if matches!(self.snap.host_status, HostStatus::Controlled { .. }) {
-            "更改此项会断开当前连接，重新连接后生效。"
-        } else {
-            "关闭时对方只能观看。开启需要允许辅助功能。"
+        let connected = matches!(self.snap.host_status, HostStatus::Controlled { .. });
+        let (input_hint, hint_color) = match input {
+            MacInputState::Off => (
+                if connected { "当前仅可观看。开启并授权后会断开连接，请从对方电脑重连。" }
+                else { "当前仅可观看。开启后还需允许 GG远程 使用辅助功能。" },
+                c_ink_muted(),
+            ),
+            MacInputState::NeedsPermission => (
+                "仅可观看。点“辅助功能”允许 GG远程，授权后请从对方电脑重连。",
+                c_amber_text(),
+            ),
+            MacInputState::Ready => (
+                if connected { "辅助功能已授权。关闭键鼠控制会断开当前连接。" }
+                else { "辅助功能已授权。请在对方电脑上选择“远程控制”。" },
+                c_green_text(),
+            ),
         };
         div().flex().flex_col().gap(px(12.0))
             .child(div().flex().items_center().gap(px(12.0))
@@ -234,12 +246,19 @@ impl GgycApp {
             .child(tonal_block().flex().items_center().gap(px(12.0))
                 .child(div().flex_1().flex().flex_col().gap(px(4.0))
                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(c_ink()).child("允许远程操作键鼠"))
-                    .child(div().text_xs().text_color(c_ink_muted()).child(input_hint)))
+                    .child(div().text_xs().text_color(hint_color).child(input_hint)))
                 .child(small_white_btn("mac-input-permission", IconName::Settings, "辅助功能", |_, _, _| {
-                    platform::open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
+                    platform::open_accessibility_settings();
                 }))
-                .child(Switch::new("mac-host-input").checked(input).color(c_blue())
+                .child(Switch::new("mac-host-input").checked(input != MacInputState::Off).color(c_blue())
                     .on_click(move |value, _, _| backend.set_mac_input(*value))))
+            .child(tonal_block().flex().items_center().gap(px(12.0))
+                .child(div().flex_1().flex().flex_col().gap(px(4.0))
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(c_ink()).child("共享系统声音"))
+                    .child(div().text_xs().text_color(c_ink_muted())
+                        .child("对方打开声音后可听到这台 Mac 的系统音频，不含麦克风和 GG远程 播放的声音。")))
+                .child(Switch::new("mac-host-audio").checked(self.snap.ui_state.settings.mac_share_audio).color(c_blue())
+                    .on_click(move |value, _, _| audio.update_settings(|s| s.mac_share_audio = *value))))
     }
 
     pub(crate) fn render_local_host_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -250,7 +269,7 @@ impl GgycApp {
         let short_id = short_device_id(&device_id);
         let backend_sw = self.backend.clone();
         #[cfg(target_os = "macos")]
-        let view_only = !settings.mac_allow_input || !media_mac::host::input_access();
+        let view_only = self.snap.mac_input() != crate::backend::MacInputState::Ready;
         #[cfg(not(target_os = "macos"))]
         let view_only = false;
         #[cfg(target_os = "macos")]
@@ -266,7 +285,7 @@ impl GgycApp {
                 } => (
                     c_green_soft(),
                     c_green_text(),
-                    "等待连接".to_string(),
+                    if view_only { "等待连接 · 仅观看" } else { "等待连接" }.to_string(),
                     format!(
                         "{lan_addr}  ·  {}",
                         if *p2p_online { "P2P 在线" } else { "仅局域网" }
@@ -283,7 +302,7 @@ impl GgycApp {
                 } => (
                     c_rose_soft(),
                     c_rose(),
-                    if *is_probe { "正在测速" } else if view_only { "正在共享" } else { "正在被控" }.to_string(),
+                    if *is_probe { "正在测速" } else if view_only { "正在共享 · 仅观看" } else { "正在被控" }.to_string(),
                     format!("{lan_addr}  ·  {}", if *p2p_online { "P2P 在线" } else { "仅局域网" }),
                     Some((peer.clone(), *since_unix, *is_probe)),
                 ),
@@ -2283,11 +2302,18 @@ impl GgycApp {
                 #[cfg(target_os = "macos")]
                 let el = {
                     let b = self.backend.clone();
-                    el.child(tonal_block().p(px(0.0)).child(setting_toggle_row(
-                        "mac-keep-awake", IconName::Moon,
-                        "共享期间保持屏幕唤醒（下次连接生效）", s.mac_keep_awake, false,
-                        move |v| b.update_settings(|st| st.mac_keep_awake = v),
-                    )))
+                    let tray = self.backend.clone();
+                    el.child(tonal_block().p(px(0.0)).flex().flex_col()
+                        .child(setting_toggle_row(
+                            "mac-tray", IconName::Minimize2,
+                            "关闭主窗口后继续在菜单栏运行", s.minimize_to_tray, false,
+                            move |v| tray.update_settings(|st| st.minimize_to_tray = v),
+                        ))
+                        .child(setting_toggle_row(
+                            "mac-keep-awake", IconName::Moon,
+                            "共享期间保持屏幕唤醒（下次连接生效）", s.mac_keep_awake, true,
+                            move |v| b.update_settings(|st| st.mac_keep_awake = v),
+                        )))
                 };
                 el
             })

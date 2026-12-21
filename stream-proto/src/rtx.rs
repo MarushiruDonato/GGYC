@@ -468,6 +468,7 @@ pub struct FrameReassembler {
     tracked_span: u32,
     jitter_timeout: Duration,
     nack_cooldown: Duration,
+    repair_wait: Duration,
     need_keyframe: bool,
     awaiting_keyframe_since: Option<Instant>,
 
@@ -511,6 +512,7 @@ impl FrameReassembler {
             tracked_span: 0,
             jitter_timeout,
             nack_cooldown: Duration::from_millis(6),
+            repair_wait: Duration::ZERO,
             need_keyframe: false,
             awaiting_keyframe_since: Some(Instant::now()),
             max_seq_seen: None,
@@ -601,6 +603,45 @@ impl FrameReassembler {
 
     pub fn set_rtt(&mut self, rtt: Duration) {
         self.nack_cooldown = rtt.max(Duration::from_millis(6)).min(Duration::from_millis(40));
+        // 低延迟模式收到更新帧时通常只等 15 ms，公网补发还来不及往返。
+        // 给一次往返留出调度和排队余量，RTT 尖峰不能无限拉长等待。
+        self.repair_wait = if rtt <= Duration::from_millis(8) {
+            Duration::ZERO
+        } else {
+            rtt.saturating_add(Duration::from_millis(12)).min(Duration::from_millis(68))
+        };
+    }
+
+    fn incomplete_timeout(&self, has_newer_complete: bool, missing: usize) -> Duration {
+        let normal = if has_newer_complete { self.jitter_timeout / 2 } else { self.jitter_timeout };
+        // 仅为可补齐的小缺口预留一次补发。首发包全部丢失、已有更新关键帧、
+        // 已丢失参考帧或明确指定零等待时仍按原策略处理。完整帧不额外缓冲。
+        if self.jitter_timeout.is_zero() || self.awaiting_keyframe_since.is_some()
+            || missing > crate::fec::INTERFRAME_FEC_GROUP
+        {
+            return normal;
+        }
+        // 没有更新帧时，尾部分片的首次 NACK 要等半个抖动窗口才发出。
+        let detect = (self.jitter_timeout / 2).min(Duration::from_millis(20));
+        normal.max(detect + self.repair_wait)
+    }
+
+    // 首次补发也可能丢。只剩一两片、已经再次请求补发且两轮往返
+    // 预计在 100 ms 内时，等在途的包。额外给扫描定时器留一拍，
+    // 持续请求本身不能重置空闲计时，整帧的年龄上限也不变。
+    fn retry_in_flight(&self, frame: &PendingFrame, idle: Duration, now: Instant) -> bool {
+        let missing = frame.shard_count - frame.received_shards;
+        if self.awaiting_keyframe_since.is_some() || self.jitter_timeout.is_zero()
+            || self.repair_wait.is_zero() || self.repair_wait + self.nack_cooldown > Duration::from_millis(100)
+            || idle >= Duration::from_millis(110) || missing > 2 || frame.gaps.len() != missing
+        {
+            return false;
+        }
+        frame.gaps.iter().all(|&idx| {
+            let slot = &frame.slots[usize::from(idx)];
+            slot.nack_count >= 2
+                && slot.last_nack.is_some_and(|at| now.saturating_duration_since(at) < self.repair_wait)
+        })
     }
 
     fn record_primary_seq(&mut self, seq: u32, now: Instant) {
@@ -874,8 +915,8 @@ impl FrameReassembler {
                 head_age >= KEYFRAME_PATIENCE
             } else {
                 head_age >= MAX_INCOMPLETE_AGE
-                    || idle >= self.jitter_timeout
-                    || (has_newer_complete && idle >= self.jitter_timeout / 2)
+                    || (idle >= self.incomplete_timeout(has_newer_complete, head.shard_count - head.received_shards)
+                        && !self.retry_in_flight(head, idle, now))
             };
             if give_up {
                 let dropped = self.pending.remove(&head_id).unwrap();
@@ -1068,6 +1109,106 @@ mod tests {
         let (s, f) = packetize_frame(1, 0, Codec::H264, true, &[1u8; 2000], 1000, seq).unwrap();
         assert_eq!(deliver_all(r, s, f, now).len(), 1);
         assert!(r.awaiting_keyframe_since().is_none());
+    }
+
+    #[test]
+    fn newer_delta_waits_for_one_wan_repair_without_delaying_healthy_frames() {
+        let ms = Duration::from_millis;
+        let now = Instant::now();
+        let mut rx = FrameReassembler::new(ms(30));
+        rx.set_rtt(ms(36));
+        let mut seq = 1;
+        start_with_keyframe(&mut rx, &mut seq, now);
+        let (s, f) = packetize_frame(2, 0, Codec::H264, false, &[2; 5000], 1000, &mut seq).unwrap();
+        let mut cache = FrameSendCache::default();
+        cache.insert(2, s.clone(), now);
+        // 同组缺两片，单靠冗余无法恢复。下一帧先到了，旧逻辑会在 15 ms 后放弃。
+        for i in [0, 2, 4] {
+            rx.push_shard(s[i].clone(), now);
+        }
+        rx.push_fec(f[0].clone(), now);
+        let (_, nacks) = rx.tick(now + ms(5));
+        assert_eq!(nacks.len(), 1);
+        let (s, f) = packetize_frame(3, 0, Codec::H264, false, &[3; 1200], 1000, &mut seq).unwrap();
+        assert!(deliver_all(&mut rx, s, f, now + ms(17)).is_empty());
+        rx.tick(now + ms(30));
+        assert!(!rx.take_keyframe_request());
+        let repair = cache.handle_nack(&nacks[0]).remove(0);
+        let (frames, _) = rx.push_shard(repair, now + ms(41));
+        assert_eq!(frames.iter().map(|f| f.frame_id).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(frames[0].payload.as_ref(), &[2; 5000]);
+        let (s, f) = packetize_frame(4, 0, Codec::H264, false, &[4; 900], 1000, &mut seq).unwrap();
+        assert_eq!(deliver_all(&mut rx, s, f, now + ms(42)).len(), 1);
+        let stats = rx.stats(now + ms(42));
+        assert_eq!((stats.frames_dropped, stats.frames_skipped), (0, 0));
+        assert_eq!((stats.packets_recovered_rtx, stats.packets_recovered_fec), (1, 1));
+    }
+
+    #[test]
+    fn second_repair_can_save_a_small_gap_but_cannot_extend_its_own_deadline() {
+        let ms = Duration::from_millis;
+        let now = Instant::now();
+        for arrives in [true, false] {
+            let mut rx = FrameReassembler::new(ms(30));
+            rx.set_rtt(ms(40));
+            let mut seq = 1;
+            start_with_keyframe(&mut rx, &mut seq, now);
+            let (s, _) = packetize_frame(2, 0, Codec::H264, false, &[2; 3000], 1000, &mut seq).unwrap();
+            let mut cache = FrameSendCache::default();
+            cache.insert(2, s.clone(), now);
+            rx.push_shard(s[0].clone(), now);
+            rx.push_shard(s[2].clone(), now);
+            let (s, f) = packetize_frame(3, 0, Codec::H264, false, &[3; 900], 1000, &mut seq).unwrap();
+            assert!(deliver_all(&mut rx, s, f, now).is_empty());
+            let (_, first) = rx.tick(now + ms(5));
+            assert_eq!(first.len(), 1);
+            rx.tick(now + ms(25));
+            let (_, second) = rx.tick(now + ms(45));
+            assert_eq!(second.len(), 1);
+            for at in [60, 75] {
+                rx.tick(now + ms(at));
+                assert!(!rx.take_keyframe_request());
+            }
+            if arrives {
+                let repair = cache.handle_nack(&second[0]).remove(0);
+                let (frames, _) = rx.push_shard(repair, now + ms(90));
+                assert_eq!(frames.iter().map(|f| f.frame_id).collect::<Vec<_>>(), [2, 3]);
+                assert_eq!(rx.stats(now + ms(90)).frames_dropped, 0);
+            } else {
+                rx.tick(now + ms(90));
+                rx.tick(now + ms(109));
+                assert!(!rx.take_keyframe_request());
+                rx.tick(now + ms(110));
+                assert!(rx.take_keyframe_request());
+                assert_eq!(rx.stats(now + ms(110)).frames_dropped, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn repair_window_is_bounded_and_does_not_delay_unrecoverable_gaps() {
+        let ms = Duration::from_millis;
+        let now = Instant::now();
+        let mut rx = FrameReassembler::new(ms(30));
+        let mut seq = 1;
+        start_with_keyframe(&mut rx, &mut seq, now);
+        for rtt in [1, 6, 8] {
+            rx.set_rtt(ms(rtt));
+            assert_eq!(rx.incomplete_timeout(true, 2), ms(15));
+        }
+        rx.set_rtt(ms(350));
+        assert_eq!(rx.incomplete_timeout(true, 100), ms(15));
+        assert_eq!(rx.incomplete_timeout(false, 100), ms(30));
+        let (s, _) = packetize_frame(2, 0, Codec::H264, false, &[2; 3000], 1000, &mut seq).unwrap();
+        rx.push_shard(s[0].clone(), now);
+        for i in 1..=9 {
+            rx.tick(now + ms(10 * i));
+        }
+        assert!(rx.take_keyframe_request());
+        assert_eq!(rx.stats(now + ms(90)).frames_dropped, 1);
+        assert_eq!(rx.incomplete_timeout(true, 1), ms(15));
+        rx.set_jitter_timeout(Duration::ZERO);
+        assert_eq!(rx.incomplete_timeout(false, 1), Duration::ZERO);
     }
 
     /// 控制端自己卡了 60 ms：这期间 P 帧的后半截还在接收缓冲里，恢复后不能先把它判成超时丢掉。

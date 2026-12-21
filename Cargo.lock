@@ -4652,6 +4652,7 @@ dependencies = [
  "diag",
  "gstreamer",
  "gstreamer-app",
+ "pkg-config",
  "serde_json",
  "stream-client",
  "stream-host",

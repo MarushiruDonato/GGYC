@@ -168,7 +168,7 @@ impl Render for PromptDialog {
                 "取消",
                 "确认重启".into(),
             ),
-            PromptKind::AllowIncoming { peer, view_only, .. } => (
+            PromptKind::AllowIncoming { peer, view_only, system_audio, .. } => (
                 IconName::Shield,
                 c_blue(),
                 c_blue_soft(),
@@ -182,7 +182,12 @@ impl Render for PromptDialog {
                     div()
                         .text_sm()
                         .text_color(c_ink_sub())
-                        .child(if *view_only { "对方只能观看屏幕，不能操作键鼠。不认识的请求请拒绝。" } else { "允许后对方能看到本机画面并操作键鼠。不认识的请求请拒绝。" })
+                        .child(match (*view_only, *system_audio) {
+                            (true, false) => "对方只能观看屏幕，不能操作键鼠。不认识的请求请拒绝。",
+                            (true, true) => "对方可观看屏幕并收听系统声音，不能操作键鼠。不认识的请求请拒绝。",
+                            (false, false) => "对方可观看屏幕并操作键鼠。不认识的请求请拒绝。",
+                            (false, true) => "对方可观看屏幕、收听系统声音并操作键鼠。不认识的请求请拒绝。",
+                        })
                         .into_any_element(),
                     div()
                         .text_xs()
@@ -318,7 +323,9 @@ impl Render for PromptDialog {
 /// 只开这一个弹窗（主屏幕中间），选完就退出，返回用户是否允许。
 pub fn run_prompt_allow(peer: String, timeout_secs: u32) -> bool {
     let (reply, mut rx) = oneshot::channel();
-    let req = PromptRequest { kind: PromptKind::AllowIncoming { peer, timeout_secs, view_only: false }, reply };
+    let req = PromptRequest { kind: PromptKind::AllowIncoming {
+        peer, timeout_secs, view_only: false, system_audio: cfg!(target_os = "windows"),
+    }, reply };
     gpui_kit::application().with_assets(super::AppAssets).run(move |cx| {
         gpui_kit::init(cx);
         gpui_kit::component::Theme::update(cx, |theme| {
@@ -351,7 +358,9 @@ mod tests {
         assert!(!label.contains(['\n', '\u{202e}']));
         assert!(label.ends_with("（局域网，未配对）"));
         let raw = "界".repeat(500);
-        let direct = PromptKind::AllowIncoming { peer: raw.clone(), timeout_secs: 30, view_only: false };
+        let direct = PromptKind::AllowIncoming {
+            peer: raw.clone(), timeout_secs: 30, view_only: false, system_audio: cfg!(target_os = "windows"),
+        };
         assert_eq!(dialog_height(&direct), 296.0);
         for (len, height) in [(0, 304.0), (1, 326.0), (5, 414.0), (1000, 414.0)] {
             let found = stream_proto::LoopDetected { path: vec![raw.clone(); len] };
