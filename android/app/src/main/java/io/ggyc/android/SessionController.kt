@@ -153,6 +153,7 @@ internal class SessionController(private val app: GgycApp) {
 
     private fun connect(retry: Int) {
         cancelAttempt()
+        router.textSender = null
         val current = state ?: return
         lastPresentedEpoch = -1L
         state = current.copy(
@@ -188,6 +189,10 @@ internal class SessionController(private val app: GgycApp) {
         val s = state ?: return
         when (e.text("kind")) {
             "progress" -> state = s.copy(step = e.optInt("step"), message = e.text("text"))
+            "input_capabilities" -> {
+                val id = s.id
+                router.textSender = if (e.optBoolean("unicode")) { text -> sendText(id, text) } else null
+            }
             "linked" -> {
                 verified = e.optBoolean("verified") && pairedId != null
                 state = s.copy(route = e.text("route"), rounds = e.optInt("rounds"), warning = e.text("warning"))
@@ -332,9 +337,18 @@ internal class SessionController(private val app: GgycApp) {
         state?.let { Bridge.action(it.id, "foreground", "enabled" to enabled) }
     }
 
+    private fun canControl(s: SessionState) = foreground && s.connected && s.mode != ControlMode.Watch
+
+    private fun sendText(id: Long, text: String): Boolean {
+        val s = state ?: return false
+        if (id != s.id || !canControl(s) || !Bridge.action(id, "text", "text" to text)) return false
+        lastInput = SystemClock.elapsedRealtime()
+        return true
+    }
+
     fun input(kind: Int, a: Int = 0, b: Int = 0): Boolean {
         val s = state ?: return false
-        if (kind != 5 && (!foreground || !s.connected || s.mode == ControlMode.Watch)) return false
+        if (kind != 5 && !canControl(s)) return false
         if (s.id == 0L || !Native.input(s.id, kind, a, b)) return false
         if (kind != 5) lastInput = SystemClock.elapsedRealtime()
         return true

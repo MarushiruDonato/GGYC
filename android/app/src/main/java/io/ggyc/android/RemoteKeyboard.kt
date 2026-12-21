@@ -1,14 +1,6 @@
 package io.ggyc.android
 
-import android.content.Context
 import android.os.SystemClock
-import android.text.InputType
-import android.view.KeyEvent
-import android.view.View
-import android.view.inputmethod.BaseInputConnection
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputConnection
-import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -23,60 +15,6 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-
-// 只由 AndroidView 创建，输入路由由当前会话注入。
-@android.annotation.SuppressLint("ViewConstructor")
-private class RemoteEditor(context: Context, val router: InputRouter) : View(context) {
-    init {
-        isFocusable = true
-        isFocusableInTouchMode = true
-        importantForAutofill = IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-    }
-
-    override fun onCheckIsTextEditor() = true
-
-    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
-            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN or
-            EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or EditorInfo.IME_ACTION_NONE
-        return object : BaseInputConnection(this, false) {
-            override fun setComposingText(text: CharSequence?, newCursorPosition: Int) = true
-
-            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                if (text != null && !router.type(text)) context.toast("请切换到英文键盘，用远程电脑的输入法输入中文")
-                return true
-            }
-
-            override fun sendKeyEvent(event: KeyEvent): Boolean {
-                val code = Hid.android(event.keyCode) ?: return false
-                router.key(code, event.action == KeyEvent.ACTION_DOWN)
-                return true
-            }
-
-            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                repeat(beforeLength.coerceIn(0, 64)) { router.tap(42) }
-                repeat(afterLength.coerceIn(0, 64)) { router.tap(76) }
-                return true
-            }
-
-            override fun performEditorAction(actionCode: Int): Boolean {
-                router.tap(40)
-                return true
-            }
-        }
-    }
-
-    fun show() {
-        requestFocus()
-        post { if (isAttachedToWindow) context.getSystemService(InputMethodManager::class.java).showSoftInput(this, 0) }
-    }
-
-    fun hide() {
-        context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(windowToken, 0)
-        clearFocus()
-    }
-}
 
 private val keys = listOf(
     "Esc" to 41, "Tab" to 43, "Ctrl" to CTRL, "Alt" to ALT, "Shift" to SHIFT, "Win" to WIN,
@@ -107,7 +45,9 @@ internal fun rememberKeyFeedback(enabled: Boolean): () -> Unit {
 }
 
 @Composable
-internal fun KeyStrip(input: InputRouter, ime: Boolean, keyHaptics: Boolean, close: () -> Unit) {
+internal fun KeyStrip(
+    input: InputRouter, ime: Boolean, keyHaptics: Boolean, ready: Boolean = true, close: () -> Unit,
+) {
     val feedback = rememberKeyFeedback(keyHaptics)
     var combo by remember { mutableStateOf(!ime) }
     val density = androidx.compose.ui.platform.LocalDensity.current
@@ -124,10 +64,20 @@ internal fun KeyStrip(input: InputRouter, ime: Boolean, keyHaptics: Boolean, clo
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (ime) {
+            var composing by remember(input) { mutableStateOf("") }
             AndroidView(
-                factory = { RemoteEditor(it, input).also { v -> v.show() } },
+                factory = { RemoteEditor(it, input) { value -> composing = value }.also { v -> v.show() } },
+                update = { it.updateInputMode(ready) },
                 modifier = Modifier.size(1.dp), onRelease = { it.hide() },
             )
+            if (composing.isNotEmpty()) {
+                Label(composing, 13, Cyan, modifier = Modifier.widthIn(max = 100.dp).padding(horizontal = 6.dp))
+            }
+        }
+        if (!ready) {
+            Label("画面恢复后可继续输入", 13, palette.sub, modifier = Modifier.weight(1f).padding(start = 10.dp))
+            Tool(Glyph.Close, "关闭键盘", compact = true) { feedback(); close() }
+            return@Row
         }
         Row(
             Modifier.weight(1f).horizontalScroll(rememberScrollState()),

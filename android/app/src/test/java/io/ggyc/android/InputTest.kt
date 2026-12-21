@@ -38,6 +38,32 @@ class InputTest {
         assertNull(Hid.android(KeyEvent.KEYCODE_HOME))
     }
 
+    @Test fun committedTextUsesTheCurrentHostAndModifiersStillSendPhysicalKeys() {
+        val text = mutableListOf<String>()
+        input.textSender = { text.add(it) }
+        assertTrue(input.type("手机手机 🦀 A!"))
+        assertTrue(input.type("A"))
+        assertTrue(input.type("A"))
+        assertTrue(input.type(""))
+        assertEquals(listOf("手机手机 🦀 A!", "A", "A"), text)
+        assertTrue(sent.isEmpty())
+        input.modifier(CTRL, 120)
+        assertTrue(input.type("c"))
+        assertEquals(listOf(CTRL, 6, 6, CTRL), sent.map { it.second })
+        assertNull(input.latch(CTRL))
+        assertTrue(input.type("电脑"))
+        assertEquals("电脑", text.last())
+        sent.clear()
+        input.textSender = { false }
+        assertFalse(input.type("a"))
+        assertTrue(sent.isEmpty())
+        input.textSender = null
+        assertFalse(input.type("a字"))
+        assertTrue(sent.isEmpty())
+        assertTrue(input.type("a"))
+        assertEquals(listOf(4, 4), sent.map { it.second })
+    }
+
     @Test fun onceReleasesAfterKeyUpAndDoubleTapLocksUntilReleased() {
         input.modifier(CTRL, 100)
         assertEquals(Latch.Once, input.latch(CTRL))

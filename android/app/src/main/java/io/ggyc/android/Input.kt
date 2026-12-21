@@ -70,7 +70,7 @@ internal const val SHIFT = 0xe1
 internal const val ALT = 0xe2
 internal const val WIN = 0xe3
 
-/** USB HID keyboard page. 只发送按键，不将输入法提交的文字写入远程剪贴板。 */
+/** USB HID keyboard page。外接键盘、快捷键和旧版主机使用物理键码。 */
 internal object Hid {
     fun android(code: Int): Int? = when (code) {
         in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 4 + code - KeyEvent.KEYCODE_A
@@ -150,7 +150,10 @@ internal class InputRouter(
     var y by mutableFloatStateOf(.5f)
         private set
     var view by mutableStateOf(Viewport())
+    // 只有当前会话的主机明确支持 Unicode 输入时才设置，重连后重新协商。
+    var textSender: ((String) -> Boolean)? by mutableStateOf(null)
     private val modifiers = mutableStateMapOf<Int, Latch>()
+    val hasModifiers get() = modifiers.isNotEmpty()
     private var lastModifier = 0
     private var lastPress = 0L
     private var wheelX = 0f
@@ -228,6 +231,9 @@ internal class InputRouter(
     }
 
     fun type(text: CharSequence): Boolean {
+        if (text.isEmpty()) return true
+        // Ctrl+C 等是按键而非文字。未知主机只走原来的 HID 路径，先检查整段，避免只发出英文前缀。
+        if (modifiers.isEmpty()) textSender?.let { return it(text.toString()) }
         val keys = text.map { Hid.character(it) ?: return false }
         keys.forEach { (hid, shift) ->
             if (shift) chord(SHIFT, hid) else tap(hid)

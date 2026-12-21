@@ -55,7 +55,9 @@ internal fun SessionScreen(
         }
     }
     LaunchedEffect(state.phase, pip) {
-        if (!state.connected || pip) open(Panel.None)
+        // 同一会话短暂重建画面时保持输入框挂载。新会话、画中画和结束会话仍收起键盘。
+        val recoveringWithIme = state.phase == Phase.Recovering && panel == Panel.Keyboard
+        if (pip || (!state.connected && !recoveringWithIme)) open(Panel.None)
     }
     BackHandler(enabled = panel != Panel.None) { open(Panel.None) }
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
@@ -82,9 +84,9 @@ internal fun SessionScreen(
                 if (!keyboard) PortraitPad(Modifier.weight(1f), state, input, controller, ::open, rotate)
                 else Spacer(Modifier.weight(1f))
             }
-            if (keyboard && state.connected && !pip) {
+            if (keyboard && (state.connected || state.phase == Phase.Recovering) && !pip) {
                 Box(Modifier.navigationBarsPadding().displayCutoutPadding()) {
-                    KeyStrip(input, panel == Panel.Keyboard, controller.settings.keyHaptics) { open(Panel.None) }
+                    KeyStrip(input, panel == Panel.Keyboard, controller.settings.keyHaptics, state.connected) { open(Panel.None) }
                 }
             }
         }
