@@ -21,7 +21,7 @@ import androidx.compose.ui.unit.dp
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun DeviceList(vm: MainModel) {
-    val online = vm.online
+    val online = vm.devices.filter { vm.presence(it.id).reachable }.map { it.id }.toSet()
     val sorted = vm.devices.sortedByDescending { it.id in online }
     var pulled by remember { mutableStateOf(false) }
     val list = rememberLazyListState()
@@ -79,44 +79,47 @@ internal fun DeviceList(vm: MainModel) {
 
 @Composable
 private fun DeviceCard(vm: MainModel, d: Device, compact: Boolean) {
-    val online = d.id in vm.online
+    val presence = vm.presence(d.id)
+    val online = presence.reachable
     val active = d.id == vm.selected
     val link = vm.link(d.id)
     val connect = LocalConnect.current
     Row(
         Modifier.fillMaxWidth().clip(CardShape).background(if (active) palette.blue.copy(.08f) else palette.block)
-            .clickable { vm.selected = d.id }.padding(start = 12.dp, end = 7.dp, top = 10.dp, bottom = 10.dp),
+            .clickable {
+                vm.selected = d.id
+                vm.checkPresence()
+            }.padding(start = 12.dp, end = 7.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
         if (!compact) MonitorBadge(online)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Label(d.name, 15, if (online) palette.ink else palette.sub, true, modifier = Modifier.weight(1f, false))
-                Dot(if (online) palette.green else palette.muted.copy(.42f))
+                Dot(when (presence) {
+                    DevicePresence.BUSY, DevicePresence.TESTING, DevicePresence.NOT_PAIRED, DevicePresence.REVOKED -> palette.amber
+                    else -> if (online) palette.green else palette.muted.copy(.42f)
+                })
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (online) {
-                    Label(link?.route ?: "在线", 11, if (link?.route == "公网直连") palette.blue else palette.successText, true)
-                    if (link != null && !compact) Label("上次 ${link.height.resolution()} ${link.fps} fps", 11, palette.muted)
-                    else if (link?.rtt != null) Label(link.rtt.metric(" ms"), 10, palette.sub, mono = true)
-                } else {
-                    Label(if (vm.refreshing) "检测中…" else "离线", 12, palette.muted)
-                    Label(d.id.shortId(), 11, palette.muted, mono = true)
+                Label(presence.label, 11, when {
+                    presence.pairingNotice != null -> palette.warnText
+                    online -> palette.successText
+                    else -> palette.muted
+                }, true)
+                if (!compact && link != null && presence == DevicePresence.AVAILABLE) {
+                    Label("上次 ${link.route}", 11, palette.muted)
                 }
             }
         }
         if (!compact && online && link?.rtt != null) {
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Signal(link.rtt)
-                Label(link.rtt.metric(" ms"), 10, palette.sub, mono = true)
+                Label("上次 ${link.rtt.metric(" ms", 0)}", 10, palette.sub, mono = true)
             }
         }
-        if (online) {
-            Tool(Glyph.Pointer, "远程控制 ${d.name}", background = palette.blue, tint = Color.White) {
-                connect(Target(d.name, d.id), false)
-            }
-        } else {
-            Tool(Glyph.Next, "设备详情 ${d.name}", background = palette.selected) { vm.selected = d.id }
+        Tool(Glyph.Pointer, "远程控制 ${d.name}", background = palette.blue, tint = Color.White) {
+            connect(Target(d.name, d.id), false)
         }
     }
 }
@@ -125,7 +128,8 @@ private fun DeviceCard(vm: MainModel, d: Device, compact: Boolean) {
 internal fun DeviceDetail(vm: MainModel, d: Device, wide: Boolean) {
     val context = LocalContext.current
     val connect = LocalConnect.current
-    val online = d.id in vm.online
+    val presence = vm.presence(d.id)
+    val online = presence.reachable
     val link = vm.link(d.id)
     var menu by remember { mutableStateOf(false) }
     Column(
@@ -149,7 +153,11 @@ internal fun DeviceDetail(vm: MainModel, d: Device, wide: Boolean) {
         Column {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                 Label(d.name, 21, bold = true, modifier = Modifier.weight(1f, false), lines = 2)
-                Tag(if (online) "在线" else "离线", if (online) palette.successText else palette.muted)
+                Tag(presence.label, when {
+                    presence.pairingNotice != null -> palette.warnText
+                    online -> palette.successText
+                    else -> palette.muted
+                })
             }
             Row(
                 Modifier.clip(ButtonShape).clickable { context.copyText(d.id) }.height(40.dp),
@@ -157,6 +165,12 @@ internal fun DeviceDetail(vm: MainModel, d: Device, wide: Boolean) {
             ) {
                 Label(d.id.shortId(), 13, palette.muted, mono = true)
                 Symbol(Glyph.Copy, size = 15.dp, label = "复制设备 ID")
+            }
+        }
+        presence.pairingNotice?.let { notice ->
+            Block(gap = 6.dp, padding = 12.dp) {
+                Label(notice, 13, palette.warnText, lines = 4)
+                Action("重新配对", icon = Glyph.Plus, compact = true) { vm.showPair() }
             }
         }
         if (!wide && vm.ggyc.session.state != null) ActiveSession(vm)

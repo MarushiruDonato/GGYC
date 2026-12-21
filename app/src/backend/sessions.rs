@@ -96,6 +96,26 @@ impl ActiveSession {
         let _ = self.window.set(Arc::downgrade(handle));
     }
 
+    pub(super) fn device_id(&self) -> Option<peerlink::EndpointId> {
+        self.target.device_id()?.parse().ok()
+    }
+
+    pub(super) fn activity(&self) -> Option<peerlink::presence::Activity> {
+        use peerlink::presence::Activity;
+        #[cfg(target_os = "windows")]
+        if let Some(window) = self.window.get() {
+            use media_win::SessionStage;
+            return match window.upgrade()?.stage() {
+                SessionStage::Streaming => Some(Activity::Connected),
+                SessionStage::Connecting { .. } => Some(Activity::Connecting),
+                SessionStage::Reconnecting { .. } | SessionStage::Recovering { .. } => Some(Activity::Reconnecting),
+                SessionStage::Failed { .. } | SessionStage::Ended { .. } => None,
+            };
+        }
+        // Reserved, still opening the window.
+        Some(Activity::Connecting)
+    }
+
     pub(crate) fn activate(&self) {
         #[cfg(target_os = "windows")]
         if let Some(window) = self.window.get().and_then(std::sync::Weak::upgrade) {

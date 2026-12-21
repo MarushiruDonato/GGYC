@@ -250,6 +250,7 @@ dependencies = [
  "clap",
  "diag",
  "gpui-kit",
+ "iroh",
  "media-mac",
  "media-win",
  "parking_lot",

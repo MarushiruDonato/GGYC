@@ -44,6 +44,13 @@ fn local_timestamp() -> u64 {
 
 type Revocations = BTreeMap<String, u64>;
 
+/// Only an explicit local revocation can tell a former peer it was removed.
+pub(crate) enum PeerAccess {
+    Paired(Device),
+    Revoked,
+    Unknown,
+}
+
 impl Device {
     fn revoked(&self, removed: &Revocations) -> bool {
         !removed.is_empty() && std::iter::once(self.id).chain(self.controller_id).any(|id| {
@@ -205,8 +212,8 @@ impl Store {
         Ok(key)
     }
 
-    // Only the agent writes this file. A different user's stale device list
-    // must never restore a revoked grant, even after restarting the service.
+    // Each identity persists its own denials. A different user's stale device
+    // list must never restore a revoked grant, even after restarting the service.
     fn revocations(&self) -> Result<Revocations> {
         match fs::read(self.dir.join("revocations.json")) {
             Ok(data) => serde_json::from_slice(&data).context("已撤销授权列表损坏"),
@@ -215,11 +222,31 @@ impl Store {
         }
     }
 
-    pub fn devices(&self) -> Result<Vec<Device>> {
+    fn current_devices(&self) -> Result<(Vec<Device>, Revocations)> {
         let mut devices = self.device_records()?;
         let removed = self.revocations()?;
         devices.retain(|d| !d.revoked(&removed));
-        Ok(devices)
+        Ok((devices, removed))
+    }
+
+    pub fn devices(&self) -> Result<Vec<Device>> {
+        Ok(self.current_devices()?.0)
+    }
+
+    /// A controller with no remaining devices may still need to answer a
+    /// previous peer's query. A fresh install need not start a responder.
+    pub fn has_revocations(&self) -> Result<bool> {
+        Ok(!self.revocations()?.is_empty())
+    }
+
+    pub(crate) fn peer_access(&self, id: EndpointId) -> Result<PeerAccess> {
+        let (devices, removed) = self.current_devices()?;
+        // Re-pairing supersedes the tombstone. Never reveal other identities.
+        Ok(match devices.into_iter().find(|d| d.is(id)) {
+            Some(device) => PeerAccess::Paired(device),
+            None if removed.contains_key(&id.to_string()) => PeerAccess::Revoked,
+            None => PeerAccess::Unknown,
+        })
     }
 
     fn device_records(&self) -> Result<Vec<Device>> {
@@ -343,6 +370,10 @@ impl Store {
             return Ok(0);
         }
         let _lock = self.lock()?;
+        self.remove_locked(ids)
+    }
+
+    fn remove_locked(&self, ids: &[(EndpointId, Option<u64>)]) -> Result<usize> {
         let mut devices = self.device_records()?;
         let before = devices.len();
         let mut revoked = self.revocations()?;
@@ -376,9 +407,7 @@ impl Store {
     pub fn remove_device(&self, query: &str) -> Result<Device> {
         let _lock = self.lock()?;
         let target = self.find(query)?;
-        let mut devices = self.devices()?;
-        devices.retain(|d| d.id != target.id);
-        self.save_devices(&devices)?;
+        self.remove_locked(&[(target.id, None)])?;
         Ok(target)
     }
 
@@ -426,6 +455,11 @@ impl Store {
             [] => bail!("设备列表里没有 “{query}”，先用 pair 命令配对"),
             _ => bail!("“{query}” 匹配到多台设备，请写完整名字"),
         }
+    }
+
+    /// 已知完整的被控 ID 时只接受精确匹配。设备名、ID 前缀和主控身份不能替代它。
+    pub fn paired_host(&self, id: EndpointId) -> Result<Device> {
+        self.devices()?.into_iter().find(|d| d.id == id).context("此设备已取消配对")
     }
 
     /// 按身份查找（被控身份和主控身份都算）。

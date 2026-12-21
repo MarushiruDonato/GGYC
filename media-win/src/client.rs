@@ -2169,6 +2169,11 @@ impl WinSessionHandle {
         }
     }
 
+    /// A window may stay open on failure. Only Streaming has decoded video.
+    pub fn stage(&self) -> SessionStage {
+        self.shared.stage.lock().clone()
+    }
+
     pub fn set_stage(&self, stage: SessionStage) {
         self.shared.set_stage(stage);
     }

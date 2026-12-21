@@ -35,13 +35,7 @@ const FLASH_BANNER_SECS: u64 = 4;
 /// 配对码等待时连不上信令服务器的提示。
 const OFFLINE_NOTE: &str = "暂未连上信令服务器，对方可能找不到本机";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeviceOnline {
-    Unknown,
-    Checking,
-    Online,
-    Offline,
-}
+pub use peerlink::presence::DeviceStatus as DeviceOnline;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HostStatus {
@@ -164,6 +158,7 @@ pub struct BackendSnapshot {
     pub newly_paired_device: Option<String>,
     /// 局域网自动发现的结果。
     pub lan_found: Vec<stream_proto::discovery::FoundHost>,
+    lan_scanned_at: Option<Instant>,
     /// 正在查找局域网主机。
     pub lan_scanning: bool,
     /// 至少查找完成过一次（区分“还没找”和“找了没有”）。
@@ -173,6 +168,10 @@ pub struct BackendSnapshot {
 }
 
 impl BackendSnapshot {
+    pub fn lan_hint(&self, id: &str) -> Option<stream_proto::discovery::LanHint> {
+        stream_proto::discovery::LanHint::find(&self.lan_found, id, self.lan_scanned_at?)
+    }
+
     /// 网络测试需独占带宽，安装更新也会断开所有主控和被控会话。
     pub(crate) fn has_session(&self) -> bool {
         !self.active_sessions.is_empty()
@@ -194,7 +193,7 @@ pub struct Backend {
     /// 本地取消配对要先持久化待撤销项再删设备。同步线程不得把中间状态误判成重新配对。
     device_sync: Mutex<()>,
     pub(crate) changed: Arc<Notify>,
-    online_probe: Arc<tokio::sync::Semaphore>,
+    presence: Mutex<peerlink::presence::Presence>,
     pair_generation: std::sync::atomic::AtomicU64,
     join_generation: std::sync::atomic::AtomicU64,
     pair_join_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -343,6 +342,7 @@ impl Backend {
             open_diagnostics_flag: false,
             newly_paired_device: None,
             lan_found: Vec::new(),
+            lan_scanned_at: None,
             lan_scanning: false,
             lan_scanned: false,
             link_test: None,
@@ -353,7 +353,7 @@ impl Backend {
             writer: persistence::StateWriter::new(store.dir())?,
             device_sync: Mutex::new(()),
             changed: Arc::new(Notify::new()),
-            online_probe: Arc::new(tokio::sync::Semaphore::new(1)),
+            presence: Mutex::default(),
             pair_generation: 0.into(),
             join_generation: 0.into(),
             pair_join_task: Mutex::new(None),
@@ -386,8 +386,6 @@ impl Backend {
         if cfg!(target_os = "windows") && backend.snapshot().ui_state.settings.allow_host {
             backend.start_host();
         }
-        // 启动后异步刷新一次已配对设备在线状态
-        backend.probe_online_all();
         Ok(backend)
     }
 
@@ -551,7 +549,13 @@ impl Backend {
                 link.send(crate::agent::ToAgent::UpsertDevices { devices: batch.to_vec() });
             }
         }
-        self.snap.lock().devices = devices;
+        {
+            let mut snap = self.snap.lock();
+            let mut presence = self.presence.lock();
+            presence.retain_devices(&devices);
+            snap.devices = devices;
+            snap.online_map = presence.statuses(Instant::now());
+        }
         drop(sync);
         #[cfg(target_os = "windows")]
         self.sync_legacy_host();
@@ -566,7 +570,8 @@ impl Backend {
 
     pub fn unpair_device(self: &Arc<Self>, id_str: &str) -> Result<Device> {
         let sync = self.device_sync.lock();
-        let device = self.store.find(id_str)?;
+        // A display name may itself look like another device's full ID.
+        let device = self.store.paired_host(id_str.parse().context("被控设备 ID 无效")?)?;
         // 撤销以用户取消配对的这一刻为准：服务晚些才收到时，期间别的账户重新配对的记录不受影响。
         let at = peerlink::store::timestamp_ns().max(device.paired_at_ns);
         let ids: Vec<peerlink::EndpointId> = std::iter::once(device.id).chain(device.controller_id).collect();
@@ -600,40 +605,62 @@ impl Backend {
         }
     }
 
-    /// 轻量探测所有已配对设备在线状态。
     pub fn probe_online_all(self: &Arc<Self>) {
-        let Ok(permit) = self.online_probe.clone().try_acquire_owned() else { return };
-        let devices = {
-            let mut s = self.snap.lock();
-            let ids: std::collections::HashSet<_> = s.devices.iter().map(|d| d.id).collect();
-            for id in &ids { s.online_map.entry(id.to_string()).or_insert(DeviceOnline::Checking); }
-            ids
+        self.probe_due(None, true);
+    }
+
+    /// The main window drives this only while visible. Never hold a lock
+    /// across network I/O or create a second identity endpoint for probing.
+    pub fn probe_due(self: &Arc<Self>, selected: Option<&str>, force: bool) {
+        use peerlink::{presence::Activity, tunnel::{ProbeResult, probe_presence}};
+        let (tickets, changed, scan) = {
+            let mut snap = self.snap.lock();
+            let mut presence = self.presence.lock();
+            let now = Instant::now();
+            let tickets = presence.schedule(&snap.devices, |id| {
+                if let Some(test) = &snap.link_test
+                    && test.device_id == id && test.outcome == LinkTestOutcome::Running
+                {
+                    return Some(if test.route.is_some() { Activity::Testing } else { Activity::Connecting });
+                }
+                snap.active_sessions.for_device(id)?.activity()
+            }, selected, force, now);
+            let states = presence.statuses(now);
+            let mut changed = snap.online_map != states;
+            if changed { snap.online_map = states; }
+            let stale = snap.lan_scanned_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+            if stale && !snap.lan_found.is_empty() {
+                snap.lan_found.clear();
+                changed = true;
+            }
+            // No periodic broadcast for the whole list. Look locally when
+            // the selected machine has no confirmed signaling route.
+            let scan = stale && !snap.lan_scanning && selected.is_some_and(|id| {
+                matches!(snap.online_map.get(id), Some(DeviceOnline::Unreachable | DeviceOnline::Retrying
+                    | DeviceOnline::LocalUnavailable | DeviceOnline::Unsupported))
+            });
+            (tickets, changed, scan)
         };
-        if devices.is_empty() { return; }
-        self.bump();
+        if scan { self.scan_lan(); }
+        if changed { self.bump(); }
+        if tickets.is_empty() { return; }
         let this = self.clone();
         self.rt.spawn(async move {
-            let _permit = permit;
-            let ep = signal_endpoint(&this.signal, &this.store).await.ok();
-            let mut jobs = tokio::task::JoinSet::new();
-            for id in devices {
-                if jobs.len() >= 8 { jobs.join_next().await; }
-                let ep = ep.clone();
+            let ep = tokio::time::timeout(Duration::from_secs(8), signal_endpoint(&this.signal, &this.store))
+                .await.ok().and_then(Result::ok);
+            for ticket in tickets {
                 let this = this.clone();
-                jobs.spawn(async move {
-                    let online = match ep {
-                        Some(ep) => peerlink::tunnel::probe_online(&ep, id).await,
-                        None => false,
+                let ep = ep.clone();
+                tokio::spawn(async move {
+                    let result = match ep {
+                        Some(ep) => probe_presence(&ep, ticket.id).await,
+                        None => ProbeResult::LocalUnavailable,
                     };
-                    let mut snap = this.snap.lock();
-                    if snap.devices.iter().any(|d| d.id == id) {
-                        snap.online_map.insert(id.to_string(), if online { DeviceOnline::Online } else { DeviceOnline::Offline });
-                        drop(snap);
-                        this.bump();
-                    }
+                    // The next visible tick merges the result with the live
+                    // window state. A hidden window need not wake or redraw.
+                    this.presence.lock().finish(ticket, result, Instant::now());
                 });
             }
-            while jobs.join_next().await.is_some() {}
         });
     }
 
@@ -648,14 +675,23 @@ impl Backend {
         self.bump();
         let this = self.clone();
         self.rt.spawn(async move {
-            let found = stream_proto::discovery::discover(Duration::from_millis(1500)).await;
+            let ids = this.self_hop().ids;
+            let found = stream_proto::discovery::discover_others(Duration::from_millis(1500), &ids).await;
             let mut s = this.snap.lock();
             match found {
-                Ok(found) => s.lan_found = found,
-                Err(err) => diag::warn!("gui: LAN scan failed: {err:#}"),
+                Ok(mut found) => {
+                    // 服务可能在扫描期间刚刚报来它的被控身份。
+                    found.retain(|h| h.device_id != s.local_device_id);
+                    s.lan_found = found;
+                }
+                Err(err) => {
+                    s.lan_found.clear();
+                    diag::warn!("gui: LAN scan failed: {err:#}");
+                }
             }
             s.lan_scanning = false;
             s.lan_scanned = true;
+            s.lan_scanned_at = Some(Instant::now());
             drop(s);
             this.bump();
         });
@@ -893,7 +929,7 @@ impl Backend {
         };
         let connect = async {
             let endpoint = signal_endpoint(&self.signal, &self.store).await?;
-            peerlink::tunnel::connect(&endpoint, &self.store, &device.id.to_string(), stream_transport_config(), &sink).await
+            peerlink::tunnel::connect_by_id(&endpoint, &self.store, device.id, stream_transport_config(), &sink).await
         };
         let (tunnel, punch) = tokio::select! {
             _ = cancel.cancelled() => return Ok(LinkTestOutcome::Cancelled),
@@ -1186,7 +1222,10 @@ impl Backend {
                         if show_agent_status(legacy_busy) {
                             s.host_status = st.host;
                         }
-                        s.local_device_id = st.host_id;
+                        if s.local_device_id != st.host_id {
+                            s.lan_found.retain(|h| h.device_id != st.host_id);
+                            s.local_device_id = st.host_id;
+                        }
                         // 服务的临时连接码只放在显示用的字段里，不写进界面自己的状态（会被存进 ui-state.json）
                         s.service_temp_code = st.temp_code;
                     }
@@ -1456,7 +1495,13 @@ impl Backend {
                 return;
             }
             match s.active_sessions.reserve(&target) {
-                Ok(session) => session,
+                Ok(session) => {
+                    if let Some(id) = session.device_id() {
+                        self.presence.lock().forget(id);
+                        s.online_map.insert(id.to_string(), DeviceOnline::Connecting);
+                    }
+                    session
+                }
                 Err(existing) => {
                     drop(s);
                     existing.activate();
@@ -1473,7 +1518,13 @@ impl Backend {
         }
         impl Drop for SessionGuard {
             fn drop(&mut self) {
-                self.backend.snap.lock().active_sessions.remove(&self.session);
+                let mut snap = self.backend.snap.lock();
+                snap.active_sessions.remove(&self.session);
+                if let Some(id) = self.session.device_id() {
+                    self.backend.presence.lock().forget(id);
+                    snap.online_map.remove(&id.to_string());
+                }
+                drop(snap);
                 self.backend.bump();
             }
         }
@@ -1599,7 +1650,7 @@ impl Backend {
                     None,
                     match &target {
                         ConnectTarget::Lan { addr, .. } => format!("正在连接局域网主机 {addr}…"),
-                        ConnectTarget::Device { name, .. } => format!("正在通过信令联系 {name}…"),
+                        ConnectTarget::Device { name, .. } => format!("正在联系 {name}…"),
                         ConnectTarget::Temp(_) => "正在按临时连接码查找对方…".to_string(),
                     },
                 );
@@ -1688,7 +1739,7 @@ impl Backend {
                         ..Default::default()
                     };
 
-                    let res = run_client_session(link.conn.clone(), Box::new(sink), opts).await;
+                    let res = run_client_session(link.tunnel.conn.clone(), Box::new(sink), opts).await;
                     let remote_failure = res.as_ref().err()
                         .and_then(|e| e.downcast_ref::<stream_proto::VideoFailure>()).copied();
                     let paired = link.paired;
@@ -1897,6 +1948,10 @@ impl Backend {
         let store = self.store.clone();
         let signal = self.signal.clone();
         let target_c = target.clone();
+        let hint = match target {
+            ConnectTarget::Device { id_str, .. } => self.snap.lock().lan_hint(id_str),
+            _ => None,
+        };
         let handle_c = handle.clone();
         let rounds_c = punch_rounds.clone();
 
@@ -1933,14 +1988,14 @@ impl Backend {
                     }
                     Ok::<GuiLink, anyhow::Error>(GuiLink {
                         paired: paired && expect.is_some(),
-                        conn,
-                        lan: Some(ep),
-                        p2p: None,
+                        tunnel: peerlink::punch::Tunnel { conn, endpoint: ep },
                         notice,
                     })
                 }
                 remote @ (ConnectTarget::Device { .. } | ConnectTarget::Temp(_)) => {
-                    let endpoint = signal_endpoint(&signal, &store).await?;
+                    if matches!(remote, ConnectTarget::Device { .. }) {
+                        handle_c.set_connecting(ConnectStep::Contacting, None, "正在检查局域网直连…".to_string());
+                    }
                     let sink: Sink = Arc::new(move |ev| match ev {
                         Event::Connecting { device } => {
                             handle_c.set_connecting(
@@ -1991,11 +2046,15 @@ impl Backend {
                     let paired = matches!(remote, ConnectTarget::Device { .. });
                     let tunnel = match remote {
                         ConnectTarget::Device { id_str, .. } => {
-                            peerlink::tunnel::connect(&endpoint, &store, &id_str, stream_transport_config(), &sink)
-                                .await?
-                                .1
+                            let id = id_str.parse().ok().context("被控设备 ID 无效")?;
+                            peerlink::tunnel::connect_prefer_lan(
+                                &store, id, &peerlink::host_name(),
+                                stream_proto::discovery::connect_candidate(&id_str, hint),
+                                signal_endpoint(&signal, &store), stream_transport_config(), &sink,
+                            ).await?
                         }
                         ConnectTarget::Temp(code) => {
+                            let endpoint = signal_endpoint(&signal, &store).await?;
                             peerlink::tunnel::connect_temp(
                                 &endpoint,
                                 code.as_str(),
@@ -2008,7 +2067,7 @@ impl Backend {
                         }
                         ConnectTarget::Lan { .. } => unreachable!("局域网直连在上一个分支处理"),
                     };
-                    Ok(GuiLink { paired, conn: tunnel.conn.clone(), lan: None, p2p: Some(tunnel), notice: None })
+                    Ok(GuiLink { paired, tunnel, notice: None })
                 }
             }
         };
@@ -2105,10 +2164,8 @@ fn should_retry_video(failure: Option<stream_proto::VideoFailure>, paired: bool,
 struct GuiLink {
     /// 自动恢复只连回身份已经固定的已配对设备，避免换 IP 后连错主机或重复请求授权。
     paired: bool,
-    conn: quinn::Connection,
-    lan: Option<quinn::Endpoint>,
-    /// 打通的直连通道；信令端点是共用的，不随会话关闭。
-    p2p: Option<peerlink::punch::Tunnel>,
+    /// 独立的局域网或打洞直连通道。共享信令端点不随会话关闭。
+    tunnel: peerlink::punch::Tunnel,
     /// 连上以后要提醒用户的事（比如手动 IP 连到了没配对过的电脑）
     notice: Option<String>,
 }
@@ -2116,13 +2173,7 @@ struct GuiLink {
 #[cfg(target_os = "windows")]
 impl GuiLink {
     async fn close(self) {
-        self.conn.close(0u32.into(), b"done");
-        if let Some(ep) = self.lan {
-            ep.wait_idle().await;
-        }
-        if let Some(tunnel) = self.p2p {
-            tunnel.close().await;
-        }
+        self.tunnel.close().await;
     }
 }
 

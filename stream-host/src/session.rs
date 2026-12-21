@@ -30,6 +30,8 @@ use crate::{
 };
 
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
+// QUIC keepalive can outlive the controller's session loop indefinitely.
+const CONTROLLER_TIMEOUT: Duration = Duration::from_secs(10);
 const LAYOUT_CHECK_INTERVAL: Duration = Duration::from_millis(300);
 const LAYOUT_SETTLE_DELAY: Duration = Duration::from_secs(1);
 const STALL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -289,6 +291,8 @@ pub struct HostSessionConfig {
     pub keyframe_interval_secs: u32,
     pub max_frames: Option<u64>,
     pub heartbeat_timeout: Duration,
+    /// 从最后一次 StartStream / 心跳算起。包括未开流、主动停流和暂停等待恢复的阶段。
+    pub controller_timeout: Duration,
     pub idle_timeout: Option<Duration>,
     pub stall_timeout: Duration,
     pub layout_settle_delay: Duration,
@@ -312,6 +316,7 @@ impl Default for HostSessionConfig {
             keyframe_interval_secs: 0,
             max_frames: None,
             heartbeat_timeout: HEARTBEAT_TIMEOUT,
+            controller_timeout: CONTROLLER_TIMEOUT,
             idle_timeout: None,
             stall_timeout: STALL_TIMEOUT,
             layout_settle_delay: LAYOUT_SETTLE_DELAY,
@@ -597,22 +602,45 @@ pub async fn run_host_session_with(
     // 心跳到达时刻也在这里记录：会话循环被阻塞时不会把排队中的心跳误判为超时。
     let hb_base = Instant::now();
     let last_hb_ms = Arc::new(AtomicU64::new(0));
-    let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Result<ControlMessage>>(64);
+    let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<ControlMessage>(64);
     let reader_hb = last_hb_ms.clone();
-    let _ctrl_reader = AbortOnDropHandle::new(tokio::spawn(async move {
+    let reader_conn = conn.clone();
+    let ctrl_reader = AbortOnDropHandle::new(tokio::spawn(async move {
         loop {
-            let msg = read_control(&mut ctrl_rx).await;
-            if matches!(msg, Ok(ControlMessage::Heartbeat { .. } | ControlMessage::StartStream { .. })) {
+            let Ok(msg) = read_control(&mut ctrl_rx).await else {
+                // FIN/reset is terminal, even when the peer's endpoint is still alive.
+                // Closing also wakes a writer blocked on stream flow control.
+                reader_conn.close(0u32.into(), b"control closed");
+                break;
+            };
+            if matches!(msg, ControlMessage::Heartbeat { .. } | ControlMessage::StartStream { .. }) {
                 reader_hb.store(hb_base.elapsed().as_millis() as u64, Ordering::Relaxed);
             }
-            let is_err = msg.is_err();
-            if ctrl_in_tx.send(msg).await.is_err() || is_err {
+            if ctrl_in_tx.send(msg).await.is_err() {
                 break;
             }
         }
     }));
     let heartbeat_age =
         || hb_base.elapsed().saturating_sub(Duration::from_millis(last_hb_ms.load(Ordering::Relaxed)));
+    // Independent of the media loop: it can be waiting for a control write.
+    // Re-read the last arrival at the deadline so a resumed stream stays alive.
+    let timeout = config.controller_timeout.max(config.heartbeat_timeout);
+    let watchdog_conn = conn.clone();
+    let watchdog_hb = last_hb_ms.clone();
+    let watchdog = AbortOnDropHandle::new(tokio::spawn(async move {
+        loop {
+            let last = Duration::from_millis(watchdog_hb.load(Ordering::Relaxed));
+            let age = hb_base.elapsed().saturating_sub(last);
+            if age >= timeout {
+                diag::warn!("host: no controller heartbeat for {age:?}, releasing session");
+                // Not a deliberate host disconnect. A paired client may reconnect.
+                watchdog_conn.close(0u32.into(), b"heartbeat timeout");
+                return;
+            }
+            tokio::time::sleep(timeout - age).await;
+        }
+    }));
 
     // 数据报接收任务：立即处理 ClockPing（零排队）与 VideoNack（微秒级重传）
     let clock = MonotonicClock::new();
@@ -693,7 +721,7 @@ pub async fn run_host_session_with(
     let input_target = Arc::new(AtomicU64::new(pack_input_target(active_monitor, active_profile)));
     let input_count = Arc::new(AtomicU64::new(0));
     let activity = Arc::new(InputActivity { start: Instant::now(), last_ms: AtomicU64::new(0) });
-    let _input_task = factory.create_input_injector().map(|injector| {
+    let input_task = factory.create_input_injector().map(|injector| {
         AbortOnDropHandle::new(tokio::spawn(run_input_task(
             conn.clone(),
             injector,
@@ -777,6 +805,7 @@ pub async fn run_host_session_with(
     diag::log!("host: session start peer={} host_encode={:?} client_decode={:?}", conn.remote_address(), host_caps.codecs, client_caps.codecs);
 
     loop {
+        if conn.close_reason().is_some() { break; }
         input_target.store(pack_input_target(active_monitor, active_profile), Ordering::Relaxed);
 
         // A fresh channel per capture prevents stale producer callbacks leaking across restarts.
@@ -952,9 +981,10 @@ pub async fn run_host_session_with(
         }
 
         tokio::select! {
+            _ = conn.closed() => break,
             ctrl_msg = ctrl_in_rx.recv() => {
                 match ctrl_msg {
-                    Some(Ok(ControlMessage::StartStream { profile, monitor_index })) => {
+                    Some(ControlMessage::StartStream { profile, monitor_index }) => {
                         diag::log!("host: client requested stream start profile=\"{}\" monitor={monitor_index}", profile.log_label());
                         if profile.is_valid() {
                             active_profile = fix_codec(profile);
@@ -968,7 +998,7 @@ pub async fn run_host_session_with(
                         rebuild_at = Some(Instant::now());
                         send_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     }
-                    Some(Ok(ControlMessage::StopStream)) => {
+                    Some(ControlMessage::StopStream) => {
                         video = Default::default();
                         streaming = false;
                         paused_by_timeout = false;
@@ -977,7 +1007,7 @@ pub async fn run_host_session_with(
                         failures = 0;
                         send_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     }
-                    Some(Ok(ControlMessage::SetProfile { profile })) => {
+                    Some(ControlMessage::SetProfile { profile }) => {
                         let profile = fix_codec(profile);
                         if profile.is_valid() && profile != active_profile {
                             // 帧率变化需要采集端重新协商，在线改 caps 容易触发 not-negotiated，直接重建
@@ -1020,7 +1050,7 @@ pub async fn run_host_session_with(
                             }
                         }
                     }
-                    Some(Ok(ControlMessage::SetEncoder { id })) => {
+                    Some(ControlMessage::SetEncoder { id }) => {
                         let known = id.as_ref().is_none_or(|id| host_caps.encoders.iter().any(|e| &e.id == id));
                         if !known {
                             diag::warn!("host: client asked for unknown encoder {id:?}, ignoring");
@@ -1034,7 +1064,7 @@ pub async fn run_host_session_with(
                             }
                         }
                     }
-                    Some(Ok(ControlMessage::SetLatencyMode { mode })) => {
+                    Some(ControlMessage::SetLatencyMode { mode }) => {
                         if mode != latency_mode {
                             diag::log!("host: client switched latency mode to {}", mode.key());
                             // 只有流畅模式用不同的编码器预设；在低延迟和均衡之间切换不用重建
@@ -1053,7 +1083,7 @@ pub async fn run_host_session_with(
                             }
                         }
                     }
-                    Some(Ok(ControlMessage::SetMonitor { monitor_index })) => {
+                    Some(ControlMessage::SetMonitor { monitor_index }) => {
                         let monitor_index = resolve_monitor(factory.as_ref(), monitor_index);
                         if monitor_index != active_monitor {
                             active_monitor = monitor_index;
@@ -1070,13 +1100,13 @@ pub async fn run_host_session_with(
                             }
                         }
                     }
-                    Some(Ok(ControlMessage::SetAudio { enabled })) => {
+                    Some(ControlMessage::SetAudio { enabled }) => {
                         audio_requested = enabled;
                     }
-                    Some(Ok(ControlMessage::SetCursorMode { embedded })) => {
+                    Some(ControlMessage::SetCursorMode { embedded }) => {
                         cursor_requested = !embedded;
                     }
-                    Some(Ok(ControlMessage::RequestKeyframe)) => {
+                    Some(ControlMessage::RequestKeyframe) => {
                         stat_kf_requests += 1;
                         // 冷却期外立即执行；冷却期内的请求合并到冷却结束时
                         if let Some(p) = slot.pipeline.as_ref()
@@ -1092,7 +1122,7 @@ pub async fn run_host_session_with(
                             keyframe_pending = true;
                         }
                     }
-                    Some(Ok(ControlMessage::ReceiverReport { received, lost, rx_kbps })) => {
+                    Some(ControlMessage::ReceiverReport { received, lost, rx_kbps }) => {
                         let pace_kbps = (pace_rate.load(Ordering::Relaxed) * 8 / 1000) as u32;
                         let stale_primary = pace_stale_primary.load(Ordering::Relaxed);
                         let own_drops = stale_primary.saturating_sub(stale_primary_at_report).min(u64::from(u32::MAX)) as u32;
@@ -1120,16 +1150,14 @@ pub async fn run_host_session_with(
                             }
                         }
                     }
-                    Some(Ok(ControlMessage::Heartbeat { seq: hb_seq })) => {
+                    Some(ControlMessage::Heartbeat { seq: hb_seq }) => {
                         let _ = write_control(&mut ctrl_tx, &ControlMessage::HeartbeatAck {
                             seq: hb_seq,
                             video_recovering: streaming && video.recovering,
                         }).await;
                     }
-                    Some(Ok(_)) => {}
-                    Some(Err(_)) | None => {
-                        break;
-                    }
+                    Some(_) => {}
+                    None => break,
                 }
             }
 
@@ -1475,6 +1503,13 @@ pub async fn run_host_session_with(
         }
     }
 
+    // Do not keep injecting input or renew the session during driver teardown.
+    drop(watchdog);
+    drop(ctrl_reader);
+    if let Some(task) = input_task {
+        task.abort();
+        let _ = task.await;
+    }
     slot.stop();
     if wait_for_driver(restart_at, slot.wait_teardowns()).await.is_none() {
         diag::warn!("host: final video pipeline teardown timed out, requesting a fresh agent");
@@ -1918,6 +1953,63 @@ mod tests {
             panic!("主机首条回复应该是 HostState");
         };
         (TestClient { _ep: ep, conn, tx, rx }, host_task, capabilities)
+    }
+
+    // The peer stops driving the control protocol, but QUIC's 500ms keepalive
+    // continues to acknowledge packets. An idle QUIC timeout cannot reclaim it.
+    #[tokio::test]
+    async fn silent_controller_cannot_hold_the_host_via_quic_keepalive() {
+        let factory = Arc::new(MockFactory::default());
+        let injected = factory.injected.clone();
+        let (mut c, task) = start(factory, HostSessionConfig::default()).await;
+        write_control(&mut c.tx, &ControlMessage::StartStream {
+            profile: VideoProfile::default(), monitor_index: -1,
+        }).await.unwrap();
+        let mut input = c.conn.open_uni().await.unwrap();
+        input.write_all(&[STREAM_TAG_INPUT]).await.unwrap();
+        let held = InputEvent::Key { hid: 0xE3, down: true };
+        input.write_all(&held.encode()).await.unwrap();
+        let summary = tokio::time::timeout(Duration::from_secs(14), task)
+            .await.expect("silent controller still owns the host").unwrap();
+        assert_eq!(summary.heartbeat_pauses, 1);
+        assert!(!summary.restart_for_video);
+        // The controller never released the key or even closed its input stream.
+        assert_eq!(injected.lock().unwrap().first().unwrap().0, Some(held));
+        assert_eq!(injected.lock().unwrap().last(), Some(&(None, None)));
+        let err = tokio::time::timeout(Duration::from_secs(1), c.conn.closed()).await.unwrap();
+        assert!(matches!(err, quinn::ConnectionError::ApplicationClosed(ref close)
+            if &close.reason[..] == b"heartbeat timeout"));
+    }
+
+    #[tokio::test]
+    async fn controller_fin_releases_without_waiting_for_quic_timeout() {
+        let (mut c, task) = start(Arc::new(MockFactory::default()), HostSessionConfig::default()).await;
+        c.tx.finish().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn controller_deadline_covers_before_start_and_after_stop_and_renews() {
+        for started in [false, true] {
+            let cfg = HostSessionConfig {
+                heartbeat_timeout: Duration::from_millis(100),
+                controller_timeout: Duration::from_millis(500),
+                ..Default::default()
+            };
+            let (mut c, task) = start(Arc::new(MockFactory::default()), cfg).await;
+            if started {
+                write_control(&mut c.tx, &ControlMessage::StartStream {
+                    profile: VideoProfile::default(), monitor_index: -1,
+                }).await.unwrap();
+                write_control(&mut c.tx, &ControlMessage::StopStream).await.unwrap();
+                for seq in 0..6 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    write_control(&mut c.tx, &ControlMessage::Heartbeat { seq }).await.unwrap();
+                }
+                assert!(!task.is_finished());
+            }
+            tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        }
     }
 
     /// 在 `within` 内是否收到视频分片

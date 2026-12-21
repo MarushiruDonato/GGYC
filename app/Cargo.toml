@@ -34,3 +34,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globa
 
 [target.'cfg(target_os = "macos")'.dependencies]
 media-mac = { path = "../media-mac" }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+# Isolated loopback signaling in host admission tests.
+iroh = "1.5.0"

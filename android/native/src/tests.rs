@@ -139,6 +139,15 @@ fn closing_wakes_a_blocked_event_consumer_and_discards_late_events() -> Result<(
 
 #[test]
 fn authenticated_lan_video_input_and_release() -> Result<()> {
+    stream_on_loopback(false)
+}
+
+#[test]
+fn paired_device_uses_the_verified_lan_hint_without_signaling() -> Result<()> {
+    stream_on_loopback(true)
+}
+
+fn stream_on_loopback(automatic: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let host = Store::at(dir.path().join("host"))?;
     let core = Core::open(dir.path().join("client"))?;
@@ -152,15 +161,23 @@ fn authenticated_lan_video_input_and_release() -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let host_task = core.runtime.spawn(async move {
         let conn = server.accept().await.unwrap().await?;
+        assert_eq!(stream_proto::quic::paired_lan_only(&conn), automatic);
         let handshake = lan_auth::identify(&conn, &host, "Test").await?;
         handshake.finish(true, "").await?;
         let summary = run_host_session(conn, Arc::new(TestHost(tx)), Default::default()).await?;
         Ok::<_, anyhow::Error>(summary.frames_sent)
     });
-    core.request(connect(
-        json!({"kind":"lan","addr":addr,"expected":host_id.to_string()}),
-        false,
-    ))?;
+    let target = if automatic {
+        use stream_proto::discovery::{FoundHost, LanHint};
+        let id = host_id.to_string();
+        let host = FoundHost { name: "Test".into(), device_id: id.clone(), addrs: vec![addr] };
+        let hint = LanHint::find(&[host], &id, std::time::Instant::now()).unwrap();
+        core.network.lan_hints.lock().insert(id.clone(), hint);
+        json!({"kind":"device","device":id})
+    } else {
+        json!({"kind":"lan","addr":addr,"expected":host_id.to_string()})
+    };
+    core.request(connect(target, false))?;
     let session = core.media(11).unwrap();
     let key = InputEvent::Key {
         hid: 0xe0,
@@ -173,6 +190,7 @@ fn authenticated_lan_video_input_and_release() -> Result<()> {
         .take(false, Duration::from_secs(5))
         .expect("timeout receiving reassembled video");
     assert_eq!(packet.data, vec![0x56; 8192]);
+    assert!(core.network.endpoint.get().is_none());
     session.action(Action::Displayed {
         epoch: packet.meta[4],
     })?;

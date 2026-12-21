@@ -4,11 +4,12 @@ use std::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use peerlink::{Event, Sink, code::ShortCode, doctor, lan_auth, pair, punch::Tunnel, tunnel};
+use peerlink::presence::{Activity, Ticket};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stream_client::{ClientOptions, RouteKind, run_client_session};
@@ -17,7 +18,7 @@ use stream_proto::{
 };
 use tokio::task::JoinSet;
 
-use crate::{Events, Job, Network, media::AndroidSink, parse_id, report};
+use crate::{ControllerEndpoint, Events, Job, Network, media::AndroidSink, parse_id, report};
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -32,6 +33,9 @@ pub(crate) enum Task {
     Discover,
     Online {
         active: Option<String>,
+        selected: Option<String>,
+        #[serde(default)]
+        force: bool,
     },
     Doctor,
     Probe {
@@ -135,11 +139,32 @@ impl Events {
     }
 }
 
+struct OnlineChecks<'a> {
+    network: &'a Network,
+    tickets: Vec<Ticket>,
+}
+
+impl Drop for OnlineChecks<'_> {
+    fn drop(&mut self) {
+        self.network.presence.lock().cancel(&self.tickets);
+    }
+}
+
 impl Network {
     async fn endpoint(&self) -> Result<&tunnel::Endpoint> {
-        self.endpoint
-            .get_or_try_init(|| tunnel::bind_client(&self.store))
-            .await
+        let client = self.endpoint.get_or_try_init(|| async {
+            // 只允许新版在线查询，复用主控身份。既不协商串流，也不开局域网被控端。
+            let endpoint = peerlink::net::bind(self.store.secret_key()?, &[tunnel::ALPN_PRESENCE]).await?;
+            let mut listener = tunnel::Listener::new(endpoint.clone(), self.store.clone(), Arc::new(|_| {}));
+            let task = tokio::spawn(async move {
+                let _ = listener.next(|| tunnel::Availability::ControllerOnly).await;
+            });
+            anyhow::Ok(ControllerEndpoint {
+                endpoint,
+                _responder: tokio_util::task::AbortOnDropHandle::new(task),
+            })
+        }).await?;
+        Ok(&client.endpoint)
     }
 
     fn chain(&self, name: &str) -> Result<Vec<ChainHop>> {
@@ -155,19 +180,14 @@ impl Network {
         sink: &Sink,
     ) -> Result<(Tunnel, peerlink::punch::PunchReport)> {
         let id = parse_id(device)?;
-        ensure!(
-            self.store.devices()?.iter().any(|d| d.id == id),
-            "此设备已取消配对"
-        );
-        let (peer, tunnel, report) = tunnel::connect(
+        let (_, tunnel, report) = tunnel::connect_by_id(
             self.endpoint().await?,
             &self.store,
-            &id.to_string(),
+            id,
             stream_transport_config(),
             sink,
         )
         .await?;
-        ensure!(peer.id == id, "已配对设备身份不符");
         Ok((tunnel, report))
     }
 
@@ -203,7 +223,23 @@ impl Network {
                     warning,
                 )
             }
-            Target::Device { device } => (self.paired(&device, &sink).await?.0, true, None),
+            Target::Device { device } => {
+                let id = parse_id(&device)?;
+                self.presence.lock().forget(id);
+                job.events.progress(1, "正在检查局域网直连…");
+                let hint = self.lan_hints.lock().get(&device).copied();
+                let tunnel = tunnel::connect_prefer_lan(
+                    &self.store,
+                    id,
+                    name,
+                    discovery::connect_candidate(&device, hint),
+                    async { Ok(self.endpoint().await?.clone()) },
+                    stream_transport_config(),
+                    &sink,
+                )
+                .await?;
+                (tunnel, true, None)
+            }
             Target::Temp { code } => {
                 let code = ShortCode::parse(&code)?;
                 (
@@ -231,7 +267,13 @@ impl Network {
         let events = &job.events;
         match task {
             Task::Discover => {
-                let hosts = discovery::discover(Duration::from_millis(850)).await?;
+                let ids = [self.store.secret_key()?.public().to_string()];
+                let hosts = discovery::discover_others(Duration::from_millis(850), &ids).await?;
+                let now = Instant::now();
+                *self.lan_hints.lock() = hosts.iter().filter_map(|host| {
+                    let hint = discovery::LanHint::find(std::slice::from_ref(host), &host.device_id, now)?;
+                    Some((host.device_id.clone(), hint))
+                }).collect();
                 let hosts: Vec<_> = hosts
                     .into_iter()
                     .filter_map(|h| {
@@ -241,25 +283,49 @@ impl Network {
                     .collect();
                 Ok(json!({"hosts":hosts}))
             }
-            Task::Online { active } => {
-                let mut checks = JoinSet::new();
-                let mut online = Vec::new();
-                for peer in self.store.devices()? {
-                    if active.as_ref().is_some_and(|id| id == &peer.id.to_string()) {
-                        continue;
-                    }
-                    let endpoint = self.endpoint().await?.clone();
-                    checks.spawn(async move {
-                        (peer.id, tunnel::probe_online(&endpoint, peer.id).await)
-                    });
+            Task::Online { active, selected, force } => {
+                let devices = self.store.devices()?;
+                let checks = OnlineChecks {
+                    network: self,
+                    tickets: self.presence.lock().schedule(
+                        &devices,
+                        |id| (Some(id) == active.as_deref()).then_some(Activity::Connecting),
+                        selected.as_deref(), force, Instant::now(),
+                    ),
+                };
+                let snapshot = || {
+                    let mut states = self.presence.lock().statuses(Instant::now());
+                    // The UI owns the session phase and first-frame signal.
+                    if let Some(id) = &active { states.remove(id); }
+                    json!({"kind":"presence","states":states})
+                };
+                // 删除最后一台电脑后，重新打开设备页仍能向它确认配对已被取消。
+                if force && devices.is_empty() && self.endpoint.get().is_none() && self.store.has_revocations()? {
+                    let _ = tokio::time::timeout(Duration::from_secs(8), self.endpoint()).await;
                 }
-                while let Some(check) = checks.join_next().await {
-                    let (id, available) = check?;
-                    if available {
-                        online.push(id.to_string())
+                if !checks.tickets.is_empty() {
+                    events.send(snapshot());
+                    let ep = tokio::time::timeout(Duration::from_secs(8), self.endpoint())
+                        .await.ok().and_then(Result::ok);
+                    let mut jobs = JoinSet::new();
+                    for &ticket in &checks.tickets {
+                        let ep = ep.cloned();
+                        jobs.spawn(async move {
+                            let result = match ep {
+                                Some(ep) => tunnel::probe_presence(&ep, ticket.id).await,
+                                None => tunnel::ProbeResult::LocalUnavailable,
+                            };
+                            (ticket, result)
+                        });
+                    }
+                    while let Some(check) = jobs.join_next().await {
+                        let (ticket, result) = check?;
+                        if self.presence.lock().finish(ticket, result, Instant::now()) && !jobs.is_empty() {
+                            events.send(snapshot());
+                        }
                     }
                 }
-                Ok(json!({"online":online}))
+                Ok(snapshot())
             }
             Task::Listen { name } => {
                 let saved = pair::listen(&self.store, None, &name, &events.sink(rounds)).await?;
@@ -281,6 +347,7 @@ impl Network {
                 doctor::run_with(self.endpoint().await?).await,
             )),
             Task::Probe { name, device } => {
+                self.presence.lock().forget(parse_id(&device)?);
                 let (tunnel, punch) = self.paired(&device, &events.sink(rounds.clone())).await?;
                 events.send(report::route(
                     tunnel.peer_addr(),

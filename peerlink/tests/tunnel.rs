@@ -148,16 +148,21 @@ async fn one_shared_endpoint_keeps_two_device_tunnels_independent() {
     tokio::time::timeout(Duration::from_secs(60), async {
         tokio::join!(ep_a.online(), ep_b.online());
         let (ca, cb, ha, hb) = tokio::try_join!(
-            tunnel::connect(&shared, &client, "a", transport(), &sink),
+            // An unresponsive LAN candidate must fall back to the authenticated
+            // tunnel without waiting on or closing the other device's session.
+            tunnel::connect_prefer_lan(
+                &client, ep_a.id(), "client", std::future::pending(),
+                async { Ok(shared.clone()) }, transport(), &sink,
+            ),
             tunnel::connect(&shared, &client, "b", transport(), &sink),
             tunnel::accept(&ep_a, &a, transport(), &sink),
             tunnel::accept(&ep_b, &b, transport(), &sink),
         ).unwrap();
-        ca.1.conn.send_datagram(bytes_of(b"first")).unwrap();
+        ca.conn.send_datagram(bytes_of(b"first")).unwrap();
         cb.1.conn.send_datagram(bytes_of(b"second")).unwrap();
         assert_eq!(&ha.1.conn.read_datagram().await.unwrap()[..], b"first");
         assert_eq!(&hb.1.conn.read_datagram().await.unwrap()[..], b"second");
-        ca.1.close().await;
+        ca.close().await;
         drop(ha);
         assert!(!shared.is_closed());
         hb.1.conn.send_datagram(bytes_of(b"still here")).unwrap();

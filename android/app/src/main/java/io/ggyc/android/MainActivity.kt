@@ -104,13 +104,18 @@ class MainActivity : ComponentActivity() {
 private fun Home(vm: MainModel) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val generation = vm.ggyc.networkGeneration
-    LaunchedEffect(lifecycle, vm.tab, vm.temp, vm.selfId, generation) {
+    LaunchedEffect(lifecycle, vm.tab, vm.temp, vm.selfId, generation, vm.activeDevice) {
         if (vm.selfId.isBlank()) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             when (vm.tab) {
-                Tab.Devices -> while (isActive) {
+                Tab.Devices -> try {
                     vm.refresh()
-                    delay(30_000)
+                    while (isActive) {
+                        delay(5_000)
+                        vm.checkPresence()
+                    }
+                } finally {
+                    vm.pausePresence()
                 }
                 Tab.Connect -> if (!vm.temp) {
                     while (isActive) {

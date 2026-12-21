@@ -9,6 +9,30 @@ import org.junit.Test
 class SessionStateTest {
     private val initial = SessionState(Target("测试"), Preset(), ControlMode.Pad)
 
+    @Test fun onlyFirstFrameMarksAnActiveWindowConnected() {
+        assertEquals(DevicePresence.CONNECTING, initial.copy(route = "局域网直连").devicePresence())
+        assertEquals(DevicePresence.CONNECTED, initial.playing(1920, 1080).devicePresence())
+        assertEquals(DevicePresence.RECONNECTING, initial.copy(phase = Phase.Reconnecting).devicePresence())
+        assertNull(initial.copy(phase = Phase.Failed).devicePresence())
+        assertNull(initial.copy(phase = Phase.Ended).devicePresence())
+    }
+
+    @Test fun deviceStatusWireNamesAndUnknownVersions() {
+        assertEquals(DevicePresence.NOT_PAIRED, DevicePresence.fromWire("not_paired"))
+        assertEquals(DevicePresence.REVOKED, DevicePresence.fromWire("revoked"))
+        assertFalse(DevicePresence.REVOKED.reachable)
+        assertTrue(DevicePresence.REVOKED.pairingNotice!!.contains("对方已取消"))
+        assertFalse(DevicePresence.NOT_PAIRED.pairingNotice!!.contains("对方已取消"))
+        assertEquals(DevicePresence.CONTROLLER_ONLY, DevicePresence.fromWire("controller_only"))
+        assertNull(DevicePresence.LOCAL_UNAVAILABLE.pairingNotice)
+        assertNull(DevicePresence.UNREACHABLE.pairingNotice)
+        assertEquals(DevicePresence.LOCAL_UNAVAILABLE, DevicePresence.fromWire("local_unavailable"))
+        assertTrue(DevicePresence.fromWire("testing").reachable)
+        assertTrue(DevicePresence.fromWire("busy").reachable)
+        assertFalse(DevicePresence.fromWire("unreachable").reachable)
+        assertEquals(DevicePresence.UNKNOWN, DevicePresence.fromWire("unknown_v3"))
+    }
+
     @Test fun aCancelledAttemptCannotReportALateFailureToTheNextSession() = runBlocking {
         var failure: String? = null
         val old = launch {

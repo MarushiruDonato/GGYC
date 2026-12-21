@@ -7,6 +7,7 @@ struct Hooks {
     prompts: AtomicUsize,
     status: Mutex<HostStatus>,
     locked: bool,
+    signal: std::sync::OnceLock<iroh::Endpoint>,
 }
 
 impl Hooks {
@@ -16,7 +17,7 @@ impl Hooks {
             "ggyc-accept-{}-{}-{}", std::process::id(), now_unix_secs(), NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&dir).unwrap();
-        Arc::new(Self { store: Store::at(dir).unwrap(), prompts: AtomicUsize::new(0), status: Mutex::new(HostStatus::Off), locked })
+        Arc::new(Self { store: Store::at(dir).unwrap(), prompts: AtomicUsize::new(0), status: Mutex::new(HostStatus::Off), locked, signal: Default::default() })
     }
 }
 
@@ -43,8 +44,13 @@ impl HostHooks for Hooks {
         self.prompts.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { true })
     }
+    fn temp_enabled(&self) -> bool { false }
+    fn discovery_enabled(&self) -> bool { false }
     fn signal_endpoint(&self) -> BoxFuture<Result<peerlink::tunnel::Endpoint>> {
-        Box::pin(std::future::pending())
+        match self.signal.get().cloned() {
+            Some(ep) => Box::pin(async move { Ok(ep) }),
+            None => Box::pin(std::future::pending()),
+        }
     }
 }
 
@@ -173,3 +179,5 @@ async fn stopping_a_waiting_restart_preserves_the_first_exit_barrier() {
     assert_eq!(*hooks.status.lock().unwrap(), HostStatus::Off);
     assert!(!slot.is_running());
 }
+
+mod recovery;

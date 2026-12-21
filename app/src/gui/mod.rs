@@ -255,6 +255,7 @@ impl GgycApp {
         let tray_poll = tray_action.clone();
         let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
+            let mut last_probe_tick: Option<Instant> = None;
             loop {
                 tokio::select! {
                     _ = backend_poll.changed.notified() => {}
@@ -329,11 +330,21 @@ impl GgycApp {
                             }
                             return;
                         }
-                        if std::mem::take(&mut view.hidden) {
+                        let resumed = std::mem::take(&mut view.hidden);
+                        if resumed {
                             // 刚从托盘或最小化恢复：马上查一次局域网（局域网页开着时），界面状态下面一并刷新
                             view.last_lan_scan = None;
                             changed = true;
                         }
+                        if resumed || last_probe_tick.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                            last_probe_tick = Some(Instant::now());
+                            let selected = match &view.nav {
+                                NavPage::Device(id) => Some(id.as_str()),
+                                _ => None,
+                            };
+                            view.backend.probe_due(selected, resumed);
+                        }
+                        let ver = view.backend.version();
                         let update_status = view.update.status();
                         if update_status != view.update_status {
                             view.update_status = update_status;
@@ -473,10 +484,13 @@ impl GgycApp {
             .collect();
         items.sort_by_key(|(d, st)| {
             let rank = match st {
-                DeviceOnline::Online => 0u8,
-                DeviceOnline::Checking => 1,
-                DeviceOnline::Unknown => 2,
-                DeviceOnline::Offline => 3,
+                DeviceOnline::Connected => 0u8,
+                DeviceOnline::Available => 1,
+                DeviceOnline::Busy | DeviceOnline::Testing | DeviceOnline::ControllerOnly => 2,
+                DeviceOnline::Connecting | DeviceOnline::Reconnecting => 3,
+                DeviceOnline::Checking | DeviceOnline::Retrying => 4,
+                DeviceOnline::Unknown | DeviceOnline::LocalUnavailable | DeviceOnline::Unsupported => 5,
+                DeviceOnline::Unreachable | DeviceOnline::NotPaired | DeviceOnline::Revoked => 6,
             };
             (rank, d.name.to_lowercase())
         });
@@ -728,20 +742,15 @@ impl GgycApp {
                                     .device_meta
                                     .get(&id_str)
                                     .and_then(|m| m.last_rtt_ms)
-                                    .filter(|_| session.is_none() && online == DeviceOnline::Online)
-                                    .map(|ms| {
-                                        if ms < 10.0 {
-                                            format!("{ms:.1} ms")
-                                        } else {
-                                            format!("{ms:.0} ms")
-                                        }
-                                    });
+                                    .filter(|_| session.is_none() && online == DeviceOnline::Available)
+                                    .map(|ms| format!("上次 {ms:.0} ms"));
                                 let (dot, name_col) = match online {
-                                    DeviceOnline::Online => (c_green(), c_ink()),
-                                    DeviceOnline::Checking => (c_amber(), c_ink_sub()),
-                                    DeviceOnline::Offline | DeviceOnline::Unknown => {
-                                        (rgb(0xcbd5e1).into(), c_ink_muted())
-                                    }
+                                    DeviceOnline::Connected | DeviceOnline::Available => (c_green(), c_ink()),
+                                    DeviceOnline::Busy | DeviceOnline::Testing | DeviceOnline::NotPaired
+                                    | DeviceOnline::Revoked | DeviceOnline::ControllerOnly
+                                    | DeviceOnline::Connecting | DeviceOnline::Reconnecting
+                                    | DeviceOnline::Checking | DeviceOnline::Retrying => (c_amber(), c_ink_sub()),
+                                    _ => (rgb(0xcbd5e1).into(), c_ink_muted()),
                                 };
                                 let id_for_click = id_str.clone();
                                 div()
@@ -792,7 +801,7 @@ impl GgycApp {
                                             .child(dev.name),
                                     )
                                     .child(pixel_dot(6.0, dot))
-                                    .when_some(session, |el, session| {
+                                    .when_some(session.clone(), |el, session| {
                                         el.child(
                                             div()
                                                 .id(SharedString::from(format!("show-session-{id_str}")))
@@ -810,6 +819,18 @@ impl GgycApp {
                                                     session.activate();
                                                 }),
                                         )
+                                    })
+                                    .when_some(if session.is_none() {
+                                        match online {
+                                            DeviceOnline::Busy => Some("忙碌"),
+                                            DeviceOnline::Testing => Some("测速中"),
+                                            DeviceOnline::NotPaired => Some("需配对"),
+                                            DeviceOnline::Revoked => Some("对方已移除"),
+                                            DeviceOnline::ControllerOnly => Some("仅主控"),
+                                            _ => None,
+                                        }
+                                    } else { None }, |el, label| {
+                                        el.child(div().text_xs().text_color(c_amber_text()).flex_shrink_0().child(label))
                                     })
                                     .when_some(rtt_label, |el, rtt| {
                                         el.child(

@@ -9,7 +9,7 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -43,6 +43,38 @@ pub struct FoundHost {
     pub addrs: Vec<SocketAddr>,
 }
 
+/// A hint is only a candidate address. Never trust the identity or availability
+/// claimed by a discovery packet. Keep it in memory briefly, on this network.
+#[derive(Clone, Copy, Debug)]
+pub struct LanHint {
+    addr: SocketAddr,
+    seen: Instant,
+}
+
+impl LanHint {
+    pub fn find(hosts: &[FoundHost], id: &str, seen: Instant) -> Option<Self> {
+        if id.is_empty() || seen.elapsed() >= Duration::from_secs(30) { return None; }
+        let host = hosts.iter().find(|h| h.device_id == id)?;
+        let addr = host.addrs.iter().copied().find(|addr| {
+            addr.port() != 0 && matches!(addr.ip(), IpAddr::V4(ip) if ip.is_private() || ip.is_loopback() || ip.is_link_local())
+        })?;
+        Some(Self { addr, seen })
+    }
+}
+
+/// Try a recent local hint, or a single short discovery when a user actually
+/// connects. The caller must still verify the host's exact paired key.
+pub async fn connect_candidate(id: &str, hint: Option<LanHint>) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    let candidate = match hint.filter(|hint| hint.seen.elapsed() < Duration::from_secs(30)) {
+        Some(hint) => hint,
+        None => {
+            let hosts = discover(Duration::from_millis(80)).await?;
+            LanHint::find(&hosts, id, Instant::now()).context("局域网中未发现此设备")?
+        }
+    };
+    crate::quic::connect_paired_lan(candidate.addr).await
+}
+
 /// 主机端：在 [`DISCOVERY_PORT`] 上回答发现请求，直到任务被取消。
 ///
 /// 端口被占用时返回错误（不影响主机本身，只是别人发现不了它，仍可手动连接）。
@@ -66,17 +98,39 @@ pub async fn serve(announce: Announce) -> Result<()> {
 
 /// 控制端：广播发现请求，在 `wait` 时间内收集回答。按设备 ID 去重，按名字排序。
 pub async fn discover(wait: Duration) -> Result<Vec<FoundHost>> {
+    discover_inner(wait, None).await
+}
+
+/// 设备列表不展示本机。服务和用户端可能使用不同的 ID，服务刚启动时
+/// 也可能还拿不到 ID，此时用实际 UDP 来源地址识别本机，不能按名字去重。
+pub async fn discover_others(wait: Duration, local_ids: &[String]) -> Result<Vec<FoundHost>> {
+    discover_inner(wait, Some(local_ids)).await
+}
+
+fn is_local_reply(id: &str, ip: IpAddr, local_ids: &[String], local_ips: &[Ipv4Addr]) -> bool {
+    local_ids.iter().any(|local| local.eq_ignore_ascii_case(id))
+        || ip.is_loopback()
+        || matches!(ip, IpAddr::V4(ip) if local_ips.contains(&ip))
+}
+
+async fn discover_inner(wait: Duration, local_ids: Option<&[String]>) -> Result<Vec<FoundHost>> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.context("无法创建发现用的套接字")?;
     socket.set_broadcast(true)?;
-    let targets = broadcast_targets();
+    let (targets, local_ips) = broadcast_targets();
     // 发两遍，防一次丢包
     for _ in 0..2 {
         for target in &targets {
+            if local_ids.is_some() && target.is_loopback() { continue; }
             let _ = socket.send_to(QUERY, SocketAddr::V4(SocketAddrV4::new(*target, DISCOVERY_PORT))).await;
         }
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
+    collect_replies(&socket, wait, local_ids, &local_ips).await
+}
 
+async fn collect_replies(
+    socket: &UdpSocket, wait: Duration, local_ids: Option<&[String]>, local_ips: &[Ipv4Addr],
+) -> Result<Vec<FoundHost>> {
     let mut found: Vec<FoundHost> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     let deadline = tokio::time::Instant::now() + wait;
@@ -86,6 +140,9 @@ pub async fn discover(wait: Duration) -> Result<Vec<FoundHost>> {
         let Ok(result) = recv else { break };
         let Ok((n, from)) = result else { continue };
         let Some(announce) = parse_reply(&buf[..n]) else { continue };
+        if local_ids.is_some_and(|ids| is_local_reply(&announce.device_id, from.ip(), ids, local_ips)) {
+            continue;
+        }
         let addr = SocketAddr::new(from.ip(), announce.port);
         match index.get(&announce.device_id) {
             Some(&i) => {
@@ -125,14 +182,16 @@ fn parse_reply(data: &[u8]) -> Option<Announce> {
 }
 
 /// 每块开着的、有局域网 IPv4 地址的网卡的子网广播地址，再加上 255.255.255.255 和本机回环。
-fn broadcast_targets() -> Vec<Ipv4Addr> {
+fn broadcast_targets() -> (Vec<Ipv4Addr>, Vec<Ipv4Addr>) {
     let mut targets = vec![Ipv4Addr::BROADCAST, Ipv4Addr::LOCALHOST];
+    let mut local_ips = Vec::new();
     for iface in netdev::get_interfaces() {
         if !iface.is_up() || iface.is_loopback() {
             continue;
         }
         for net in &iface.ipv4 {
             let ip = net.addr();
+            local_ips.push(ip);
             // 只在局域网网段里找；点对点链路（/32）没有广播地址
             if !(ip.is_private() || ip.is_link_local()) || net.prefix_len() >= 31 {
                 continue;
@@ -143,12 +202,29 @@ fn broadcast_targets() -> Vec<Ipv4Addr> {
             }
         }
     }
-    targets
+    (targets, local_ips)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_hints_require_a_recent_matching_local_address() {
+        let mut host = FoundHost {
+            name: "desk".into(), device_id: "exact-id".into(),
+            addrs: vec!["203.0.113.1:50680".parse().unwrap(), "192.168.1.2:0".parse().unwrap()],
+        };
+        let now = Instant::now();
+        assert!(LanHint::find(std::slice::from_ref(&host), "exact-id", now).is_none());
+        let addr = "192.168.1.5:50680".parse().unwrap();
+        host.addrs.push(addr);
+        let hosts = [host];
+        assert_eq!(LanHint::find(&hosts, "exact-id", now).unwrap().addr, addr);
+        assert!(LanHint::find(&hosts, "desk", now).is_none());
+        assert!(LanHint::find(&hosts, "exact", now).is_none());
+        assert!(LanHint::find(&hosts, "exact-id", now - Duration::from_secs(31)).is_none());
+    }
 
     #[test]
     fn reply_roundtrip_and_garbage_is_ignored() {
@@ -162,9 +238,39 @@ mod tests {
 
     #[test]
     fn targets_include_limited_broadcast() {
-        let targets = broadcast_targets();
+        let (targets, _) = broadcast_targets();
         assert!(targets.contains(&Ipv4Addr::BROADCAST));
         assert!(targets.contains(&Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn device_list_excludes_service_user_and_local_addresses_not_other_hosts() {
+        let ids = vec!["user-id".to_owned(), "service-id".to_owned()];
+        let ips = [Ipv4Addr::new(192, 168, 1, 8), Ipv4Addr::new(10, 0, 0, 5)];
+        let remote = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 9));
+        assert!(is_local_reply("USER-ID", remote, &ids, &ips));
+        assert!(is_local_reply("service-id", remote, &ids, &ips));
+        assert!(is_local_reply("unknown", Ipv4Addr::LOCALHOST.into(), &[], &ips));
+        for ip in ips {
+            assert!(is_local_reply("pending-id", ip.into(), &[], &ips));
+        }
+        assert!(!is_local_reply("user-id-2", remote, &ids, &ips));
+    }
+
+    // 使用独立端口。即使电脑上已有正式被控服务，仍会实际收发本机广播的应答格式。
+    #[tokio::test]
+    async fn local_reply_is_hidden_from_the_list_but_remains_available_to_loopback_tests() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut reply = REPLY_PREFIX.to_vec();
+        reply.extend(serde_json::to_vec(&Announce {
+            name: "office".into(), device_id: "service-not-yet-known".into(), port: 50680,
+        }).unwrap());
+        for ids in [None, Some(&[][..])] {
+            sender.send_to(&reply, receiver.local_addr().unwrap()).await.unwrap();
+            let found = collect_replies(&receiver, Duration::from_millis(100), ids, &[]).await.unwrap();
+            assert_eq!(found.len(), usize::from(ids.is_none()));
+        }
     }
 
     /// 本机起一个回答者，再广播发现：至少能经回环找到它。
@@ -178,7 +284,9 @@ mod tests {
             return;
         }
         let found = discover(Duration::from_millis(800)).await.unwrap();
+        let others = discover_others(Duration::from_millis(250), &[]).await.unwrap();
         server.abort();
+        assert!(!others.iter().any(|h| h.device_id == announce.device_id));
         let me = found.iter().find(|h| h.device_id == announce.device_id).expect("应当发现本机的回答者");
         assert_eq!(me.name, "test-host");
         assert!(me.addrs.iter().all(|a| a.port() == 51234));

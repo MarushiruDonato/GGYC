@@ -228,7 +228,7 @@ impl GgycApp {
                     "等待连接".to_string(),
                     format!(
                         "{lan_addr}  ·  {}",
-                        if *p2p_online { "P2P 在线" } else { "仅局域网" }
+                        if *p2p_online { "信令已连接" } else { "信令未就绪" }
                     ),
                     None,
                 ),
@@ -243,7 +243,7 @@ impl GgycApp {
                     c_rose_soft(),
                     c_rose(),
                     if *is_probe { "正在测速" } else { "正在被控" }.to_string(),
-                    format!("{lan_addr}  ·  {}", if *p2p_online { "P2P 在线" } else { "仅局域网" }),
+                    format!("{lan_addr}  ·  {}", if *p2p_online { "信令已连接" } else { "信令未就绪" }),
                     Some((peer.clone(), *since_unix, *is_probe)),
                 ),
                 HostStatus::Starting => (
@@ -792,12 +792,32 @@ impl GgycApp {
             .get(&device_id)
             .copied()
             .unwrap_or(DeviceOnline::Unknown);
-        let (on_bg, on_fg, on_dot, on_label) = match online {
-            DeviceOnline::Online => (c_green_soft(), c_green_text(), c_green(), "在线"),
-            DeviceOnline::Checking => (c_amber_soft(), c_amber_text(), c_amber(), "检测中"),
-            DeviceOnline::Offline | DeviceOnline::Unknown => {
-                (c_block(), c_ink_muted(), rgb(0xcbd5e1).into(), "离线")
+        let lan_found = self.snap.lan_hint(&device_id).is_some();
+        let on_label = match online {
+            DeviceOnline::Unknown | DeviceOnline::Unreachable | DeviceOnline::LocalUnavailable
+            | DeviceOnline::Retrying | DeviceOnline::Unsupported if lan_found => "局域网发现 · 待验证",
+            DeviceOnline::Connected => "已连接",
+            DeviceOnline::Available => "在线 · 空闲",
+            DeviceOnline::Busy => "在线 · 忙碌",
+            DeviceOnline::Testing => "在线 · 测速中",
+            DeviceOnline::Connecting => "连接中",
+            DeviceOnline::Reconnecting => "恢复连接中",
+            DeviceOnline::Checking => "检测中",
+            DeviceOnline::Retrying => "等待复查",
+            DeviceOnline::Unknown => "状态未知",
+            DeviceOnline::LocalUnavailable => "本机信令未就绪",
+            DeviceOnline::Unsupported => "旧版 · 状态未知",
+            DeviceOnline::Unreachable => "暂不可达",
+            DeviceOnline::NotPaired => "需重新配对",
+            DeviceOnline::Revoked => "对方已取消配对",
+            DeviceOnline::ControllerOnly => "在线 · 仅主控",
+        };
+        let (on_bg, on_fg, on_dot) = match online {
+            DeviceOnline::Connected | DeviceOnline::Available => (c_green_soft(), c_green_text(), c_green()),
+            DeviceOnline::Unknown | DeviceOnline::Unsupported | DeviceOnline::Unreachable => {
+                (c_block(), c_ink_muted(), rgb(0xcbd5e1).into())
             }
+            _ => (c_amber_soft(), c_amber_text(), c_amber()),
         };
 
         let meta = self
@@ -979,6 +999,23 @@ impl GgycApp {
                         )
                     }),
             )
+            .when(matches!(online, DeviceOnline::NotPaired | DeviceOnline::Revoked), |el| {
+                let note = if online == DeviceOnline::Revoked {
+                    "对方已取消与本机的配对。本机的设备记录和连接预设已保留。"
+                } else {
+                    "对方没有本机的配对记录。重装或更换设备身份后也可能出现这种情况。"
+                };
+                el.child(
+                    div()
+                        .flex().items_center().gap(px(12.0))
+                        .rounded(px(10.0)).bg(c_amber_soft()).px(px(14.0)).py(px(10.0))
+                        .child(div().flex_1().text_sm().text_color(c_amber_text()).child(note))
+                        .child(small_white_btn(
+                            "repair-device", IconName::Plus, "重新配对",
+                            cx.listener(|this, _, _, cx| this.open_pair_modal(PairTab::ShowCode, cx)),
+                        )),
+                )
+            })
             // “···”展开的取消配对轻栏（平时隐藏）
             .when(self.device_more_open || is_confirming_unpair, |el| {
                 let id_ask = device_id.clone();
@@ -1169,7 +1206,7 @@ impl GgycApp {
                                                     .child("连接方式"),
                                             ),
                                     )
-                                    .child(pixel_p2p_bridge(online == DeviceOnline::Online)),
+                                    .child(pixel_p2p_bridge(matches!(online, DeviceOnline::Available | DeviceOnline::Connected))),
                             )
                             .child(
                                 div()
@@ -1212,7 +1249,6 @@ impl GgycApp {
         let found = self.snap.lan_found.clone();
         let scanning = self.snap.lan_scanning;
         let scanned = self.snap.lan_scanned;
-        let local_id = self.snap.local_device_id.clone();
         let paired: std::collections::HashSet<String> =
             self.snap.devices.iter().map(|d| d.id.to_string()).collect();
         let manual_open = self.lan_manual_open;
@@ -1247,8 +1283,12 @@ impl GgycApp {
                 .flex_col()
                 .gap(px(10.0))
                 .children(found.into_iter().enumerate().map(|(i, host)| {
-                    let is_self = host.device_id == local_id;
-                    let is_paired = paired.contains(&host.device_id);
+                    let pairing = match self.snap.online_map.get(&host.device_id) {
+                        Some(DeviceOnline::Revoked) => Some(("对方已移除", c_amber_soft(), c_amber_text())),
+                        Some(DeviceOnline::NotPaired) => Some(("需重新配对", c_amber_soft(), c_amber_text())),
+                        _ if paired.contains(&host.device_id) => Some(("已配对", c_green_soft(), c_green_text())),
+                        _ => None,
+                    };
                     let session = self.snap.active_sessions.for_device(&host.device_id);
                     // 只显示要连的那个地址（多网卡时其余的多半是虚拟网卡）
                     let addr_text = host.addrs.first().map(|a| a.ip().to_string()).unwrap_or_default();
@@ -1284,9 +1324,8 @@ impl GgycApp {
                                                         .text_color(c_ink())
                                                         .child(host.name.clone()),
                                                 )
-                                                .when(is_self, |el| el.child(lan_tag("本机", c_block_hover(), c_ink_sub())))
-                                                .when(is_paired, |el| {
-                                                    el.child(lan_tag("已配对", c_green_soft(), c_green_text()))
+                                                .when_some(pairing, |el, (label, bg, fg)| {
+                                                    el.child(lan_tag(label, bg, fg))
                                                 }),
                                         )
                                         .child(div().text_xs().text_color(c_ink_muted()).child(addr_text)),

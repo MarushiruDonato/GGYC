@@ -25,6 +25,9 @@ use crate::{
     store::{Device, Store},
 };
 
+mod listener;
+pub use listener::{ALPN_PRESENCE, Availability, Listener, ProbeResult, StreamRequest, probe_presence, signaling_online};
+
 pub const ALPN_STREAM: &[u8] = b"ggyc/stream/1";
 /// 轻量在线探测 ALPN：用于界面刷新已配对设备的在线圆点，不触发打洞。
 pub const ALPN_PING: &[u8] = b"ggyc/ping/1";
@@ -42,27 +45,19 @@ const CLOSE_FAILED_PREFIX: &str = "failed: ";
 ///
 /// 同一个设备密钥同时只能有一个端点在线，所以主机运行期间不能同时执行配对命令。
 pub async fn bind_host(store: &Store) -> Result<Endpoint> {
-    net::bind(store.secret_key()?, &[ALPN_STREAM, ALPN_PING]).await
+    net::bind(store.secret_key()?, &[ALPN_STREAM, ALPN_PRESENCE, ALPN_PING]).await
 }
 
 /// 轻量探测一台已配对设备的主机端是否在线（不触发打洞）。
 pub async fn probe_online(endpoint: &Endpoint, id: iroh::EndpointId) -> bool {
-    match tokio::time::timeout(Duration::from_secs(4), endpoint.connect(id, ALPN_PING)).await {
-        Ok(Ok(conn)) => {
-            conn.close(0u32.into(), b"ok");
-            true
-        }
-        // 旧版主机只注册了 ALPN_STREAM，收到 ALPN_PING 会立即拒绝而非超时，也能证明在线
-        Ok(Err(err)) if format!("{err:#}").to_ascii_lowercase().contains("alpn") => true,
-        _ => false,
-    }
+    matches!(probe_presence(endpoint, id).await, ProbeResult::Responded(_))
 }
 
 /// 常驻程序（图形界面）用的设备端点：主机、发起连接、在线探测、网络诊断、输入配对码全部共用这一个。
 ///
 /// 同一个设备密钥同时开两个端点时，信令服务器只认其中一个，另一个收不到对方的回应，
 /// 表现为“信令超时”；所以常驻程序必须只开一个。没人 `accept` 时，进来的连接握手不会完成，
-/// 对方按超时处理（主机没开时在线探测显示离线）。显示配对码和临时连接码用的是由码推出的
+/// 对方按超时处理（主机没开时无法确认可达）。显示配对码和临时连接码用的是由码推出的
 /// 临时身份，另开端点，不受这个限制。
 pub use bind_host as bind_shared;
 
@@ -257,43 +252,50 @@ pub async fn accept(
     transport: Arc<quinn::TransportConfig>,
     sink: &Sink,
 ) -> Result<(Device, Tunnel, PunchReport)> {
+    let mut listener = Listener::new(endpoint.clone(), store.clone(), sink.clone());
     loop {
-        let incoming = endpoint.accept().await.context("信令端点已关闭")?;
-        let Ok(Ok(conn)) = tokio::time::timeout(SIGNAL_TIMEOUT, incoming).await else { continue };
-        let device = match store.find_by_id(conn.remote_id()) {
-            Ok(Some(device)) => device,
-            _ => {
-                sink(Event::Unpaired { id: conn.remote_id().to_string() });
-                conn.close(1u32.into(), CLOSE_NOT_PAIRED);
-                continue;
+        let request = listener.next(|| Availability::Available).await?;
+        tokio::select! {
+            result = request.establish(transport.clone()) => {
+                if let Some(done) = result { return Ok(done); }
             }
-        };
-        if conn.alpn() == ALPN_PING {
-            conn.close(0u32.into(), b"pong");
-            continue;
+            res = listener.next(|| Availability::Busy) => {
+                res?;
+                unreachable!("a busy listener cannot accept streams");
+            }
         }
-        if conn.alpn() != ALPN_STREAM {
-            conn.close(1u32.into(), b"not streaming");
-            continue;
-        }
+    }
+}
+
+impl StreamRequest {
+    /// Keep polling the listener while this request negotiates a direct tunnel.
+    pub async fn establish(self, transport: Arc<quinn::TransportConfig>) -> Option<(Device, Tunnel, PunchReport)> {
+        let Self { conn, device, store, sink, endpoint } = self;
         sink(Event::Punching);
         diag::log!("tunnel: paired device {} ({}) connected via signaling, punching", device.name, device.id);
-
-        let local_ips = net::lan_ips(endpoint);
         let outcome = answer_rounds(
             &conn,
-            &local_ips,
+            &net::lan_ips(&endpoint),
             &transport,
-            || peer_hints(store, &device),
-            |result| remember_hints(store, &device, result),
-        )
-        .await;
+            || peer_hints(&store, &device),
+            |result| remember_hints(&store, &device, result),
+        ).await;
         match outcome {
             Ok((tunnel, report)) => {
+                // A punch can take up to 90 seconds. The user may have
+                // revoked the controller while negotiation was in progress.
+                if let Err(error) = check_pairing(&store, &device) {
+                    tunnel.conn.close(1u32.into(), CLOSE_NOT_PAIRED);
+                    sink(Event::TunnelFailed { device: device.name, error: error.to_string() });
+                    return None;
+                }
                 sink(Event::Connected { device: device.name.clone(), addr: tunnel.peer_addr() });
-                return Ok((device, tunnel, report));
+                Some((device, tunnel, report))
             }
-            Err(error) => sink(Event::TunnelFailed { device: device.name, error }),
+            Err(error) => {
+                sink(Event::TunnelFailed { device: device.name, error });
+                None
+            }
         }
     }
 }
@@ -343,7 +345,55 @@ pub async fn connect(
     transport: Arc<quinn::TransportConfig>,
     sink: &Sink,
 ) -> Result<(Device, Tunnel, PunchReport)> {
-    let device = store.find(device)?;
+    connect_device(endpoint, store, store.find(device)?, transport, sink).await
+}
+
+fn check_pairing(store: &Store, original: &Device) -> Result<()> {
+    if store.paired_host(original.id)?.paired_at_ns != original.paired_at_ns {
+        bail!("设备已重新配对，请重新连接");
+    }
+    Ok(())
+}
+
+/// A UI target has a full host ID. Never resolve this via a display name or
+/// the controller key of another device.
+pub async fn connect_by_id(
+    endpoint: &Endpoint, store: &Store, id: iroh::EndpointId,
+    transport: Arc<quinn::TransportConfig>, sink: &Sink,
+) -> Result<(Device, Tunnel, PunchReport)> {
+    connect_device(endpoint, store, store.paired_host(id)?, transport, sink).await
+}
+
+/// Desktop and Android share the same routing policy. Neither future is
+/// polled until needed. Local discovery cannot replace pairing or redirect
+/// the authenticated fallback to a different identity.
+pub async fn connect_prefer_lan(
+    store: &Store, id: iroh::EndpointId, my_name: &str,
+    candidate: impl Future<Output = Result<(quinn::Endpoint, quinn::Connection)>>,
+    signaling: impl Future<Output = Result<Endpoint>>,
+    transport: Arc<quinn::TransportConfig>, sink: &Sink,
+) -> Result<Tunnel> {
+    let paired = store.paired_host(id)?;
+    let direct = async {
+        let (endpoint, conn) = candidate.await?;
+        crate::lan_auth::prove_expect(&conn, &store.secret_key()?, my_name, Some(id)).await?;
+        anyhow::Ok(Tunnel { endpoint, conn })
+    };
+    let direct = tokio::time::timeout(Duration::from_millis(800), direct).await;
+    check_pairing(store, &paired)?;
+    if let Ok(Ok(tunnel)) = direct {
+        diag::log!("tunnel: paired LAN host authenticated at {}", tunnel.peer_addr());
+        return Ok(tunnel);
+    }
+    let endpoint = signaling.await?;
+    check_pairing(store, &paired)?;
+    Ok(connect_device(&endpoint, store, paired, transport, sink).await?.1)
+}
+
+async fn connect_device(
+    endpoint: &Endpoint, store: &Store, device: Device,
+    transport: Arc<quinn::TransportConfig>, sink: &Sink,
+) -> Result<(Device, Tunnel, PunchReport)> {
     sink(Event::Connecting { device: device.name.clone() });
     diag::log!("tunnel: contacting {} ({}) via signaling", device.name, device.id);
 
@@ -366,6 +416,7 @@ pub async fn connect(
         |result| remember_hints(store, &device, result),
     )
     .await?;
+    check_pairing(store, &device)?;
     sink(Event::Connected { device: device.name.clone(), addr: tunnel.peer_addr() });
     Ok((device, tunnel, report))
 }
@@ -387,8 +438,20 @@ async fn initiate_rounds(
         diag::log!("tunnel: punch round={round}");
         let hints = hints();
         let attempt = tokio::time::timeout(ROUNDS_BUDGET.saturating_sub(began.elapsed()), async {
-            let (mut tx, mut rx) = tokio::time::timeout(SIGNAL_TIMEOUT, conn.open_bi()).await.context("等待信令流超时")??;
-            punch::establish_with(&mut tx, &mut rx, true, local_ips, transport.clone(), &hints).await
+            // A busy/unpaired host closes the signaling connection immediately.
+            // Don't wait for address discovery or tear down a successful direct
+            // tunnel when signaling closes normally at the end of a punch.
+            tokio::select! {
+                true = async {
+                    matches!(conn.closed().await, iroh::endpoint::ConnectionError::ApplicationClosed(close)
+                        if matches!(close.reason.as_ref(), CLOSE_NOT_PAIRED | listener::CLOSE_REVOKED
+                            | listener::CLOSE_BUSY | listener::CLOSE_TESTING))
+                } => bail!("对方拒绝信令协商"),
+                result = async {
+                    let (mut tx, mut rx) = tokio::time::timeout(SIGNAL_TIMEOUT, conn.open_bi()).await.context("等待信令流超时")??;
+                    punch::establish_with(&mut tx, &mut rx, true, local_ips, transport.clone(), &hints).await
+                } => result,
+            }
         }).await.context("打洞协商超时")?;
         remember(&attempt);
         let err = match attempt {
@@ -420,8 +483,14 @@ async fn initiate_rounds(
             let closed = tokio::time::timeout(Duration::from_millis(300), conn.closed()).await;
             if let Ok(iroh::endpoint::ConnectionError::ApplicationClosed(close)) = closed {
                 let reason = String::from_utf8_lossy(&close.reason).to_string();
+                if close.error_code.into_inner() == 5 && reason.as_bytes() == listener::CLOSE_REVOKED {
+                    bail!("对方已取消与本机的配对，请重新配对");
+                }
                 if reason.as_bytes() == CLOSE_NOT_PAIRED {
                     bail!("对方的设备列表里没有本机，请重新配对");
+                }
+                if matches!(reason.as_bytes(), listener::CLOSE_BUSY | listener::CLOSE_TESTING) {
+                    bail!("对方电脑正在被控制、连接或测速，请稍后再试");
                 }
                 if let Some(theirs) = reason.strip_prefix(CLOSE_FAILED_PREFIX) {
                     return Err(err.context(format!("对方报告：{theirs}")));

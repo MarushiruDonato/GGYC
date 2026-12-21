@@ -81,7 +81,11 @@ private fun Lan(vm: MainModel) {
                     Label(host.name, 15, bold = true)
                     Label(host.addr.removeSuffix(":50680"), 12, palette.muted, mono = true)
                 }
-                if (vm.devices.any { it.id == host.id }) Tag("已配对", palette.successText)
+                if (vm.devices.any { it.id == host.id }) {
+                    val status = vm.presence(host.id)
+                    if (status.pairingNotice != null) Tag(status.label, palette.warnText)
+                    else Tag("已配对", palette.successText)
+                }
                 Tool(Glyph.Pointer, "连接 ${host.name}", background = palette.blue, tint = Color.White) {
                     connect(Target(host.name, host.id, host.addr), false)
                 }

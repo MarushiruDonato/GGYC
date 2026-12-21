@@ -506,7 +506,7 @@ impl Link {
     async fn close(self) {
         self.conn.close(0u32.into(), b"done");
         if let Some(ep) = self.lan {
-            ep.wait_idle().await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ep.wait_idle()).await;
         }
         if let Some((tunnel, endpoint)) = self.p2p {
             tunnel.close().await;
@@ -644,7 +644,7 @@ async fn cli_admit_lan(inc: quinn::Incoming, allow_unpaired: bool, store: Store)
     let peer = match &hs.peer {
         peerlink::lan_auth::LanPeer::Paired(d) => format!("{} ({addr})", d.name),
         peerlink::lan_auth::LanPeer::Unpaired { id, name } => {
-            if !allow_unpaired {
+            if !allow_unpaired || stream_proto::quic::paired_lan_only(&conn) {
                 diag::warn!("host: refused unpaired LAN connection from {addr}: {name} {id} (pair first, or start with --allow-unpaired-lan)");
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(5), hs.finish(false, "对方只接受已配对的设备，请先配对"))
                     .await;
@@ -777,47 +777,31 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                 }
                 // 已配对设备经信令找到本机后打洞直连；信令端点起不来时只保留局域网 IP 直连
                 let lan_store = Store::open()?;
-                let p2p_sink = cli_sink();
-                let mut p2p = if no_p2p {
-                    None
-                } else {
-                    let opened = async {
-                        let store = Store::open()?;
-                        let endpoint = peerlink::tunnel::bind_host(&store).await?;
-                        anyhow::Ok((store, endpoint))
+                let mut p2p = host::PairedHost::new(lan_store.clone(), cli_sink(), host::SessionLease::NAME, {
+                    let store = lan_store.clone();
+                    move || {
+                        let store = store.clone();
+                        Box::pin(async move { peerlink::tunnel::bind_host(&store).await })
                     }
-                    .await;
-                    match opened {
-                        Ok((store, endpoint)) => {
-                            let paired = store.devices().map(|d| d.len()).unwrap_or(0);
-                            info(format!(
-                                "online for paired devices paired={paired} device_id={}",
-                                endpoint.id()
-                            ));
-                            Some((store, endpoint))
-                        }
-                        Err(err) => {
-                            diag::warn!("host: cannot go online for paired devices, accepting LAN IP connections only: {err:#}");
-                            None
-                        }
+                });
+                if !no_p2p {
+                    p2p.ensure_bound().await;
+                    if let Some(endpoint) = p2p.endpoint() {
+                        let paired = lan_store.devices().map(|d| d.len()).unwrap_or(0);
+                        info(format!("listening for paired devices paired={paired} device_id={}", endpoint.id()));
                     }
-                };
+                }
                 emit(serde_json::json!({
                     "event": "ready",
                     "listen": server.local_addr().to_string(),
-                    "device_id": p2p.as_ref().map(|(_, ep)| ep.id().to_string()),
+                    "device_id": p2p.endpoint().map(|ep| ep.id().to_string()),
                     "monitors": monitors,
                 }));
                 if allow_unpaired_lan {
                     diag::warn!("host: --allow-unpaired-lan is on: any device on the LAN can connect and control this machine");
                 }
                 let mut lan_pending: tokio::task::JoinSet<Option<CliLanAdmitted>> = tokio::task::JoinSet::new();
-                let mut paired_wait = None;
-                let mut retry = tokio::time::Instant::now() + host::RETRY_AFTER;
                 'accept: loop {
-                    if paired_wait.is_none() && let Some((store, ep)) = &p2p {
-                        paired_wait = Some(host::accept_paired(ep.clone(), store.clone(), p2p_sink.clone()));
-                    }
                     // 三个来源：Ctrl+C、局域网 IP 直连、已配对设备的打洞直连
                     let accepted = tokio::select! {
                         _ = tokio::signal::ctrl_c() => break 'accept,
@@ -834,34 +818,15 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                         Some(joined) = lan_pending.join_next(), if !lan_pending.is_empty() => {
                             joined.ok().flatten()
                         }
-                        result = host::poll_slot(&mut paired_wait) => {
-                            paired_wait = None;
-                            match result {
-                                Ok(candidate) => candidate,
-                                Err(err) => {
-                                    diag::warn!("host: paired endpoint unavailable, retrying: {err:#}");
-                                    if let Some((_, ep)) = p2p.take() { ep.close().await; }
-                                    retry = tokio::time::Instant::now() + host::RETRY_AFTER;
-                                    None
-                                }
-                            }
-                        }
-                        _ = tokio::time::sleep_until(retry), if !no_p2p && p2p.is_none() => {
-                            if let Ok(store) = Store::open()
-                                && let Ok(ep) = peerlink::tunnel::bind_host(&store).await
-                            {
-                                p2p = Some((store, ep));
-                            }
-                            retry = tokio::time::Instant::now() + host::RETRY_AFTER;
-                            continue;
-                        }
+                        candidate = p2p.accept(), if !no_p2p => candidate,
                     };
                     let Some(host::Accepted { conn, peer, tunnel, opened, .. }) = accepted else { continue };
-                    let Ok(_lease) = host::SessionLease::claim() else {
+                    let Ok(lease) = host::SessionLease::claim() else {
                         conn.close(1u32.into(), &stream_proto::host_ended_reason("busy"));
                         continue;
                     };
-                    paired_wait = None;
+                    p2p.cancel_negotiation();
+                    let is_probe = opened.is_probe();
                     host::refuse_pending_lan(&mut lan_pending);
                     info(format!("controller connected peer={peer}"));
                     emit(serde_json::json!({ "event": "connected", "peer": peer }));
@@ -869,7 +834,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                     let session_conn = conn.clone();
                     let (session_factory, session_cfg) = (factory.clone(), cfg.clone());
                     let mut session = tokio::spawn(async move {
-                        if opened.is_probe() {
+                        if is_probe {
                             stream_proto::probe::serve(session_conn, opened.tx, opened.rx).await?;
                             return Ok(Default::default());
                         }
@@ -877,6 +842,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                     });
                     let (res, quit) = tokio::select! {
                         _ = host::refuse_while_busy(Some(&server)) => unreachable!(),
+                        _ = p2p.while_busy(is_probe, |_| {}), if !no_p2p => unreachable!(),
                         res = &mut session => (res, false),
                         _ = tokio::signal::ctrl_c() => {
                             conn.close(0u32.into(), &stream_proto::host_ended_reason("exit"));
@@ -897,15 +863,17 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                             emit(serde_json::json!({ "event": "session_end", "peer": peer, "ok": false, "error": err.to_string() }));
                         }
                     }
+                    conn.close(0u32.into(), b"done");
+                    drop(lease);
                     if let Some(tunnel) = tunnel {
-                        tunnel.close().await;
+                        tokio::spawn(tunnel.close());
                     }
                     if quit {
                         break;
                     }
                 }
                 info("exit signal received, shutting down host".into());
-                if let Some((_, endpoint)) = p2p {
+                if let Some(endpoint) = p2p.endpoint() {
                     endpoint.close().await;
                 }
                 server.close();

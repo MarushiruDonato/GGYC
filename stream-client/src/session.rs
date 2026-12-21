@@ -694,6 +694,7 @@ async fn run_session(
                 _ = tokio::time::sleep(Duration::from_millis(80)) => {
                     while let Some(action) = sink.poll_ui_action() {
                         if action == UiAction::Quit {
+                            let _ = ctrl_tx.finish();
                             sink.finish()?;
                             return Ok(ClientSessionSummary {
                                 user_closed: true, route_kind, active_profile_label: opts.desired_profile.display_label(),
@@ -787,6 +788,7 @@ async fn run_session(
     // 之后重建的管线一开始就不画光标，从没出过事。其余排好的动作开流后照常处理。
     early_actions.extend(std::iter::from_fn(|| sink.poll_ui_action()));
     if early_actions.contains(&UiAction::Quit) {
+        let _ = ctrl_tx.finish();
         sink.finish()?;
         return Ok(ClientSessionSummary {
             user_closed: true, route_kind, active_profile_label: active_profile.display_label(), ..Default::default()
@@ -1439,7 +1441,12 @@ async fn run_session(
         }
     }
 
-    let _ = write_control(&mut ctrl_tx, &ControlMessage::StopStream).await;
+    // End ownership before waiting for decoder/window teardown. StopStream alone
+    // is a reversible pause. FIN tells the host no more commands will follow.
+    let _ = tokio::time::timeout(
+        HEARTBEAT_INTERVAL, write_control(&mut ctrl_tx, &ControlMessage::StopStream),
+    ).await;
+    let _ = ctrl_tx.finish();
     sink.finish()?;
 
     let exit_now = Instant::now();

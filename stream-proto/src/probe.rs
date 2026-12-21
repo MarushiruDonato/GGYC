@@ -342,7 +342,9 @@ async fn serve_limited(
 
     let session = async {
         loop {
-            let Ok(msg) = read_control(&mut ctrl_rx).await else {
+            // QUIC keepalive can outlive a suspended controller. Legitimate
+            // steps take at most two seconds and each exchanges a command.
+            let Ok(Ok(msg)) = tokio::time::timeout(REPLY_TIMEOUT, read_control(&mut ctrl_rx)).await else {
                 return Ok(());
             };
             match msg {
@@ -835,6 +837,36 @@ mod tests {
         assert_eq!(format_kbps(800), "800 kbps");
         assert_eq!(format_kbps(45_300), "45.3 Mbps");
         assert_eq!(format_kbps(512_000), "512 Mbps");
+    }
+
+    #[tokio::test]
+    async fn stalled_probe_releases_host_while_quic_is_still_alive() {
+        let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr();
+        let host = async {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let (tx, mut rx) = conn.accept_bi().await.unwrap();
+            let _ = read_control(&mut rx).await.unwrap();
+            let started = Instant::now();
+            serve(conn.clone(), tx, rx).await.unwrap();
+            assert!(started.elapsed() >= REPLY_TIMEOUT);
+            assert!(conn.close_reason().is_none());
+        };
+        let controller = async {
+            let (_ep, conn) = connect_lan(addr).await.unwrap();
+            let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+            write_control(&mut tx, &ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION, role: PROBE_ROLE.into(),
+                capabilities: Capabilities::default(), chain: Vec::new(), allow_loop: false,
+            }).await.unwrap();
+            assert!(matches!(read_control(&mut rx).await.unwrap(), ControlMessage::ProbeReady { .. }));
+            // No commands, FIN or explicit connection close.
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            res = tokio::time::timeout(REPLY_TIMEOUT + Duration::from_secs(3), host) => res.unwrap(),
+            _ = controller => unreachable!(),
+        }
     }
 
     /// 本机回环上跑一次完整测试：各项都测得出，回环带宽应当能跑满不少级。

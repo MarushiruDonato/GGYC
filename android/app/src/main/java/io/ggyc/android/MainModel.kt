@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -39,11 +40,18 @@ internal class MainModel(app: Application) : AndroidViewModel(app) {
         private set
     var devices by mutableStateOf(emptyList<Device>())
         private set
-    private var reachable by mutableStateOf<Set<String>>(emptySet())
-    val online: Set<String> get() {
-        val active = ggyc.session.state?.takeIf { it.linked }?.target?.device
-        return if (active == null) reachable else reachable + active
+    private var states by mutableStateOf<Map<String, DevicePresence>>(emptyMap())
+    val activeDevice: String? get() = ggyc.session.state?.takeUnless { it.terminal }?.target?.device
+        ?: probe?.takeIf { it.running }?.device?.id
+
+    fun presence(id: String): DevicePresence {
+        ggyc.session.state?.takeIf { it.target.device == id }?.devicePresence()?.let { return it }
+        probe?.takeIf { it.running && it.device.id == id }?.let {
+            return if (it.route != null) DevicePresence.TESTING else DevicePresence.CONNECTING
+        }
+        return states[id] ?: if (refreshing) DevicePresence.CHECKING else DevicePresence.UNKNOWN
     }
+
     var hosts by mutableStateOf(emptyList<Host>())
         private set
     var refreshing by mutableStateOf(false)
@@ -71,6 +79,7 @@ internal class MainModel(app: Application) : AndroidViewModel(app) {
     private var probeId = 0L
     private var diagnostic: Job? = null
     private var status: Job? = null
+    private var refreshAgain = false
     private var generation = -1
 
     init { initialize() }
@@ -81,7 +90,6 @@ internal class MainModel(app: Application) : AndroidViewModel(app) {
             attempt({ initError = it }) {
                 load(Bridge.init(ggyc))
                 ggyc.record("本机身份已加载")
-                refresh()
             }
         }
     }
@@ -100,18 +108,53 @@ internal class MainModel(app: Application) : AndroidViewModel(app) {
         if (devices.none { it.id == selected }) selected = null
     }
 
-    fun refresh() {
-        if (selfId.isEmpty() || status?.isActive == true) return
+    fun refresh() = checkPresence(force = true)
+
+    fun pausePresence() {
+        status?.cancel()
+        status = null
+        refreshAgain = false
+        // 切换到局域网页时仍要保留配对提示，不能又把对方标为已配对。
+        states = states.filterValues { it.pairingNotice != null }
+        refreshing = false
+    }
+
+    fun checkPresence(force: Boolean = false) {
+        if (selfId.isEmpty()) return
+        if (status?.isActive == true) {
+            if (force) refreshAgain = true
+            return
+        }
         status = viewModelScope.launch {
-            refreshing = true
+            var reload = force
             try {
-                attempt({ ggyc.toast(it) }) {
-                    load(Bridge.request(obj("op" to "info")))
-                    val active = ggyc.session.state?.takeIf { it.linked }?.target?.device
-                    reachable = Bridge.run(obj("kind" to "online", "active" to active)).optJSONArray("online").strings().toSet()
-                }
+                do {
+                    refreshAgain = false
+                    val network = ggyc.networkGeneration
+                    val active = activeDevice
+                    val focused = selected
+                    fun update(data: JSONObject) {
+                        if (!isActive || network != ggyc.networkGeneration || active != activeDevice) return
+                        val snapshot = data.optJSONObject("states") ?: return
+                        states = devices.associate { it.id to DevicePresence.fromWire(snapshot.text(it.id)) }
+                    }
+                    if (reload) refreshing = true
+                    attempt({ message ->
+                        states = emptyMap()
+                        if (reload) ggyc.toast(message)
+                    }) {
+                        if (reload) load(Bridge.request(obj("op" to "info")))
+                        if (devices.isNotEmpty() || reload) {
+                            val task = obj("kind" to "online", "active" to active, "selected" to focused, "force" to reload)
+                            update(Bridge.run(task, event = ::update))
+                        } else states = emptyMap()
+                    }
+                    reload = refreshAgain
+                } while (isActive && (reload || focused != selected))
             } finally {
-                refreshing = false
+                // pausePresence already reset the old job. A newer job may
+                // own the spinner by the time a cancelled JNI call returns.
+                if (isActive) refreshing = false
             }
         }
     }

@@ -14,6 +14,15 @@ use rustls::{
 pub const DATAGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 pub const STREAM_ALPN: &[u8] = b"ggyc-stream/1";
+/// Automatic LAN attempts are paired-only, even if the host permits manual
+/// access. A legacy host cannot negotiate this protocol or show a prompt.
+const PAIRED_LAN_ALPN: &[u8] = b"ggyc-lan-paired/1";
+
+pub fn paired_lan_only(conn: &quinn::Connection) -> bool {
+    conn.handshake_data()
+        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .is_some_and(|data| data.protocol.as_deref() == Some(PAIRED_LAN_ALPN))
+}
 
 /// 低延迟串流专用 QUIC 传输参数：
 /// - 4 MB datagram 收发缓冲，避免高码率 IDR 突发被丢弃
@@ -49,7 +58,7 @@ impl LanServer {
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
             .with_single_cert(vec![cert_der], key_der.into())?;
-        tls.alpn_protocols = vec![STREAM_ALPN.to_vec()];
+        tls.alpn_protocols = vec![STREAM_ALPN.to_vec(), PAIRED_LAN_ALPN.to_vec()];
 
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
         server_cfg.transport_config(stream_transport_config());
@@ -86,13 +95,21 @@ impl LanServer {
 /// 但握手签名照常核对（对方必须持有所出示证书的私钥）。连上以后必须再用
 /// `peerlink::lan_auth::prove_expect` 双向核对身份，核对过之前不能用这条连接发输入。
 pub async fn connect_lan(addr: SocketAddr) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    connect_lan_with(addr, STREAM_ALPN).await
+}
+
+pub(crate) async fn connect_paired_lan(addr: SocketAddr) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    connect_lan_with(addr, PAIRED_LAN_ALPN).await
+}
+
+async fn connect_lan_with(addr: SocketAddr, alpn: &[u8]) -> Result<(quinn::Endpoint, quinn::Connection)> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(LanCertVerifier { provider }))
         .with_no_client_auth();
-    tls.alpn_protocols = vec![STREAM_ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
 
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     client_cfg.transport_config(stream_transport_config());

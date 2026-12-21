@@ -34,7 +34,14 @@ struct Core {
 
 struct Network {
     store: Store,
-    endpoint: tokio::sync::OnceCell<Endpoint>,
+    endpoint: tokio::sync::OnceCell<ControllerEndpoint>,
+    presence: Mutex<peerlink::presence::Presence>,
+    lan_hints: Mutex<HashMap<String, stream_proto::discovery::LanHint>>,
+}
+
+struct ControllerEndpoint {
+    endpoint: Endpoint,
+    _responder: tokio_util::task::AbortOnDropHandle<()>,
 }
 
 #[derive(Deserialize)]
@@ -78,7 +85,7 @@ impl Events {
         let queue = &mut state.pending;
         if matches!(
             event["kind"].as_str(),
-            Some("hud" | "progress" | "cursor" | "visible" | "probe")
+            Some("hud" | "progress" | "cursor" | "visible" | "probe" | "presence")
         ) {
             queue.retain(|e| e["kind"] != event["kind"]);
         }
@@ -123,6 +130,8 @@ impl Core {
             network: Arc::new(Network {
                 store,
                 endpoint: Default::default(),
+                presence: Mutex::default(),
+                lan_hints: Mutex::default(),
             }),
             jobs: Mutex::default(),
         })
@@ -146,7 +155,9 @@ impl Core {
                 );
             }
             Request::NetworkChange => {
-                if let Some(endpoint) = self.network.endpoint.get().cloned() {
+                self.network.presence.lock().clear();
+                self.network.lan_hints.lock().clear();
+                if let Some(endpoint) = self.network.endpoint.get().map(|client| client.endpoint.clone()) {
                     self.runtime
                         .spawn(async move { endpoint.network_change().await });
                 }
@@ -155,7 +166,10 @@ impl Core {
                 store.rename_device(parse_id(&device)?, &name)?;
             }
             Request::Forget { device } => {
-                store.remove_devices(&[parse_id(&device)?])?;
+                let id = parse_id(&device)?;
+                store.remove_devices(&[id])?;
+                self.network.presence.lock().forget(id);
+                self.network.lan_hints.lock().remove(&device);
             }
             Request::Start { id, task } => self.start(id, task)?,
             Request::Action { id, action } => {

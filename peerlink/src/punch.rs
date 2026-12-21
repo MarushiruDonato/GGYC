@@ -156,7 +156,7 @@ impl Tunnel {
 
     pub async fn close(self) {
         self.conn.close(0u32.into(), b"done");
-        self.endpoint.wait_idle().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.wait_idle()).await;
     }
 }
 
