@@ -412,9 +412,12 @@ async fn run_input_task(
         }
         let mut buf = [0u8; INPUT_EVENT_LEN];
         while rx.read_exact(&mut buf).await.is_ok() {
+            let event = InputEvent::decode(&buf);
             if let Some(file) = log.as_mut() {
-                match InputEvent::decode(&buf) {
+                match &event {
                     Ok(InputEvent::MouseMove { .. }) => moves_since_log += 1,
+                    // 即使显式打开了输入调试日志，也不记录文字（包括密码和候选词）。
+                    Ok(InputEvent::Text(_)) => {}
                     decoded => {
                         let _ = writeln!(
                             file,
@@ -425,7 +428,7 @@ async fn run_input_task(
                     }
                 }
             }
-            match InputEvent::decode(&buf) {
+            match event {
                 Ok(InputEvent::ReleaseAll) => injector.0.release_all(),
                 Ok(ev) => {
                     activity.mark();
@@ -562,6 +565,7 @@ pub async fn run_host_session_with(
         anyhow::bail!("协议版本不匹配: {protocol_version}");
     }
 
+    let injector = factory.create_input_injector();
     let host_caps = Capabilities {
         codecs: factory.supported_codecs(),
         max_height: 2160,
@@ -569,6 +573,7 @@ pub async fn run_host_session_with(
         rate_control: true,
         encoders: factory.encoders(),
         latency_modes: true,
+        unicode_input: injector.as_ref().is_some_and(|i| i.supports_unicode_input()),
     };
     // 控制端选的编码器；None 是自动选
     let mut active_encoder: Option<String> = None;
@@ -721,7 +726,7 @@ pub async fn run_host_session_with(
     let input_target = Arc::new(AtomicU64::new(pack_input_target(active_monitor, active_profile)));
     let input_count = Arc::new(AtomicU64::new(0));
     let activity = Arc::new(InputActivity { start: Instant::now(), last_ms: AtomicU64::new(0) });
-    let input_task = factory.create_input_injector().map(|injector| {
+    let input_task = injector.map(|injector| {
         AbortOnDropHandle::new(tokio::spawn(run_input_task(
             conn.clone(),
             injector,

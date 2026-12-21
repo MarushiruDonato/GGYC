@@ -219,6 +219,17 @@ pub async fn read_control<R: AsyncRead + Unpin>(rx: &mut R) -> Result<ControlMes
 mod tests {
     use super::*;
 
+    #[test]
+    fn old_hosts_default_to_hid_and_unicode_support_is_explicit() {
+        let mut capabilities = Capabilities::default();
+        let legacy = serde_json::to_value(&capabilities).unwrap();
+        assert!(legacy.get("unicode_input").is_none());
+        assert!(!serde_json::from_value::<Capabilities>(legacy).unwrap().unicode_input);
+        capabilities.unicode_input = true;
+        let current = serde_json::to_value(&capabilities).unwrap();
+        assert!(serde_json::from_value::<Capabilities>(current).unwrap().unicode_input);
+    }
+
     /// 旧版控制端的 `Hello` 没有控制链：照样能解析（不做回环检测）；带控制链的能原样往返。
     #[test]
     fn hello_chain_is_backward_compatible() {

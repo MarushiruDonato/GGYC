@@ -225,6 +225,9 @@ pub struct Capabilities {
     /// 旧版主机没有，控制端就不发（控制端自己的播放缓冲照样起作用）。
     #[serde(default)]
     pub latency_modes: bool,
+    /// 主机支持接收输入法提交的 Unicode 字符。旧主机只认识 HID，收到新事件会关闭输入流。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unicode_input: bool,
 }
 
 /// 延迟模式：用多少延迟换画面流畅。
@@ -284,6 +287,7 @@ impl Default for Capabilities {
             rate_control: false,
             encoders: Vec::new(),
             latency_modes: false,
+            unicode_input: false,
         }
     }
 }

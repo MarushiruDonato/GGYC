@@ -562,6 +562,18 @@ pub fn input_channel() -> (LocalInputSender, LocalInputReceiver) {
 }
 
 impl LocalInputSender {
+    /// 一次输入法提交整体入队，避免队列不足时只输入半个词或丢掉回车键的抬起。
+    pub fn try_send_batch(&self, events: &[InputEvent]) -> bool {
+        let mut queue = lock_queue(&self.queue);
+        if self.wake.is_closed() || events.len() > INPUT_QUEUE_CAP - queue.events.len() {
+            return false;
+        }
+        queue.events.extend(events);
+        drop(queue);
+        let _ = self.wake.try_send(());
+        true
+    }
+
     pub fn send(&self, event: InputEvent) {
         if self.wake.is_closed() { return; }
         lock_queue(&self.queue).push(event);
@@ -811,6 +823,7 @@ async fn run_session(
     .await?;
 
     // 键鼠输入：独立的可靠单向流，首字节标明类型
+    sink.set_unicode_input_supported(host_caps.unicode_input);
     let mut input_rx = sink.take_input_events();
     let mut input_tx = if input_rx.is_some() {
         let mut tx = conn.open_uni().await.context("打开键鼠输入流失败")?;
@@ -1022,7 +1035,7 @@ async fn run_session(
                     continue;
                 };
                 if let Some(tx) = input_tx.as_ref()
-                    && !tx.send(batch)
+                    && !tx.send(batch.into_iter().filter(|ev| host_caps.unicode_input || !matches!(ev, InputEvent::Text(_))))
                 {
                     diag::warn!("client: input stream closed, stopped sending input");
                     input_counts_closed = tx.counts();
@@ -1748,6 +1761,19 @@ mod tests {
 
     fn key(hid: u16, down: bool) -> InputEvent {
         InputEvent::Key { hid, down }
+    }
+
+    #[tokio::test]
+    async fn text_batch_is_queued_in_order_or_rejected_as_a_whole() {
+        let (sender, mut receiver) = input_channel();
+        let text = [InputEvent::Text('同'), InputEvent::Text('同'), InputEvent::Text('✨')];
+        sender.send(key(42, true));
+        assert!(sender.try_send_batch(&text));
+        assert!(!sender.try_send_batch(&vec![InputEvent::Text('字'); INPUT_QUEUE_CAP]));
+        sender.send(key(42, false));
+        assert_eq!(receiver.recv().await.unwrap(), [key(42, true), text[0], text[1], text[2], key(42, false)]);
+        drop(receiver);
+        assert!(!sender.try_send_batch(&text));
     }
 
     #[test]

@@ -244,6 +244,9 @@ pub trait VideoSink: Send {
     /// 主机光标被应用隐藏 / 重新显示。
     fn set_remote_cursor_visible(&mut self, _visible: bool) {}
 
+    /// 收到主机首条 HostState 后、获取输入队列前通知。旧主机不能接收 Text。
+    fn set_unicode_input_supported(&mut self, _supported: bool) {}
+
     /// 键鼠事件来源，会话开始时取一次。返回 None 表示这个后端不采集键鼠（会话就不开输入流）。
     fn take_input_events(&mut self) -> Option<LocalInputReceiver> {
         None

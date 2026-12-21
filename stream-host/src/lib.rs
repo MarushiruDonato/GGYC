@@ -188,6 +188,11 @@ pub struct InputTarget {
 
 /// 键鼠输入注入接口（Windows 实现：`SendInput`）。
 pub trait InputInjector: Send {
+    /// 确实能将已提交的 Unicode 文本写入当前焦点控件时才声明支持。
+    fn supports_unicode_input(&self) -> bool {
+        false
+    }
+
     fn inject(&mut self, event: InputEvent, target: InputTarget);
 
     /// 抬起所有仍按着的键和鼠标键。会话结束或输入流断开时一定会被调用。

@@ -5,6 +5,7 @@
 //!
 //! 键盘用 USB HID 键码（键盘页 0x07）表示物理按键，与两端系统和键盘布局无关：
 //! Mac 的 Command 是 HID 的 GUI 键，到 Windows 自然就是 Win 键。
+//! 输入法已经上屏的文字用独立的 Unicode 标量表示，只有主机声明支持时才发送。
 
 use anyhow::{Result, bail};
 
@@ -17,6 +18,7 @@ const KIND_MOUSE_BUTTON: u8 = 2;
 const KIND_WHEEL: u8 = 3;
 const KIND_KEY: u8 = 4;
 const KIND_RELEASE_ALL: u8 = 5;
+const KIND_TEXT: u8 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MouseButton {
@@ -49,6 +51,8 @@ pub enum InputEvent {
     Wheel { dx: i16, dy: i16 },
     /// USB HID 键盘页键码。
     Key { hid: u16, down: bool },
+    /// 输入法提交的一个字符。快捷键、回车和退格等仍走 Key。
+    Text(char),
     /// 抬起所有按下的键和鼠标键（控制端失去焦点或关闭控制时发送）。
     ReleaseAll,
 }
@@ -72,6 +76,10 @@ impl InputEvent {
                 [KIND_KEY, h[0], h[1], u8::from(down), 0]
             }
             Self::ReleaseAll => [KIND_RELEASE_ALL, 0, 0, 0, 0],
+            Self::Text(c) => {
+                let [a, b, c, d] = (c as u32).to_be_bytes();
+                [KIND_TEXT, a, b, c, d]
+            }
         }
     }
 
@@ -95,6 +103,11 @@ impl InputEvent {
                 down: b[3] != 0,
             },
             KIND_RELEASE_ALL => Self::ReleaseAll,
+            KIND_TEXT => {
+                let scalar = u32::from_be_bytes([b[1], b[2], b[3], b[4]]);
+                Self::Text(char::from_u32(scalar).filter(|c| !c.is_control())
+                    .ok_or_else(|| anyhow::anyhow!("无效的输入法字符"))?)
+            }
             other => bail!("未知输入事件类型: {other}"),
         })
     }
@@ -317,6 +330,9 @@ mod tests {
             InputEvent::Wheel { dx: -120, dy: 360 },
             InputEvent::Key { hid: 0xE3, down: true },
             InputEvent::Key { hid: 0x04, down: false },
+            InputEvent::Text('汉'),
+            InputEvent::Text('🦀'),
+            InputEvent::Text('\u{301}'),
             InputEvent::ReleaseAll,
         ];
         for ev in events {
@@ -324,6 +340,11 @@ mod tests {
         }
         assert!(InputEvent::decode(&[0, 0, 0, 0, 0]).is_err());
         assert!(InputEvent::decode(&[KIND_MOUSE_BUTTON, 9, 1, 0, 0]).is_err());
+        assert_eq!(InputEvent::Text('🦀').encode(), [6, 0, 1, 0xf9, 0x80]);
+        for scalar in [0u32, 0x0a, 0x1b, 0x7f, 0xd800, 0xdfff, 0x110000, u32::MAX] {
+            let [a, b, c, d] = scalar.to_be_bytes();
+            assert!(InputEvent::decode(&[KIND_TEXT, a, b, c, d]).is_err());
+        }
     }
 
     #[test]

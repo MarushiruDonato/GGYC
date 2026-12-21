@@ -2,6 +2,7 @@
 //!
 //! - 鼠标位置是视频画面内的归一化坐标，先去掉黑边换算到被串流的显示器，再换成虚拟桌面的绝对坐标。
 //! - 键盘按扫描码注入（`KEYEVENTF_SCANCODE`），对应物理按键，不受主机键盘布局影响。
+//! - 手机输入法提交的字符用 `KEYEVENTF_UNICODE` 输入到当前焦点，不读写剪贴板。
 //! - `SendInput` 受 UIPI 限制：主机程序不是管理员时，无法操作以管理员身份运行的窗口。
 //! - 注入都在一个专用线程上做：调用方（会话的输入任务）跑在 Tokio 线程池里，每个事件可能落在不同的工作线程上；
 //!   而跟随输入桌面要 `SetThreadDesktop` 切换线程所在的桌面，不能拿池里的线程去切（见 [`crate::desktop`]）。
@@ -19,7 +20,7 @@ use stream_proto::{InputEvent, MouseButton, input::hid_to_win_scancode};
 use windows_sys::Win32::UI::{
     Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
         MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
         MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
         MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
@@ -89,8 +90,8 @@ enum Command {
     ReleaseAll,
 }
 
-/// 起一个专用线程按顺序处理命令；发送端全部丢掉后，处理完已投递的命令就退出。
-const MAX_PENDING: usize = 512;
+/// 对齐主控端一次可提交的最大输入事件数。
+const MAX_PENDING: usize = 1024;
 
 #[derive(Default)]
 struct Commands {
@@ -189,6 +190,10 @@ impl WinInputInjector {
 }
 
 impl InputInjector for WinInputInjector {
+    fn supports_unicode_input(&self) -> bool {
+        true
+    }
+
     fn inject(&mut self, event: InputEvent, target: InputTarget) {
         self.submit(Command::Inject(event, target));
     }
@@ -291,6 +296,24 @@ impl KeyState {
     }
 }
 
+/// 一个字符需要一到两个 UTF-16 码元。将成对的按下和抬起交给同一次 SendInput，
+/// 避免补充平面的字符被其他按键或桌面切换拆开。
+fn unicode_inputs(c: char, out: &mut [INPUT; 4]) -> &[INPUT] {
+    let mut units = [0u16; 2];
+    let encoded = c.encode_utf16(&mut units);
+    for (pair, unit) in out.as_chunks_mut::<2>().0.iter_mut().zip(encoded.iter()) {
+        for (event, flags) in pair.iter_mut().zip([KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP]) {
+            *event = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT { wVk: 0, wScan: *unit, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+                },
+            };
+        }
+    }
+    &out[..encoded.len() * 2]
+}
+
 /// 注入线程上的状态：记着按下的键，缓存显示器矩形。
 struct Injector {
     /// 是否跟随输入桌面（只在专用注入线程上为真）
@@ -332,13 +355,16 @@ impl Injector {
     /// 发出一个输入事件。注入线程先跟到当前输入桌面（锁屏、UAC 确认框时是安全桌面），
     /// 发失败（桌面刚切换）就强制重查一次桌面再发。
     fn send(&self, input: &INPUT) {
-        if !self.follow_desktop {
-            unsafe { SendInput(1, input, size_of::<INPUT>() as i32) };
-            return;
+        self.send_inputs(std::slice::from_ref(input));
+    }
+
+    fn send_inputs(&self, inputs: &[INPUT]) {
+        if self.follow_desktop {
+            crate::desktop::follow_input_desktop(false);
         }
-        crate::desktop::follow_input_desktop(false);
-        if unsafe { SendInput(1, input, size_of::<INPUT>() as i32) } == 0 && crate::desktop::follow_input_desktop(true) {
-            unsafe { SendInput(1, input, size_of::<INPUT>() as i32) };
+        let send = || unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+        if send() == 0 && self.follow_desktop && crate::desktop::follow_input_desktop(true) {
+            send();
         }
     }
 
@@ -463,6 +489,7 @@ impl Injector {
                 let actions = self.keys.key(hid, down);
                 self.apply_keys(&actions);
             }
+            InputEvent::Text(c) => self.send_inputs(unicode_inputs(c, &mut [INPUT::default(); 4])),
             InputEvent::ReleaseAll => self.release_all(),
         }
     }
@@ -504,6 +531,23 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     const HID_A: u16 = 0x04;
+
+    #[test]
+    fn unicode_typing_uses_one_pair_per_utf16_unit_without_virtual_keys() {
+        for c in ['我', 'A', '！', '🦀', '𠀀'] {
+            let mut events = [INPUT::default(); 4];
+            let inputs = unicode_inputs(c, &mut events);
+            let units: Vec<_> = c.to_string().encode_utf16().collect();
+            assert_eq!(inputs.len(), units.len() * 2);
+            for (pair, unit) in inputs.as_chunks::<2>().0.iter().zip(units) {
+                for (input, up) in pair.iter().zip([0, KEYEVENTF_KEYUP]) {
+                    assert_eq!(input.r#type, INPUT_KEYBOARD);
+                    let key = unsafe { input.Anonymous.ki };
+                    assert_eq!((key.wVk, key.wScan, key.dwFlags), (0, unit, KEYEVENTF_UNICODE | up));
+                }
+            }
+        }
+    }
 
     #[test]
     fn win_l_masks_and_releases_win_before_locking() {
@@ -572,7 +616,7 @@ mod tests {
         let q = WorkerQueue::default();
         for x in 0..1000 { q.send(Command::Inject(InputEvent::MouseMove { x, y: 1 }, target)); }
         assert_eq!(q.0.0.lock().unwrap().pending.len(), 1);
-        for _ in 0..1000 { q.send(Command::Inject(InputEvent::Key { hid: HID_A, down: true }, target)); }
+        for _ in 0..=MAX_PENDING { q.send(Command::Inject(InputEvent::Key { hid: HID_A, down: true }, target)); }
         assert!(q.0.0.lock().unwrap().pending.len() <= MAX_PENDING);
         q.stop();
         assert_eq!(q.recv(), None);
