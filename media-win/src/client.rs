@@ -2190,8 +2190,17 @@ fn ui_thread(
             SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, sm_icon as LPARAM);
         }
         shared.hwnd.store(hwnd as usize, Ordering::Relaxed);
-        // 让 WM_NCCALCSIZE 立即生效：系统标题栏换成自绘的
-        SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        // 让 WM_NCCALCSIZE 立即生效：系统标题栏换成自绘的。
+        // 此时窗口还没显示，不带 SWP_NOACTIVATE 的话隐藏窗口也会被激活、抢走焦点。
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
         if let Some(size) = initial_size {
             place_centered(hwnd, size);
         }

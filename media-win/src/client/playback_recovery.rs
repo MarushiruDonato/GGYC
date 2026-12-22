@@ -137,6 +137,7 @@ mod tests {
         use super::super::*;
         use stream_host::{CaptureConfig, CaptureSource, PipelineEvent, VideoPipelineFactory};
 
+        let _serial = multi_session_tests::WINDOW_TESTS.lock().await;
         crate::init_gstreamer(&crate::test_plugin_dir()).unwrap();
         let window =
             WinSessionHandle::open("Video recovery", false, false, SessionStage::Ended { reason: String::new() }, None)

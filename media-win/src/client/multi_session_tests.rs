@@ -1,16 +1,34 @@
 use super::*;
 
+/// 开真实窗口的测试要先拿这把锁，逐个执行：它们共用全局的键盘钩子和系统焦点，
+/// 并行跑可能互相触发 WM_KILLFOCUS，清掉对方的按键状态。
+pub(super) static WINDOW_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn open(name: &str) -> WinSessionHandle {
     WinSessionHandle::open(name, false, false, SessionStage::Ended { reason: String::new() }, None).unwrap()
 }
 
+/// 窗口线程当前激活的窗口和键盘焦点。只看窗口自己的线程，不受用户同时操作别的程序影响。
+fn active_and_focus(hwnd: HWND) -> (HWND, HWND) {
+    unsafe {
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = size_of::<GUITHREADINFO>() as u32;
+        assert_ne!(GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, null_mut()), &mut info), 0);
+        (info.hwndActive, info.hwndFocus)
+    }
+}
+
 #[test]
 fn simultaneous_windows_route_messages_and_close_independently() {
+    let _serial = WINDOW_TESTS.blocking_lock();
     let other = std::thread::spawn(|| open("B"));
     let a = open("A");
     let b = other.join().unwrap();
     let (ha, hb) = (a.shared.hwnd(), b.shared.hwnd());
     assert_ne!(ha, hb);
+    // 隐藏的测试窗口不能激活，否则会抢走用户焦点，还会收到真实的 WM_KILLFOCUS。
+    assert_eq!(active_and_focus(ha), (null_mut(), null_mut()));
+    assert_eq!(active_and_focus(hb), (null_mut(), null_mut()));
     assert!(Arc::ptr_eq(&keyboard_target(ha).unwrap(), &a.shared));
     assert!(Arc::ptr_eq(&keyboard_target(hb).unwrap(), &b.shared));
     assert!(keyboard_target(null_mut()).is_none());
@@ -51,6 +69,7 @@ fn simultaneous_windows_route_messages_and_close_independently() {
 
 #[test]
 fn monitor_hotkeys_respect_single_dual_missing_and_window_isolation() {
+    let _serial = WINDOW_TESTS.blocking_lock();
     let make_hud = |monitors: Vec<stream_proto::MonitorInfo>, active_monitor: i32| HudSnapshot {
         capture_ms: None,
         encode_ms: None,
@@ -185,6 +204,7 @@ async fn wait_for_video(window: &WinSessionHandle, codec: Codec, min_secs: u64) 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "需要同时支持两路硬件编解码（H.264 和 HEVC）"]
 async fn dual_stream_keeps_decoding_after_first_window_closes() {
+    let _serial = WINDOW_TESTS.lock().await;
     crate::init_gstreamer(&crate::test_plugin_dir()).unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
         let a = open("H.264");
