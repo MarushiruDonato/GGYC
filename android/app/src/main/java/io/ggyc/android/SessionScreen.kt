@@ -48,6 +48,7 @@ internal fun SessionScreen(
     videoBounds: (Rect) -> Unit,
 ) {
     var panel by remember(state.id) { mutableStateOf(Panel.None) }
+    val keyboard = panel == Panel.Keyboard || panel == Panel.Keys
     fun open(next: Panel) {
         if (next != panel) {
             input.release()
@@ -56,14 +57,13 @@ internal fun SessionScreen(
     }
     LaunchedEffect(state.phase, pip) {
         // 同一会话短暂重建画面时保持输入框挂载。新会话、画中画和结束会话仍收起键盘。
-        val recoveringWithIme = state.phase == Phase.Recovering && panel == Panel.Keyboard
+        val recoveringWithIme = state.phase == Phase.Recovering && keyboard
         if (pip || (!state.connected && !recoveringWithIme)) open(Panel.None)
     }
     BackHandler(enabled = panel != Panel.None) { open(Panel.None) }
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
         val portrait = maxHeight > maxWidth && !pip
         val windowSize = constraints
-        val keyboard = panel == Panel.Keyboard || panel == Panel.Keys
         val ink = if (state.connected || state.phase == Phase.Recovering) Color(0xFF0F1117) else Color.Black
         Column(
             Modifier.fillMaxSize().background(ink)

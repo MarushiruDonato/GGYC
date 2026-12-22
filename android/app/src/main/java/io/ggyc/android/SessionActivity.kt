@@ -245,6 +245,7 @@ class SessionActivity : ComponentActivity() {
             }
             return true
         }
+        if (currentFocus is DraftEditor) return false
         if (event.deviceId >= 0 && session.settings.hardwareInput) {
             Hid.android(code)?.let {
                 input.key(it, down)

@@ -1,6 +1,12 @@
 package io.ggyc.android
 
+import android.content.Context
+import android.os.Build
 import android.os.SystemClock
+import android.text.InputType
+import android.view.View
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,10 +17,18 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.widget.doAfterTextChanged
+
+private enum class EditorMode { Keys, Direct, Draft }
 
 private val keys = listOf(
     "Esc" to 41, "Tab" to 43, "Ctrl" to CTRL, "Alt" to ALT, "Shift" to SHIFT, "Win" to WIN,
@@ -44,34 +58,122 @@ internal fun rememberKeyFeedback(enabled: Boolean): () -> Unit {
     }
 }
 
+/** 让手机输入法在标准编辑框内完成听写、重写和选区编辑。这个控件没有远程按键通道。 */
+@android.annotation.SuppressLint("ViewConstructor")
+internal class DraftEditor(context: Context) : EditText(context) {
+    init {
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        imeOptions = IME_OPTIONS
+        importantForAutofill = IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        if (Build.VERSION.SDK_INT >= 30) importantForContentCapture = IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
+        isSaveEnabled = false
+        background = null
+        setPadding(0, 0, 0, 0)
+        textSize = 14f
+        minLines = 1
+        maxLines = 2
+        hint = "用输入法听写或打字"
+    }
+
+    fun submit(input: InputRouter) {
+        val value = text.toString()
+        when {
+            value.isEmpty() -> return
+            value.length > MAX_INPUT_LENGTH -> context.toast("草稿超过 $MAX_INPUT_LENGTH 个字符，请分段上屏")
+            input.textSender == null || input.hasModifiers || !input.type(value) ->
+                context.toast("草稿未发送，请检查连接或分段输入")
+            else -> {
+                setText("")
+                context.getSystemService(InputMethodManager::class.java).restartInput(this)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun KeyStrip(
     input: InputRouter, ime: Boolean, keyHaptics: Boolean, ready: Boolean = true, close: () -> Unit,
 ) {
     val feedback = rememberKeyFeedback(keyHaptics)
-    var combo by remember { mutableStateOf(!ime) }
-    val density = androidx.compose.ui.platform.LocalDensity.current
-    val showing = WindowInsets.ime.getBottom(density) > 0
-    var previouslyVisible by remember { mutableStateOf(false) }
-    LaunchedEffect(showing) {
-        if (ime && showing) previouslyVisible = true
-        if (ime && !showing && previouslyVisible) close()
+    var combo by remember(input, ime) { mutableStateOf(!ime) }
+    var mode by remember(input, ime) { mutableStateOf(if (ime) EditorMode.Direct else EditorMode.Keys) }
+    // 仅在本次底栏内保留。切回直输再回来仍可编辑，关闭底栏或换会话即丢弃。
+    var draft by remember(input) { mutableStateOf("") }
+    var editor by remember(input) { mutableStateOf<View?>(null) }
+    // 浮动输入法和语音面板可能不占用窗口底部高度。
+    val showing = WindowInsets.isImeVisible
+    val root = LocalView.current
+    fun hideIme() {
+        (editor as? RemoteEditor)?.cancelComposition()
+        root.windowToken?.let { root.context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(it, 0) }
     }
-    DisposableEffect(Unit) { onDispose { input.release() } }
-    BackHandler(onBack = close)
+    // 直输与草稿共用一个窗口。替换编辑器只关闭旧连接，避免旧控件把新键盘一并收起。
+    DisposableEffect(input, root) {
+        onDispose {
+            if (editor != null) hideIme()
+            input.release()
+        }
+    }
+    // 收起输入法只改变可用高度。保留底栏、输入连接和未上屏的草稿，语音面板切换时也不销毁它们。
+    BackHandler { if (showing) hideIme() else close() }
     Row(
         Modifier.fillMaxWidth().background(palette.canvas.copy(.95f)).padding(2.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        if (ime) {
+        Tool(
+            Glyph.Keyboard, if (showing) "收起输入法" else "打开输入法", compact = true,
+            background = if (showing) palette.track else palette.blue, tint = if (showing) Cyan else palette.ink,
+        ) {
+            feedback()
+            if (showing) hideIme()
+            else if (mode == EditorMode.Keys) mode = EditorMode.Direct
+            else editor?.showPhoneKeyboard()
+        }
+        if (mode == EditorMode.Draft) {
+            val colors = palette
+            Action("直输", compact = true) {
+                feedback()
+                mode = EditorMode.Direct
+            }
+            AndroidView(
+                factory = { context ->
+                    DraftEditor(context).apply {
+                        setText(draft)
+                        setSelection(length())
+                        doAfterTextChanged { if (editor === this) draft = it?.toString().orEmpty() }
+                        editor = this
+                        showPhoneKeyboard()
+                    }
+                },
+                update = {
+                    it.setTextColor(colors.ink.toArgb())
+                    it.setHintTextColor(colors.muted.toArgb())
+                },
+                modifier = Modifier.weight(1f).background(colors.track, ButtonShape)
+                    .padding(horizontal = 9.dp, vertical = 4.dp).heightIn(min = 32.dp),
+                onRelease = { it.clearFocus() },
+            )
+            Action(if (ready) "上屏" else "恢复中", compact = true, primary = true, enabled = ready && draft.isNotEmpty()) {
+                feedback()
+                (editor as? DraftEditor)?.submit(input)
+            }
+            Tool(Glyph.Close, "关闭键盘", compact = true) { feedback(); close() }
+            return@Row
+        }
+        if (mode == EditorMode.Direct) {
             var composing by remember(input) { mutableStateOf("") }
             AndroidView(
-                factory = { RemoteEditor(it, input) { value -> composing = value }.also { v -> v.show() } },
+                factory = { RemoteEditor(it, input) { value -> composing = value }.also { v ->
+                    editor = v
+                    v.showPhoneKeyboard()
+                } },
                 update = { it.updateInputMode(ready) },
-                modifier = Modifier.size(1.dp), onRelease = { it.hide() },
+                modifier = Modifier.size(1.dp), onRelease = { it.closeInput() },
             )
             if (composing.isNotEmpty()) {
-                Label(composing, 13, Cyan, modifier = Modifier.widthIn(max = 100.dp).padding(horizontal = 6.dp))
+                Label(composing, 13, Cyan, modifier = Modifier.widthIn(max = 92.dp).padding(horizontal = 6.dp))
             }
         }
         if (!ready) {
@@ -79,8 +181,19 @@ internal fun KeyStrip(
             Tool(Glyph.Close, "关闭键盘", compact = true) { feedback(); close() }
             return@Row
         }
+        val scroll = rememberScrollState()
+        val canvas = palette.canvas
         Row(
-            Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+            Modifier.weight(1f).drawWithContent {
+                drawContent()
+                if (scroll.canScrollForward) {
+                    val left = (size.width - 14.dp.toPx()).coerceAtLeast(0f)
+                    if (size.width > left) drawRect(
+                        Brush.horizontalGradient(listOf(canvas.copy(alpha = 0f), canvas), left, size.width),
+                        topLeft = Offset(left, 0f),
+                    )
+                }
+            }.horizontalScroll(scroll),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             if (combo) {
@@ -105,6 +218,16 @@ internal fun KeyStrip(
                         if (latch == Latch.Locked) Box(Modifier.align(Alignment.TopEnd).padding(top = 4.dp)) { Dot(Cyan, 4.dp) }
                     }
                 }
+            }
+        }
+        if (input.textSender != null) {
+            Box {
+                Action("草稿", compact = true, color = Cyan) {
+                    feedback()
+                    input.release()
+                    mode = EditorMode.Draft
+                }
+                if (draft.isNotEmpty()) Box(Modifier.align(Alignment.TopEnd).padding(3.dp)) { Dot(Cyan, 5.dp) }
             }
         }
         Action(if (combo) "按键" else "组合键", compact = true, primary = true) {
