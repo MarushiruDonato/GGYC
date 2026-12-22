@@ -154,8 +154,23 @@ internal data class Settings(
     val idleMinutes: Int = 0,
 )
 
-internal data class Device(val id: String, val name: String)
-internal data class Host(val id: String, val name: String, val addr: String)
+/** 写法与 peerlink::Platform 一致；不认识的系统当作未知。 */
+internal enum class Platform(val label: String, val controllerOnly: Boolean = false) {
+    WINDOWS("Windows"),
+    MACOS("Mac"),
+    ANDROID("Android", true),
+    LINUX("Linux");
+
+    companion object {
+        fun fromWire(value: String) = entries.firstOrNull { it.name.equals(value, ignoreCase = true) }
+    }
+}
+
+internal data class Device(val id: String, val name: String, val platform: Platform? = null) {
+    /** 手机只能控制别人，界面不提供连接入口。 */
+    val controllerOnly get() = platform?.controllerOnly == true
+}
+internal data class Host(val id: String, val name: String, val addr: String, val platform: Platform? = null)
 internal data class LastLink(val route: String, val rtt: Double?, val rounds: Int, val height: Int, val fps: Int)
 internal data class Target(val name: String, val device: String? = null, val addr: String? = null, val code: String? = null) {
     val manual get() = addr != null && device == null

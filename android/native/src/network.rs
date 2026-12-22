@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use stream_client::{ClientOptions, RouteKind, run_client_session};
 use stream_proto::{
-    ChainHop, Codec, LatencyMode, Quality, VideoProfile, discovery, probe, stream_transport_config,
+    Capabilities, ChainHop, Codec, LatencyMode, Quality, VideoProfile, discovery, probe, stream_transport_config,
 };
 use tokio::task::JoinSet;
 
@@ -178,10 +178,10 @@ impl Network {
     async fn endpoint(&self) -> Result<&tunnel::Endpoint> {
         let client = self.endpoint.get_or_try_init(|| async {
             // 只允许新版在线查询，复用主控身份。既不协商串流，也不开局域网被控端。
-            let endpoint = peerlink::net::bind(self.store.secret_key()?, &[tunnel::ALPN_PRESENCE]).await?;
+            let endpoint = peerlink::net::bind(self.store.secret_key()?, &[tunnel::ALPN_PRESENCE_INFO, tunnel::ALPN_PRESENCE]).await?;
             let mut listener = tunnel::Listener::new(endpoint.clone(), self.store.clone(), Arc::new(|_| {}));
             let task = tokio::spawn(async move {
-                let _ = listener.next(|| tunnel::Availability::ControllerOnly).await;
+                let _ = listener.next(|_| tunnel::Availability::ControllerOnly).await;
             });
             anyhow::Ok(ControllerEndpoint {
                 endpoint,
@@ -198,12 +198,23 @@ impl Network {
         }])
     }
 
+    /// 界面已经不提供入口，这里再拦一次，避免去尝试连接另一台手机。
+    pub(crate) fn controllable(&self, id: peerlink::EndpointId) -> Result<()> {
+        let device = self.store.devices()?.into_iter().find(|d| d.id == id);
+        ensure!(
+            !device.is_some_and(|d| d.controller_only()),
+            "对方是手机，只能用来控制电脑，不能被连接"
+        );
+        Ok(())
+    }
+
     async fn paired(
         &self,
         device: &str,
         sink: &Sink,
     ) -> Result<(Tunnel, peerlink::punch::PunchReport)> {
         let id = parse_id(device)?;
+        self.controllable(id)?;
         let (_, tunnel, report) = tunnel::connect_by_id(
             self.endpoint().await?,
             &self.store,
@@ -249,6 +260,7 @@ impl Network {
             }
             Target::Device { device } => {
                 let id = parse_id(&device)?;
+                self.controllable(id)?;
                 self.presence.lock().forget(id);
                 job.events.progress(1, "正在检查局域网直连…");
                 let hint = self.lan_hints.lock().get(&device).copied();
@@ -302,7 +314,7 @@ impl Network {
                     .into_iter()
                     .filter_map(|h| {
                         let addr = h.addrs.first()?;
-                        Some(json!({"name":h.name,"id":h.device_id,"addr":addr.to_string()}))
+                        Some(json!({"name":h.name,"id":h.device_id,"addr":addr.to_string(),"platform":h.platform}))
                     })
                     .collect();
                 Ok(json!({"hosts":hosts}))
@@ -310,39 +322,47 @@ impl Network {
             Task::Online { active, selected, force } => {
                 let devices = self.store.devices()?;
                 let checks = self.schedule(job, &devices, active.as_deref(), selected.as_deref(), force);
-                let snapshot = || {
+                let mut platforms: std::collections::HashMap<_, _> = devices.iter()
+                    .filter_map(|d| Some((d.id.to_string(), d.platform?))).collect();
+                let snapshot = |platforms: &std::collections::HashMap<String, peerlink::Platform>| {
                     let mut states = self.presence.lock().statuses(Instant::now());
                     // The UI owns the session phase and first-frame signal.
                     if let Some(id) = &active { states.remove(id); }
-                    json!({"kind":"presence","states":states})
+                    json!({"kind":"presence","states":states,"platforms":platforms})
                 };
                 // 删除最后一台电脑后，重新打开设备页仍能向它确认配对已被取消。
                 if force && devices.is_empty() && self.endpoint.get().is_none() && self.store.has_revocations()? {
                     let _ = tokio::time::timeout(Duration::from_secs(8), self.endpoint()).await;
                 }
                 if !checks.tickets.is_empty() {
-                    events.send(snapshot());
+                    events.send(snapshot(&platforms));
                     let ep = tokio::time::timeout(Duration::from_secs(8), self.endpoint())
                         .await.ok().and_then(Result::ok);
                     let mut jobs = JoinSet::new();
                     for &ticket in &checks.tickets {
                         let ep = ep.cloned();
                         jobs.spawn(async move {
-                            let result = match ep {
-                                Some(ep) => tunnel::probe_presence(&ep, ticket.id).await,
-                                None => tunnel::ProbeResult::LocalUnavailable,
+                            let (result, platform) = match ep {
+                                Some(ep) => tunnel::probe_device(&ep, ticket.id).await,
+                                None => (tunnel::ProbeResult::LocalUnavailable, None),
                             };
-                            (ticket, result)
+                            (ticket, result, platform)
                         });
                     }
                     while let Some(check) = jobs.join_next().await {
-                        let (ticket, result) = check?;
+                        let (ticket, result, platform) = check?;
+                        if let Some(platform) = platform
+                            && platforms.insert(ticket.id.to_string(), platform) != Some(platform)
+                        {
+                            // 存不下只影响下次启动时的显示
+                            let _ = self.store.set_platform(ticket.id, platform);
+                        }
                         if self.presence.lock().finish(ticket, result, Instant::now()) && !jobs.is_empty() {
-                            events.send(snapshot());
+                            events.send(snapshot(&platforms));
                         }
                     }
                 }
-                Ok(snapshot())
+                Ok(snapshot(&platforms))
             }
             Task::Listen { name } => {
                 let saved = pair::listen(&self.store, None, &name, &events.sink(rounds)).await?;
@@ -404,6 +424,8 @@ impl Network {
                     audio: preset.audio,
                     audio_offset_ms: stream_client::clamp_audio_offset(preset.offset),
                     chain: self.chain(&name)?,
+                    // 手机不能被控制：让电脑把它正在播放的远程声音也传过来（手机 → A → B）。
+                    capabilities: Capabilities { controller_only: true, ..Default::default() },
                     ..Default::default()
                 };
                 let tunnel = self.connect(target, &name, job, rounds.clone()).await?;

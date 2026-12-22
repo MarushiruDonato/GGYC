@@ -150,7 +150,7 @@ impl Core {
                 let devices: Vec<_> = store
                     .devices()?
                     .into_iter()
-                    .map(|d| json!({"name": d.name, "id": d.id.to_string()}))
+                    .map(|d| json!({"name": d.name, "id": d.id.to_string(), "platform": d.platform}))
                     .collect();
                 return Ok(
                     json!({"id":store.secret_key()?.public().to_string(),"devices":devices}),

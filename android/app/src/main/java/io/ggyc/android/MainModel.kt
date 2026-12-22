@@ -97,7 +97,7 @@ internal class MainModel(app: Application) : AndroidViewModel(app) {
     private fun load(info: JSONObject) {
         selfId = info.getString("id")
         devices = info.optJSONArray("devices").objects().map {
-            Device(it.getString("id"), it.getString("name"))
+            Device(it.getString("id"), it.getString("name"), Platform.fromWire(it.text("platform")))
         }
         presets.clear()
         links.clear()
@@ -136,6 +136,9 @@ internal class MainModel(app: Application) : AndroidViewModel(app) {
                     fun update(data: JSONObject) {
                         if (!isActive || network != ggyc.networkGeneration || active != activeDevice) return
                         val snapshot = data.optJSONObject("states") ?: return
+                        data.optJSONObject("platforms")?.let { known ->
+                            devices = devices.map { it.copy(platform = Platform.fromWire(known.text(it.id)) ?: it.platform) }
+                        }
                         states = devices.associate { it.id to DevicePresence.fromWire(snapshot.text(it.id)) }
                     }
                     if (reload) refreshing = true
@@ -166,7 +169,7 @@ internal class MainModel(app: Application) : AndroidViewModel(app) {
         try {
             attempt({ scanError = it }) {
                 hosts = Bridge.run(obj("kind" to "discover")).optJSONArray("hosts").objects().map {
-                    Host(it.getString("id"), it.getString("name"), it.getString("addr"))
+                    Host(it.getString("id"), it.getString("name"), it.getString("addr"), Platform.fromWire(it.text("platform")))
                 }.filterNot { it.id == selfId }
             }
         } finally {

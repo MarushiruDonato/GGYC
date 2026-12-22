@@ -80,6 +80,17 @@ class ModelsTest {
         assertEquals("device", Target("电脑", "test-id").toJson().getString("kind"))
     }
 
+    @Test fun onlyPhonesAreControllerOnlyAndUnknownSystemsStayConnectable() {
+        assertEquals(Platform.WINDOWS, Platform.fromWire("windows"))
+        assertEquals("Mac", Platform.fromWire("macos")?.label)
+        assertNull(Platform.fromWire(""))
+        assertNull(Platform.fromWire("future-os"))
+        assertTrue(Device("id", "手机", Platform.fromWire("android")).controllerOnly)
+        for (system in listOf("windows", "macos", "linux", "", "future-os")) {
+            assertFalse(system, Device("id", "电脑", Platform.fromWire(system)).controllerOnly)
+        }
+    }
+
     @Test fun maskAddressHidesSensitiveSegments() {
         assertEquals("203.0.••.12", "203.0.113.12".maskAddress())
         assertEquals("2001:…:9", "2001:db8:3::9".maskAddress())

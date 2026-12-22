@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 // 和桌面同样的 24 × 24 线性图标，功能与像素装饰使用不同笔触。
 internal enum class Glyph(path: String) {
     Monitor("M4 4H20Q22 4 22 6V16Q22 18 20 18H4Q2 18 2 16V6Q2 4 4 4ZM12 18V21M8 21H16"),
+    Phone("M8 2H16Q18 2 18 4V20Q18 22 16 22H8Q6 22 6 20V4Q6 2 8 2ZM11 18.5H13"),
     Pointer("M3 3L21 11L13.5 13.5L11 21Z"),
     Eye("M2 12Q12 -4 22 12Q12 28 2 12ZM15 12A3 3 0 1 1 9 12A3 3 0 1 1 15 12"),
     Activity("M2 12H7L10 3L14 21L17 12H22"),
@@ -138,13 +139,21 @@ internal fun BridgePixels() {
 }
 
 @Composable
-internal fun MonitorBadge(online: Boolean) {
+internal fun MonitorBadge(online: Boolean, phone: Boolean = false) {
     Box(Modifier.size(38.dp).background(palette.selected, ButtonShape), contentAlignment = Alignment.Center) {
         val ink = if (online) palette.ink else palette.muted
         Canvas(Modifier.size(19.dp)) {
             val px = size.width / 16
             fun line(x: Int, y: Int, w: Int, h: Int) {
                 drawRect(ink, Offset(x * px, y * px), Size(w * px, h * px))
+            }
+            if (phone) {
+                line(4, 0, 8, 1)
+                line(4, 15, 8, 1)
+                line(3, 1, 1, 14)
+                line(12, 1, 1, 14)
+                line(7, 12, 2, 1)
+                return@Canvas
             }
             line(1, 1, 14, 1)
             line(1, 11, 14, 1)

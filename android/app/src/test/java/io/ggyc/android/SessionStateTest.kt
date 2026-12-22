@@ -31,6 +31,9 @@ class SessionStateTest {
         assertTrue(DevicePresence.fromWire("busy").reachable)
         assertFalse(DevicePresence.fromWire("unreachable").reachable)
         assertEquals(DevicePresence.UNKNOWN, DevicePresence.fromWire("unknown_v3"))
+        assertEquals("离线", DevicePresence.fromWire("unsupported").label)
+        assertEquals(StatusTone.GOOD, DevicePresence.CONTROLLER_ONLY.group.tone)
+        assertEquals(StatusTone.ATTENTION, DevicePresence.RETRYING.group.tone)
     }
 
     @Test fun aCancelledAttemptCannotReportALateFailureToTheNextSession() = runBlocking {

@@ -79,7 +79,10 @@ private fun Lan(vm: MainModel) {
                 }
                 Column(Modifier.weight(1f)) {
                     Label(host.name, 15, bold = true)
-                    Label(host.addr.removeSuffix(":50680"), 12, palette.muted, mono = true)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        host.platform?.let { Label(it.label, 12, palette.sub) }
+                        Label(host.addr.removeSuffix(":50680"), 12, palette.muted, mono = true)
+                    }
                 }
                 if (vm.devices.any { it.id == host.id }) {
                     val status = vm.presence(host.id)

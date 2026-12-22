@@ -216,7 +216,7 @@ fn stream_on_loopback(automatic: bool) -> Result<()> {
     let target = if automatic {
         use stream_proto::discovery::{FoundHost, LanHint};
         let id = host_id.to_string();
-        let host = FoundHost { name: "Test".into(), device_id: id.clone(), addrs: vec![addr] };
+        let host = FoundHost { name: "Test".into(), device_id: id.clone(), addrs: vec![addr], platform: String::new() };
         let hint = LanHint::find(&[host], &id, std::time::Instant::now()).unwrap();
         core.network.lan_hints.lock().insert(id.clone(), hint);
         json!({"kind":"device","device":id})
@@ -312,6 +312,7 @@ fn private_store_survives_restart_and_forget_uses_exact_id() -> Result<()> {
     let core = Core::open(path.clone())?;
     core.network.store.add_device("Test", remote)?;
     let info = core.request(Request::Info)?;
+    assert_eq!(info["devices"][0]["platform"], json!(null));
     drop(core);
     let core = Core::open(path)?;
     assert_eq!(info, core.request(Request::Info)?);
@@ -325,6 +326,12 @@ fn private_store_survives_restart_and_forget_uses_exact_id() -> Result<()> {
         device: remote.to_string(),
         name: "工作站".into(),
     })?;
+    // 电脑可以连，另一台手机直接拒绝
+    core.network.store.set_platform(remote, peerlink::Platform::Windows)?;
+    assert_eq!(core.request(Request::Info)?["devices"][0]["platform"], "windows");
+    core.network.controllable(remote)?;
+    core.network.store.set_platform(remote, peerlink::Platform::Android)?;
+    assert!(core.network.controllable(remote).is_err());
     assert_eq!(core.request(Request::Info)?["devices"][0]["name"], "工作站");
     core.request(Request::Forget {
         device: remote.to_string(),
