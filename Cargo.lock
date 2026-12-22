@@ -244,7 +244,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "codec-pyrowave"
-version = "0.1.2"
+version = "0.1.3"
 
 [[package]]
 name = "codespan-reporting"
@@ -1553,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "diag"
-version = "0.1.2"
+version = "0.1.3"
 
 [[package]]
 name = "diatomic-waker"
@@ -2360,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "ggyc-android"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4668,7 +4668,7 @@ dependencies = [
 
 [[package]]
 name = "media-mac"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4686,7 +4686,7 @@ dependencies = [
 
 [[package]]
 name = "media-win"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5966,7 +5966,7 @@ dependencies = [
 
 [[package]]
 name = "peerlink"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -7666,7 +7666,7 @@ checksum = "d08889ec5408683408db66ad89e0e1f93dff55c73a4ccc71c427d5b277ee47e6"
 
 [[package]]
 name = "stream-client"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -7680,7 +7680,7 @@ dependencies = [
 
 [[package]]
 name = "stream-host"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -7694,7 +7694,7 @@ dependencies = [
 
 [[package]]
 name = "stream-proto"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
