@@ -28,6 +28,7 @@ pub mod probe;
 pub use capture::{EncoderVendor, WinCapturePipeline, WinPipelineFactory};
 pub use client::{WinSessionHandle, WinVideoSink};
 pub use overlay::{ConnectStep, SessionStage, SessionWindowEvent, StatsMode};
+pub use stream_client::window::ShortcutPrefix;
 pub use decoder::WinVideoDecoder;
 pub use displays::{display_layout_fingerprint, enumerate_monitors};
 pub use input::WinInputInjector;

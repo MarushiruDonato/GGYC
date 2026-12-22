@@ -3,7 +3,8 @@
 //!
 //! - 窗口与叠加层由 [`WinSessionHandle`] 持有，可在发起连接前立刻打开并在重连/重试时复用。
 //! - 媒体管线由 [`WinVideoSink`] 持有，连上后绑定到同一窗口并在断开时拆除。
-//! - 快捷键（Ctrl+Alt+Shift 加一个键）：Z 开关控制，F 切换全屏，Q 退出。
+//! - 快捷键（默认 Ctrl+左 Alt，可在设置中切回 Ctrl+Alt+Shift，一次只启用一组）：
+//!   `~`（Esc 下方键）循环切屏，`1`～`4` 直达屏 1～4，Z 开关控制，F 切换全屏，Q 退出。
 
 use crate::decoder::decode_elements;
 use parking_lot::Mutex;
@@ -53,7 +54,9 @@ use crate::overlay::{
     StatsMode,
     show_special_keys_menu, sync_overlay_positions, update_toolbar_auto_visibility, wide, place_toolbar,
     toolbar_opacity, place_handle, handle_drag_center, HANDLE_W,
+    effective_monitor_index, next_monitor_index, nth_monitor_index,
 };
+use stream_client::window::ShortcutPrefix;
 
 /// 鼠标离开窗口（`TrackMouseEvent` 请求的通知）。windows-sys 没有把它放在已启用的模块里。
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -87,6 +90,11 @@ const WM_APP_ACTIVATE: u32 = WM_APP + 7;
 const HOTKEY_CONTROL: usize = 1;
 const HOTKEY_FULLSCREEN: usize = 2;
 const HOTKEY_QUIT: usize = 3;
+const HOTKEY_CYCLE_MONITOR: usize = 4;
+const HOTKEY_MONITOR_1: usize = 5;
+const HOTKEY_MONITOR_2: usize = 6;
+const HOTKEY_MONITOR_3: usize = 7;
+const HOTKEY_MONITOR_4: usize = 8;
 
 const CHILD_TIMER: usize = 1;
 const OVERLAY_TIMER: usize = 2;
@@ -154,9 +162,145 @@ use stream_client::window::lower_profile;
 const SUGGEST_SHOW: Duration = Duration::from_secs(10);
 const SUGGEST_QUIET: Duration = Duration::from_secs(300);
 
-const HID_Z: u16 = 0x1D;
 const HID_F: u16 = 0x09;
 const HID_Q: u16 = 0x14;
+const HID_Z: u16 = 0x1D;
+const HID_1: u16 = 0x1E;
+const HID_2: u16 = 0x1F;
+const HID_3: u16 = 0x20;
+const HID_4: u16 = 0x21;
+const HID_GRAVE: u16 = 0x35; // Esc 下方 ` / ~ 物理键（Set 1 scancode 0x29）
+
+const HID_LCTRL: u16 = 0xE0;
+const HID_LSHIFT: u16 = 0xE1;
+const HID_LALT: u16 = 0xE2;
+const HID_LGUI: u16 = 0xE3;
+const HID_RCTRL: u16 = 0xE4;
+const HID_RSHIFT: u16 = 0xE5;
+const HID_RALT: u16 = 0xE6;
+const HID_RGUI: u16 = 0xE7;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyAction {
+    PassLocal,
+    Swallow(Option<usize>),
+    ForwardRemote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyOutcome {
+    release_remote: bool,
+    action: KeyAction,
+}
+
+fn is_modifier(hid: u16) -> bool {
+    (HID_LCTRL..=HID_RGUI).contains(&hid)
+}
+
+fn prefix_matches(modifiers: &HashSet<u16>, prefix: ShortcutPrefix) -> bool {
+    let ctrl = modifiers.contains(&HID_LCTRL) || modifiers.contains(&HID_RCTRL);
+    let shift = modifiers.contains(&HID_LSHIFT) || modifiers.contains(&HID_RSHIFT);
+    let lalt = modifiers.contains(&HID_LALT);
+    let ralt = modifiers.contains(&HID_RALT);
+    let gui = modifiers.contains(&HID_LGUI) || modifiers.contains(&HID_RGUI);
+    match prefix {
+        // 只匹配完整组合：允许左/右 Ctrl + 左 Alt；禁止右 Alt（AltGr）、Shift、Win。
+        ShortcutPrefix::CtrlLeftAlt => ctrl && lalt && !ralt && !shift && !gui,
+        // 旧组合：Ctrl + Alt + Shift；禁止额外 Win。
+        ShortcutPrefix::CtrlAltShift => ctrl && (lalt || ralt) && shift && !gui,
+    }
+}
+
+fn hotkey_for_hid(hid: u16) -> Option<usize> {
+    match hid {
+        HID_GRAVE => Some(HOTKEY_CYCLE_MONITOR),
+        HID_1 => Some(HOTKEY_MONITOR_1),
+        HID_2 => Some(HOTKEY_MONITOR_2),
+        HID_3 => Some(HOTKEY_MONITOR_3),
+        HID_4 => Some(HOTKEY_MONITOR_4),
+        HID_Z => Some(HOTKEY_CONTROL),
+        HID_F => Some(HOTKEY_FULLSCREEN),
+        HID_Q => Some(HOTKEY_QUIT),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Default)]
+struct KeyboardState {
+    modifiers: HashSet<u16>,
+    remote: HashSet<u16>,
+    local_passed: HashSet<u16>,
+    swallowed: HashSet<u16>,
+}
+
+impl KeyboardState {
+    fn handle_key(&mut self, hid: u16, down: bool, control: bool, prefix: ShortcutPrefix) -> KeyOutcome {
+        if !down {
+            if is_modifier(hid) {
+                self.modifiers.remove(&hid);
+            }
+            if self.swallowed.remove(&hid) {
+                return KeyOutcome { release_remote: false, action: KeyAction::Swallow(None) };
+            }
+            if self.remote.remove(&hid) {
+                return KeyOutcome { release_remote: false, action: KeyAction::ForwardRemote };
+            }
+            self.local_passed.remove(&hid);
+            return KeyOutcome { release_remote: false, action: KeyAction::PassLocal };
+        }
+
+        if self.swallowed.contains(&hid) {
+            return KeyOutcome { release_remote: false, action: KeyAction::Swallow(None) };
+        }
+
+        if !is_modifier(hid)
+            && !self.remote.contains(&hid)
+            && !self.local_passed.contains(&hid)
+            && prefix_matches(&self.modifiers, prefix)
+            && let Some(which) = hotkey_for_hid(hid)
+        {
+            self.swallowed.insert(hid);
+            let release_remote = !self.remote.is_empty();
+            if release_remote {
+                self.swallowed.extend(self.remote.drain());
+            }
+            return KeyOutcome { release_remote, action: KeyAction::Swallow(Some(which)) };
+        }
+
+        if is_modifier(hid) {
+            self.modifiers.insert(hid);
+        }
+
+        if control {
+            if self.local_passed.contains(&hid) {
+                KeyOutcome { release_remote: false, action: KeyAction::PassLocal }
+            } else {
+                self.remote.insert(hid);
+                KeyOutcome { release_remote: false, action: KeyAction::ForwardRemote }
+            }
+        } else if self.remote.contains(&hid) {
+            KeyOutcome { release_remote: false, action: KeyAction::Swallow(None) }
+        } else {
+            self.local_passed.insert(hid);
+            KeyOutcome { release_remote: false, action: KeyAction::PassLocal }
+        }
+    }
+
+    fn on_control_disabled(&mut self) -> bool {
+        let had = !self.remote.is_empty();
+        self.swallowed.extend(self.remote.drain());
+        had
+    }
+
+    fn on_kill_focus(&mut self) -> bool {
+        let had_remote = !self.remote.is_empty();
+        self.modifiers.clear();
+        self.remote.clear();
+        self.local_passed.clear();
+        self.swallowed.clear();
+        had_remote
+    }
+}
 
 /// 窗口线程和会话线程共用的状态。
 struct Shared {
@@ -207,7 +351,10 @@ struct Shared {
     system_cursor: AtomicUsize,
     cursor_visible: AtomicBool,
     title: Mutex<String>,
-    pressed: Mutex<HashSet<u16>>,
+    keyboard: Mutex<KeyboardState>,
+    shortcut_prefix: AtomicU8,
+    /// 最近手动切屏的目标和发起时刻：在主机回传新状态前，避免 250 ms 的 HUD 刷新把按钮高亮滚回去。
+    pending_monitor: Mutex<Option<(i32, Instant)>>,
     windowed: Mutex<Option<(isize, RECT)>>,
     scan_to_hid: HashMap<(u16, bool), u16>,
     main_hits: Mutex<Vec<HitRect<MainButtonKind>>>,
@@ -327,11 +474,60 @@ impl Shared {
     }
 
     fn release_all(&self) {
-        let mut pressed = self.pressed.lock();
-        if !pressed.is_empty() {
-            pressed.clear();
-        }
+        self.keyboard.lock().on_kill_focus();
         self.send(InputEvent::ReleaseAll);
+    }
+
+    fn select_monitor(&self, monitor_index: i32) {
+        let should_switch = {
+            let mut hud = self.hud.lock();
+            let Some(hud) = hud.as_mut() else { return };
+            if !hud.monitors.iter().any(|m| m.index as i32 == monitor_index) {
+                return;
+            }
+            if effective_monitor_index(&hud.monitors, hud.active_monitor) == Some(monitor_index) {
+                return;
+            }
+            hud.active_monitor = monitor_index;
+            true
+        };
+        if !should_switch {
+            return;
+        }
+        *self.pending_monitor.lock() = Some((monitor_index, Instant::now()));
+        self.push_action(UiAction::SetMonitor(monitor_index));
+        self.toolbar_key.lock().clear();
+        self.render_toolbar();
+    }
+
+    fn cycle_monitor(&self) {
+        let next = self
+            .hud
+            .lock()
+            .as_ref()
+            .and_then(|hud| next_monitor_index(&hud.monitors, hud.active_monitor));
+        if let Some(idx) = next {
+            self.select_monitor(idx);
+        }
+    }
+
+    fn select_monitor_slot(&self, slot: usize) {
+        let result = {
+            let hud = self.hud.lock();
+            let Some(hud) = hud.as_ref() else {
+                self.show_toast(format!("远端没有屏 {slot}"), Duration::from_secs(2));
+                return;
+            };
+            match nth_monitor_index(&hud.monitors, slot) {
+                Some(idx) => Ok(idx),
+                None => Err(hud.monitors.len()),
+            }
+        };
+        match result {
+            Ok(idx) => self.select_monitor(idx),
+            Err(0) => self.show_toast(format!("远端没有屏 {slot}"), Duration::from_secs(2)),
+            Err(count) => self.show_toast(format!("没有屏 {slot}（共 {count} 块屏）"), Duration::from_secs(2)),
+        }
     }
 
     fn video_host(&self) -> HWND {
@@ -421,7 +617,8 @@ impl Shared {
         diag::log!("win-client: control {}", if on { "on" } else { "off" });
         self.control.store(on, Ordering::Relaxed);
         if !on {
-            self.release_all();
+            self.keyboard.lock().on_control_disabled();
+            self.send(InputEvent::ReleaseAll);
         }
         self.push_action(UiAction::SetControl(on));
         refresh_cursor(self);
@@ -1025,7 +1222,7 @@ unsafe extern "system" fn toolbar_proc(
             if let Some(hit) = hit {
                 match hit.kind {
                     ToolbarItemKind::Monitor(idx) => {
-                        shared.push_action(UiAction::SetMonitor(idx));
+                        shared.select_monitor(idx);
                     }
                     ToolbarItemKind::Control => {
                         let next = !shared.control.load(Ordering::Relaxed);
@@ -1529,6 +1726,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     shared.push_action(UiAction::Quit);
                     shared.push_window_event(SessionWindowEvent::CancelOrClose);
                 }
+                HOTKEY_CYCLE_MONITOR => shared.cycle_monitor(),
+                HOTKEY_MONITOR_1 => shared.select_monitor_slot(1),
+                HOTKEY_MONITOR_2 => shared.select_monitor_slot(2),
+                HOTKEY_MONITOR_3 => shared.select_monitor_slot(3),
+                HOTKEY_MONITOR_4 => shared.select_monitor_slot(4),
                 _ => {}
             }
             return 0;
@@ -1579,11 +1781,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             {
                 ctrl.on_focus_lost();
             }
-            if control {
-                shared.release_all();
-            } else {
-                // 仅观看时也记录了本地快捷键的修饰键，切换窗口后可能收不到抬键。
-                shared.pressed.lock().clear();
+            let had_remote = shared.keyboard.lock().on_kill_focus();
+            if control || had_remote {
+                shared.send(InputEvent::ReleaseAll);
             }
         }
         WM_MOUSEMOVE => {
@@ -1765,42 +1965,39 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         return pass();
     };
 
-    // 和 WM_KILLFOCUS 的 ReleaseAll 串行，避免切走后又给原窗口补发一次按下。
-    let mut pressed = shared.pressed.lock();
+    // 和 WM_KILLFOCUS 的释放串行，避免切走后又给原窗口补发一次按下。
+    let mut keyboard = shared.keyboard.lock();
     let hwnd = shared.hwnd();
     if hwnd.is_null() || unsafe { GetForegroundWindow() } != hwnd {
-        drop(pressed);
+        drop(keyboard);
         return pass();
-    }
-    let any = |a: u16, b: u16| pressed.contains(&a) || pressed.contains(&b);
-    let chord = any(0xE0, 0xE4) && any(0xE1, 0xE5) && any(0xE2, 0xE6);
-    let is_modifier = (0xE0..=0xE7).contains(&hid);
-    if chord && matches!(hid, HID_Z | HID_F | HID_Q) {
-        if down {
-            // 钩子在单独的线程里，动窗口的事交给界面线程做，钩子本身不能等
-            let which = match hid {
-                HID_Z => HOTKEY_CONTROL,
-                HID_F => HOTKEY_FULLSCREEN,
-                _ => HOTKEY_QUIT,
-            };
-            unsafe { PostMessageW(hwnd, WM_APP_HOTKEY, which, 0) };
-        }
-        return 1;
     }
     let control = shared.control.load(Ordering::Relaxed);
-    if is_modifier || control {
-        if down {
-            pressed.insert(hid);
-        } else {
-            pressed.remove(&hid);
+    let prefix = ShortcutPrefix::from_u8(shared.shortcut_prefix.load(Ordering::Relaxed));
+    let outcome = keyboard.handle_key(hid, down, control, prefix);
+    if outcome.release_remote {
+        shared.send(InputEvent::ReleaseAll);
+    }
+    match outcome.action {
+        KeyAction::PassLocal => {
+            drop(keyboard);
+            pass()
+        }
+        KeyAction::Swallow(Some(which)) => {
+            drop(keyboard);
+            // 钩子在单独的线程里，动窗口的事交给界面线程做，钩子本身不能等
+            unsafe { PostMessageW(hwnd, WM_APP_HOTKEY, which, 0) };
+            1
+        }
+        KeyAction::Swallow(None) => {
+            drop(keyboard);
+            1
+        }
+        KeyAction::ForwardRemote => {
+            shared.send(InputEvent::Key { hid, down });
+            1
         }
     }
-    if !control {
-        drop(pressed);
-        return pass();
-    }
-    shared.send(InputEvent::Key { hid, down });
-    1
 }
 
 /// 在单独的线程上装低级键盘钩子，这个线程除了跑钩子什么都不做。
@@ -2169,7 +2366,9 @@ impl WinSessionHandle {
             system_cursor: AtomicUsize::new(0),
             cursor_visible: AtomicBool::new(true),
             title: Mutex::new(title.clone()),
-            pressed: Mutex::new(HashSet::new()),
+            keyboard: Mutex::new(KeyboardState::default()),
+            shortcut_prefix: AtomicU8::new(ShortcutPrefix::default().to_u8()),
+            pending_monitor: Mutex::new(None),
             windowed: Mutex::new(None),
             scan_to_hid,
             main_hits: Mutex::new(Vec::new()),
@@ -2331,6 +2530,11 @@ impl WinSessionHandle {
         self.shared.handle_mode.store(enabled, Ordering::Relaxed);
         *self.shared.handle_center.lock() = center.filter(|c| c.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
         self.shared.request_overlay_refresh();
+    }
+
+    /// 设置当前会话窗口使用的快捷键前缀，立即生效。
+    pub fn set_shortcut_prefix(&self, prefix: ShortcutPrefix) {
+        self.shared.shortcut_prefix.store(prefix.to_u8(), Ordering::Relaxed);
     }
 
     /// 用户拖完小把手时调用 `f`（参数是新的水平位置，同 [`Self::set_toolbar_handle`]）。在窗口线程上调用。
@@ -2651,6 +2855,7 @@ impl WinVideoSink {
                             shared.video_w.store(w.max(0) as u32, Ordering::Relaxed);
                             shared.video_h.store(h.max(0) as u32, Ordering::Relaxed);
                             unsafe { PostMessageW(shared.hwnd(), WM_APP_CURSOR, 0, 0) };
+                            shared.request_overlay_refresh();
                         }
                     }
                     _ => {}
@@ -2810,8 +3015,21 @@ impl VideoSink for WinVideoSink {
 
     fn update_hud(&mut self, hud: &HudSnapshot) {
         self.shared.audio_enabled.store(hud.audio_enabled, Ordering::Relaxed);
-        *self.shared.hud.lock() = Some(hud.clone());
-        self.shared.suggest_lower_profile(hud);
+        let mut merged = hud.clone();
+        {
+            let mut pending = self.shared.pending_monitor.lock();
+            if let Some((want, at)) = *pending {
+                let still_exists = merged.monitors.iter().any(|m| m.index as i32 == want);
+                let active = effective_monitor_index(&merged.monitors, merged.active_monitor);
+                if at.elapsed() < Duration::from_secs(1) && still_exists && active != Some(want) {
+                    merged.active_monitor = want;
+                } else {
+                    *pending = None;
+                }
+            }
+        }
+        *self.shared.hud.lock() = Some(merged.clone());
+        self.shared.suggest_lower_profile(&merged);
         self.shared.request_overlay_refresh();
 
         if self.title_at.is_some_and(|t| t.elapsed().as_millis() < 500) {
@@ -2928,6 +3146,243 @@ impl Drop for WinVideoSink {
 fn retain_capture_until_the_last_mouse_button_is_up() {
     for down in [1, 2, 0x10, 0x20, 0x40, 3] { assert!(!no_mouse_buttons(down)); }
     assert!(no_mouse_buttons(0x0001_000c));
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+    use stream_proto::MonitorInfo;
+
+    fn mon(index: u32, is_primary: bool) -> MonitorInfo {
+        MonitorInfo { index, name: format!("M{}", index + 1), width: 1920, height: 1080, is_primary }
+    }
+
+    #[test]
+    fn ctrl_left_alt_matches_exact_prefix_and_rejects_altgr_and_extra_mods() {
+        let mut st = KeyboardState::default();
+        // 左 Ctrl + 左 Alt + ~
+        st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlLeftAlt);
+        st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt);
+        let out = st.handle_key(HID_GRAVE, true, true, ShortcutPrefix::CtrlLeftAlt);
+        assert_eq!(out, KeyOutcome { release_remote: true, action: KeyAction::Swallow(Some(HOTKEY_CYCLE_MONITOR)) });
+        // 长按只触发一次
+        let repeat = st.handle_key(HID_GRAVE, true, true, ShortcutPrefix::CtrlLeftAlt);
+        assert_eq!(repeat, KeyOutcome { release_remote: false, action: KeyAction::Swallow(None) });
+        // 即使先松掉修饰键，触发键抬起和修饰键抬起都仍被吞掉，不漏给远端
+        assert_eq!(
+            st.handle_key(HID_LALT, false, true, ShortcutPrefix::CtrlLeftAlt),
+            KeyOutcome { release_remote: false, action: KeyAction::Swallow(None) }
+        );
+        assert_eq!(
+            st.handle_key(HID_LCTRL, false, true, ShortcutPrefix::CtrlLeftAlt),
+            KeyOutcome { release_remote: false, action: KeyAction::Swallow(None) }
+        );
+        assert_eq!(
+            st.handle_key(HID_GRAVE, false, true, ShortcutPrefix::CtrlLeftAlt),
+            KeyOutcome { release_remote: false, action: KeyAction::Swallow(None) }
+        );
+
+        // 右 Ctrl + 左 Alt + 2 同样匹配
+        st.handle_key(HID_RCTRL, true, true, ShortcutPrefix::CtrlLeftAlt);
+        st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt);
+        assert_eq!(
+            st.handle_key(HID_2, true, true, ShortcutPrefix::CtrlLeftAlt).action,
+            KeyAction::Swallow(Some(HOTKEY_MONITOR_2))
+        );
+        st.on_kill_focus();
+
+        // AltGr（左 Ctrl + 右 Alt）透传给远端
+        st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlLeftAlt);
+        st.handle_key(HID_RALT, true, true, ShortcutPrefix::CtrlLeftAlt);
+        assert_eq!(
+            st.handle_key(HID_1, true, true, ShortcutPrefix::CtrlLeftAlt),
+            KeyOutcome { release_remote: false, action: KeyAction::ForwardRemote }
+        );
+        st.on_kill_focus();
+
+        // 额外按 Shift 或 Win 不匹配默认前缀
+        for extra in [HID_LSHIFT, HID_RSHIFT, HID_LGUI, HID_RGUI, HID_RALT] {
+            st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlLeftAlt);
+            st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt);
+            st.handle_key(extra, true, true, ShortcutPrefix::CtrlLeftAlt);
+            assert_eq!(
+                st.handle_key(HID_Q, true, true, ShortcutPrefix::CtrlLeftAlt).action,
+                KeyAction::ForwardRemote,
+                "extra modifier {extra:#x} should prevent CtrlLeftAlt hotkey"
+            );
+            st.on_kill_focus();
+        }
+    }
+
+    #[test]
+    fn plain_keys_keypad_and_legacy_prefix_behave_correctly() {
+        let mut st = KeyboardState::default();
+        // 普通数字、~ 与小键盘 1..4 照常转发
+        for hid in [HID_GRAVE, HID_1, HID_4, 0x59, 0x5A, 0x5B, 0x5C] {
+            assert_eq!(
+                st.handle_key(hid, true, true, ShortcutPrefix::CtrlLeftAlt).action,
+                KeyAction::ForwardRemote
+            );
+            assert_eq!(
+                st.handle_key(hid, false, true, ShortcutPrefix::CtrlLeftAlt).action,
+                KeyAction::ForwardRemote
+            );
+        }
+
+        // 先按 ~ 再按前缀不误触发
+        st.handle_key(HID_GRAVE, true, true, ShortcutPrefix::CtrlLeftAlt);
+        st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlLeftAlt);
+        assert_eq!(
+            st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt).action,
+            KeyAction::ForwardRemote
+        );
+        st.on_kill_focus();
+
+        // 旧前缀需要 Shift；不带 Shift 的 Ctrl + 左 Alt 透传
+        st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlAltShift);
+        st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlAltShift);
+        assert_eq!(
+            st.handle_key(HID_Z, true, true, ShortcutPrefix::CtrlAltShift).action,
+            KeyAction::ForwardRemote
+        );
+        // 未松开已发给远端的 Z 时补按 Shift，Z 的重复按下仍透传远端
+        st.handle_key(HID_LSHIFT, true, true, ShortcutPrefix::CtrlAltShift);
+        assert_eq!(
+            st.handle_key(HID_Z, true, true, ShortcutPrefix::CtrlAltShift).action,
+            KeyAction::ForwardRemote
+        );
+        // 松开 Z 再按，补齐旧前缀后匹配
+        assert_eq!(
+            st.handle_key(HID_Z, false, true, ShortcutPrefix::CtrlAltShift).action,
+            KeyAction::ForwardRemote
+        );
+        assert_eq!(
+            st.handle_key(HID_Z, true, true, ShortcutPrefix::CtrlAltShift).action,
+            KeyAction::Swallow(Some(HOTKEY_CONTROL))
+        );
+        // 额外按 Win 则不匹配旧前缀
+        st.handle_key(HID_LGUI, true, true, ShortcutPrefix::CtrlAltShift);
+        assert_eq!(
+            st.handle_key(HID_F, true, true, ShortcutPrefix::CtrlAltShift).action,
+            KeyAction::ForwardRemote
+        );
+        st.on_kill_focus();
+
+        // 旧前缀支持小键盘以外的 1..4 / ~ / F / Q
+        st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlAltShift);
+        st.handle_key(HID_RALT, true, true, ShortcutPrefix::CtrlAltShift);
+        st.handle_key(HID_RSHIFT, true, true, ShortcutPrefix::CtrlAltShift);
+        assert_eq!(
+            st.handle_key(HID_4, true, true, ShortcutPrefix::CtrlAltShift).action,
+            KeyAction::Swallow(Some(HOTKEY_MONITOR_4))
+        );
+        assert_eq!(
+            st.handle_key(HID_GRAVE, true, true, ShortcutPrefix::CtrlAltShift).action,
+            KeyAction::Swallow(Some(HOTKEY_CYCLE_MONITOR))
+        );
+        assert_eq!(
+            st.handle_key(0x59, true, true, ShortcutPrefix::CtrlAltShift).action,
+            KeyAction::ForwardRemote
+        );
+    }
+
+    #[test]
+    fn control_transitions_do_not_stick_local_or_remote_keys() {
+        let mut st = KeyboardState::default();
+        // 仅观看模式下按住 Ctrl+左Alt+Z 切到控制：本地已按下的修饰键抬起时必须仍放行给本机，且按住前缀能继续切屏
+        assert_eq!(
+            st.handle_key(HID_LCTRL, true, false, ShortcutPrefix::CtrlLeftAlt).action,
+            KeyAction::PassLocal
+        );
+        assert_eq!(
+            st.handle_key(HID_LALT, true, false, ShortcutPrefix::CtrlLeftAlt).action,
+            KeyAction::PassLocal
+        );
+        assert_eq!(
+            st.handle_key(HID_Z, true, false, ShortcutPrefix::CtrlLeftAlt),
+            KeyOutcome { release_remote: false, action: KeyAction::Swallow(Some(HOTKEY_CONTROL)) }
+        );
+        assert_eq!(
+            st.handle_key(HID_Z, false, true, ShortcutPrefix::CtrlLeftAlt),
+            KeyOutcome { release_remote: false, action: KeyAction::Swallow(None) }
+        );
+        // 现已处于 control=true，继续按 ~ 仍能触发切屏
+        assert_eq!(
+            st.handle_key(HID_GRAVE, true, true, ShortcutPrefix::CtrlLeftAlt).action,
+            KeyAction::Swallow(Some(HOTKEY_CYCLE_MONITOR))
+        );
+        // 抬起当初放行给本机的修饰键，必须继续 PassLocal
+        assert_eq!(
+            st.handle_key(HID_LALT, false, true, ShortcutPrefix::CtrlLeftAlt).action,
+            KeyAction::PassLocal
+        );
+        assert_eq!(
+            st.handle_key(HID_LCTRL, false, true, ShortcutPrefix::CtrlLeftAlt).action,
+            KeyAction::PassLocal
+        );
+
+        // 控制模式下切到仅观看：远端键被移入 swallowed，抬起吞掉，但前缀仍保留
+        assert_eq!(
+            st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlLeftAlt).action,
+            KeyAction::ForwardRemote
+        );
+        assert_eq!(
+            st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt).action,
+            KeyAction::ForwardRemote
+        );
+        assert!(st.on_control_disabled());
+        // 此时 control=false，按住的 Ctrl+左Alt 仍可触发 Z 切回控制
+        assert_eq!(
+            st.handle_key(HID_Z, true, false, ShortcutPrefix::CtrlLeftAlt).action,
+            KeyAction::Swallow(Some(HOTKEY_CONTROL))
+        );
+        // 重复按下已释放的修饰键被吞掉，抬起也吞掉
+        assert_eq!(
+            st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt).action,
+            KeyAction::Swallow(None)
+        );
+        assert_eq!(
+            st.handle_key(HID_LALT, false, true, ShortcutPrefix::CtrlLeftAlt).action,
+            KeyAction::Swallow(None)
+        );
+        assert_eq!(
+            st.handle_key(HID_LCTRL, false, true, ShortcutPrefix::CtrlLeftAlt).action,
+            KeyAction::Swallow(None)
+        );
+
+        // 失去焦点清空全部集合，返回之前是否有远端键
+        st.handle_key(0x04, true, true, ShortcutPrefix::CtrlLeftAlt);
+        assert!(st.on_kill_focus());
+        assert!(!st.on_kill_focus());
+        assert_eq!(
+            st.handle_key(0x04, false, true, ShortcutPrefix::CtrlLeftAlt).action,
+            KeyAction::PassLocal
+        );
+    }
+
+    #[test]
+    fn monitor_helpers_cover_single_dual_primary_fallback_and_slots() {
+        assert_eq!(effective_monitor_index(&[], -1), None);
+        assert_eq!(next_monitor_index(&[], -1), None);
+        assert_eq!(nth_monitor_index(&[], 1), None);
+
+        let one = [mon(0, true)];
+        assert_eq!(effective_monitor_index(&one, -1), Some(0));
+        assert_eq!(effective_monitor_index(&one, 9), Some(0));
+        assert_eq!(next_monitor_index(&one, 0), None);
+        assert_eq!(nth_monitor_index(&one, 1), Some(0));
+        assert_eq!(nth_monitor_index(&one, 2), None);
+
+        // 列表顺序与索引值不同（热插拔/非连续索引）时按列表顺序循环
+        let multi = [mon(2, false), mon(0, true), mon(5, false)];
+        assert_eq!(effective_monitor_index(&multi, -1), Some(0));
+        assert_eq!(next_monitor_index(&multi, -1), Some(5));
+        assert_eq!(next_monitor_index(&multi, 5), Some(2));
+        assert_eq!(next_monitor_index(&multi, 2), Some(0));
+        assert_eq!(nth_monitor_index(&multi, 1), Some(2));
+        assert_eq!(nth_monitor_index(&multi, 3), Some(5));
+        assert_eq!(nth_monitor_index(&multi, 4), None);
+    }
 }
 
 #[cfg(test)]

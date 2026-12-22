@@ -855,6 +855,33 @@ fn draw_box(hdc: HDC, l: i32, t: i32, r: i32, b: i32) {
     }
 }
 
+/// 从远端显示器列表确定当前生效的显示器索引；`active_monitor < 0` 或已失效时回落主屏/首屏。
+pub(crate) fn effective_monitor_index(monitors: &[stream_proto::MonitorInfo], active_monitor: i32) -> Option<i32> {
+    if active_monitor >= 0 && monitors.iter().any(|m| m.index as i32 == active_monitor) {
+        return Some(active_monitor);
+    }
+    monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+        .map(|m| m.index as i32)
+}
+
+/// 按远端显示器列表顺序取下一块屏（末屏回首屏）；0 块或 1 块屏返回 `None`。
+pub(crate) fn next_monitor_index(monitors: &[stream_proto::MonitorInfo], active_monitor: i32) -> Option<i32> {
+    if monitors.len() <= 1 {
+        return None;
+    }
+    let current = effective_monitor_index(monitors, active_monitor)?;
+    let pos = monitors.iter().position(|m| m.index as i32 == current)?;
+    Some(monitors[(pos + 1) % monitors.len()].index as i32)
+}
+
+/// 按 1-based 序号（1..=4）取远端显示器索引；不存在返回 `None`。
+pub(crate) fn nth_monitor_index(monitors: &[stream_proto::MonitorInfo], slot: usize) -> Option<i32> {
+    slot.checked_sub(1).and_then(|i| monitors.get(i)).map(|m| m.index as i32)
+}
+
 /// 顶部居中悬浮胶囊工具条数据快照。
 pub struct ToolbarDrawInfo<'a> {
     pub device_name: &'a str,
@@ -947,11 +974,7 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
         SelectObject(hdc, f_item);
         if let Some(hud) = info.hud {
             let monitors = &hud.monitors;
-            let active_idx = if hud.active_monitor < 0 {
-                monitors.iter().find(|m| m.is_primary).map_or(0, |m| m.index as i32)
-            } else {
-                hud.active_monitor
-            };
+            let active_idx = effective_monitor_index(monitors, hud.active_monitor).unwrap_or(-1);
             for m in monitors.iter().take(4) {
                 let idx = m.index as i32;
                 let active = idx == active_idx;

@@ -16,8 +16,8 @@ fn simultaneous_windows_route_messages_and_close_independently() {
     assert!(keyboard_target(null_mut()).is_none());
 
     // 消息只投给测试窗口，不向系统注入按键或移动鼠标。
-    a.shared.pressed.lock().insert(0xe0);
-    b.shared.pressed.lock().insert(0xe1);
+    a.shared.keyboard.lock().modifiers.insert(HID_LCTRL);
+    b.shared.keyboard.lock().modifiers.insert(HID_LSHIFT);
     a.shared.handle_hover.store(true, Ordering::Relaxed);
     b.shared.handle_hover.store(true, Ordering::Relaxed);
     unsafe {
@@ -26,8 +26,8 @@ fn simultaneous_windows_route_messages_and_close_independently() {
         SendMessageW(hb, WM_APP_HOTKEY, HOTKEY_CONTROL, 0);
         SendMessageW(ha, WM_CLOSE, 0, 0);
     }
-    assert!(a.shared.pressed.lock().is_empty());
-    assert!(b.shared.pressed.lock().contains(&0xe1));
+    assert!(a.shared.keyboard.lock().modifiers.is_empty());
+    assert!(b.shared.keyboard.lock().modifiers.contains(&HID_LSHIFT));
     assert!(!a.shared.handle_hover.load(Ordering::Relaxed));
     assert!(b.shared.handle_hover.load(Ordering::Relaxed));
     assert_eq!(a.poll_event(), Some(SessionWindowEvent::CancelOrClose));
@@ -47,6 +47,92 @@ fn simultaneous_windows_route_messages_and_close_independently() {
     drop(c);
     let again = open("A");
     assert!(Arc::ptr_eq(&keyboard_target(again.shared.hwnd()).unwrap(), &again.shared));
+}
+
+#[test]
+fn monitor_hotkeys_respect_single_dual_missing_and_window_isolation() {
+    let make_hud = |monitors: Vec<stream_proto::MonitorInfo>, active_monitor: i32| HudSnapshot {
+        capture_ms: None,
+        encode_ms: None,
+        rtt_ms: None,
+        decode_ms: None,
+        capture_to_decode_ms: None,
+        decode_to_present_ms: None,
+        show_present_row: false,
+        rx_mbps: 0.0,
+        fps: 60.0,
+        net_loss_pct: None,
+        final_loss_pct: None,
+        rtt_history: Vec::new(),
+        profile_label: "1080p60".into(),
+        active_profile: VideoProfile::default(),
+        monitors,
+        active_monitor,
+        route_kind: stream_client::RouteKind::Lan,
+        audio_enabled: false,
+        available_codecs: vec![Codec::H264],
+        host_max_fps: 60,
+        elapsed_secs: 1,
+        follow_host_resolution: false,
+        encoder_kbps: None,
+        bandwidth_limit_kbps: None,
+        host_encoders: Vec::new(),
+        chosen_encoder: None,
+        host_encoder: None,
+        bandwidth_limited: false,
+        latency_mode: stream_proto::LatencyMode::LowLatency,
+        playout_ms: None,
+        audio_offset_ms: 0,
+    };
+
+    let mon = |index: u32, is_primary: bool| stream_proto::MonitorInfo {
+        index,
+        name: format!("屏 {}", index + 1),
+        width: if is_primary { 2560 } else { 1920 },
+        height: if is_primary { 1440 } else { 1080 },
+        is_primary,
+    };
+
+    let a = open("A");
+    let b = open("B");
+    let (ha, hb) = (a.shared.hwnd(), b.shared.hwnd());
+
+    // 独立设置快捷键前缀
+    a.set_shortcut_prefix(ShortcutPrefix::CtrlAltShift);
+    assert_eq!(a.shared.shortcut_prefix.load(Ordering::Relaxed), ShortcutPrefix::CtrlAltShift.to_u8());
+    assert_eq!(b.shared.shortcut_prefix.load(Ordering::Relaxed), ShortcutPrefix::CtrlLeftAlt.to_u8());
+
+    // A 为单屏，B 为双屏
+    *a.shared.hud.lock() = Some(make_hud(vec![mon(0, true)], 0));
+    *b.shared.hud.lock() = Some(make_hud(vec![mon(0, true), mon(1, false)], -1));
+    a.shared.actions.lock().clear();
+    b.shared.actions.lock().clear();
+
+    // 单屏循环无动作、无提示
+    unsafe { SendMessageW(ha, WM_APP_HOTKEY, HOTKEY_CYCLE_MONITOR, 0) };
+    assert!(a.shared.actions.lock().is_empty());
+    assert!(a.shared.toast.lock().is_none());
+
+    // A 请求不存在的屏 3：弹出 toast 并触发 peek，不发 SetMonitor
+    unsafe { SendMessageW(ha, WM_APP_HOTKEY, HOTKEY_MONITOR_3, 0) };
+    assert!(a.shared.actions.lock().is_empty());
+    assert!(a.shared.toast.lock().as_ref().is_some_and(|(t, _)| t.contains("没有屏 3")));
+    assert!(a.shared.peek_until.lock().is_some());
+    assert!(b.shared.toast.lock().is_none());
+
+    // B 循环切屏从主屏 0 切到屏 1，再切回屏 0，不影响 A
+    unsafe { SendMessageW(hb, WM_APP_HOTKEY, HOTKEY_CYCLE_MONITOR, 0) };
+    assert_eq!(b.shared.actions.lock().pop_front(), Some(UiAction::SetMonitor(1)));
+    assert_eq!(b.shared.hud.lock().as_ref().unwrap().active_monitor, 1);
+    assert!(a.shared.actions.lock().is_empty());
+
+    unsafe { SendMessageW(hb, WM_APP_HOTKEY, HOTKEY_MONITOR_1, 0) };
+    assert_eq!(b.shared.actions.lock().pop_front(), Some(UiAction::SetMonitor(0)));
+
+    // 热插拔新增第 3 块屏后，直达屏 3 生效
+    *b.shared.hud.lock() = Some(make_hud(vec![mon(0, true), mon(1, false), mon(2, false)], 0));
+    unsafe { SendMessageW(hb, WM_APP_HOTKEY, HOTKEY_MONITOR_3, 0) };
+    assert_eq!(b.shared.actions.lock().pop_front(), Some(UiAction::SetMonitor(2)));
 }
 
 // 两个独立的 QUIC 端口模拟两台主机。只传测试图，关闭声音和控制。

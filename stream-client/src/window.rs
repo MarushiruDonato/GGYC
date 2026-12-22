@@ -1,6 +1,48 @@
 //! 控制端会话的连接进度和用户操作。Windows 和 macOS 共用。
 
+use serde::{Deserialize, Serialize};
 use stream_proto::VideoProfile;
+
+/// 会话快捷键前缀（Windows 控制端）：一次只启用一组，避免同时拦截多组组合键。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutPrefix {
+    /// 默认：Ctrl + 左 Alt（左手单手可按，右 Alt 留给 AltGr 输入）。
+    #[default]
+    CtrlLeftAlt,
+    /// 旧前缀：Ctrl + Alt + Shift（与远端编辑器快捷键冲突时可切回）。
+    CtrlAltShift,
+}
+
+impl ShortcutPrefix {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::CtrlLeftAlt => 0,
+            Self::CtrlAltShift => 1,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::CtrlAltShift,
+            _ => Self::CtrlLeftAlt,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CtrlLeftAlt => "Ctrl + 左 Alt",
+            Self::CtrlAltShift => "Ctrl + Alt + Shift",
+        }
+    }
+
+    pub fn mod_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::CtrlLeftAlt => &["Ctrl", "左 Alt"],
+            Self::CtrlAltShift => &["Ctrl", "Alt", "Shift"],
+        }
+    }
+}
 
 /// 连接进度的四个阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,5 +203,14 @@ mod tests {
             profile = next;
         }
         assert!(lower_profile(profile).is_none());
+    }
+
+    #[test]
+    fn shortcut_prefix_roundtrips_u8() {
+        assert_eq!(ShortcutPrefix::default(), ShortcutPrefix::CtrlLeftAlt);
+        assert_eq!(ShortcutPrefix::from_u8(255), ShortcutPrefix::CtrlLeftAlt);
+        for prefix in [ShortcutPrefix::CtrlLeftAlt, ShortcutPrefix::CtrlAltShift] {
+            assert_eq!(ShortcutPrefix::from_u8(prefix.to_u8()), prefix);
+        }
     }
 }
