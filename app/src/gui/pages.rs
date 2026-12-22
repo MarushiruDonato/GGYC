@@ -8,7 +8,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use stream_client::RouteKind;
+use stream_client::{RouteKind, window::ShortcutPrefix};
 
 use crate::{
     backend::{DeviceOnline, DoctorStatus, HostStatus, PairJoinStatus, PairListenStatus},
@@ -2387,7 +2387,7 @@ impl GgycApp {
                     )),
             ))
             // 分组 2：会话快捷键速览（平铺键帽）
-            .child(render_shortcuts_block())
+            .child(render_shortcuts_block(s.shortcut_prefix))
             // 分组 3：诊断日志目录
             .child(
                 tonal_block()
@@ -2483,7 +2483,67 @@ impl GgycApp {
     }
 
     fn render_settings_keyboard(&self) -> impl IntoElement {
-        render_shortcuts_block()
+        let prefix = self.snap.ui_state.settings.shortcut_prefix;
+        if cfg!(target_os = "windows") {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .child(
+                    tonal_block()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(icon_el(IconName::Keyboard, 16.0, c_ink_sub()))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(c_ink())
+                                                .child("快捷键前缀"),
+                                        ),
+                                )
+                                .child(seg_track().children(
+                                    [ShortcutPrefix::CtrlLeftAlt, ShortcutPrefix::CtrlAltShift]
+                                        .into_iter()
+                                        .map(|p| {
+                                            let b = self.backend.clone();
+                                            seg_item(
+                                                format!("shortcut-prefix-{}", p.to_u8()),
+                                                p.label(),
+                                                prefix == p,
+                                                move || {
+                                                    b.update_settings(|st| st.shortcut_prefix = p);
+                                                },
+                                            )
+                                        }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c_ink_muted())
+                                .child("一次只启用一组；默认留出右 Alt 给 AltGr，与远端编辑器冲突时可切回旧组合"),
+                        ),
+                )
+                .child(render_shortcuts_block(prefix))
+                .into_any_element()
+        } else {
+            render_shortcuts_block(prefix).into_any_element()
+        }
     }
 
     fn render_settings_security(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3058,8 +3118,17 @@ fn setting_toggle_row(
         )
 }
 
-fn render_shortcuts_block() -> impl IntoElement {
-    let alt = if cfg!(target_os = "macos") { "Option" } else { "Alt" };
+fn render_shortcuts_block(prefix: ShortcutPrefix) -> impl IntoElement {
+    let keys_for = |tail: &'static str| -> Vec<&'static str> {
+        let mut keys = prefix.mod_keys().to_vec();
+        keys.push(tail);
+        keys
+    };
+    let cycle_keys = keys_for("~");
+    let slot_keys = keys_for("1～4");
+    let control_keys = keys_for("Z");
+    let full_keys = keys_for("F");
+    let quit_keys = keys_for("Q");
     tonal_block()
         .p(px(0.0))
         .flex()
@@ -3070,36 +3139,85 @@ fn render_shortcuts_block() -> impl IntoElement {
                 .py(px(12.0))
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap(px(8.0))
-                .child(icon_el(IconName::Keyboard, 15.0, c_ink_sub()))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(c_ink())
-                        .child("会话快捷键"),
-                ),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icon_el(IconName::Keyboard, 15.0, c_ink_sub()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c_ink())
+                                .child("会话快捷键"),
+                        ),
+                )
+                .when(!cfg!(target_os = "macos"), |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(c_ink_muted())
+                            .child("~ 为 Esc 下方键（无需按 Shift）· 1～4 为主键盘数字键"),
+                    )
+                }),
         )
-        .child(shortcut_row(
-            IconName::ArrowLeftRight,
-            "切换控制 / 仅观看",
-            &["Ctrl", alt, "Shift", "Z"],
-        ))
-        .when(cfg!(target_os = "macos"), |el| el.child(shortcut_row(
-            IconName::Settings, "串流设置", &["Ctrl", alt, "Shift", "S"],
-        )).child(shortcut_row(
-            IconName::PanelTopOpen, "固定 / 取消固定工具条", &["Ctrl", alt, "Shift", "T"],
-        )))
-        .child(shortcut_row(
-            IconName::Maximize2,
-            "进入 / 退出全屏",
-            &["Ctrl", alt, "Shift", "F"],
-        ))
-        .child(shortcut_row(
-            IconName::Unlink,
-            "断开会话",
-            &["Ctrl", alt, "Shift", "Q"],
-        ))
+        .when(!cfg!(target_os = "macos"), |el| {
+            el.child(shortcut_row(
+                IconName::Monitor,
+                "循环切换远端屏幕",
+                &cycle_keys,
+            ))
+            .child(shortcut_row(
+                IconName::Monitor,
+                "直达远端屏 1～4",
+                &slot_keys,
+            ))
+            .child(shortcut_row(
+                IconName::ArrowLeftRight,
+                "切换控制 / 仅观看",
+                &control_keys,
+            ))
+            .child(shortcut_row(
+                IconName::Maximize2,
+                "进入 / 退出全屏",
+                &full_keys,
+            ))
+            .child(shortcut_row(
+                IconName::Unlink,
+                "断开会话",
+                &quit_keys,
+            ))
+        })
+        .when(cfg!(target_os = "macos"), |el| {
+            el.child(shortcut_row(
+                IconName::ArrowLeftRight,
+                "切换控制 / 仅观看",
+                &["Ctrl", "Option", "Shift", "Z"],
+            ))
+            .child(shortcut_row(
+                IconName::Settings,
+                "串流设置",
+                &["Ctrl", "Option", "Shift", "S"],
+            ))
+            .child(shortcut_row(
+                IconName::PanelTopOpen,
+                "固定 / 取消固定工具条",
+                &["Ctrl", "Option", "Shift", "T"],
+            ))
+            .child(shortcut_row(
+                IconName::Maximize2,
+                "进入 / 退出全屏",
+                &["Ctrl", "Option", "Shift", "F"],
+            ))
+            .child(shortcut_row(
+                IconName::Unlink,
+                "断开会话",
+                &["Ctrl", "Option", "Shift", "Q"],
+            ))
+        })
 }
 
 fn shortcut_row(icon: IconName, label: &'static str, keys: &[&'static str]) -> impl IntoElement {

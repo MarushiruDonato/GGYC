@@ -262,7 +262,7 @@ enum Command {
         no_display: bool,
         #[arg(long)]
         display_sync: bool,
-        /// 启动时只观看、不把键鼠发给主机（之后可在窗口里按 Ctrl+Option+Shift+Z 切换，Windows 上是 Ctrl+Alt+Shift+Z）
+        /// 启动时只观看、不把键鼠发给主机（之后可在窗口里按 Ctrl+Option+Shift+Z 切换，Windows 上默认是 Ctrl+左 Alt+Z）
         #[arg(long)]
         view_only: bool,
         /// 不传输主机的系统声音

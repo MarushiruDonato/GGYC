@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use stream_client::RouteKind;
+use stream_client::{RouteKind, window::ShortcutPrefix};
 use stream_proto::{Codec, LatencyMode, Quality, VideoProfile};
 
 
@@ -161,6 +161,8 @@ pub struct AppSettings {
     // 键盘
     #[serde(default = "default_mac_cmd")]
     pub mac_command_key: String,
+    #[serde(default)]
+    pub shortcut_prefix: ShortcutPrefix,
 
     // 安全（被控桌面浮条 2026-12-08 按用户要求去掉，旧的 show_controlled_banner 读入时忽略）
     /// 无人操作自动断开分钟数；0 表示关闭。
@@ -204,6 +206,7 @@ impl Default for AppSettings {
             adaptive_bitrate: false,
             toolbar_handle: false,
             mac_command_key: default_mac_cmd(),
+            shortcut_prefix: ShortcutPrefix::default(),
             idle_disconnect_mins: 0,
             temp_code_rotation: TempCodeRotation::default(),
             temp_require_confirm: true,
@@ -596,5 +599,17 @@ mod tests {
         }
         assert_eq!(state.unpaired_ids.len(), 101);
         assert_eq!(state.unpaired_ids[0], host.to_string(), "未确认的撤销不能因超过 64 条被丢弃");
+    }
+
+    #[test]
+    fn shortcut_prefix_defaults_for_legacy_state_and_roundtrips() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.shortcut_prefix, ShortcutPrefix::CtrlLeftAlt);
+
+        let mut settings = AppSettings::default();
+        settings.shortcut_prefix = ShortcutPrefix::CtrlAltShift;
+        let json = serde_json::to_string(&settings).unwrap();
+        let restored: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.shortcut_prefix, ShortcutPrefix::CtrlAltShift);
     }
 }
