@@ -53,6 +53,9 @@ const AUDIO_TARGET_STEP_UP: Duration = Duration::from_millis(10);
 /// 每次变浅这么多。
 const AUDIO_TARGET_STEP_DOWN: Duration = Duration::from_millis(5);
 
+/// 画面缓冲一次缩小超过这么多就立即跟随，不逐档变浅。
+const AUDIO_FLOOR_DROP: Duration = Duration::from_millis(25);
+
 /// 积压超过“目标 × 2 + 这么多”就丢包追上。上限跟着目标放宽：抖动大时，
 /// 早到的包本来就会比目标多出将近一个目标的量，不该当成积压去丢。
 const AUDIO_MAX_EXTRA: Duration = Duration::from_millis(10);
@@ -138,7 +141,7 @@ impl AudioJitter {
         self.video_delay = video_delay;
         let floor = self.floor_now();
         // 从流畅切到低延迟，不能把旧画面缓冲当成网络抖动，逐档等几十秒。
-        if floor > self.target || self.floor.saturating_sub(floor) > self.limits.max_extra {
+        if floor > self.target || self.floor.saturating_sub(floor) > AUDIO_FLOOR_DROP {
             self.target = floor;
             self.base = None;
             self.stats.max_target_ms = self.stats.max_target_ms.max(floor.as_millis() as u64);
@@ -487,5 +490,22 @@ mod audio_jitter_tests {
         let next = burst.len() as u32;
         let (after, discont) = j.place(next, DUR, DUR * 4).unwrap();
         assert_eq!((after, discont), (before + DUR, false));
+    }
+
+    #[test]
+    fn leaving_smooth_mode_drops_the_video_delay_at_once() {
+        for limits in [AudioLimits::WASAPI, AudioLimits::CORE_AUDIO] {
+            let mut j = AudioJitter::new(limits);
+            j.set_floor(Some(Duration::from_millis(150)));
+            j.place(0, DUR, Duration::ZERO).unwrap();
+            j.set_floor(None);
+            assert_eq!(j.target(), AUDIO_TARGET_MIN);
+            assert_eq!(j.place(1, DUR, DUR).unwrap(), (DUR * 3, true));
+            // 小幅变浅不打断声音
+            j.set_floor(Some(Duration::from_millis(40)));
+            j.place(2, DUR, DUR * 2).unwrap();
+            j.set_floor(None);
+            assert_eq!(j.target(), Duration::from_millis(40));
+        }
     }
 }
