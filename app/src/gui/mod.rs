@@ -45,7 +45,7 @@ impl AssetSource for AppAssets {
 use stream_proto::{Codec, LatencyMode, Quality};
 
 use crate::{
-    backend::{Backend, BackendSnapshot, DeviceOnline, HostStatus},
+    backend::{Backend, BackendSnapshot, DeviceOnline, HostStatus, StatusGroup, StatusTone},
     gui::pixel::{pixel_accent_bar, pixel_dot, pixel_gg_watermark, pixel_nav_indicator},
     platform::{TrayEvent, TrayHandle},
     state::ConnectionPreset,
@@ -154,6 +154,14 @@ pub(crate) fn c_amber_soft() -> Hsla {
 pub(crate) fn c_amber_text() -> Hsla {
     rgb(0xb45309).into()
 }
+/// 设备状态的颜色：（底色, 文字, 圆点）。
+pub(crate) fn status_colors(status: DeviceOnline) -> (Hsla, Hsla, Hsla) {
+    match status.group().tone() {
+        StatusTone::Good => (c_green_soft(), c_green_text(), c_green()),
+        StatusTone::Attention => (c_amber_soft(), c_amber_text(), c_amber()),
+        StatusTone::Muted => (c_block(), c_ink_muted(), rgb(0xcbd5e1).into()),
+    }
+}
 pub(crate) fn c_rose() -> Hsla {
     rgb(0xe11d48).into()
 }
@@ -172,6 +180,16 @@ pub(crate) fn c_violet_soft() -> Hsla {
 
 pub(crate) fn icon_el(name: IconName, sz: f32, color: Hsla) -> impl IntoElement {
     Icon::new(name).size(px(sz)).text_color(color)
+}
+
+/// 设备列表里按系统区分手机和电脑，还不知道系统时按电脑显示。
+pub(crate) fn platform_icon(platform: Option<peerlink::Platform>) -> IconName {
+    if platform.is_some_and(peerlink::Platform::controller_only) { IconName::Smartphone } else { IconName::Monitor }
+}
+
+fn platform_text(platform: peerlink::Platform) -> String {
+    let only = if platform.controller_only() { " · 仅主控" } else { "" };
+    format!("{}{only}", platform.label())
 }
 
 pub struct GgycApp {
@@ -323,7 +341,7 @@ impl GgycApp {
                                 #[cfg(target_os = "macos")]
                                 TrayEvent::OpenAccessibility => crate::platform::open_accessibility_settings(),
                                 #[cfg(target_os = "macos")]
-                                TrayEvent::Disconnect => view.backend.disconnect_incoming_peer(),
+                                TrayEvent::Disconnect => view.backend.disconnect_incoming_peer(None),
                                 #[cfg(target_os = "windows")]
                                 TrayEvent::RestartService => {
                                     crate::platform::show_from_tray();
@@ -526,16 +544,8 @@ impl GgycApp {
             })
             .collect();
         items.sort_by_key(|(d, st)| {
-            let rank = match st {
-                DeviceOnline::Connected => 0u8,
-                DeviceOnline::Available => 1,
-                DeviceOnline::Busy | DeviceOnline::Testing | DeviceOnline::ControllerOnly => 2,
-                DeviceOnline::Connecting | DeviceOnline::Reconnecting => 3,
-                DeviceOnline::Checking | DeviceOnline::Retrying => 4,
-                DeviceOnline::Unknown | DeviceOnline::LocalUnavailable | DeviceOnline::Unsupported => 5,
-                DeviceOnline::Unreachable | DeviceOnline::NotPaired | DeviceOnline::Revoked => 6,
-            };
-            (rank, d.name.to_lowercase())
+            // 能连的排在只能当主控的前面
+            (st.group(), *st == DeviceOnline::ControllerOnly, d.name.to_lowercase())
         });
         items
     }
@@ -787,13 +797,11 @@ impl GgycApp {
                                     .and_then(|m| m.last_rtt_ms)
                                     .filter(|_| session.is_none() && online == DeviceOnline::Available)
                                     .map(|ms| format!("上次 {ms:.0} ms"));
-                                let (dot, name_col) = match online {
-                                    DeviceOnline::Connected | DeviceOnline::Available => (c_green(), c_ink()),
-                                    DeviceOnline::Busy | DeviceOnline::Testing | DeviceOnline::NotPaired
-                                    | DeviceOnline::Revoked | DeviceOnline::ControllerOnly
-                                    | DeviceOnline::Connecting | DeviceOnline::Reconnecting
-                                    | DeviceOnline::Checking | DeviceOnline::Retrying => (c_amber(), c_ink_sub()),
-                                    _ => (rgb(0xcbd5e1).into(), c_ink_muted()),
+                                let (_, _, dot) = status_colors(online);
+                                let name_col = match online.group().tone() {
+                                    StatusTone::Good => c_ink(),
+                                    StatusTone::Attention => c_ink_sub(),
+                                    StatusTone::Muted => c_ink_muted(),
                                 };
                                 let id_for_click = id_str.clone();
                                 div()
@@ -826,22 +834,35 @@ impl GgycApp {
                                     }))
                                     .when(selected, |el| el.child(pixel_nav_indicator()))
                                     .child(icon_el(
-                                        IconName::Monitor,
+                                        platform_icon(dev.platform),
                                         14.0,
                                         if selected { c_ink() } else { c_ink_muted() },
                                     ))
                                     .child(
                                         div()
                                             .flex_1()
-                                            .text_sm()
-                                            .font_weight(if selected {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(name_col)
-                                            .truncate()
-                                            .child(dev.name),
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(if selected {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(name_col)
+                                                    .truncate()
+                                                    .child(dev.name.clone()),
+                                            )
+                                            .when_some(dev.platform, |el, platform| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(c_ink_muted())
+                                                        .truncate()
+                                                        .child(platform_text(platform)),
+                                                )
+                                            }),
                                     )
                                     .child(pixel_dot(6.0, dot))
                                     .when_some(session.clone(), |el, session| {
@@ -864,14 +885,9 @@ impl GgycApp {
                                         )
                                     })
                                     .when_some(if session.is_none() {
-                                        match online {
-                                            DeviceOnline::Busy => Some("忙碌"),
-                                            DeviceOnline::Testing => Some("测速中"),
-                                            DeviceOnline::NotPaired => Some("需配对"),
-                                            DeviceOnline::Revoked => Some("对方已移除"),
-                                            DeviceOnline::ControllerOnly => Some("仅主控"),
-                                            _ => None,
-                                        }
+                                        // 其余的看圆点颜色就够了，这两种要用户知道现在连不上
+                                        matches!(online.group(), StatusGroup::Busy | StatusGroup::NeedsPairing)
+                                            .then(|| online.group().label())
                                     } else { None }, |el, label| {
                                         el.child(div().text_xs().text_color(c_amber_text()).flex_shrink_0().child(label))
                                     })

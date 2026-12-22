@@ -79,8 +79,11 @@ pub enum ToAgent {
         revoked_at: Vec<Option<u64>>,
     },
     RotateTempCode,
-    /// 断开当前连进来的人
-    Disconnect,
+    /// 断开连进来的一台设备（[`crate::backend::Controller::id`]），不带 `id` 是全部断开
+    Disconnect {
+        #[serde(default)]
+        id: Option<u64>,
+    },
     /// 界面进程的 PID：远程声音在界面进程里播放，采集系统声音时要排除它，免得声音回环
     PlaybackPid { pid: u32 },
     /// 这个界面能弹窗问临时连接请求（[`AgentStatus::asks`]）。只在这条连接上有效
@@ -261,7 +264,7 @@ impl Agent {
             // Removal, prompt registration and playback require per-pipe identity or a reply.
             ToAgent::RemoveDevices { .. } | ToAgent::PlaybackPid { .. } | ToAgent::PromptCapable => {}
             ToAgent::RotateTempCode => self.rotate_temp_code(),
-            ToAgent::Disconnect => self.host.disconnect_peer(),
+            ToAgent::Disconnect { id } => self.host.disconnect_peer(id),
             ToAgent::AskAnswer { id, allow } => {
                 if let Some(tx) = self.asks.state.lock().unwrap_or_else(|e| e.into_inner()).waiting.remove(&id) {
                     diag::log!("agent: UI answered temporary connection request {id}: allow={allow}");
@@ -329,10 +332,6 @@ impl HostHooks for Agent {
     fn temp_code_changed(&self) -> Arc<Notify> {
         self.temp_changed.clone()
     }
-    fn may_accept(&self) -> Result<(), String> {
-        crate::host::SessionLease::claim().map(drop)
-    }
-
     fn unattended_check(&self) -> Result<(), String> {
         let desk = media_win::desktop::input_desktop_name();
         if desk.eq_ignore_ascii_case("Default") {
@@ -1098,7 +1097,7 @@ mod review_regressions {
         let name = format!(r"\\.\pipe\ggyc-late-revoke-{}", std::process::id());
         let key = agent.store.secret_key().unwrap().public();
         let unpaired_at = peerlink::store::timestamp_ns();
-        let newer = Device { name: "pc".into(), id: key, controller_id: None, known_host_id: None, paired_at_ns: unpaired_at + 1 };
+        let newer = Device { name: "pc".into(), id: key, controller_id: None, known_host_id: None, paired_at_ns: unpaired_at + 1, platform: None };
         agent.apply(ToAgent::UpsertDevices { devices: vec![newer.clone()] });
         let server = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&name).unwrap();
         let serving = tokio::spawn({

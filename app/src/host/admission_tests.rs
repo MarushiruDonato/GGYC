@@ -1,5 +1,6 @@
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::state::now_unix_secs;
+use std::sync::{Mutex, atomic::{AtomicUsize, Ordering}};
 use stream_proto::{ChainHop, ControlMessage, LanServer, connect_lan, control::PROTOCOL_VERSION, write_control};
 
 struct Hooks {
@@ -54,6 +55,14 @@ impl HostHooks for Hooks {
     }
 }
 
+fn test_lease(host: &Hooks, name: &str) -> String {
+    if cfg!(target_os = "windows") {
+        format!(r"Local\GGYC.{name}.{}", std::process::id())
+    } else {
+        SessionLease::default_name(&host.store)
+    }
+}
+
 fn hello(version: u16, role: &str, chain: Vec<ChainHop>, allow_loop: bool) -> ControlMessage {
     ControlMessage::Hello {
         protocol_version: version, role: role.into(), capabilities: Default::default(), chain, allow_loop,
@@ -74,7 +83,12 @@ fn loop_requires_an_explicit_confirmation_for_the_current_host() {
 }
 
 async fn admission(locked: bool, slots: usize, paired: bool, cli: Option<bool>, version: u16) -> (bool, bool, usize) {
-    let hooks = Hooks::new(locked);
+    admission_with(Hooks::new(locked), "Admission", slots, paired, cli, version).await
+}
+
+async fn admission_with(
+    hooks: Arc<Hooks>, lease: &str, slots: usize, paired: bool, cli: Option<bool>, version: u16,
+) -> (bool, bool, usize) {
     let client = Hooks::new(false);
     let key = client.store.secret_key().unwrap();
     if paired {
@@ -88,7 +102,7 @@ async fn admission(locked: bool, slots: usize, paired: bool, cli: Option<bool>, 
         if let Some(allow) = cli {
             crate::cli_admit_lan(incoming, allow, hooks.store.clone()).await
         } else {
-            admit_lan(hooks.clone(), gate, incoming).await
+            admit_lan(hooks.clone(), Arc::new(Slots::new(test_lease(&hooks, lease))), gate, incoming).await
         }
     };
     let controller = async {
@@ -119,6 +133,16 @@ async fn direct_lan_prompts_even_with_temp_confirmation_disabled() {
 }
 
 #[tokio::test]
+async fn no_prompt_while_this_machine_runs_a_network_test() {
+    let hooks = Hooks::new(false);
+    let admit = || admission_with(hooks.clone(), "Outgoing", 1, false, None, PROTOCOL_VERSION);
+    let test = SessionLease::test(&test_lease(&hooks, "Outgoing")).unwrap();
+    assert_eq!(admit().await, (false, false, 0));
+    drop(test);
+    assert_eq!(admit().await, (true, true, 1));
+}
+
+#[tokio::test]
 async fn cli_unpaired_requires_opt_in_and_probe_checks_protocol() {
     assert_eq!(admission(false, 1, false, Some(false), PROTOCOL_VERSION).await, (false, false, 0));
     assert_eq!(admission(false, 1, false, Some(true), PROTOCOL_VERSION).await, (true, true, 0));
@@ -141,7 +165,7 @@ async fn interleaved_events_preserve_a_partly_polled_accept() {
 }
 
 #[tokio::test]
-async fn busy_host_refuses_new_handshakes_and_cancels_old_ones() {
+async fn link_test_cancels_pending_handshakes() {
     let mut pending = JoinSet::new();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     pending.spawn(async move {
@@ -152,13 +176,6 @@ async fn busy_host_refuses_new_handshakes_and_cancels_old_ones() {
     assert!(pending.is_empty());
     let mut tx = tx;
     tokio::time::timeout(Duration::from_secs(1), tx.closed()).await.unwrap();
-    let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    tokio::select! {
-        _ = refuse_while_busy(Some(&server)) => unreachable!(),
-        res = tokio::time::timeout(Duration::from_secs(3), connect_lan(server.local_addr())) => {
-            assert!(res.unwrap().is_err());
-        }
-    }
 }
 #[tokio::test]
 async fn stopping_a_waiting_restart_preserves_the_first_exit_barrier() {

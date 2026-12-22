@@ -11,17 +11,17 @@ use gpui_kit::{
 use stream_client::{RouteKind, window::ShortcutPrefix};
 
 use crate::{
-    backend::{DeviceOnline, DoctorStatus, HostStatus, PairJoinStatus, PairListenStatus},
+    backend::{DeviceOnline, DoctorStatus, HostStatus, PairJoinStatus, PairListenStatus, StatusGroup},
     gui::{
         GgycApp, NavPage, PairTab, SettingsTab, c_amber, c_amber_soft, c_amber_text, c_block,
         c_block_hover, c_blue, c_blue_border, c_blue_hover, c_blue_soft, c_card, c_green,
         c_green_soft, c_green_text, c_hairline, c_ice_block, c_ink, c_ink_muted, c_ink_sub, c_rose,
-        c_rose_hover, c_rose_soft, c_seg_track, c_violet, c_violet_soft, icon_el,
+        c_rose_hover, c_rose_soft, c_seg_track, c_violet, c_violet_soft, icon_el, status_colors,
         pixel::{
             pixel_accent_bar, pixel_corner_ornament, pixel_dot, pixel_monitor_badge,
             pixel_p2p_bridge, pixel_signal_bars,
         },
-        seg_item, seg_track,
+        platform_icon, seg_item, seg_track,
     },
     platform,
     state::TempCodeRotation,
@@ -293,18 +293,23 @@ impl GgycApp {
                     None,
                 ),
                 HostStatus::Controlled {
-                    peer,
-                    since_unix,
+                    sessions,
                     lan_addr,
                     p2p_online,
-                    is_probe,
-                    ..
                 } => (
                     c_rose_soft(),
                     c_rose(),
-                    if *is_probe { "正在测速" } else if view_only { "正在共享 · 仅观看" } else { "正在被控" }.to_string(),
+                    {
+                        let mut label = if sessions.iter().any(|c| c.is_probe) { "正在测速" }
+                            else if view_only { "正在共享 · 仅观看" }
+                            else { "正在被控" }.to_string();
+                        if sessions.len() > 1 {
+                            label += &format!(" · {} 台", sessions.len());
+                        }
+                        label
+                    },
                     format!("{lan_addr}  ·  {}", if *p2p_online { "信令已连接" } else { "信令未就绪" }),
-                    Some((peer.clone(), *since_unix, *is_probe)),
+                    Some(sessions.clone()),
                 ),
                 HostStatus::Starting => (
                     c_amber_soft(),
@@ -530,14 +535,19 @@ impl GgycApp {
                 )
             })
             // 正在被控柔和浅玫警示条
-            .when_some(controlled, |el, (peer, since, is_probe)| {
-                let b = self.backend.clone();
-                el.child(
+            .when_some(controlled, |el, sessions| {
+                let all = (sessions.len() > 1).then(|| {
+                    let b = self.backend.clone();
+                    div().flex().items_center().justify_between()
+                        .child(div().text_xs().text_color(c_ink_muted())
+                            .child("这些设备共用同一个桌面和光标"))
+                        .child(danger_btn("local-disconnect-all", "全部断开", move |_, _, _| {
+                            b.disconnect_incoming_peer(None);
+                        }))
+                });
+                let rows = sessions.into_iter().map(|c| {
+                    let b = self.backend.clone();
                     div()
-                        .px(px(16.0))
-                        .py(px(12.0))
-                        .rounded(px(12.0))
-                        .bg(c_rose_soft())
                         .flex()
                         .items_center()
                         .justify_between()
@@ -554,15 +564,28 @@ impl GgycApp {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(c_ink())
                                         .child(format!(
-                                            "{peer} {} · {}",
-                                            if is_probe { "正在测速" } else if view_only { "正在观看" } else { "正在控制" },
-                                            elapsed_label(crate::state::now_unix_secs().saturating_sub(since))
+                                            "{} {} · {}",
+                                            c.peer,
+                                            if c.is_probe { "正在测速" } else if view_only { "正在观看" } else { "正在控制" },
+                                            elapsed_label(crate::state::now_unix_secs().saturating_sub(c.since_unix))
                                         )),
                                 ),
                         )
-                        .child(danger_btn("local-disconnect-now", "断开", move |_, _, _| {
-                            b.disconnect_incoming_peer();
-                        })),
+                        .child(danger_btn(format!("local-disconnect-{}", c.id), "断开", move |_, _, _| {
+                            b.disconnect_incoming_peer(Some(c.id));
+                        }))
+                });
+                el.child(
+                    div()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .rounded(px(12.0))
+                        .bg(c_rose_soft())
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .children(rows)
+                        .children(all),
                 )
             })
             // 采集屏幕（极简扁平编号瓷砖）
@@ -858,31 +881,14 @@ impl GgycApp {
             .copied()
             .unwrap_or(DeviceOnline::Unknown);
         let lan_found = self.snap.lan_hint(&device_id).is_some();
-        let on_label = match online {
-            DeviceOnline::Unknown | DeviceOnline::Unreachable | DeviceOnline::LocalUnavailable
-            | DeviceOnline::Retrying | DeviceOnline::Unsupported if lan_found => "局域网发现 · 待验证",
-            DeviceOnline::Connected => "已连接",
-            DeviceOnline::Available => "在线 · 空闲",
-            DeviceOnline::Busy => "在线 · 忙碌",
-            DeviceOnline::Testing => "在线 · 测速中",
-            DeviceOnline::Connecting => "连接中",
-            DeviceOnline::Reconnecting => "恢复连接中",
-            DeviceOnline::Checking => "检测中",
-            DeviceOnline::Retrying => "等待复查",
-            DeviceOnline::Unknown => "状态未知",
-            DeviceOnline::LocalUnavailable => "本机信令未就绪",
-            DeviceOnline::Unsupported => "旧版 · 状态未知",
-            DeviceOnline::Unreachable => "暂不可达",
-            DeviceOnline::NotPaired => "需重新配对",
-            DeviceOnline::Revoked => "对方已取消配对",
-            DeviceOnline::ControllerOnly => "在线 · 仅主控",
-        };
-        let (on_bg, on_fg, on_dot) = match online {
-            DeviceOnline::Connected | DeviceOnline::Available => (c_green_soft(), c_green_text(), c_green()),
-            DeviceOnline::Unknown | DeviceOnline::Unsupported | DeviceOnline::Unreachable => {
-                (c_block(), c_ink_muted(), rgb(0xcbd5e1).into())
-            }
-            _ => (c_amber_soft(), c_amber_text(), c_amber()),
+        let on_label = online.group().label();
+        let (on_bg, on_fg, on_dot) = status_colors(online);
+        let needs_pairing = online.group() == StatusGroup::NeedsPairing;
+        let status_note = match online.group() {
+            StatusGroup::NeedsPairing => None,
+            StatusGroup::Offline if lan_found => Some("在局域网里发现了这台设备，可以直接连接。"),
+            _ if device.controller_only() => None,
+            _ => online.detail(),
         };
 
         let meta = self
@@ -1000,6 +1006,16 @@ impl GgycApp {
                                             .child(on_label),
                                     ),
                             )
+                            .when_some(device.platform, |el, platform| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(icon_el(platform_icon(Some(platform)), 13.0, c_ink_muted()))
+                                        .child(div().text_xs().text_color(c_ink_sub()).child(platform.label())),
+                                )
+                            })
                             .child(
                                 div()
                                     .w(px(1.0))
@@ -1064,12 +1080,10 @@ impl GgycApp {
                         )
                     }),
             )
-            .when(matches!(online, DeviceOnline::NotPaired | DeviceOnline::Revoked), |el| {
-                let note = if online == DeviceOnline::Revoked {
-                    "对方已取消与本机的配对。本机的设备记录和连接预设已保留。"
-                } else {
-                    "对方没有本机的配对记录。重装或更换设备身份后也可能出现这种情况。"
-                };
+            .when_some(status_note, |el, note| {
+                el.child(div().text_xs().text_color(c_ink_muted()).child(note))
+            })
+            .when_some(online.detail().filter(|_| needs_pairing), |el, note| {
                 el.child(
                     div()
                         .flex().items_center().gap(px(12.0))
@@ -1158,151 +1172,174 @@ impl GgycApp {
                         }),
                 )
             })
-            // 主操作按钮：远程控制 / 仅观看
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .when(session.is_none(), |el| {
-                        el.child(primary_btn(
-                            "btn-remote-control",
-                            Some(IconName::MousePointer),
-                            "远程控制",
-                            cx.listener(move |this, _, _, cx| {
-                                this.backend.connect_device(dev_for_ctrl.clone(), true);
-                                cx.notify();
-                            }),
-                        ))
+            .when(device.controller_only(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(c_block())
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .child(icon_el(platform_icon(device.platform), 16.0, c_ink_sub()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .text_color(c_ink_sub())
+                                .child("这台设备只能用来控制别的电脑，不能被连接。要远程控制，请在它上面选择本机。"),
+                        ),
+                )
+            })
+            .when(!device.controller_only(), |el| {
+                el
+                // 主操作按钮：远程控制 / 仅观看
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .when(session.is_none(), |el| {
+                            el.child(primary_btn(
+                                "btn-remote-control",
+                                Some(IconName::MousePointer),
+                                "远程控制",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.backend.connect_device(dev_for_ctrl.clone(), true);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(soft_btn(
+                                "btn-view-only",
+                                Some(IconName::Eye),
+                                "仅观看",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.backend.connect_device(dev_for_view.clone(), false);
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .when_some(session, |el, session| {
+                            el.child(primary_btn(
+                                "btn-show-session",
+                                Some(IconName::Monitor),
+                                "返回会话",
+                                move |_, _, _| session.activate(),
+                            ))
+                        })
                         .child(soft_btn(
-                            "btn-view-only",
-                            Some(IconName::Eye),
-                            "仅观看",
+                            "btn-link-test",
+                            Some(IconName::Activity),
+                            "网络测试",
                             cx.listener(move |this, _, _, cx| {
-                                this.backend.connect_device(dev_for_view.clone(), false);
+                                this.backend.start_link_test(dev_for_test.clone());
                                 cx.notify();
                             }),
-                        ))
-                    })
-                    .when_some(session, |el, session| {
-                        el.child(primary_btn(
-                            "btn-show-session",
-                            Some(IconName::Monitor),
-                            "返回会话",
-                            move |_, _, _| session.activate(),
-                        ))
-                    })
-                    .child(soft_btn(
-                        "btn-link-test",
-                        Some(IconName::Activity),
-                        "网络测试",
-                        cx.listener(move |this, _, _, cx| {
-                            this.backend.start_link_test(dev_for_test.clone());
-                            cx.notify();
-                        }),
-                    )),
-            )
-            // 双列柔和无框遥测块：上次线路 / 连接方式
-            .child(
-                div()
-                    .flex()
-                    .gap(px(12.0))
-                    .child(
-                        tonal_block()
-                            .flex_1()
-                            .p(px(14.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(pixel_dot(
-                                                6.0,
-                                                meta.last_route
-                                                    .map_or(rgb(0xcbd5e1).into(), route_dot_color),
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(c_ink_muted())
-                                                    .child("上次线路"),
-                                            ),
-                                    )
-                                    .child(pixel_signal_bars(meta.last_rtt_ms)),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c_ink())
-                                    .child(route_summary),
-                            ),
-                    )
-                    .child(
-                        tonal_block()
-                            .flex_1()
-                            .p(px(14.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(icon_el(IconName::Link2, 13.0, c_ink_muted()))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(c_ink_muted())
-                                                    .child("连接方式"),
-                                            ),
-                                    )
-                                    .child(pixel_p2p_bridge(matches!(online, DeviceOnline::Available | DeviceOnline::Connected))),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c_ink())
-                                    .child(punch_summary),
-                            ),
-                    ),
-            )
-            // 预设（直接平铺展示，无需二级点击）
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c_ink())
-                            .child("预设"),
-                    )
-                    .child(self.render_preset_editor(
-                        "dev-preset",
-                        preset,
-                        Arc::new(move |next| {
-                            backend_preset.set_device_preset(&id_for_preset, next);
-                        }),
-                    )),
-            )
+                        )),
+                )
+                // 双列柔和无框遥测块：上次线路 / 连接方式
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(12.0))
+                        .child(
+                            tonal_block()
+                                .flex_1()
+                                .p(px(14.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(pixel_dot(
+                                                    6.0,
+                                                    meta.last_route
+                                                        .map_or(rgb(0xcbd5e1).into(), route_dot_color),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(c_ink_muted())
+                                                        .child("上次线路"),
+                                                ),
+                                        )
+                                        .child(pixel_signal_bars(meta.last_rtt_ms)),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c_ink())
+                                        .child(route_summary),
+                                ),
+                        )
+                        .child(
+                            tonal_block()
+                                .flex_1()
+                                .p(px(14.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(icon_el(IconName::Link2, 13.0, c_ink_muted()))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(c_ink_muted())
+                                                        .child("连接方式"),
+                                                ),
+                                        )
+                                        .child(pixel_p2p_bridge(matches!(online, DeviceOnline::Available | DeviceOnline::Connected))),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c_ink())
+                                        .child(punch_summary),
+                                ),
+                        ),
+                )
+                // 预设（直接平铺展示，无需二级点击）
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c_ink())
+                                .child("预设"),
+                        )
+                        .child(self.render_preset_editor(
+                            "dev-preset",
+                            preset,
+                            Arc::new(move |next| {
+                                backend_preset.set_device_preset(&id_for_preset, next);
+                            }),
+                        )),
+                )
+            })
             .into_any_element()
     }
 
@@ -1349,14 +1386,20 @@ impl GgycApp {
                 .gap(px(10.0))
                 .children(found.into_iter().enumerate().map(|(i, host)| {
                     let pairing = match self.snap.online_map.get(&host.device_id) {
-                        Some(DeviceOnline::Revoked) => Some(("对方已移除", c_amber_soft(), c_amber_text())),
-                        Some(DeviceOnline::NotPaired) => Some(("需重新配对", c_amber_soft(), c_amber_text())),
+                        Some(st) if st.group() == StatusGroup::NeedsPairing => {
+                            Some((st.group().label(), c_amber_soft(), c_amber_text()))
+                        }
                         _ if paired.contains(&host.device_id) => Some(("已配对", c_green_soft(), c_green_text())),
                         _ => None,
                     };
                     let session = self.snap.active_sessions.for_device(&host.device_id);
                     // 只显示要连的那个地址（多网卡时其余的多半是虚拟网卡）
                     let addr_text = host.addrs.first().map(|a| a.ip().to_string()).unwrap_or_default();
+                    let platform = peerlink::Platform::parse(&host.platform);
+                    let addr_text = match platform {
+                        Some(platform) => format!("{} · {addr_text}", platform.label()),
+                        None => addr_text,
+                    };
                     let (h_ctrl, h_view) = (host.clone(), host.clone());
                     let (pc, pv) = (preset.clone(), preset.clone());
                     tonal_block()
@@ -1371,7 +1414,7 @@ impl GgycApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(12.0))
-                                .child(icon_el(IconName::Monitor, 18.0, c_ink_sub()))
+                                .child(icon_el(platform_icon(platform), 18.0, c_ink_sub()))
                                 .child(
                                     div()
                                         .flex()

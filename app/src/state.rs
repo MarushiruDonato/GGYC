@@ -575,17 +575,17 @@ mod tests {
     fn unpaired_ids_are_remembered_and_forgotten() {
         let key = || peerlink::code::ShortCode::generate().endpoint_id(peerlink::code::CodeKind::Pair);
         let (host, ctrl, other) = (key(), key(), key());
-        let dev = peerlink::Device { name: "pc".into(), id: host, controller_id: Some(ctrl), known_host_id: None, paired_at_ns: 0 };
+        let dev = peerlink::Device { name: "pc".into(), id: host, controller_id: Some(ctrl), known_host_id: None, paired_at_ns: 0, platform: None };
         let mut state = UiState::default();
         state.remember_unpaired(&dev, 7);
         state.remember_unpaired(&dev, 5);
         assert_eq!(state.unpaired_ids, vec![host.to_string(), ctrl.to_string()]);
         assert_eq!(state.pending_revocations(), vec![(host.to_string(), Some(7)), (ctrl.to_string(), Some(7))]);
         // 别的设备不影响；重新配对（按任一身份）后去掉
-        let other_dev = peerlink::Device { name: "x".into(), id: other, controller_id: None, known_host_id: None, paired_at_ns: 0 };
+        let other_dev = peerlink::Device { name: "x".into(), id: other, controller_id: None, known_host_id: None, paired_at_ns: 0, platform: None };
         state.forget_unpaired(std::slice::from_ref(&other_dev));
         assert_eq!(state.unpaired_ids.len(), 2);
-        let again = peerlink::Device { name: "pc".into(), id: key(), controller_id: Some(ctrl), known_host_id: None, paired_at_ns: 0 };
+        let again = peerlink::Device { name: "pc".into(), id: key(), controller_id: Some(ctrl), known_host_id: None, paired_at_ns: 0, platform: None };
         state.forget_unpaired(&[again]);
         assert_eq!(state.unpaired_ids, vec![host.to_string()]);
         assert!(!state.unpaired_at.contains_key(&ctrl.to_string()));
@@ -595,7 +595,7 @@ mod tests {
         state.clear_unpaired(&[other.to_string()]);
         // 有上限
         for _ in 0..100 {
-            state.remember_unpaired(&peerlink::Device { name: "y".into(), id: key(), controller_id: None, known_host_id: None, paired_at_ns: 0 }, 1);
+            state.remember_unpaired(&peerlink::Device { name: "y".into(), id: key(), controller_id: None, known_host_id: None, paired_at_ns: 0, platform: None }, 1);
         }
         assert_eq!(state.unpaired_ids.len(), 101);
         assert_eq!(state.unpaired_ids[0], host.to_string(), "未确认的撤销不能因超过 64 条被丢弃");

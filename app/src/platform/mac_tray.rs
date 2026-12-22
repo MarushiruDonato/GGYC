@@ -78,7 +78,7 @@ impl MenuState {
             HostStatus::Off => "屏幕共享已关闭",
             HostStatus::Starting => "正在启动共享",
             HostStatus::Listening { .. } => "等待连接",
-            HostStatus::Controlled { is_probe: true, .. } => "正在测速",
+            HostStatus::Controlled { sessions, .. } if sessions.iter().any(|c| c.is_probe) => "正在测速",
             HostStatus::Controlled { .. } => "正在共享屏幕",
             HostStatus::Unavailable(_) | HostStatus::Error(_) => "屏幕共享不可用",
         };
@@ -188,12 +188,17 @@ mod tests {
     #[test]
     fn menu_status_tracks_host_and_permissions_without_showing_peer_details() {
         let host = HostStatus::Controlled {
-            peer: "private name".into(),
-            since_unix: 0,
-            is_probe: false,
+            sessions: vec![crate::backend::Controller {
+                id: 1,
+                peer: "private name".into(),
+                since_unix: 0,
+                is_probe: false,
+                chain: vec![],
+                peer_id: None,
+                peer_platform: None,
+            }],
             p2p_online: false,
             lan_addr: "private address".into(),
-            chain: vec![],
         };
         let off = MenuState::new(&HostStatus::Off, MacInputState::Off, false);
         assert!(!off.connected);

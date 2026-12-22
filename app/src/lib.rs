@@ -414,7 +414,7 @@ fn run_peer_command(cmd: Command) -> Result<()> {
                 println!("还没有配对的设备。在一台设备上执行 ggyc pair，在另一台上执行 ggyc pair <配对码>。");
             }
             for d in devices {
-                println!("{}\t{}", d.name, d.id);
+                println!("{}\t{}\t{}", d.name, d.id, d.platform.map_or("-", peerlink::Platform::label));
             }
             Ok(())
         }
@@ -491,6 +491,11 @@ impl Link {
             }
             Target::Device(name) => {
                 let store = Store::open()?;
+                if let Ok(device) = store.find(name)
+                    && device.controller_only()
+                {
+                    bail!("{}", backend::controller_only_note(&device));
+                }
                 let endpoint = peerlink::tunnel::bind_client(&store).await?;
                 let connected = peerlink::tunnel::connect(
                     &endpoint,
@@ -722,15 +727,15 @@ fn run_host_command(cmd: Command) -> Result<()> {
             };
 
             #[cfg(target_os = "windows")]
-            let factory = {
+            let new_factory = {
                 let pdir = resolve_plugin_dir(plugin_dir)?;
                 init_gstreamer(&pdir)?;
                 let (sc_path, amf_path) = verify_plugins_loaded()?;
                 info(format!("plugins loaded\n  capture: {}\n  encoder: {}", sc_path.display(), amf_path.display()));
-                Arc::new(WinPipelineFactory)
+                || Arc::new(WinPipelineFactory)
             };
             #[cfg(target_os = "macos")]
-            let factory = {
+            let new_factory = {
                 if !matches!(capture_api, CaptureApiArg::Auto) || !matches!(capture_mode, CaptureModeArg::Event)
                     || plugin_dir.is_some() || max_qp.is_some() || input_log.is_some() {
                     bail!("Mac 使用 ScreenCaptureKit 和 VideoToolbox，不支持 Windows 采集、插件、QP 或输入日志选项");
@@ -747,16 +752,20 @@ fn run_host_command(cmd: Command) -> Result<()> {
                 }
                 media_mac::host::check_host(src)?;
                 info("ScreenCaptureKit + Apple VideoToolbox".into());
-                let mut factory = media_mac::host::MacPipelineFactory::default();
-                if system_audio {
-                    factory = factory.with_system_audio(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+                // 一个 factory 只有一路声音订阅，几台同时连入时每个会话要各用一个，只共用开关
+                let audio = system_audio.then(|| Arc::new(std::sync::atomic::AtomicBool::new(true)));
+                move || {
+                    let factory = media_mac::host::MacPipelineFactory::default();
+                    Arc::new(match &audio {
+                        Some(audio) => factory.with_system_audio(audio.clone()),
+                        None => factory,
+                    })
                 }
-                Arc::new(factory)
             };
 
             let profile = build_profile(height, fps, quality)?;
             let bind_addr = parse_target_addr(&bind, DEFAULT_HOST_PORT)?;
-            let monitors = stream_host::VideoPipelineFactory::enumerate_monitors(factory.as_ref());
+            let monitors = stream_host::VideoPipelineFactory::enumerate_monitors(new_factory().as_ref());
             info(format!("monitors found: {}", monitors.len()));
             for m in &monitors {
                 info(format!(
@@ -819,7 +828,8 @@ fn run_host_command(cmd: Command) -> Result<()> {
                 }
                 // 已配对设备经信令找到本机后打洞直连；信令端点起不来时只保留局域网 IP 直连
                 let lan_store = Store::open()?;
-                let mut p2p = host::PairedHost::new(lan_store.clone(), cli_sink(), host::SessionLease::NAME, {
+                let slots = Arc::new(host::Slots::new(host::SessionLease::default_name(&lan_store)));
+                let mut p2p = host::PairedHost::new(lan_store.clone(), cli_sink(), slots.clone(), {
                     let store = lan_store.clone();
                     move || {
                         let store = store.clone();
@@ -846,6 +856,20 @@ fn run_host_command(cmd: Command) -> Result<()> {
                     diag::warn!("host: --allow-unpaired-lan is on: unpaired devices can view the test pattern");
                 }
                 let mut lan_pending: tokio::task::JoinSet<Option<CliLanAdmitted>> = tokio::task::JoinSet::new();
+                // 每个控制端一个任务；结束时返回它的名字和结果
+                let mut sessions = tokio::task::JoinSet::new();
+                let quit = tokio_util::sync::CancellationToken::new();
+                let report_ended = |ended: Result<(String, Result<stream_host::HostSessionSummary>), tokio::task::JoinError>| match ended {
+                    Ok((peer, Ok(summary))) => {
+                        info(format!("session end peer={peer} {summary:?}"));
+                        emit(serde_json::json!({ "event": "session_end", "peer": peer, "ok": true, "summary": summary }));
+                    }
+                    Ok((peer, Err(err))) => {
+                        diag::warn!("host: session with {peer} ended with error: {err:#}");
+                        emit(serde_json::json!({ "event": "session_end", "peer": peer, "ok": false, "error": format!("{err:#}") }));
+                    }
+                    Err(err) => diag::warn!("host: session task panicked: {err}"),
+                };
                 'accept: loop {
                     // 三个来源：Ctrl+C、局域网 IP 直连、已配对设备的打洞直连
                     let accepted = tokio::select! {
@@ -853,7 +877,7 @@ fn run_host_command(cmd: Command) -> Result<()> {
                         incoming = server.accept() => {
                             let Some(inc) = incoming else { break 'accept };
                             // 握手和核对身份放到单独的任务里，慢连接卡不住 Ctrl+C 和别的接入
-                            if lan_pending.len() >= 8 {
+                            if lan_pending.len() >= 8 || slots.testing() {
                                 inc.refuse();
                             } else {
                                 lan_pending.spawn(cli_admit_lan(inc, allow_unpaired_lan, lan_store.clone()));
@@ -864,64 +888,67 @@ fn run_host_command(cmd: Command) -> Result<()> {
                             joined.ok().flatten()
                         }
                         candidate = p2p.accept(), if !no_p2p => candidate,
+                        Some(ended) = sessions.join_next(), if !sessions.is_empty() => {
+                            report_ended(ended);
+                            continue;
+                        }
                     };
-                    let Some(host::Accepted { conn, peer, tunnel, paired, peer_id, opened, .. }) = accepted else { continue };
-                    let Ok(lease) = host::SessionLease::claim() else {
-                        conn.close(1u32.into(), &stream_proto::host_ended_reason("busy"));
-                        continue;
+                    let Some(accepted) = accepted else { continue };
+                    let slot = match slots.admit(&accepted) {
+                        Ok(slot) => slot,
+                        Err(reason) => {
+                            diag::warn!("host: refused connection from {}: {reason}", accepted.peer);
+                            accepted.conn.close(1u32.into(), &stream_proto::host_ended_reason("busy"));
+                            if let Some(tunnel) = accepted.tunnel {
+                                tokio::spawn(tunnel.close());
+                            }
+                            continue;
+                        }
                     };
-                    p2p.cancel_negotiation();
+                    let host::Accepted { conn, peer, tunnel, paired, peer_id, opened, .. } = accepted;
                     let is_probe = opened.is_probe();
-                    host::refuse_pending_lan(&mut lan_pending);
+                    if is_probe {
+                        p2p.cancel_negotiation();
+                        host::refuse_pending_lan(&mut lan_pending);
+                    }
                     info(format!("controller connected peer={peer}"));
                     emit(serde_json::json!({ "event": "connected", "peer": peer }));
-                    // 会话放到独立任务里：Ctrl+C 时先关闭连接，让会话正常拆除管线后再退出
-                    let session_conn = conn.clone();
-                    let (session_factory, mut session_cfg) = (factory.clone(), cfg.clone());
+                    let (session_factory, mut session_cfg) = (new_factory(), cfg.clone());
                     session_cfg.allow_clipboard = paired;
                     let check_store = lan_store.clone();
                     session_cfg.clipboard_allowed_check = peer_id.map(|pid| {
                         Arc::new(move || check_store.find_by_id(pid).ok().flatten().is_some())
                             as Arc<dyn Fn() -> bool + Send + Sync>
                     });
-                    let mut session = tokio::spawn(async move {
-                        if is_probe {
-                            stream_proto::probe::serve(session_conn, opened.tx, opened.rx).await?;
-                            return Ok(Default::default());
+                    let quit = quit.clone();
+                    sessions.spawn(async move {
+                        // Ctrl+C 时先关闭连接，让会话正常拆除管线后再退出
+                        let session_conn = conn.clone();
+                        let mut session = tokio::spawn(async move {
+                            if is_probe {
+                                stream_proto::probe::serve(session_conn, opened.tx, opened.rx).await?;
+                                return anyhow::Ok(stream_host::HostSessionSummary::default());
+                            }
+                            stream_host::run_host_session_with(session_conn, opened, session_factory, session_cfg).await
+                        });
+                        let res = tokio::select! {
+                            res = &mut session => res,
+                            _ = quit.cancelled() => {
+                                conn.close(0u32.into(), &stream_proto::host_ended_reason("exit"));
+                                session.await
+                            }
+                        };
+                        conn.close(0u32.into(), b"done");
+                        drop(slot);
+                        if let Some(tunnel) = tunnel {
+                            tokio::spawn(tunnel.close());
                         }
-                        stream_host::run_host_session_with(session_conn, opened, session_factory, session_cfg).await
+                        (peer, res.map_err(anyhow::Error::from).flatten())
                     });
-                    let (res, quit) = tokio::select! {
-                        _ = host::refuse_while_busy(Some(&server)) => unreachable!(),
-                        _ = p2p.while_busy(is_probe, |_| {}), if !no_p2p => unreachable!(),
-                        res = &mut session => (res, false),
-                        _ = tokio::signal::ctrl_c() => {
-                            conn.close(0u32.into(), &stream_proto::host_ended_reason("exit"));
-                            (session.await, true)
-                        }
-                    };
-                    match res {
-                        Ok(Ok(summary)) => {
-                            info(format!("session end {summary:?}"));
-                            emit(serde_json::json!({ "event": "session_end", "peer": peer, "ok": true, "summary": summary }));
-                        }
-                        Ok(Err(err)) => {
-                            diag::warn!("host: session ended with error: {err:#}");
-                            emit(serde_json::json!({ "event": "session_end", "peer": peer, "ok": false, "error": format!("{err:#}") }));
-                        }
-                        Err(err) => {
-                            diag::warn!("host: session task panicked: {err}");
-                            emit(serde_json::json!({ "event": "session_end", "peer": peer, "ok": false, "error": err.to_string() }));
-                        }
-                    }
-                    conn.close(0u32.into(), b"done");
-                    drop(lease);
-                    if let Some(tunnel) = tunnel {
-                        tokio::spawn(tunnel.close());
-                    }
-                    if quit {
-                        break;
-                    }
+                }
+                quit.cancel();
+                while let Some(ended) = sessions.join_next().await {
+                    report_ended(ended);
                 }
                 info("exit signal received, shutting down host".into());
                 if let Some(endpoint) = p2p.endpoint() {

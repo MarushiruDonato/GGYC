@@ -6,6 +6,7 @@ use stream_proto::{
     discovery::{FoundHost, LanHint, connect_candidate},
     read_control,
 };
+use crate::host::slots::MAX_CONTROLLERS;
 use tokio::time::timeout;
 
 struct NoCapture;
@@ -47,6 +48,7 @@ async fn automatic_lan(client: &Hooks, id: iroh::EndpointId, addr: SocketAddr) -
         name: "untrusted".into(),
         device_id: id.to_string(),
         addrs: vec![addr],
+        platform: String::new(),
     }];
     let hint = LanHint::find(&hosts, &id.to_string(), Instant::now()).unwrap();
     let quiet: Sink = Arc::new(|_| {});
@@ -73,6 +75,101 @@ async fn wait_for_idle(hooks: &Hooks) {
     .expect("host remained controlled");
 }
 
+async fn wait_for_controllers(hooks: &Hooks, count: usize) -> Vec<u64> {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let ids: Vec<_> = hooks.status.lock().unwrap().sessions().iter().map(|c| c.id).collect();
+            if ids.len() == count {
+                return ids;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("unexpected number of controllers")
+}
+
+type Stream = (Tunnel, quinn::SendStream, stream_proto::ControlMessage);
+
+/// 连上并发出 `Hello`，返回对方的第一条答复。
+async fn open_as(client: &Hooks, id: iroh::EndpointId, addr: SocketAddr, role: &str) -> Option<Stream> {
+    let tunnel = automatic_lan(client, id, addr).await?;
+    let (mut tx, mut rx) = tunnel.conn.open_bi().await.ok()?;
+    write_control(&mut tx, &hello(PROTOCOL_VERSION, role, vec![], false)).await.ok()?;
+    let reply = read_control(&mut rx).await.ok()?;
+    Some((tunnel, tx, reply))
+}
+
+#[tokio::test]
+async fn several_controllers_share_one_host() {
+    let host = Hooks::new(true);
+    let lookup = MemoryLookup::new();
+    let ep = signaling(&host, &lookup).await;
+    let clients: Vec<_> = (0..=MAX_CONTROLLERS).map(|_| Hooks::new(false)).collect();
+    let connected = signaling(&clients[0], &lookup).await;
+    let observer = signaling(&clients[MAX_CONTROLLERS], &lookup).await;
+    for (n, client) in clients.iter().enumerate() {
+        host.store.add_device(&format!("device {n}"), client.store.secret_key().unwrap().public()).unwrap();
+        client.store.add_device("host", ep.id()).unwrap();
+    }
+    let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = server.local_addr();
+    let cancel = CancellationToken::new();
+    let slots = Arc::new(Slots::new(test_lease(&host, "Several")));
+    let service = serve(host.clone(), cancel.clone(), slots.clone(), Some(server), |_| Arc::new(NoCapture));
+    let scenario = async {
+        wait_for_idle(&host).await;
+        let probe = || tunnel::probe_presence(&observer, ep.id());
+        let join = |n: usize| open_as(&clients[n], ep.id(), addr, "client");
+        let mut live = Vec::new();
+        for n in 0..MAX_CONTROLLERS {
+            assert_eq!(probe().await, Responded(Available), "{n} connected");
+            let stream = join(n).await.expect("host still has room");
+            assert!(matches!(stream.2, ControlMessage::HostState { .. }));
+            wait_for_controllers(&host, n + 1).await;
+            live.push(stream);
+        }
+        // 满了：在线状态是忙碌，再来的在握手时就带原因拒绝；已经连着的不受影响
+        assert_eq!(probe().await, Responded(Busy));
+        // 已经连着的设备重连是顶掉自己，满了也接
+        assert_eq!(tunnel::probe_presence(&connected, ep.id()).await, Responded(Available));
+        assert!(slots.check(None).unwrap_err().contains("4 台"));
+        assert!(join(MAX_CONTROLLERS).await.is_none());
+        assert!(live.iter().all(|s| s.0.conn.close_reason().is_none()));
+
+        // 同一台设备重连：顶掉自己的旧会话，不占新名额，别人不受影响
+        let again = join(1).await.expect("the same device may replace its session");
+        let ended = |why: Option<quinn::ConnectionError>| matches!(why,
+            Some(quinn::ConnectionError::ApplicationClosed(ref c)) if stream_proto::host_ended_on_purpose(&c.reason));
+        assert!(ended(Some(timeout(Duration::from_secs(2), live[1].0.conn.closed()).await.unwrap())));
+        live[1] = again;
+        let ids = wait_for_controllers(&host, MAX_CONTROLLERS).await;
+
+        // 只断开其中一台，空出的名额马上能用
+        slots.disconnect(Some(ids[0]), "disconnect");
+        assert!(ended(Some(timeout(Duration::from_secs(2), live[0].0.conn.closed()).await.unwrap())));
+        wait_for_controllers(&host, MAX_CONTROLLERS - 1).await;
+        assert!(live[1..].iter().all(|s| s.0.conn.close_reason().is_none()));
+        assert_eq!(probe().await, Responded(Available));
+
+        // 有人在控制时不能测速
+        let role = stream_proto::probe::PROBE_ROLE;
+        assert!(open_as(&clients[MAX_CONTROLLERS], ep.id(), addr, role).await.is_none());
+        wait_for_controllers(&host, MAX_CONTROLLERS - 1).await;
+
+        // 停止被控时全部断开
+        cancel.cancel();
+        for s in &live[1..] {
+            assert!(ended(Some(timeout(Duration::from_secs(2), s.0.conn.closed()).await.unwrap())));
+        }
+    };
+    let (result, ()) = timeout(Duration::from_secs(24), async { tokio::join!(service, scenario) })
+        .await
+        .expect("host loop stalled");
+    result.unwrap();
+    assert!(slots.is_empty());
+}
+
 #[tokio::test]
 async fn real_host_releases_its_lease_and_accepts_the_next_device() {
     let host = Hooks::new(true);
@@ -90,30 +187,26 @@ async fn real_host_releases_its_lease_and_accepts_the_next_device() {
     let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = server.local_addr();
     let cancel = CancellationToken::new();
-    let disconnect = Arc::new(Mutex::new(None));
-    let lease = format!(r"Local\GGYC.Recovery.{}", std::process::id());
+    let lease = test_lease(&host, "Recovery");
+    let slots = Arc::new(Slots::new(lease.clone()));
     let service = serve(
         host.clone(),
         cancel.clone(),
-        disconnect.clone(),
+        slots.clone(),
         Some(server),
         |_| Arc::new(NoCapture),
-        &lease,
     );
     let scenario = async {
         wait_for_idle(&host).await;
         let probe = || tunnel::probe_presence(&observer, ep.id());
         assert_eq!(probe().await, Responded(Available));
-        // Simulate the second, legacy host sharing the machine-wide exclusion.
-        #[cfg(target_os = "windows")]
-        let other_host = SessionLease::named(&lease).unwrap();
-        #[cfg(target_os = "macos")]
-        let other_host = SessionLease::lock(host.store.dir().join(&lease)).unwrap();
-        #[cfg(target_os = "windows")]
-        let busy = || SessionLease::exists(&lease);
-        #[cfg(target_os = "macos")]
-        let busy = || SessionLease::busy(&host.store.dir().join(&lease));
-        assert_eq!(probe().await, Responded(Busy));
+        // 本机另一个被控端：有人在控制不影响这边，在测速时这边不接
+        let busy = || SessionLease::test(&lease).is_err();
+        let other_host = SessionLease::session(&lease).unwrap();
+        assert_eq!(probe().await, Responded(Available));
+        drop(other_host);
+        let other_host = SessionLease::test(&lease).unwrap();
+        assert_eq!(probe().await, Responded(Testing));
         drop(other_host);
 
         let silent = automatic_lan(&first, ep.id(), addr).await.unwrap();
@@ -126,19 +219,16 @@ async fn real_host_releases_its_lease_and_accepts_the_next_device() {
             ControlMessage::HostState { .. }
         ));
         assert!(busy());
-        assert!(disconnect.lock().unwrap().is_some());
-        assert!(matches!(
-            *host.status.lock().unwrap(),
-            HostStatus::Controlled { is_probe: false, .. }
-        ));
-        assert_eq!(probe().await, Responded(Busy));
+        assert!(!slots.is_empty() && !slots.testing());
+        wait_for_controllers(&host, 1).await;
+        assert_eq!(probe().await, Responded(Available));
         // No app heartbeat, but keep the controller, streams and QUIC keepalive alive.
         let lost = timeout(Duration::from_secs(13), silent.conn.closed()).await.unwrap();
         assert!(matches!(lost, quinn::ConnectionError::ApplicationClosed(ref close)
             if close.reason.as_ref() == b"heartbeat timeout"));
         wait_for_idle(&host).await;
         assert!(!busy());
-        assert!(disconnect.lock().unwrap().is_none());
+        assert!(slots.is_empty());
         assert_eq!(probe().await, Responded(Available));
 
         let next = automatic_lan(&second, ep.id(), addr).await.unwrap();
@@ -150,7 +240,6 @@ async fn real_host_releases_its_lease_and_accepts_the_next_device() {
             read_control(&mut rx2).await.unwrap(),
             ControlMessage::HostState { .. }
         ));
-        assert_eq!(probe().await, Responded(Busy));
         tx2.finish().unwrap();
         wait_for_idle(&host).await;
         assert!(!busy());
@@ -197,9 +286,10 @@ async fn stale_or_false_lan_hint_never_prompts_or_admits_a_different_identity() 
                 .unwrap();
         }
         let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let slots = Arc::new(Slots::new(test_lease(&host, "Stale")));
         let serve = async {
             let inc = server.accept().await.unwrap();
-            admit_lan(host.clone(), Arc::new(Semaphore::new(1)), inc).await
+            admit_lan(host.clone(), slots, Arc::new(Semaphore::new(1)), inc).await
         };
         let controller = automatic_lan(&client, expected, server.local_addr());
         let (accepted, attempt) = timeout(Duration::from_secs(3), async { tokio::join!(serve, controller) })

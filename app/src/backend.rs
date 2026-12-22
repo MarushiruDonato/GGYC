@@ -35,7 +35,22 @@ const FLASH_BANNER_SECS: u64 = 4;
 /// 配对码等待时连不上信令服务器的提示。
 const OFFLINE_NOTE: &str = "暂未连上信令服务器，对方可能找不到本机";
 
-pub use peerlink::presence::DeviceStatus as DeviceOnline;
+pub use peerlink::presence::{DeviceStatus as DeviceOnline, StatusGroup, StatusTone};
+
+/// 正连着本机的一台控制端（或来做网络测试的）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Controller {
+    /// 断开时用它指明是哪一台，本机各进程之间也不重复
+    pub id: u64,
+    pub peer: String,
+    pub since_unix: u64,
+    pub is_probe: bool,
+    /// 它带来的控制链（它的上游加上它自己）；本机再往外连时接在后面传下去，用来发现回环
+    pub chain: Vec<stream_proto::ChainHop>,
+    /// 是哪台已配对设备（没配对的为空）和它的系统，界面据此补上设备列表里的系统类型
+    pub peer_id: Option<String>,
+    pub peer_platform: Option<peerlink::Platform>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HostStatus {
@@ -46,19 +61,35 @@ pub enum HostStatus {
         p2p_online: bool,
     },
     Controlled {
-        peer: String,
-        since_unix: u64,
-        #[serde(default)]
-        is_probe: bool,
-        #[serde(default)]
+        /// 按接入先后排列，不会为空
+        sessions: Vec<Controller>,
         p2p_online: bool,
         lan_addr: String,
-        /// 控制方带来的控制链（它的上游加上它自己）；本机再往外连时接在它后面传下去，用来发现回环
-        #[serde(default)]
-        chain: Vec<stream_proto::ChainHop>,
     },
     Unavailable(String),
     Error(String),
+}
+
+impl HostStatus {
+    pub fn sessions(&self) -> &[Controller] {
+        match self {
+            Self::Controlled { sessions, .. } => sessions,
+            _ => &[],
+        }
+    }
+
+    /// 系统服务和界面里的兼容被控端可以同时各有人连着，合成一份给界面显示；没人连着时以服务的状态为准。
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn with_legacy(&self, legacy: &Self) -> Self {
+        let Self::Controlled { sessions: extra, p2p_online, lan_addr } = legacy else { return self.clone() };
+        let (p2p_online, lan_addr) = match self {
+            Self::Controlled { p2p_online, lan_addr, .. } | Self::Listening { p2p_online, lan_addr } => (*p2p_online, lan_addr),
+            _ => (*p2p_online, lan_addr),
+        };
+        let mut sessions = [self.sessions(), extra].concat();
+        sessions.sort_by_key(|c| c.since_unix);
+        Self::Controlled { sessions, p2p_online, lan_addr: lan_addr.clone() }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -162,8 +193,9 @@ impl MacInputState {
 pub struct BackendSnapshot {
     /// 装了系统服务：被控端在服务的代理进程里跑，这里只显示它的状态、把设置发给它
     pub service_mode: bool,
-    /// 装了系统服务时，服务最近一次报来的被控状态（兼容被控端的会话结束后恢复显示它）
+    /// 装了系统服务时，服务和界面里的兼容被控端各自最近一次的状态，合起来就是 `host_status`
     pub agent_host_status: HostStatus,
+    legacy_host_status: HostStatus,
     pub local_name: String,
     pub local_device_id: String,
     pub is_elevated: bool,
@@ -210,8 +242,12 @@ impl BackendSnapshot {
     /// 网络测试需独占带宽，安装更新也会断开所有主控和被控会话。
     pub(crate) fn has_session(&self) -> bool {
         !self.active_sessions.is_empty()
-            || [&self.host_status, &self.agent_host_status].into_iter()
-                .any(|st| matches!(st, HostStatus::Controlled { .. }))
+            || !self.host_status.sessions().is_empty()
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn merge_host_status(&mut self) {
+        self.host_status = self.agent_host_status.with_legacy(&self.legacy_host_status);
     }
 
     /// 本机页上显示的临时连接码：装了系统服务时是服务的码，否则是界面自己的。
@@ -247,9 +283,6 @@ pub struct Backend {
     /// 界面进程里的被控循环（没装服务时的被控端，或装了服务后的兼容被控端）
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     host: Arc<HostSlot>,
-    /// 兼容被控端正被人连着（和服务那边的会话互斥用）
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    legacy_busy: std::sync::atomic::AtomicBool,
     /// 装了系统服务时到代理进程的连接
     #[cfg(target_os = "windows")]
     agent: Mutex<Option<crate::agent::AgentLink>>,
@@ -288,11 +321,27 @@ pub(crate) async fn signal_endpoint(signal: &SignalSlot, store: &Store) -> Resul
     Ok(ep)
 }
 
-fn extend_control_chain(host: &HostStatus, agent: &HostStatus, local: stream_proto::ChainHop) -> Vec<stream_proto::ChainHop> {
-    let mut chain = [host, agent].into_iter().find_map(|st| match st {
-        HostStatus::Controlled { is_probe: false, chain, .. } => Some(chain.clone()),
-        _ => None,
-    }).unwrap_or_default();
+/// 只能控制别人的设备（手机）为什么连不上。
+pub(crate) fn controller_only_note(device: &Device) -> String {
+    let system = device.platform.map_or("该", peerlink::Platform::label);
+    format!("“{}”是 {system} 设备，只能用来控制别的电脑，不能被连接", device.name)
+}
+
+/// 几台设备同时控制本机时，它们的控制链合成一条：接收方只看自己在不在里面。最长的那条完整放在最后，
+/// 紧挨着本机；其余的去掉重复设备，放得下多少放多少。总长不超过协议上限，否则对方会拒绝整个连接；
+/// 最长的那条自己就到上限时，去掉离本机最远的。
+fn extend_control_chain(host: &HostStatus, local: stream_proto::ChainHop) -> Vec<stream_proto::ChainHop> {
+    let mut chains: Vec<_> = host.sessions().iter().filter(|c| !c.is_probe).map(|c| &c.chain).collect();
+    chains.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    let room = stream_proto::chain::MAX_CHAIN_HOPS - 1; // 留一个给本机
+    let longest = chains.first().map_or(&[][..], |c| c.as_slice());
+    let mut chain = longest[longest.len().saturating_sub(room)..].to_vec();
+    for hop in chains.iter().skip(1).flat_map(|c| c.iter()) {
+        let known = chain.iter().any(|h| h.ids.iter().any(|id| hop.ids.contains(id)));
+        if !known && chain.len() < room {
+            chain.insert(0, hop.clone());
+        }
+    }
     chain.push(local);
     chain
 }
@@ -375,6 +424,7 @@ impl Backend {
             #[cfg(target_os = "macos")]
             mac_input_access: ui_state.settings.mac_allow_input && media_mac::host::input_access(),
             agent_host_status: HostStatus::Starting,
+            legacy_host_status: HostStatus::Off,
             local_name,
             local_device_id,
             is_elevated,
@@ -421,7 +471,6 @@ impl Backend {
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             host: HostSlot::new(),
             #[cfg(any(target_os = "windows", target_os = "macos"))]
-            legacy_busy: std::sync::atomic::AtomicBool::new(false),
             #[cfg(target_os = "windows")]
             agent: Mutex::new(None),
             temp_code_changed,
@@ -747,7 +796,7 @@ impl Backend {
     /// The main window drives this only while visible. Never hold a lock
     /// across network I/O or create a second identity endpoint for probing.
     pub fn probe_due(self: &Arc<Self>, selected: Option<&str>, force: bool) {
-        use peerlink::{presence::Activity, tunnel::{ProbeResult, probe_presence}};
+        use peerlink::{presence::Activity, tunnel::{ProbeResult, probe_device}};
         let (tickets, changed, scan) = {
             let mut snap = self.snap.lock();
             let mut presence = self.presence.lock();
@@ -787,16 +836,43 @@ impl Backend {
                 let this = this.clone();
                 let ep = ep.clone();
                 tokio::spawn(async move {
-                    let result = match ep {
-                        Some(ep) => probe_presence(&ep, ticket.id).await,
-                        None => ProbeResult::LocalUnavailable,
+                    let (result, platform) = match ep {
+                        Some(ep) => probe_device(&ep, ticket.id).await,
+                        None => (ProbeResult::LocalUnavailable, None),
                     };
+                    this.learn_platform(ticket.id, platform);
                     // The next visible tick merges the result with the live
                     // window state. A hidden window need not wake or redraw.
                     this.presence.lock().finish(ticket, result, Instant::now());
                 });
             }
         });
+    }
+
+    /// 记下已配对设备报告的系统。
+    fn learn_platform(self: &Arc<Self>, id: peerlink::EndpointId, platform: Option<peerlink::Platform>) {
+        let Some(platform) = platform else { return };
+        // 大多数时候没有变化，先看快照，不读文件
+        if !self.snap.lock().devices.iter().any(|d| d.is(id) && d.platform != Some(platform)) {
+            return;
+        }
+        match self.store.set_platform(id, platform) {
+            Ok(true) => self.refresh_devices(),
+            Ok(false) => {}
+            Err(err) => diag::warn!("gui: saving peer platform failed: {err:#}"),
+        }
+    }
+
+    /// 正在控制本机的已配对设备报告了系统。状态回调可能拿着被控端的锁，换个任务做。
+    fn learn_controller_platform(self: &Arc<Self>, status: &HostStatus) {
+        for c in status.sessions() {
+            if let (Some(id), platform @ Some(_)) = (&c.peer_id, c.peer_platform)
+                && let Ok(id) = id.parse()
+            {
+                let this = self.clone();
+                self.rt.spawn(async move { this.learn_platform(id, platform) });
+            }
+        }
     }
 
     pub fn scan_lan(self: &Arc<Self>) {
@@ -887,10 +963,9 @@ impl Backend {
         if *SUPPORTED.get_or_init(media_win::audio::process_loopback_supported) {
             return false;
         }
-        let controlled = {
-            let s = self.snap.lock();
-            [&s.host_status, &s.agent_host_status].into_iter().any(|st| matches!(st, HostStatus::Controlled { .. }))
-        };
+        // 控制端不能被控制（手机）时声音绕不回来，照常播放
+        let controlled = self.snap.lock().host_status.sessions().iter()
+            .any(|c| !c.peer_platform.is_some_and(peerlink::Platform::controller_only));
         if controlled {
             diag::warn!("gui: process loopback unsupported and this PC is being controlled, session audio muted");
             self.flash_banner("本机正被远程控制，这台电脑的系统版本没法排除回声，这次连接先不播放声音");
@@ -902,7 +977,7 @@ impl Backend {
     fn outgoing_chain(&self) -> Vec<stream_proto::ChainHop> {
         let local = self.self_hop();
         let s = self.snap.lock();
-        extend_control_chain(&s.host_status, &s.agent_host_status, local)
+        extend_control_chain(&s.host_status, local)
     }
 
     // ─── 网络测试 ───────────────────────────────────────────────────────────
@@ -910,6 +985,10 @@ impl Backend {
     /// 对一台已配对设备做一次完整的网络测试：和正式连接一样经信令打洞建立直连通道，
     /// 再测延迟、下行、上行。结果只放在快照里给界面展示，不保存。
     pub fn start_link_test(self: &Arc<Self>, device: Device) {
+        if device.controller_only() {
+            self.flash_banner(controller_only_note(&device));
+            return;
+        }
         let cancel = tokio_util::sync::CancellationToken::new();
         let generation;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -926,7 +1005,7 @@ impl Backend {
             }
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             {
-                let Ok(guard) = crate::host::SessionLease::claim() else {
+                let Ok(guard) = crate::host::SessionLease::test(&crate::host::SessionLease::default_name(&self.store)) else {
                     drop(s);
                     self.flash_banner("本机正忙，请在远程会话或测速结束后再试");
                     return;
@@ -1114,7 +1193,7 @@ impl Backend {
                         Some(quinn::ConnectionError::ApplicationClosed(close))
                             if stream_proto::host_ended_on_purpose(&close.reason) =>
                         {
-                            "对方结束了测试（可能关掉了被控，或正在被别人控制）".to_string()
+                            "对方结束了测试（可能关掉了被控，或正在被控制，测速要等没人控制时才能做）".to_string()
                         }
                         _ => format!("{err:#}"),
                     };
@@ -1344,19 +1423,12 @@ impl Backend {
         let on_status = move |st: Option<crate::agent::AgentStatus>| {
             let Some(b) = weak.upgrade() else { return };
             b.sync_agent_ask(st.as_ref().and_then(|st| st.asks.first().cloned()));
-            let mut kick_agent = false;
+            if let Some(st) = &st { b.learn_controller_platform(&st.host); }
             {
                 let mut s = b.snap.lock();
                 match st {
                     Some(st) => {
-                        let agent_now_controlled = matches!(st.host, HostStatus::Controlled { .. });
-                        // 服务那边刚有人连进来，而兼容被控端已经有人连着：一次只服务一个，后来的断掉
-                        let legacy_busy = b.legacy_busy.load(Ordering::Relaxed);
-                        kick_agent = agent_now_controlled && legacy_busy;
-                        s.agent_host_status = st.host.clone();
-                        if show_agent_status(legacy_busy) {
-                            s.host_status = st.host;
-                        }
+                        s.agent_host_status = st.host;
                         if s.local_device_id != st.host_id {
                             s.lan_found.retain(|h| h.device_id != st.host_id);
                             s.local_device_id = st.host_id;
@@ -1372,17 +1444,9 @@ impl Backend {
                         } else {
                             "正在连接系统服务…".into()
                         });
-                        if show_agent_status(b.legacy_busy.load(Ordering::Relaxed)) {
-                            s.host_status = s.agent_host_status.clone();
-                        }
                     }
                 }
-            }
-            if kick_agent {
-                diag::warn!("gui: legacy host is busy, disconnecting the session that just came in through the service");
-                if let Some(link) = b.agent.lock().as_ref() {
-                    link.send(crate::agent::ToAgent::Disconnect);
-                }
+                s.merge_host_status();
             }
             b.bump();
         };
@@ -1510,9 +1574,9 @@ impl Backend {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             self.host.stop_with(|| {
-                self.legacy_busy.store(false, Ordering::Relaxed);
                 let mut s = self.snap.lock();
-                s.host_status = if s.service_mode { s.agent_host_status.clone() } else { HostStatus::Off };
+                s.legacy_host_status = HostStatus::Off;
+                if s.service_mode { s.merge_host_status() } else { s.host_status = HostStatus::Off }
             });
             self.bump();
         }
@@ -1553,18 +1617,23 @@ impl Backend {
         self.temp_code_changed.notify_one();
     }
 
-    pub fn disconnect_incoming_peer(&self) {
+    /// 断开正连着本机的一台设备（[`Controller::id`]），`None` 是全部断开。
+    pub fn disconnect_incoming_peer(&self, id: Option<u64>) {
         #[cfg(target_os = "windows")]
         if let Some(link) = self.agent.lock().as_ref() {
-            link.send(crate::agent::ToAgent::Disconnect);
+            link.send(crate::agent::ToAgent::Disconnect { id });
         }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        self.host.disconnect_peer();
+        self.host.disconnect_peer(id);
     }
 
     // ─── 发起远程连接（控制端会话窗口） ─────────────────────────────────────
 
     pub fn connect_device(self: &Arc<Self>, device: Device, control: bool) {
+        if device.controller_only() {
+            self.flash_banner(controller_only_note(&device));
+            return;
+        }
         let preset = self
             .snap
             .lock()
@@ -2441,33 +2510,17 @@ impl crate::host::HostHooks for GuiHost {
         config
     }
     fn set_status(&self, status: HostStatus) {
-        let mut kick_self = false;
+        self.0.learn_controller_platform(&status);
         {
             let mut s = self.0.snap.lock();
             if s.service_mode {
                 // 界面上显示服务的状态；兼容被控端只在有人连进来时显示
                 diag::log!("gui: legacy host status {status:?}");
-                let controlled = matches!(status, HostStatus::Controlled { .. });
-                // 服务那边已经有人连着：一次只服务一个。正常情况下 `may_accept` 已经事前拒绝了，
-                // 这里是竞态兜底（两边几乎同时接入），后来的断掉
-                kick_self = controlled && matches!(s.agent_host_status, HostStatus::Controlled { .. });
-                self.0.legacy_busy.store(controlled && !kick_self, Ordering::Relaxed);
-                if controlled && !kick_self {
-                    s.host_status = status;
-                } else if matches!(s.host_status, HostStatus::Controlled { .. })
-                    && !matches!(s.agent_host_status, HostStatus::Controlled { .. })
-                {
-                    s.host_status = s.agent_host_status.clone();
-                }
+                s.legacy_host_status = status;
+                s.merge_host_status();
             } else {
                 s.host_status = status;
             }
-        }
-        if kick_self {
-            diag::warn!("gui: the service is already being controlled, disconnecting the legacy host session");
-            // 这里是 HostSlot 拿着锁回调进来的，断开要换个任务做
-            let host = self.0.host.clone();
-            self.0.rt.spawn(async move { host.disconnect_peer() });
         }
         self.0.bump();
     }
@@ -2497,11 +2550,6 @@ impl crate::host::HostHooks for GuiHost {
         #[cfg(target_os = "macos")]
         if !media_mac::host::desktop_active() || !media_mac::host::screen_access() {
             return Err("对方 Mac 已锁定或未授权屏幕共享".into());
-        }
-        let s = self.0.snap.lock();
-        if s.service_mode && matches!(s.agent_host_status, HostStatus::Controlled { .. }) {
-            // 一次只服务一个：服务那边已经有人连着
-            return Err("对方电脑正在被别人控制".into());
         }
         Ok(())
     }
@@ -2654,22 +2702,16 @@ impl HostSlot {
         if let Some(wait) = stopped { wait.wait().await; }
     }
 
-    pub(crate) fn disconnect_peer(&self) {
+    pub(crate) fn disconnect_peer(&self, id: Option<u64>) {
         if let Some(h) = self.inner.lock().running.as_ref().and_then(|r| r.handle.as_ref()) {
-            h.disconnect_peer();
+            h.disconnect_peer(id);
         }
     }
 }
 
-/// 兼容主机被控时，服务的状态刷新或断连不能盖掉当前的断开按钮。
-#[cfg(target_os = "windows")]
-fn show_agent_status(legacy_busy: bool) -> bool {
-    !legacy_busy
-}
-
 #[cfg(test)]
 mod session_status_tests {
-    use super::{extend_control_chain, HostStatus, LinkTestOutcome, LinkTestState};
+    use super::{extend_control_chain, Controller, HostStatus, LinkTestOutcome, LinkTestState};
     use stream_proto::ChainHop;
 
     #[cfg(target_os = "macos")]
@@ -2683,11 +2725,27 @@ mod session_status_tests {
         assert_eq!(MacInputState::new(true, true), Ready);
     }
 
-    #[cfg(target_os = "windows")]
+    fn controller(id: u64, is_probe: bool, chain: Vec<ChainHop>) -> Controller {
+        Controller { id, peer: format!("peer {id}"), since_unix: id, is_probe, chain, peer_id: None, peer_platform: None }
+    }
+
+    fn controlled(sessions: Vec<Controller>) -> HostStatus {
+        HostStatus::Controlled { sessions, p2p_online: false, lan_addr: String::new() }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[test]
-    fn agent_session_end_clears_controlled_banner() {
-        assert!(super::show_agent_status(false));
-        assert!(!super::show_agent_status(true));
+    fn service_and_legacy_sessions_are_shown_together() {
+        let ids = |st: &HostStatus| st.sessions().iter().map(|c| c.id).collect::<Vec<_>>();
+        let listening = HostStatus::Listening { lan_addr: "lan".into(), p2p_online: true };
+        let (one, two) = (controlled(vec![controller(1, false, vec![])]), controlled(vec![controller(2, false, vec![])]));
+        assert_eq!(ids(&two.with_legacy(&one)), [1, 2]);
+        // 一边的人走了，另一边的还在；都走了才回到等待连接
+        assert_eq!(two.with_legacy(&listening), two);
+        let only_legacy = listening.with_legacy(&one);
+        assert_eq!(ids(&only_legacy), [1]);
+        assert!(matches!(only_legacy, HostStatus::Controlled { p2p_online: true, ref lan_addr, .. } if lan_addr == "lan"));
+        assert_eq!(listening.with_legacy(&HostStatus::Off), listening);
     }
 
     #[test]
@@ -2706,14 +2764,41 @@ mod session_status_tests {
     fn outgoing_chain_carries_control_but_not_a_probe() {
         let local = ChainHop { name: "local".into(), ids: vec!["controller".into(), "host".into()] };
         let remote = ChainHop { name: "peer".into(), ids: vec!["remote".into()] };
-        let active = |is_probe| HostStatus::Controlled {
-            peer: "peer".into(), since_unix: 0, is_probe, p2p_online: false,
-            lan_addr: String::new(), chain: vec![remote.clone()],
-        };
+        let active = |is_probe| controlled(vec![controller(1, is_probe, vec![remote.clone()])]);
         let expected = vec![remote.clone(), local.clone()];
-        assert_eq!(extend_control_chain(&active(false), &HostStatus::Off, local.clone()), expected);
-        assert_eq!(extend_control_chain(&HostStatus::Off, &active(false), local.clone()), expected);
-        assert_eq!(extend_control_chain(&active(true), &HostStatus::Off, local.clone()), vec![local]);
+        assert_eq!(extend_control_chain(&active(false), local.clone()), expected);
+        assert_eq!(extend_control_chain(&HostStatus::Off, local.clone()), vec![local.clone()]);
+        assert_eq!(extend_control_chain(&active(true), local.clone()), vec![local]);
+    }
+
+    #[test]
+    fn outgoing_chain_covers_every_controller() {
+        let hop = |id: &str| ChainHop { name: id.into(), ids: vec![id.into()] };
+        let host = controlled(vec![
+            controller(1, false, vec![hop("a")]),
+            controller(2, false, vec![hop("b"), hop("c")]),
+            controller(3, false, vec![hop("a"), hop("d")]),
+        ]);
+        let chain = extend_control_chain(&host, hop("me"));
+        let ids: Vec<_> = chain.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(ids[ids.len() - 3..], ["b", "c", "me"]);
+        assert_eq!(ids.len(), 5);
+        for id in ["a", "b", "c", "d"] {
+            assert!(stream_proto::find_loop(&chain, id, id).is_some());
+        }
+        // 上游再多也不会超过协议允许的长度而被对方整个拒掉
+        let many = controlled((0..4).map(|n| controller(n, false, (0..8).map(|i| hop(&format!("{n}-{i}"))).collect())).collect());
+        let chain = extend_control_chain(&many, hop("me"));
+        assert_eq!(chain.len(), stream_proto::chain::MAX_CHAIN_HOPS);
+        assert_eq!(chain.last().unwrap().name, "me");
+        // 单独一条上游就到上限：去掉最远的一台，给本机留位置
+        for hops in [15, 16] {
+            let upstream: Vec<_> = (0..hops).map(|i| hop(&i.to_string())).collect();
+            let chain = extend_control_chain(&controlled(vec![controller(1, false, upstream.clone())]), hop("me"));
+            assert!(stream_proto::chain::check_chain(&chain).is_ok(), "{hops}");
+            assert_eq!(chain[..15], upstream[hops - 15..]);
+            assert_eq!(chain[15].name, "me");
+        }
     }
 }
 
