@@ -159,6 +159,23 @@ internal class InputRouter(
     private var wheelX = 0f
     private var wheelY = 0f
 
+    // 第一次轻点立即按下。短暂保留这次按压，第二次触摸可以接手拖动。
+    // 另一块触控区域、按键或滚轮先来时，必须在它的输入之前松开。
+    class Tap
+    private var heldTap: Tap? = null
+
+    fun startTap(): Tap {
+        button(0, true)
+        return Tap().also { heldTap = it }
+    }
+
+    fun finishTap(tap: Tap? = heldTap, keepPressed: Boolean = false): Boolean {
+        if (tap == null || tap !== heldTap) return false
+        heldTap = null
+        if (!keepPressed) send(2, 0, 0)
+        return true
+    }
+
     fun direct(px: Float, py: Float) {
         move((px - view.left) / view.width, (py - view.top) / view.height, false)
     }
@@ -170,6 +187,7 @@ internal class InputRouter(
     }
 
     private fun move(toX: Float, toY: Float, reveal: Boolean) {
+        finishTap()
         x = toX.coerceIn(0f, 1f)
         y = toY.coerceIn(0f, 1f)
         if (reveal && view.cropped) view = view.reveal(x, y)
@@ -177,6 +195,7 @@ internal class InputRouter(
     }
 
     fun button(button: Int, down: Boolean) {
+        finishTap()
         if (down) move(x, y, false)
         send(2, button, if (down) 1 else 0)
     }
@@ -184,6 +203,7 @@ internal class InputRouter(
     fun click(button: Int) { button(button, true); button(button, false) }
 
     fun scroll(dx: Float, dy: Float) {
+        finishTap()
         wheelX += dx
         wheelY += dy
         val ix = wheelX.toInt().coerceIn(-32768, 32767)
@@ -195,6 +215,7 @@ internal class InputRouter(
     }
 
     fun key(hid: Int, down: Boolean) {
+        finishTap()
         send(4, hid, if (down) 1 else 0)
         if (!down && hid !in 0xe0..0xe7) {
             modifiers.filterValues { it == Latch.Once }.keys.toList().forEach {
@@ -232,6 +253,7 @@ internal class InputRouter(
 
     fun type(text: CharSequence): Boolean {
         if (text.isEmpty()) return true
+        finishTap()
         // Ctrl+C 等是按键而非文字。未知主机只走原来的 HID 路径，先检查整段，避免只发出英文前缀。
         if (modifiers.isEmpty()) textSender?.let { return it(text.toString()) }
         val keys = text.map { Hid.character(it) ?: return false }
@@ -242,6 +264,7 @@ internal class InputRouter(
     }
 
     fun release() {
+        heldTap = null
         modifiers.clear()
         lastModifier = 0
         wheelX = 0f

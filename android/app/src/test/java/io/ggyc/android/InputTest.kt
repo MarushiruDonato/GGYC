@@ -82,6 +82,25 @@ class InputTest {
         assertNull(input.latch(CTRL))
     }
 
+    @Test fun aPendingTapCannotLeaveTheMouseHeldAcrossAnotherInput() {
+        fun buttons() = sent.filter { it.first == 2 }.map { it.third }
+        val first = input.startTap()
+        input.tap(43)
+        assertEquals(listOf(1, 0), buttons())
+        assertEquals(listOf(1, 2, 2, 4, 4), sent.map { it.first })
+        val next = input.startTap()
+        assertFalse(input.finishTap(first))
+        assertTrue(input.finishTap(next))
+        assertFalse(input.finishTap(next))
+        input.startTap()
+        input.textSender = { buttons().last() == 0 }
+        assertTrue(input.type("字"))
+        val cancelled = input.startTap()
+        input.release()
+        assertFalse(input.finishTap(cancelled, keepPressed = true))
+        assertEquals(5, sent.last().first)
+    }
+
     @Test fun cancellationReleasesAllAndClearsResidualWheelMotion() {
         input.modifier(WIN, 400)
         input.modifier(WIN, 500)

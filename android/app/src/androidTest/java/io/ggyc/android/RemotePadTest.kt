@@ -4,8 +4,11 @@ import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
 import androidx.compose.ui.geometry.Rect
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -86,7 +89,7 @@ class RemotePadTest {
         touch(MotionEvent.ACTION_DOWN, center)
         touch(MotionEvent.ACTION_MOVE, 950 to 480)
         touch(MotionEvent.ACTION_CANCEL, 950 to 480)
-        assertEquals(listOf(1, 0, 1, 0), sent.filter { it.first == 2 }.map { it.third })
+        assertEquals(listOf(1, 0), sent.filter { it.first == 2 }.map { it.third })
         assertEquals(5, sent.last().first)
         pad.controlling = false
         sent.clear()
@@ -123,7 +126,42 @@ class RemotePadTest {
         touch(MotionEvent.ACTION_DOWN, 1600 to 0)
         touch(MotionEvent.ACTION_UP, 1600 to 0)
         assertEquals(Triple(1, 65535, 0), sent.first())
+        pad.onWindowFocusChanged(false)
         assertEquals(listOf(1, 0), sent.filter { it.first == 2 }.map { it.third })
+    }
+
+    @Test fun singleTapReleasesOnItsOwnAndALaterTapCanStartANewDrag() {
+        val firstUp = CountDownLatch(1)
+        val router = InputRouter({ kind, a, b ->
+            sent.add(Triple(kind, a, b))
+            if (kind == 2 && b == 0) firstUp.countDown()
+            true
+        }, 1f)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                pad = RemotePad(activity, router, Settings("测试")).apply { controlling = true }
+                activity.setContentView(pad)
+                touch(MotionEvent.ACTION_DOWN, 400 to 400)
+                touch(MotionEvent.ACTION_UP, 400 to 400)
+            }
+            assertTrue(firstUp.await(2, TimeUnit.SECONDS))
+            scenario.onActivity {
+                assertEquals(listOf(1, 0), sent.filter { it.first == 2 }.map { it.third })
+                now = SystemClock.uptimeMillis()
+                touch(MotionEvent.ACTION_DOWN, 400 to 400)
+                touch(MotionEvent.ACTION_UP, 400 to 400)
+                touch(MotionEvent.ACTION_DOWN, 402 to 401)
+            }
+            val hold = CountDownLatch(1)
+            scenario.onActivity { pad.postDelayed({ hold.countDown() }, 450) }
+            assertTrue(hold.await(2, TimeUnit.SECONDS))
+            scenario.onActivity {
+                touch(MotionEvent.ACTION_MOVE, 480 to 470)
+                assertEquals(listOf(1, 0, 1), sent.filter { it.first == 2 }.map { it.third })
+                touch(MotionEvent.ACTION_UP, 500 to 470)
+                assertEquals(listOf(1, 0, 1, 0), sent.filter { it.first == 2 }.map { it.third })
+            }
+        }
     }
 
     @Test fun directRightTapUsesFirstFingerEvenIfItLiftsFirstAndZoomIsOff() = usePad {
@@ -173,17 +211,61 @@ class RemotePadTest {
         }
         firstTap()
         twoFingers()
-        assertEquals(listOf(Triple(2, 1, 1), Triple(2, 1, 0)), sent.filter { it.first == 2 })
+        assertEquals(listOf(Triple(2, 0, 0), Triple(2, 1, 1), Triple(2, 1, 0)), sent.filter { it.first == 2 })
         firstTap()
         twoFingers(listOf(400 to 600, 600 to 600))
-        assertEquals(3, sent.single().first)
+        assertEquals(Triple(2, 0, 0), sent.first())
+        assertEquals(3, sent.last().first)
+        assertEquals(2, sent.size)
         firstTap()
         touch(MotionEvent.ACTION_DOWN, 402 to 400)
         touch(MotionEvent.ACTION_MOVE, 790 to 450)
         touch(MotionEvent.ACTION_UP, 790 to 450)
-        assertEquals(listOf(1, 2, 1, 2), sent.map { it.first })
-        assertEquals(16384, sent.first().second)
+        assertEquals(listOf(1, 2), sent.map { it.first })
+        assertEquals(((788f / 1600) * 65535 + .5f).toInt(), sent.first().second)
         assertEquals(Triple(2, 0, 0), sent.last())
+    }
+
+    @Test fun secondTouchCanHoldAndDragWithoutASecondMouseDownInEitherMode() = usePad {
+        for (direct in listOf(true, false)) {
+            pad.direct = direct
+            sent.clear()
+            touch(MotionEvent.ACTION_DOWN, 400 to 225)
+            touch(MotionEvent.ACTION_UP, 400 to 225)
+            touch(MotionEvent.ACTION_DOWN, 406 to 227)
+            now += 850
+            touch(MotionEvent.ACTION_MOVE, 410 to 228)
+            assertEquals(listOf(1), sent.filter { it.first == 2 }.map { it.third })
+            touch(MotionEvent.ACTION_MOVE, 600 to 340)
+            touch(MotionEvent.ACTION_MOVE, 750 to 410)
+            assertEquals(listOf(1), sent.filter { it.first == 2 }.map { it.third })
+            touch(MotionEvent.ACTION_UP, 806 to 452)
+            val pressed = sent.indexOf(Triple(2, 0, 1))
+            assertEquals(listOf(2, 1, 1, 1, 2), sent.drop(pressed).map { it.first })
+            if (direct) assertEquals(Triple(1, 32768, 32768), sent[sent.lastIndex - 1])
+            assertEquals(Triple(2, 0, 0), sent.last())
+        }
+    }
+
+    @Test fun coalescedDragAndCancelledHoldNeverBecomeDoubleClicks() = usePad {
+        pad.direct = true
+        fun start() {
+            sent.clear()
+            touch(MotionEvent.ACTION_DOWN, 400 to 225)
+            touch(MotionEvent.ACTION_UP, 400 to 225)
+            touch(MotionEvent.ACTION_DOWN, 400 to 225)
+        }
+        start()
+        touch(MotionEvent.ACTION_UP, 800 to 450)
+        assertEquals(listOf(Triple(2, 0, 1), Triple(1, 32768, 32768), Triple(2, 0, 0)), sent.takeLast(3))
+        start()
+        pad.onWindowFocusChanged(false)
+        touch(MotionEvent.ACTION_UP, 400 to 225)
+        assertEquals(listOf(1, 0), sent.filter { it.first == 2 }.map { it.third })
+        start()
+        pad.controlling = false
+        touch(MotionEvent.ACTION_UP, 400 to 225)
+        assertEquals(listOf(1, 0), sent.filter { it.first == 2 }.map { it.third })
     }
 
     @Test fun directCancelledOrMovingTwoFingerTapDoesNotRightClick() = usePad {
