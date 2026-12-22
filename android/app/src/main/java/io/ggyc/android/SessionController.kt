@@ -77,6 +77,8 @@ internal class SessionController(private val app: GgycApp) {
     private var foreground = false
     private var verified = false
     private var streamed = false
+    /** 被控端正在恢复画面。这段时间没有首帧是正常的，由原生会话判断恢复是否超时。 */
+    private var hostRecovering = false
     private var pairedId: String? = null
     private var initial = Preset()
     private var lastLink: LastLink? = null
@@ -156,6 +158,7 @@ internal class SessionController(private val app: GgycApp) {
         router.textSender = null
         val current = state ?: return
         lastPresentedEpoch = -1L
+        hostRecovering = false
         state = current.copy(
             phase = if (retry == 0) Phase.Connecting else Phase.Reconnecting, retry = retry,
             message = if (retry == 0) "正在联系对方…" else "正在重新建立直连…",
@@ -204,7 +207,8 @@ internal class SessionController(private val app: GgycApp) {
                 if (e.optLong("epoch") <= lastPresentedEpoch || s.terminal) return
                 app.record("暂停输入，等待恢复画面")
                 state = s.copy(phase = Phase.Recovering, message = "远程画面正在恢复，已暂停控制")
-                if (e.optBoolean("active")) watchdog?.cancel() else waitForFrame()
+                hostRecovering = e.optBoolean("active")
+                waitForFrame()
             }
             "hud" -> {
                 state = s.copy(hud = e)
@@ -245,7 +249,7 @@ internal class SessionController(private val app: GgycApp) {
 
     private fun waitForFrame() {
         watchdog?.cancel()
-        if (surface == null || state?.linked != true || state?.connected == true) return
+        if (hostRecovering || surface == null || state?.linked != true || state?.connected == true) return
         watchdog = scope.launch {
             delay(12_000)
             val id = state?.id ?: return@launch
@@ -277,6 +281,7 @@ internal class SessionController(private val app: GgycApp) {
                     if (token == videoToken && now?.id == s.id && !now.terminal &&
                         Bridge.action(s.id, "displayed", "epoch" to epoch)) {
                         lastPresentedEpoch = epoch
+                        hostRecovering = false
                         watchdog?.cancel()
                         if (!streamed) app.record("首帧已显示 · $name · ${width}×$height")
                         streamed = true
