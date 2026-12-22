@@ -2,7 +2,7 @@
 //! AppKit 只在主线程消费不可变的状态快照，网络线程不等待窗口重绘。
 use super::*;
 use serde_json::{Value, json};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use stream_client::window::{
     BANDWIDTH_LIMITS, ConnectStep, SessionStage, SessionWindowEvent, StatsMode, lower_profile,
 };
@@ -10,6 +10,7 @@ use stream_proto::LatencyMode;
 
 pub(super) struct Presenter {
     pub(super) raw: *mut c_void,
+    stage: Mutex<SessionStage>,
     stats: OnceLock<Box<dyn Fn(StatsMode) + Send + Sync>>,
     moved: OnceLock<Box<dyn Fn(f32) + Send + Sync>>,
 }
@@ -29,6 +30,12 @@ impl Presenter {
         if let Ok(bytes) = serde_json::to_vec(&value) {
             unsafe { pwp_update_ui(self.raw, bytes.as_ptr(), bytes.len()) };
         }
+    }
+
+    /// 第一帧解码完成：移除进度页。
+    pub(super) fn show_video(&self) {
+        *self.stage.lock().unwrap() = SessionStage::Streaming;
+        self.update(json!({"streaming":true}));
     }
 }
 
@@ -65,6 +72,7 @@ impl MacSessionHandle {
         }
         let handle = Self(Arc::new(Presenter {
             raw,
+            stage: Mutex::new(stage.clone()),
             stats: OnceLock::new(),
             moved: OnceLock::new(),
         }));
@@ -81,7 +89,13 @@ impl MacSessionHandle {
         self.0.update(json!({"activate":true}));
     }
 
+    /// 失败和断开后窗口仍然开着。只有解码出画面后才是 Streaming。
+    pub fn stage(&self) -> SessionStage {
+        self.0.stage.lock().unwrap().clone()
+    }
+
     fn set_stage(&self, stage: SessionStage) {
+        *self.0.stage.lock().unwrap() = stage.clone();
         let data = match stage {
             SessionStage::Connecting {
                 step,

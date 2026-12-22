@@ -102,9 +102,9 @@ impl ActiveSession {
 
     pub(super) fn activity(&self) -> Option<peerlink::presence::Activity> {
         use peerlink::presence::Activity;
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Some(window) = self.window.get() {
-            use media_win::SessionStage;
+            use stream_client::window::SessionStage;
             return match window.upgrade()?.stage() {
                 SessionStage::Streaming => Some(Activity::Connected),
                 SessionStage::Connecting { .. } => Some(Activity::Connecting),

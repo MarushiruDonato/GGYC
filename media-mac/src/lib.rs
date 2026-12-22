@@ -544,9 +544,9 @@ mod macos_impl {
 
         fn drain_decode_samples(&mut self) -> Vec<DecodeSample> {
             self.poll_presenter_stats();
-            if self.waiting_for_frame && !self.decode_samples.is_empty() {
+            if !self.finished && self.waiting_for_frame && !self.decode_samples.is_empty() {
                 self.waiting_for_frame = false;
-                self.window.update(serde_json::json!({"streaming":true}));
+                self.window.show_video();
             }
             self.decode_samples.drain(..).collect()
         }
