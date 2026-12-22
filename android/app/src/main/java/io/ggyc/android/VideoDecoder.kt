@@ -41,6 +41,24 @@ internal class DecoderSubmissions {
     }
 }
 
+/**
+ * 同一个解码器连续取不到输入缓冲的次数。每次积压都会请求关键帧，进而重建解码器，
+ * 所以重建同一个解码器时不能清零，否则永远不会回退。只有换了解码器才重新计数。
+ */
+internal class DecoderStalls {
+    private var decoder: String? = null
+    private var count = 0
+
+    fun opened(name: String) {
+        if (name != decoder) count = 0
+        decoder = name
+    }
+
+    fun stalled() = check(++count <= 3) { "解码器持续积压" }
+
+    fun accepted() { count = 0 }
+}
+
 /** 一个 Surface 对应一次串行解码循环。配置变化只在下一个关键帧切换。 */
 internal class VideoDecoder(
     private val id: Long,
@@ -78,12 +96,12 @@ internal class VideoDecoder(
     private var width = 0
     private var height = 0
     private val failed = mutableSetOf<String>()
+    private val stalls = DecoderStalls()
 
     fun run() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
         var data = ByteBuffer.allocateDirect(2 * 1024 * 1024)
         val meta = LongArray(6)
-        var stalled = 0
         try {
             while (active() && surface.isValid) {
                 try {
@@ -112,7 +130,7 @@ internal class VideoDecoder(
                             epoch = meta[4]
                             height = meta[5].toInt()
                             width = height * 16 / 9
-                            codec = open()
+                            codec = open().also { stalls.opened(it.name) }
                         }
                     }
                     val decoder = codec
@@ -122,11 +140,11 @@ internal class VideoDecoder(
                     }
                     val index = decoder.dequeueInputBuffer(6_000)
                     if (index < 0) {
-                        if (++stalled > 3) error("解码器持续积压")
+                        stalls.stalled()
                         Bridge.action(id, "keyframe")
                         continue
                     }
-                    stalled = 0
+                    stalls.accepted()
                     val buffer = checkNotNull(decoder.getInputBuffer(index))
                     buffer.clear()
                     check(size <= buffer.remaining()) { "解码器不支持当前帧大小，请降低分辨率" }
