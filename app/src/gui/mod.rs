@@ -22,6 +22,51 @@ use gpui_kit::{
 
 const LOGO_SQUARE_PNG: &[u8] = include_bytes!("../../../assets/logo/logo-square.png");
 
+#[cfg(target_os = "windows")]
+pub(crate) const UI_FONT_FAMILY: &str = "GGYC Sans SC";
+#[cfg(target_os = "macos")]
+pub(crate) const UI_FONT_FAMILY: &str = "PingFang SC";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub(crate) const UI_FONT_FAMILY: &str = "Microsoft YaHei UI";
+
+#[cfg(target_os = "windows")]
+const FONT_SC_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/GGYCSansSC-Regular.otf");
+#[cfg(target_os = "windows")]
+const FONT_SC_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/GGYCSansSC-Medium.otf");
+#[cfg(target_os = "windows")]
+const FONT_SC_BOLD: &[u8] = include_bytes!("../../../assets/fonts/GGYCSansSC-Bold.otf");
+
+/// 初始化组件库主题与界面字体（Windows 仅注册静态嵌入的 GGYC Sans SC 子集字体）。
+pub(crate) fn init_ui_theme_and_fonts(cx: &mut App) {
+    gpui_kit::init(cx);
+    #[cfg(target_os = "windows")]
+    if let Err(err) = cx.text_system().add_fonts(vec![
+        Cow::Borrowed(FONT_SC_REGULAR),
+        Cow::Borrowed(FONT_SC_MEDIUM),
+        Cow::Borrowed(FONT_SC_BOLD),
+    ]) {
+        diag::warn!("gui: failed to load embedded UI fonts: {err:#}");
+    }
+    // 组件库默认给整个窗口铺一层主题底色（白色），会把系统的磨玻璃完全盖住。
+    // 改成透明，各区域的底色由界面自己画：左栏半透明露出磨玻璃，右侧画布不透明。
+    gpui_kit::component::Theme::update(cx, |theme| {
+        theme.colors.background = gpui_kit::transparent_black();
+        theme.font_family = UI_FONT_FAMILY.into();
+    });
+}
+
+/// 为窗口根元素设置界面字体（Windows 显式回退到 Microsoft YaHei UI，避免子集外生僻字落到宋体）。
+pub(crate) fn apply_ui_font<E: Styled>(mut el: E) -> E {
+    el = el.font_family(UI_FONT_FAMILY);
+    #[cfg(target_os = "windows")]
+    {
+        el.text_style().font_fallbacks = Some(FontFallbacks::from_fonts(vec![
+            "Microsoft YaHei UI".to_string(),
+        ]));
+    }
+    el
+}
+
 /// 组合应用内置 Logo 资源与 `gpui_kit::assets::AllAssets`。
 struct AppAssets;
 
@@ -1349,13 +1394,14 @@ impl Render for GgycApp {
             NavPage::Settings => self.render_settings_page(cx).into_any_element(),
         };
 
-        div()
-            .relative()
-            .size_full()
-            .flex()
-            .bg(gpui_kit::transparent_black())
-            .text_color(c_ink())
-            .font_family(if cfg!(target_os = "macos") { "PingFang SC" } else { "Microsoft YaHei UI" })
+        apply_ui_font(
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .bg(gpui_kit::transparent_black())
+                .text_color(c_ink()),
+        )
             .child(self.render_sidebar(cx))
             .child(
                 div()
@@ -1556,7 +1602,7 @@ pub fn run_gui(start_in_tray: bool) -> Result<()> {
     #[cfg(target_os = "macos")]
     application.on_reopen(|_| crate::platform::show_from_tray());
     application.run(move |cx| {
-        gpui_kit::init(cx);
+        init_ui_theme_and_fonts(cx);
         #[cfg(target_os = "macos")]
         {
             // AppKit 正常退出时不会返回 run 后面的代码。菜单、Dock 和安装器请求退出都走这里。
@@ -1570,11 +1616,6 @@ pub fn run_gui(start_in_tray: bool) -> Result<()> {
                 std::future::ready(())
             }).detach();
         }
-        // 组件库默认给整个窗口铺一层主题底色（白色），会把系统的磨玻璃完全盖住。
-        // 改成透明，各区域的底色由界面自己画：左栏半透明露出磨玻璃，右侧画布不透明。
-        gpui_kit::component::Theme::update(cx, |theme| {
-            theme.colors.background = gpui_kit::transparent_black();
-        });
 
         let bounds = Bounds::centered(None, size(px(980.0), px(640.0)), cx);
         let options = WindowOptions {
@@ -1615,4 +1656,18 @@ pub fn run_gui(start_in_tray: bool) -> Result<()> {
     #[cfg(target_os = "macos")]
     backend.wait_for_host_shutdown();
     backend.flush_settings()
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod font_tests {
+    use super::{FONT_SC_BOLD, FONT_SC_MEDIUM, FONT_SC_REGULAR, UI_FONT_FAMILY};
+
+    #[test]
+    fn embedded_windows_fonts_are_valid_otf() {
+        assert_eq!(UI_FONT_FAMILY, "GGYC Sans SC");
+        for bytes in [FONT_SC_REGULAR, FONT_SC_MEDIUM, FONT_SC_BOLD] {
+            assert!(bytes.len() > 100_000, "embedded font unexpectedly small: {}", bytes.len());
+            assert_eq!(&bytes[..4], b"OTTO");
+        }
+    }
 }

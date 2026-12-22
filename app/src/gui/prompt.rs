@@ -231,9 +231,11 @@ impl Render for PromptDialog {
             }
         };
 
-        div()
-            .size_full()
-            .bg(rgb(0xffffff))
+        super::apply_ui_font(
+            div()
+                .size_full()
+                .bg(rgb(0xffffff)),
+        )
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, _| {
                 if ev.keystroke.key == "escape" {
@@ -327,10 +329,7 @@ pub fn run_prompt_allow(peer: String, timeout_secs: u32) -> bool {
         peer, timeout_secs, view_only: false, system_audio: cfg!(target_os = "windows"),
     }, reply };
     gpui_kit::application().with_assets(super::AppAssets).run(move |cx| {
-        gpui_kit::init(cx);
-        gpui_kit::component::Theme::update(cx, |theme| {
-            theme.colors.background = gpui_kit::transparent_black();
-        });
+        super::init_ui_theme_and_fonts(cx);
         open_prompt_window(req, None, cx);
         // 窗口关了（选了、超时、打不开）就退出
         cx.spawn(async move |cx| {

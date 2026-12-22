@@ -122,6 +122,14 @@ BUNDLED = [
         "licenses": [],
         "local": ["installer/licenses/libvpl-dispatcher.txt"],
     },
+    {
+        "name": "Source Han Sans SC（思源黑体简体子集，重命名为 GGYC Sans SC，仅 Windows 版静态嵌入）",
+        "files": "assets/fonts/GGYCSansSC-{Regular,Medium,Bold}.otf（静态嵌入 ggyc.exe）",
+        "license": "SIL OFL 1.1",
+        "home": "https://github.com/adobe-fonts/source-han-sans",
+        "licenses": [],
+        "local": ["installer/licenses/source-han-sans-ofl.txt"],
+    },
 ]
 
 
