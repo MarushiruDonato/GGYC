@@ -1,5 +1,5 @@
 GG远程（GGYC）第三方软件许可声明
-适用版本：0.1.0　生成日期：2026-12-09
+适用版本：0.1.2　生成日期：2026-12-22
 
 GG远程使用了下列第三方开源软件。这些软件的版权归各自的作者所有，按各自的许可证授权给你使用；
 它们的许可证不受 GG远程本身许可条款的限制。各许可证的全文见第三部分。
@@ -90,7 +90,7 @@ GG远程使用了下列第三方开源软件。这些软件的版权归各自的
    许可全文：[9]
 
 ==============================================================================
-第二部分　编译进程序的 Rust 开源库（共 627 个）
+第二部分　编译进程序的 Rust 开源库（共 631 个）
 ==============================================================================
 
 accesskit 0.25.2　许可：MIT OR Apache-2.0　https://github.com/AccessKit/accesskit
@@ -1263,6 +1263,8 @@ windows-numerics 0.2.0　许可：MIT OR Apache-2.0　https://github.com/microso
     许可全文：[328]、[329]
 windows-numerics 0.3.1　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[328]、[329]
+windows-registry 0.4.0　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
+    许可全文：[328]、[329]
 windows-registry 0.6.1　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[328]、[329]
 windows-result 0.1.2　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
@@ -1270,6 +1272,8 @@ windows-result 0.1.2　许可：MIT OR Apache-2.0　https://github.com/microsoft
 windows-result 0.3.4　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[328]、[329]
 windows-result 0.4.1　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
+    许可全文：[328]、[329]
+windows-strings 0.3.1　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[328]、[329]
 windows-strings 0.4.2　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[328]、[329]
@@ -1281,11 +1285,15 @@ windows-sys 0.61.2　许可：MIT OR Apache-2.0　https://github.com/microsoft/w
     许可全文：[328]、[329]
 windows-targets 0.52.6　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[328]、[329]
+windows-targets 0.53.5　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
+    许可全文：[328]、[329]
 windows-threading 0.1.0　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[328]、[329]
 windows-threading 0.2.1　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[328]、[329]
 windows_x86_64_msvc 0.52.6　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
+    许可全文：[328]、[329]
+windows_x86_64_msvc 0.53.1　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[328]、[329]
 winnow 0.7.15　许可：MIT　https://github.com/winnow-rs/winnow
     许可全文：[12]
@@ -1348,7 +1356,7 @@ zune-inflate 0.2.54　许可：MIT OR Apache-2.0 OR Zlib
 zune-jpeg 0.5.15　许可：MIT OR Apache-2.0 OR Zlib　https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg
     许可全文：[13]、[343]、[344]
 
-按许可统计：MIT OR Apache-2.0 302 个；MIT 122 个；Apache-2.0 OR MIT 61 个；Apache-2.0 23 个；MIT/Apache-2.0 22 个；Unicode-3.0 22 个；Unlicense OR MIT 12 个；BSD-3-Clause 11 个；BSD-2-Clause 5 个；MIT OR Apache-2.0 OR Zlib 5 个；Zlib OR Apache-2.0 OR MIT 3 个；Zlib 3 个；Apache-2.0 OR ISC OR MIT 3 个；CC0-1.0 OR MIT-0 OR Apache-2.0 2 个；0BSD 2 个；Apache-2.0/MIT 2 个；MIT OR Zlib OR Apache-2.0 2 个；BSD-3-Clause OR Apache-2.0 2 个；BSD-3-Clause OR MIT OR Apache-2.0 2 个；ISC 2 个；Unlicense/MIT 2 个；BSD-2-Clause OR Apache-2.0 OR MIT 2 个；0BSD OR MIT OR Apache-2.0 1 个；CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception 1 个；(Apache-2.0 OR MIT) AND BSD-3-Clause 1 个；Apache-2.0 / MIT 1 个；MIT / Apache-2.0 1 个；CC0-1.0 OR Apache-2.0 1 个；CC0-1.0 1 个；MPL-2.0 1 个；Apache-2.0 AND ISC 1 个；Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT 1 个；Apache-2.0 OR BSL-1.0 1 个；Apache-2.0 WITH LLVM-exception 1 个；(MIT OR Apache-2.0) AND Unicode-3.0 1 个；CDLA-Permissive-2.0 1 个；BSL-1.0 1 个
+按许可统计：MIT OR Apache-2.0 306 个；MIT 122 个；Apache-2.0 OR MIT 61 个；Apache-2.0 23 个；MIT/Apache-2.0 22 个；Unicode-3.0 22 个；Unlicense OR MIT 12 个；BSD-3-Clause 11 个；BSD-2-Clause 5 个；MIT OR Apache-2.0 OR Zlib 5 个；Zlib OR Apache-2.0 OR MIT 3 个；Zlib 3 个；Apache-2.0 OR ISC OR MIT 3 个；CC0-1.0 OR MIT-0 OR Apache-2.0 2 个；0BSD 2 个；Apache-2.0/MIT 2 个；MIT OR Zlib OR Apache-2.0 2 个；BSD-3-Clause OR Apache-2.0 2 个；BSD-3-Clause OR MIT OR Apache-2.0 2 个；ISC 2 个；Unlicense/MIT 2 个；BSD-2-Clause OR Apache-2.0 OR MIT 2 个；0BSD OR MIT OR Apache-2.0 1 个；CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception 1 个；(Apache-2.0 OR MIT) AND BSD-3-Clause 1 个；Apache-2.0 / MIT 1 个；MIT / Apache-2.0 1 个；CC0-1.0 OR Apache-2.0 1 个；CC0-1.0 1 个；MPL-2.0 1 个；Apache-2.0 AND ISC 1 个；Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT 1 个；Apache-2.0 OR BSL-1.0 1 个；Apache-2.0 WITH LLVM-exception 1 个；(MIT OR Apache-2.0) AND Unicode-3.0 1 个；CDLA-Permissive-2.0 1 个；BSL-1.0 1 个
 
 ==============================================================================
 第三部分　许可证全文
