@@ -103,6 +103,10 @@ impl VideoPipelineFactory for WinPipelineFactory {
         Some(Box::new(crate::cursor::watch_cursor(tx)))
     }
 
+    fn create_clipboard_session(&self) -> Option<Box<dyn stream_host::HostClipboardSession>> {
+        crate::clipboard::WinHostClipboardSession::start()
+    }
+
     fn display_layout_fingerprint(&self) -> Vec<(isize, i32, i32, i32, i32)> {
         display_layout_fingerprint()
     }

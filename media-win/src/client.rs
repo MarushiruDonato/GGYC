@@ -177,6 +177,9 @@ struct Shared {
     hud: Mutex<Option<HudSnapshot>>,
     control: AtomicBool,
     audio_enabled: AtomicBool,
+    clipboard_available: AtomicBool,
+    clipboard_enabled: AtomicBool,
+    clipboard_ctrl: Mutex<Option<crate::clipboard::WinClientClipboardControl>>,
     /// 测试用：解码用的显卡（`gpus::available_decoders` 里的 device），None 为默认
     decoder_device: Mutex<Option<u32>>,
     toolbar_pinned: AtomicBool,
@@ -431,6 +434,26 @@ impl Shared {
         self.request_overlay_refresh();
     }
 
+    fn set_clipboard_enabled(&self, on: bool) {
+        self.clipboard_enabled.store(on, Ordering::Relaxed);
+        self.push_action(UiAction::SetClipboard(on));
+        self.toolbar_key.lock().clear();
+        self.render_toolbar();
+    }
+
+    fn show_toast(&self, msg: String, duration: Duration) {
+        let until = Instant::now() + duration;
+        *self.toast.lock() = Some((msg, until));
+        let mut peek = self.peek_until.lock();
+        *peek = Some(peek.map_or(until, |prev| prev.max(until)));
+        drop(peek);
+        if self.is_streaming() {
+            self.set_toolbar_target(true);
+            self.toolbar_key.lock().clear();
+            self.request_overlay_refresh();
+        }
+    }
+
     fn is_fullscreen(&self) -> bool {
         self.windowed.lock().is_some()
     }
@@ -661,6 +684,8 @@ impl Shared {
             hud: hud.as_ref(),
             control: self.control.load(Ordering::Relaxed),
             audio_enabled: self.audio_enabled.load(Ordering::Relaxed),
+            clipboard_available: self.clipboard_available.load(Ordering::Relaxed),
+            clipboard_enabled: self.clipboard_enabled.load(Ordering::Relaxed),
             fullscreen: self.is_fullscreen(),
             pinned: self.toolbar_pinned.load(Ordering::Relaxed),
             hover,
@@ -671,11 +696,13 @@ impl Shared {
         // 工具条上显示的东西没变（只是窗口挪了、统计数字变了）就不重画：
         // 重画在窗口线程上做，太频繁会让视频子窗口跟着卡
         let key = format!(
-            "{}x{}@{scale}|{}{}{}{}|{:?}|{:?}|{:?}|{}",
+            "{}x{}@{scale}|{}{}{}{}{}{}|{:?}|{:?}|{:?}|{}",
             rc.right,
             rc.bottom,
             info.control,
             info.audio_enabled,
+            info.clipboard_available,
+            info.clipboard_enabled,
             info.fullscreen,
             info.pinned,
             info.hover,
@@ -1007,6 +1034,10 @@ unsafe extern "system" fn toolbar_proc(
                     ToolbarItemKind::Audio => {
                         let next = !shared.audio_enabled.load(Ordering::Relaxed);
                         shared.set_audio(next);
+                    }
+                    ToolbarItemKind::Clipboard => {
+                        let next = !shared.clipboard_enabled.load(Ordering::Relaxed);
+                        shared.set_clipboard_enabled(next);
                     }
                     ToolbarItemKind::Quality => {
                         let k = overlay_scale(&shared);
@@ -1431,6 +1462,22 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_TIMER if wparam == OVERLAY_TIMER => {
             if streaming {
+                let now = Instant::now();
+                let mut notice_expired = false;
+                {
+                    let mut toast = shared.toast.lock();
+                    if toast.as_ref().is_some_and(|(_, until)| now >= *until) {
+                        *toast = None;
+                        notice_expired = true;
+                    }
+                }
+                {
+                    let mut suggest = shared.suggest.lock();
+                    if suggest.as_ref().is_some_and(|(_, _, until)| now >= *until) {
+                        *suggest = None;
+                        notice_expired = true;
+                    }
+                }
                 let pinned = shared.toolbar_pinned.load(Ordering::Relaxed);
                 let menu_open = shared.menu_open.load(Ordering::Relaxed);
                 let cur_vis = shared.toolbar_visible.load(Ordering::Relaxed);
@@ -1451,6 +1498,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         shared.toolbar_key.lock().clear();
                     }
                     shared.sync_overlays();
+                } else if notice_expired && cur_vis {
+                    shared.toolbar_key.lock().clear();
+                    shared.render_toolbar();
                 }
             } else {
                 // 检查“已复制”提示是否过期
@@ -1516,7 +1566,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             return 1;
         }
+        WM_SETFOCUS => {
+            if streaming && !shared.menu_open.load(Ordering::Relaxed)
+                && let Some(ctrl) = shared.clipboard_ctrl.lock().as_ref()
+            {
+                ctrl.on_focus_gained();
+            }
+        }
         WM_KILLFOCUS => {
+            if !shared.menu_open.load(Ordering::Relaxed)
+                && let Some(ctrl) = shared.clipboard_ctrl.lock().as_ref()
+            {
+                ctrl.on_focus_lost();
+            }
             if control {
                 shared.release_all();
             } else {
@@ -2084,6 +2146,9 @@ impl WinSessionHandle {
             hud: Mutex::new(None),
             control: AtomicBool::new(control),
             audio_enabled: AtomicBool::new(audio_enabled),
+            clipboard_available: AtomicBool::new(false),
+            clipboard_enabled: AtomicBool::new(true),
+            clipboard_ctrl: Mutex::new(None),
             // 测试用：环境变量 GGYC_DECODER_DEVICE 指定一开始用第几块显卡解码（菜单里也能换）
             decoder_device: Mutex::new(std::env::var("GGYC_DECODER_DEVICE").ok().and_then(|v| v.trim().parse().ok())),
             toolbar_pinned: AtomicBool::new(false),
@@ -2201,6 +2266,17 @@ impl WinSessionHandle {
         self.shared.actions.lock().retain(|a| matches!(a, UiAction::Quit));
         let control = self.shared.control.load(Ordering::Relaxed);
         self.shared.push_action(UiAction::SetControl(control));
+        let clipboard_session = crate::clipboard::ControllerClipboardHub::global().map(|hub| {
+            let weak_shared = Arc::downgrade(&self.shared);
+            let on_status = Arc::new(move |msg: &str| {
+                if let Some(sh) = weak_shared.upgrade() {
+                    sh.show_toast(msg.to_string(), Duration::from_millis(2500));
+                }
+            });
+            let (ctrl, sess) = hub.register_session(on_status);
+            *self.shared.clipboard_ctrl.lock() = Some(ctrl);
+            sess
+        });
         // 首个关键帧到来时再打开协商的解码器，避免 H.264 预热失败阻塞 HEVC 和备用显卡。
         Ok(WinVideoSink {
             shared: self.shared.clone(),
@@ -2211,6 +2287,7 @@ impl WinSessionHandle {
             keyframe_needed: false,
             recovery: PlaybackRecovery::start(),
             input_rx: Some(input_rx),
+            clipboard_session,
             audio: None,
             audio_failed: false,
             title_at: None,
@@ -2264,6 +2341,18 @@ impl WinSessionHandle {
     /// 窗口关闭（[`Self::close`]）后它最后的普通大小，逻辑像素；还没关或取不到时为 `None`。
     pub fn closed_size(&self) -> Option<(u32, u32)> {
         *self.shared.closed_size.lock()
+    }
+
+    /// 取消配对时立即吊销当前会话的剪贴板同步（不清空本机用户剪贴板）。
+    pub fn revoke_clipboard(&self) {
+        self.shared.clipboard_available.store(false, Ordering::Relaxed);
+        self.shared.clipboard_enabled.store(false, Ordering::Relaxed);
+        if let Some(ctrl) = self.shared.clipboard_ctrl.lock().as_ref() {
+            ctrl.revoke();
+        }
+        self.shared.push_action(UiAction::SetClipboard(false));
+        self.shared.toolbar_key.lock().clear();
+        self.shared.request_overlay_refresh();
     }
 }
 
@@ -2427,6 +2516,7 @@ pub struct WinVideoSink {
     keyframe_needed: bool,
     recovery: PlaybackRecovery,
     input_rx: Option<stream_client::LocalInputReceiver>,
+    clipboard_session: Option<Box<dyn stream_client::ClientClipboardSession>>,
     audio: Option<AudioPlayback>,
     audio_failed: bool,
     title_at: Option<Instant>,
@@ -2749,6 +2839,21 @@ impl VideoSink for WinVideoSink {
         self.input_rx.take()
     }
 
+    fn supports_clipboard(&self) -> bool {
+        self.clipboard_session.is_some()
+    }
+
+    fn take_clipboard_session(&mut self) -> Option<Box<dyn stream_client::ClientClipboardSession>> {
+        self.clipboard_session.take()
+    }
+
+    fn set_clipboard_available(&mut self, available: bool, enabled: bool) {
+        self.shared.clipboard_available.store(available, Ordering::Relaxed);
+        self.shared.clipboard_enabled.store(enabled, Ordering::Relaxed);
+        self.shared.toolbar_key.lock().clear();
+        self.shared.request_overlay_refresh();
+    }
+
     fn push_audio(&mut self, seq: u32, payload: &[u8]) {
         if self.audio_failed || self.finished || !self.shared.audio_enabled.load(Ordering::Relaxed) {
             return;
@@ -2796,6 +2901,12 @@ impl VideoSink for WinVideoSink {
         }
         self.finished = true;
         self.audio = None;
+        self.clipboard_session = None;
+        self.shared.clipboard_available.store(false, Ordering::Relaxed);
+        if let Some(ctrl) = self.shared.clipboard_ctrl.lock().take() {
+            ctrl.revoke();
+            ctrl.unregister();
+        }
         // 准点线程收完手里的帧就退出
         self.reset_video();
         *self.shared.input_tx.lock() = None;

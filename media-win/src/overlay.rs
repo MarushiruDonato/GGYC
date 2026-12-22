@@ -53,6 +53,8 @@ pub enum ToolbarItemKind {
     Stats,
     /// 线路带不动时提示里的“降到 1080p”按钮
     LowerResolution,
+    /// 双向剪贴板同步开关（仅协商成功时显示）
+    Clipboard,
 }
 
 pub use stream_client::window::StatsMode;
@@ -65,7 +67,7 @@ pub struct HitRect<T> {
 
 pub const TOOLBAR_HEIGHT: i32 = 44;
 /// 工具条最宽多少（逻辑像素）。
-pub const TOOLBAR_MAX_W: i32 = 860;
+pub const TOOLBAR_MAX_W: i32 = 928;
 pub const TOOLBAR_TOP_MARGIN: i32 = 12;
 /// “小把手”模式下顶边那个半圆的大小（逻辑像素，宽是高的两倍）。
 pub const HANDLE_W: i32 = 40;
@@ -859,6 +861,8 @@ pub struct ToolbarDrawInfo<'a> {
     pub hud: Option<&'a HudSnapshot>,
     pub control: bool,
     pub audio_enabled: bool,
+    pub clipboard_available: bool,
+    pub clipboard_enabled: bool,
     pub fullscreen: bool,
     pub pinned: bool,
     pub hover: Option<ToolbarItemKind>,
@@ -900,9 +904,21 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
             paint_toolbar_right(hdc, w, h, brc.right + 8, info, &mut hits);
             return hits;
         }
+        if let Some(toast) = info.toast {
+            SelectObject(hdc, f_item);
+            let bw = (toast.chars().count() as i32 * 13 + 24)
+                .clamp(112, 260)
+                .min((w - 44).max(112));
+            let brc = RECT { left: 32, top: 8, right: 32 + bw, bottom: h - 8 };
+            fill_round_rect(hdc, brc, h - 16, rgb(255, 251, 235), rgb(253, 230, 138));
+            draw_text_in(hdc, toast, brc, rgb(180, 83, 9), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            paint_toolbar_right(hdc, w, h, brc.right + 8, info, &mut hits);
+            return hits;
+        }
         // 设备名只在放得下时显示：按钮优先（窗口模式下标题栏里已经有设备名）
         let monitors_w = info.hud.map_or(0, |h| h.monitors.len().min(4) as i32 * 58);
-        let room = w - 32 - 22 - monitors_w - TOOLBAR_RIGHT_W - 8;
+        let right_w = toolbar_right_w(info.clipboard_available);
+        let room = w - 32 - 22 - monitors_w - right_w - 8;
         let name_w = (info.device_name.chars().count() as i32 * 10).clamp(64, 148).min(room);
         let mut lx = if name_w >= 56 {
             SelectObject(hdc, f_name);
@@ -959,30 +975,21 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
             }
         }
 
-        // 中间可选提示
-        if let Some(toast) = info.toast {
-            draw_text_in(
-                hdc,
-                toast,
-                RECT { left: lx + 8, top: 0, right: (w - TOOLBAR_RIGHT_W).max(lx + 100), bottom: h },
-                rgb(180, 83, 9),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-        }
-
         paint_toolbar_right(hdc, w, h, lx, info, &mut hits);
         drop(fonts);
     }
     hits
 }
 
-/// 工具条右侧那组按钮占的宽度（逻辑像素）：8 个按钮、按钮间距和右边留白。
-const TOOLBAR_RIGHT_W: i32 = 58 + 54 + 62 + 60 + 54 + 60 + 62 + 66 + 8 * 6 + 12;
+/// 工具条右侧那组按钮占的宽度（逻辑像素）：按钮、间距和右边留白。
+fn toolbar_right_w(clipboard_available: bool) -> i32 {
+    58 + 54 + 62 + 60 + 54 + 60 + 62 + 66 + 8 * 6 + 12 + if clipboard_available { 58 + 6 } else { 0 }
+}
 
 /// 工具条右侧胶囊操作组（从右往左排），排到 `lx` 放不下就不排了（最左边的几个先省掉）。
 fn paint_toolbar_right(hdc: HDC, w: i32, h: i32, lx: i32, info: &ToolbarDrawInfo<'_>, hits: &mut Vec<HitRect<ToolbarItemKind>>) {
     // 右侧胶囊操作组（从右往左排）
-    let right_items: [(ToolbarItemKind, &str, i32, u8); 8] = [
+    let mut right_items: Vec<(ToolbarItemKind, &str, i32, u8)> = vec![
         (ToolbarItemKind::Disconnect, "断开", 58, 3),
         (
             ToolbarItemKind::Pin,
@@ -1005,13 +1012,21 @@ fn paint_toolbar_right(hdc: HDC, w: i32, h: i32, lx: i32, info: &ToolbarDrawInfo
         ),
         (ToolbarItemKind::Stats, "信息 ▾", 60, 0),
         (ToolbarItemKind::Quality, "画质 ▾", 62, 4),
-        (
-            ToolbarItemKind::Control,
-            if info.control { "控制中" } else { "仅观看" },
-            66,
-            if info.control { 1 } else { 2 },
-        ),
     ];
+    if info.clipboard_available {
+        right_items.push((
+            ToolbarItemKind::Clipboard,
+            "剪贴板",
+            58,
+            if info.clipboard_enabled { 0 } else { 2 },
+        ));
+    }
+    right_items.push((
+        ToolbarItemKind::Control,
+        if info.control { "控制中" } else { "仅观看" },
+        66,
+        if info.control { 1 } else { 2 },
+    ));
 
     let mut rx = w - 12;
     for (kind, label, bw, style) in right_items {
@@ -1859,6 +1874,8 @@ mod gdi_tests {
             hud: None,
             control: true,
             audio_enabled: true,
+            clipboard_available: true,
+            clipboard_enabled: true,
             fullscreen: false,
             pinned: false,
             hover: None,
@@ -1866,10 +1883,12 @@ mod gdi_tests {
             suggest: None,
         };
         let suggest = ToolbarDrawInfo { suggest: Some("1080p"), ..info };
+        let toast = ToolbarDrawInfo { toast: Some("远端剪贴板已就绪，请再次粘贴"), ..info };
         let stage = SessionStage::Ended { reason: "bye".into() };
         // 先各画一次，让系统里按需创建的东西（字体缓存等）先建好
         paint_toolbar(dc, rc, &info);
         paint_toolbar(dc, rc, &suggest);
+        paint_toolbar(dc, rc, &toast);
         paint_stats_badge(dc, rc, None, StatsMode::Detailed);
         paint_stage_screen(dc, RECT { left: 0, top: 0, right: 320, bottom: 240 }, 1.0, "dev", &stage, None, false);
         let before = gdi_count();
@@ -1877,6 +1896,7 @@ mod gdi_tests {
         for _ in 0..ROUNDS {
             paint_toolbar(dc, rc, &info);
             paint_toolbar(dc, rc, &suggest);
+            paint_toolbar(dc, rc, &toast);
             paint_stats_badge(dc, rc, None, StatsMode::Detailed);
             paint_stage_screen(dc, RECT { left: 0, top: 0, right: 320, bottom: 240 }, 1.0, "dev", &stage, None, false);
             // 画完 DC 里还是原来的字体：自己建的字体没有在仍被选着时删掉

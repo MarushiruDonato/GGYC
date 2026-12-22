@@ -14,6 +14,7 @@ use gstreamer::prelude::*;
 pub mod audio;
 pub mod capture;
 pub mod client;
+pub mod clipboard;
 pub mod cursor;
 pub mod decoder;
 pub mod desktop;

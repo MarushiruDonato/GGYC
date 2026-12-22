@@ -10,6 +10,7 @@ diag = { path = "../diag" }
 parking_lot.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
+png = "0.18.1"
 gstreamer = "0.25"
 gstreamer-app = "0.25"
 gstreamer-video = "0.25"

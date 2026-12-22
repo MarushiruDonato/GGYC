@@ -45,6 +45,11 @@ pub fn input_desktop_name() -> String {
     }
 }
 
+/// 当前输入桌面是否为普通用户可交互的 `Default` 桌面（锁屏、UAC、切换用户时为 false）。
+pub fn is_default_input_desktop() -> bool {
+    input_desktop_name().eq_ignore_ascii_case("Default")
+}
+
 struct ThreadDesktop {
     /// 当前线程切过去的桌面（句柄要一直开着）；没切过时为空
     handle: HDESK,
