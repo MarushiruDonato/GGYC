@@ -10,7 +10,7 @@
 use std::{
     collections::HashSet,
     mem::size_of,
-    sync::{Arc, Mutex, Condvar},
+    sync::{Arc, Mutex, Condvar, atomic::{AtomicU64, Ordering}},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -314,8 +314,34 @@ fn unicode_inputs(c: char, out: &mut [INPUT; 4]) -> &[INPUT] {
     &out[..encoded.len() * 2]
 }
 
+fn mouse_input(dx: i32, dy: i32, data: i32, flags: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+        },
+    }
+}
+
+fn move_input(x: i32, y: i32) -> INPUT {
+    mouse_input(x, y, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
+}
+
+/// 最近一次移动光标的注入器。几台设备同时控制时各有一个注入器，但系统只有一个光标，点击事件又不带坐标：
+/// 光标被别人移走后，点击前要先移回自己的位置，否则会点在别人指着的地方。
+static CURSOR_OWNER: Mutex<u64> = Mutex::new(0);
+
+/// 点击或滚动前要不要先把光标移回 `cursor`。
+fn take_cursor(owner: &mut u64, id: u64, cursor: Option<(i32, i32)>) -> Option<(i32, i32)> {
+    let cursor = cursor?;
+    (std::mem::replace(owner, id) != id).then_some(cursor)
+}
+
 /// 注入线程上的状态：记着按下的键，缓存显示器矩形。
 struct Injector {
+    id: u64,
+    /// 这个控制端最后把光标移到哪里（`SendInput` 的绝对坐标）
+    cursor: Option<(i32, i32)>,
     /// 是否跟随输入桌面（只在专用注入线程上为真）
     follow_desktop: bool,
     keys: KeyState,
@@ -326,7 +352,10 @@ struct Injector {
 
 impl Injector {
     fn new(follow_desktop: bool) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            cursor: None,
             follow_desktop,
             keys: KeyState::default(),
             pressed_buttons: HashSet::new(),
@@ -368,21 +397,21 @@ impl Injector {
         }
     }
 
-    fn send_mouse(&self, dx: i32, dy: i32, data: i32, flags: u32) {
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx,
-                    dy,
-                    mouseData: data as u32,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        self.send(&input);
+    fn move_cursor(&mut self, x: i32, y: i32) {
+        let mut owner = CURSOR_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+        *owner = self.id;
+        self.cursor = Some((x, y));
+        self.send(&move_input(x, y));
+    }
+
+    /// 在这个控制端自己的光标位置上点击或滚动。
+    fn send_at_cursor(&self, data: i32, flags: u32) {
+        let mut owner = CURSOR_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+        let action = mouse_input(0, 0, data, flags);
+        match take_cursor(&mut owner, self.id, self.cursor) {
+            Some((x, y)) => self.send_inputs(&[move_input(x, y), action]),
+            None => self.send(&action),
+        }
     }
 
     fn send_key(&self, hid: u16, down: bool) {
@@ -440,7 +469,7 @@ impl Injector {
             (MouseButton::Forward, true) => (MOUSEEVENTF_XDOWN, XBUTTON2),
             (MouseButton::Forward, false) => (MOUSEEVENTF_XUP, XBUTTON2),
         };
-        self.send_mouse(0, 0, data as i32, flags);
+        self.send_at_cursor(data as i32, flags);
     }
 
     fn inject(&mut self, event: InputEvent, target: InputTarget) {
@@ -459,12 +488,7 @@ impl Injector {
                         GetSystemMetrics(SM_CYVIRTUALSCREEN),
                     )
                 };
-                self.send_mouse(
-                    px_to_absolute(px, vx, vw),
-                    px_to_absolute(py, vy, vh),
-                    0,
-                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                );
+                self.move_cursor(px_to_absolute(px, vx, vw), px_to_absolute(py, vy, vh));
             }
             InputEvent::MouseButton { button, down } => {
                 // 没按下过的键不发抬起（控制端可能重复发抬起）
@@ -479,10 +503,10 @@ impl Injector {
             }
             InputEvent::Wheel { dx, dy } => {
                 if dy != 0 {
-                    self.send_mouse(0, 0, i32::from(dy), MOUSEEVENTF_WHEEL);
+                    self.send_at_cursor(i32::from(dy), MOUSEEVENTF_WHEEL);
                 }
                 if dx != 0 {
-                    self.send_mouse(0, 0, i32::from(dx), MOUSEEVENTF_HWHEEL);
+                    self.send_at_cursor(i32::from(dx), MOUSEEVENTF_HWHEEL);
                 }
             }
             InputEvent::Key { hid, down } => {
@@ -531,6 +555,20 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     const HID_A: u16 = 0x04;
+
+    #[test]
+    fn clicks_return_to_their_own_controllers_cursor() {
+        let mut owner = 0;
+        // 从没移动过光标的控制端没有自己的位置，在原处点
+        assert_eq!(take_cursor(&mut owner, 1, None), None);
+        owner = 1;
+        assert_eq!(take_cursor(&mut owner, 1, Some((10, 20))), None);
+        // 另一台把光标移走后，再点击时先移回来；接着点就不用再移
+        owner = 2;
+        assert_eq!(take_cursor(&mut owner, 1, Some((10, 20))), Some((10, 20)));
+        assert_eq!(take_cursor(&mut owner, 1, Some((10, 20))), None);
+        assert_eq!(take_cursor(&mut owner, 2, Some((3, 4))), Some((3, 4)));
+    }
 
     #[test]
     fn unicode_typing_uses_one_pair_per_utf16_unit_without_virtual_keys() {
