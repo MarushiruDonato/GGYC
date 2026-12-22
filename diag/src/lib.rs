@@ -3,6 +3,7 @@
 //! - 没有调用 [`init`] 时所有写入都是空操作（测试和库的其他使用方不受影响）。
 //! - 每行开头是 UTC 时间（两台机器的日志可以直接按时间对照）和距离启动的秒数。
 //! - 不记录按键内容、画面或声音数据，只记录数量、耗时和网络地址。
+//! - 程序内部出错（panic）时记下代码位置，闪退后能从日志里查到原因。
 //! - 公网 IP 只留前一半（`124.90.*.*`、`2408:8207::*`），能看出运营商和网段，认不出具体的人；
 //!   内网地址和端口照记（排查打洞要用）。只影响写进文件的内容，界面上显示的地址不受影响。
 
@@ -69,6 +70,31 @@ struct Log {
 
 static LOG: OnceLock<Log> = OnceLock::new();
 
+thread_local! {
+    /// 本线程正占着日志锁
+    static IN_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Log {
+    /// 占住日志锁执行 `f`，别的线程正在写就等它写完。本线程已经占着时不执行、返回 `None`：
+    /// 写日志途中 panic 会从 panic 钩子里再写一条，再去等锁就永远等不到。
+    fn with_current<R>(&self, f: impl FnOnce(&mut Current) -> R) -> Option<R> {
+        struct Leave;
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                IN_LOG.set(false);
+            }
+        }
+        if IN_LOG.replace(true) {
+            return None;
+        }
+        let _leave = Leave;
+        // 写日志途中 panic 过也继续写，最多有一行不完整
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        Some(f(&mut current))
+    }
+}
+
 /// (年, 月, 日, 时, 分, 秒, 毫秒)，UTC。
 fn utc_now() -> (i64, u32, u32, u32, u32, u32, u32) {
     utc_parts(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default())
@@ -104,15 +130,40 @@ pub fn init(dir: &Path, role: &str) -> io::Result<PathBuf> {
         let _ = std::fs::remove_file(&path);
         return Err(io::Error::other("log already initialized"));
     }
+    log_panics();
     prune(dir, &path, SystemTime::now());
     // 常驻进程定时清理；短命令（connect、probe 等）进程退出时这个线程跟着结束
     let _ = std::thread::Builder::new().name("ggyc-log-prune".into()).spawn(|| loop {
         std::thread::sleep(PRUNE_EVERY);
-        if let Some(log) = LOG.get() && let Ok(current) = log.current.lock() {
-            prune(&log.dir, &current.path, SystemTime::now());
+        if let Some(log) = LOG.get() {
+            log.with_current(|current| prune(&log.dir, &current.path, SystemTime::now()));
         }
     });
     Ok(path)
+}
+
+fn log_panics() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let line = panic_line(
+            info.payload().downcast_ref::<&'static str>().copied(),
+            info.location().map(|at| format!("{}:{}", at.file(), at.line())),
+            thread.name(),
+        );
+        write_at(Level::Warn, format_args!("{line}"));
+        previous(info);
+    }));
+}
+
+/// 只记写死在代码里的说明。运行时拼出来的说明可能带有用户内容，不写进日志。
+fn panic_line(fixed_message: Option<&str>, location: Option<String>, thread: Option<&str>) -> String {
+    format!(
+        "panic: at {} thread={} {}",
+        location.as_deref().unwrap_or("?"),
+        thread.unwrap_or("?"),
+        fixed_message.unwrap_or("(formatted message omitted)"),
+    )
 }
 
 fn create_file(dir: &Path, role: &str) -> io::Result<(PathBuf, File)> {
@@ -144,7 +195,7 @@ fn create_unique(dir: &Path, stem: &str) -> io::Result<(PathBuf, File)> {
 
 /// 当前日志文件的路径；还没开始写日志时为 None。
 pub fn current_path() -> Option<PathBuf> {
-    LOG.get().and_then(|l| l.current.lock().ok().map(|c| c.path.clone()))
+    LOG.get().and_then(|log| log.with_current(|c| c.path.clone()))
 }
 
 /// 清理日志目录：超过 [`KEEP_AGE`] 没写过的删掉，再从最旧的删起，直到不超过 [`KEEP_FILES`] 个、
@@ -343,7 +394,10 @@ pub fn write_at(level: Level, args: fmt::Arguments<'_>) {
 }
 
 fn append_line(log: &Log, level: Level, line: &str) {
-    let Ok(mut cur) = log.current.lock() else { return };
+    log.with_current(|cur| append_to(log, cur, level, line));
+}
+
+fn append_to(log: &Log, cur: &mut Current, level: Level, line: &str) {
     let len = line.len() as u64;
     if !cur.budget.allow(log.started.elapsed(), level, len) {
         return;
@@ -461,6 +515,19 @@ mod tests {
     }
 
     #[test]
+    fn panic_is_logged_without_runtime_text() {
+        let dir = std::env::temp_dir().join(format!("ggyc-diag-panic-{}", std::process::id()));
+        let path = init(&dir, "panic").unwrap();
+        let secret = "用户内容";
+        let _ = std::thread::Builder::new().name("worker".into()).spawn(move || panic!("bad {secret}")).unwrap().join();
+        let _ = std::thread::spawn(|| panic!("fixed text")).join();
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("thread=worker (formatted message omitted)"), "{text}");
+        assert!(text.contains("lib.rs:") && text.contains("fixed text"), "{text}");
+        assert!(!text.contains(secret), "{text}");
+    }
+
+    #[test]
     fn log_budget_survives_rotation_and_reserves_warnings() {
         let mut budget = Budget::default();
         assert!(budget.allow(Duration::ZERO, Level::Info, HOURLY_BYTES - WARN_RESERVE));
@@ -497,6 +564,39 @@ mod tests {
         append_line(&log, Level::Info, "next");
         assert_eq!(std::fs::read(&log.current.lock().unwrap().path).unwrap(), b"next");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEEP_FILES);
+        drop(log);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lines_are_kept_while_another_thread_writes_and_after_a_panic_in_the_log() {
+        let dir = std::env::temp_dir().join(format!("ggyc-log-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, file) = create_unique(&dir, "busy").unwrap();
+        let log = Log {
+            dir: dir.clone(), role: "test".to_owned(), started: Instant::now(),
+            current: Mutex::new(Current { file, path: path.clone(), written: 0, budget: Budget::default() }),
+        };
+        std::thread::scope(|s| {
+            let (held, wait) = std::sync::mpsc::channel();
+            let log = &log;
+            s.spawn(move || log.with_current(|_| {
+                held.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+            }));
+            wait.recv().unwrap();
+            append_line(log, Level::Warn, "other;");
+        });
+        // 占着锁时 panic：钩子里那一条跳过、不卡死，之后还能继续写
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            log.with_current(|_| {
+                append_line(&log, Level::Warn, "nested;");
+                std::panic::resume_unwind(Box::new(()));
+            });
+        }));
+        assert!(crashed.is_err() && log.current.is_poisoned());
+        append_line(&log, Level::Warn, "after;");
+        assert_eq!(std::fs::read(&path).unwrap(), b"other;after;");
         drop(log);
         std::fs::remove_dir_all(dir).unwrap();
     }
