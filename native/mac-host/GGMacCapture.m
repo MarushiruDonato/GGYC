@@ -573,7 +573,7 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
         if (audioHandler) {
             cfg.sampleRate = 48000;
             cfg.channelCount = 2;
-            cfg.excludesCurrentProcessAudio = YES;
+            cfg.excludesCurrentProcessAudio = !params.relay_playback;
             configuration = cfg;
         }
         stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:self];

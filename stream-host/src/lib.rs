@@ -52,6 +52,9 @@ pub struct CaptureConfig {
     pub encoder_id: Option<String>,
     /// 控制端选的延迟模式。流畅模式下编码器换成画质更稳的预设（见 media-win 的 `configure_encoder`）。
     pub latency_mode: stream_proto::LatencyMode,
+    /// 采集系统声音时连同本机 GGYC 正在播放的远程声音一起采（见 [`VideoPipelineFactory::start_audio_capture`]）。
+    /// 只有随视频管线一起采声音的平台（Mac）看这个字段。
+    pub relay_playback: bool,
 }
 
 impl Default for CaptureConfig {
@@ -69,6 +72,7 @@ impl Default for CaptureConfig {
             cursor_embedded: true,
             encoder_id: None,
             latency_mode: stream_proto::LatencyMode::LowLatency,
+            relay_playback: false,
         }
     }
 }
@@ -190,7 +194,11 @@ pub trait VideoPipelineFactory: Send + Sync {
 
     /// 开始采集系统声音：编码好的 Opus 帧（48 kHz 立体声，每帧 10 ms）逐个送进 `tx`。
     /// 丢弃返回值即停止。返回 None 表示这个后端不支持或启动失败（会话照常进行，只是没有声音）。
-    fn start_audio_capture(&self, _tx: mpsc::Sender<Bytes>) -> Option<Box<dyn Send>> {
+    ///
+    /// `relay_playback`：本机正在播放的远程声音（本机也在控制别的电脑）要不要一起传。平时排除掉，
+    /// 免得声音绕回来无限回授；控制端不能被控制（手机）时不可能绕回来，一起传，
+    /// 这样手机 → A → B 时手机也听得到 B。
+    fn start_audio_capture(&self, _tx: mpsc::Sender<Bytes>, _relay_playback: bool) -> Option<Box<dyn Send>> {
         None
     }
 

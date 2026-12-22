@@ -231,6 +231,13 @@ pub struct Capabilities {
     /// 支持双向按需剪贴板同步（独立 QUIC 双向流 `0x02`/`0x03`）。旧版默认 false。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clipboard: bool,
+    /// 本端的系统（[`std::env::consts::OS`]），只用于显示。旧版为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub platform: String,
+    /// 控制端自己不能被别人控制（手机）。它是控制链的终点，主机把 GGYC 正在播放的远程声音
+    /// 一起传给它也不会绕回来形成回声。旧版默认 false。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub controller_only: bool,
 }
 
 /// 延迟模式：用多少延迟换画面流畅。
@@ -291,6 +298,8 @@ impl Default for Capabilities {
             encoders: Vec::new(),
             latency_modes: false,
             unicode_input: false,
+            platform: String::new(),
+            controller_only: false,
             clipboard: false,
         }
     }

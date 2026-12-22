@@ -86,8 +86,9 @@ impl VideoPipelineFactory for WinPipelineFactory {
     fn start_audio_capture(
         &self,
         tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
+        relay_playback: bool,
     ) -> Option<Box<dyn Send>> {
-        match crate::audio::WinAudioCapture::start(tx) {
+        match crate::audio::WinAudioCapture::start(tx, relay_playback) {
             Ok(capture) => Some(Box::new(capture)),
             Err(err) => {
                 diag::warn!("host: 启动系统声音采集失败: {err:#}");

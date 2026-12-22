@@ -55,6 +55,7 @@ struct Params {
     test: c_int,
     keep_awake: c_int,
     compact_refresh: c_int,
+    relay_playback: c_int,
 }
 
 type FrameHandler =
@@ -340,7 +341,8 @@ impl VideoPipelineFactory for MacPipelineFactory {
         (codec == Codec::Hevc).then_some(1_750)
     }
 
-    fn start_audio_capture(&self, tx: mpsc::Sender<Bytes>) -> Option<Box<dyn Send>> {
+    // 要不要连同本应用播放的声音一起采，在建采集流时就定了（见 `create` 里的 relay_playback）。
+    fn start_audio_capture(&self, tx: mpsc::Sender<Bytes>, _relay_playback: bool) -> Option<Box<dyn Send>> {
         if let Some(audio) = &self.audio {
             return Some(audio.subscribe(tx));
         }
@@ -426,6 +428,7 @@ impl VideoPipelineFactory for MacPipelineFactory {
             test: test.into(),
             keep_awake: self.keep_awake.into(),
             compact_refresh: config.wan_initial_kbps.is_some().into(),
+            relay_playback: config.relay_playback.into(),
         };
         let cb = Arc::new(Callback {
             audio: self.audio.clone().filter(|_| !test),

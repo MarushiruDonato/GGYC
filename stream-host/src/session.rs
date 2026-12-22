@@ -703,6 +703,8 @@ pub async fn run_host_session_with(
         latency_modes: true,
         unicode_input: injector.as_ref().is_some_and(|i| i.supports_unicode_input()),
         clipboard: clipboard_session.is_some(),
+        platform: std::env::consts::OS.into(),
+        controller_only: false,
     };
     // 控制端选的编码器；None 是自动选
     let mut active_encoder: Option<String> = None;
@@ -906,6 +908,8 @@ pub async fn run_host_session_with(
     let mut cursor_watch = None;
     let mut cursor_rx = mpsc::channel::<CursorUpdate>(1).1;
     let mut audio_requested = false;
+    // 控制端是控制链的终点，本机正在播放的远程声音传给它不会绕回来
+    let relay_playback = client_caps.controller_only;
     let mut audio_generation = None;
     let mut audio_capture = None;
     let mut audio_rx = mpsc::channel::<bytes::Bytes>(1).1;
@@ -975,7 +979,10 @@ pub async fn run_host_session_with(
         input_target.store(pack_input_target(active_monitor, active_profile), Ordering::Relaxed);
 
         // A fresh channel per capture prevents stale producer callbacks leaking across restarts.
-        let desired_audio = (streaming && audio_requested).then(|| factory.audio_generation());
+        let desired_audio = (streaming && audio_requested).then(|| {
+            // 转发时不排除任何进程，播放进程变了也不用重启采集
+            if relay_playback { 0 } else { factory.audio_generation() }
+        });
         if desired_audio != audio_generation {
             audio_generation = desired_audio;
             let old = audio_capture.take();
@@ -985,7 +992,7 @@ pub async fn run_host_session_with(
             let f = factory.clone();
             audio_capture = tokio::task::spawn_blocking(move || {
                 drop(old);
-                desired_audio.and_then(|_| f.start_audio_capture(tx))
+                desired_audio.and_then(|_| f.start_audio_capture(tx, relay_playback))
             }).await.ok().flatten();
             if desired_audio.is_some() && audio_capture.is_none() {
                 diag::warn!("host: cannot capture system audio, session has no sound");
@@ -1053,6 +1060,7 @@ pub async fn run_host_session_with(
                 cursor_embedded,
                 encoder_id: active_encoder.clone(),
                 latency_mode,
+                relay_playback,
             };
             let (ev_tx, ev_rx) = mpsc::channel(16);
             let f = factory.clone();
@@ -2091,6 +2099,7 @@ mod tests {
         cursor_watchers: Arc<AtomicUsize>,
         audio_generation: AtomicU64,
         audio_starts: AtomicUsize,
+        audio_relays: Arc<Mutex<Vec<bool>>>,
         fail_wgc: bool,
         stop_on_failure: bool,
         created: Arc<Mutex<Vec<(CaptureApi, i32, VideoProfile)>>>,
@@ -2239,7 +2248,8 @@ mod tests {
             self.audio_generation.load(Ordering::Relaxed)
         }
 
-        fn start_audio_capture(&self, tx: mpsc::Sender<Bytes>) -> Option<Box<dyn Send>> {
+        fn start_audio_capture(&self, tx: mpsc::Sender<Bytes>, relay_playback: bool) -> Option<Box<dyn Send>> {
+            self.audio_relays.lock().unwrap().push(relay_playback);
             self.audio_starts.fetch_add(1, Ordering::Relaxed);
             // 每 10 ms 一帧，直到会话把接收端关掉或句柄被丢弃
             let stop = Arc::new(AtomicBool::new(false));
@@ -3082,6 +3092,31 @@ mod tests {
         assert_eq!(factory.created.lock().unwrap()[1].0, CaptureApi::Dxgi);
         c.conn.close(0u32.into(), b"done");
         assert!(task.await.unwrap().fell_back_to_dxgi);
+    }
+
+    #[tokio::test]
+    async fn playback_is_relayed_only_to_clients_that_cannot_be_controlled() {
+        for controller_only in [false, true] {
+            let f = Arc::new(MockFactory::default());
+            let caps = Capabilities { controller_only, ..Default::default() };
+            let (mut c, _task, host_caps) = start_with(f.clone(), HostSessionConfig::default(), caps).await;
+            assert_eq!(host_caps.platform, std::env::consts::OS);
+            write_control(&mut c.tx, &ControlMessage::SetAudio { enabled: true }).await.unwrap();
+            write_control(
+                &mut c.tx,
+                &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 },
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while f.audio_starts.load(Ordering::Relaxed) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(*f.audio_relays.lock().unwrap(), [controller_only]);
+        }
     }
 
     #[tokio::test]

@@ -11,6 +11,8 @@ typedef struct {
 typedef struct {
     uint32_t display, width, height, fps, kbps, key_interval;
     int32_t hevc, test, keep_awake, compact_refresh;
+    // Include this app's own playback in the captured system audio.
+    int32_t relay_playback;
 } GGStreamParams;
 
 // The data pointer is borrowed for the duration of the call. A false result

@@ -8,6 +8,8 @@
 //! 进程环回的“排除”模式，把负责播放远程声音的 GGYC 进程（及其子进程）播的声音排除掉，
 //! 见 [`set_playback_pid`]。系统不支持进程环回（Windows 10 2004 之前）时退回普通环回，
 //! [`process_loopback_supported`] 为 false，由界面另做兜底。
+//! 控制端不能被控制（手机）时声音不可能绕回来，连同远程声音一起传：手机 → A → B 时也听得到 B。
+//! 这时仍走进程环回（排除 [`SYSTEM_PID`]），和平时是同一条采集路径，只差排除的进程。
 //! 2026-12-09 试过 5 ms 一帧：整条声音链路只快约 5 ms，音质（频谱偏差）略差，包数翻倍，已改回。
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -56,8 +58,13 @@ pub struct WinAudioCapture {
 
 impl WinAudioCapture {
     /// 开始采集。编码好的 Opus 帧逐个送进 `tx`；接收端来不及取时丢弃新帧（声音宁可断一下也不能越积越晚）。
-    pub fn start(tx: mpsc::Sender<Bytes>) -> Result<Self> {
-        let target = process_loopback_supported().then(playback_pid);
+    /// `relay_playback` 为 true 时连同 GGYC 播放的远程声音一起采。
+    pub fn start(tx: mpsc::Sender<Bytes>, relay_playback: bool) -> Result<Self> {
+        if relay_playback {
+            diag::log!("host-audio: controller cannot be controlled, relaying remote playback too");
+        }
+        let target = process_loopback_supported()
+            .then(|| if relay_playback { SYSTEM_PID } else { playback_pid() });
         let (mut capture, excluding) = select_loopback(target, |source| Self::start_with(source, tx.clone()))?;
         capture.excluding = excluding;
         Ok(capture)
@@ -124,11 +131,16 @@ impl WinAudioCapture {
     }
 }
 
+/// Windows 的 System 进程，固定是 4，从不播放声音。排除它就等于采集全部声音。
+const SYSTEM_PID: u32 = 4;
+
+/// 普通环回：默认播放设备上的全部声音。
+const LOOPBACK: &str = "wasapi2src name=capture loopback=true low-latency=true";
+
 // Keep the actual mode with the capture so the fallback cannot report a stale PID.
 fn select_loopback<T>(target: Option<u32>, mut launch: impl FnMut(&str) -> Result<T>) -> Result<(T, Option<u32>)> {
-    const SOURCE: &str = "wasapi2src name=capture loopback=true low-latency=true";
     if let Some(pid) = target.filter(|pid| *pid != 0) {
-        let source = format!("{SOURCE} loopback-mode=exclude-process-tree loopback-target-pid={pid}");
+        let source = format!("{LOOPBACK} loopback-mode=exclude-process-tree loopback-target-pid={pid}");
         match launch(&source) {
             Ok(capture) => {
                 diag::log!("host-audio: capturing system sound, excluding playback process {pid}");
@@ -141,7 +153,7 @@ fn select_loopback<T>(target: Option<u32>, mut launch: impl FnMut(&str) -> Resul
     } else {
         diag::warn!("host-audio: process loopback unavailable, using plain loopback");
     }
-    Ok((launch(SOURCE)?, None))
+    Ok((launch(LOOPBACK)?, None))
 }
 
 impl Drop for WinAudioCapture {
@@ -163,8 +175,69 @@ mod tests {
             return;
         }
         let (tx, _rx) = mpsc::channel(8);
-        let capture = WinAudioCapture::start(tx).unwrap();
+        let capture = WinAudioCapture::start(tx, false).unwrap();
         assert_eq!(capture.excluding(), Some(std::process::id()));
+    }
+
+    /// 本进程播放很轻的 1 kHz 声音（约 -46 dB）：平时要排除掉，转发给手机时要采到。
+    #[test]
+    #[ignore = "需要播放设备，会播放约 3 秒很轻的声音"]
+    fn own_playback_is_only_captured_when_relaying() {
+        gst::init().unwrap();
+        if !process_loopback_supported() {
+            eprintln!("系统不支持进程环回，跳过");
+            return;
+        }
+        let player = gst::parse::launch(
+            "audiotestsrc is-live=true freq=1000 volume=0.005 ! audio/x-raw,rate=48000,channels=2 ! \
+             audioconvert ! audioresample ! wasapi2sink",
+        )
+        .unwrap();
+        crate::start_pipeline(player.downcast_ref().unwrap()).unwrap();
+        let tone = |relay| {
+            let (tx, mut rx) = mpsc::channel(256);
+            let capture = WinAudioCapture::start(tx, relay).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            drop(capture);
+            let decoder = gst::parse::launch(
+                "appsrc name=in format=time caps=audio/x-opus,channel-mapping-family=0,rate=48000,channels=2 ! \
+                 opusdec ! audioconvert ! audio/x-raw,format=F32LE,channels=1,rate=48000 ! appsink name=out sync=false",
+            )
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            let input = decoder.by_name("in").unwrap().downcast::<gst_app::AppSrc>().unwrap();
+            let output = decoder.by_name("out").unwrap().downcast::<gst_app::AppSink>().unwrap();
+            decoder.set_state(gst::State::Playing).unwrap();
+            for index in 0u64.. {
+                let Ok(packet) = rx.try_recv() else { break };
+                let mut buffer = gst::Buffer::from_slice(packet);
+                buffer.get_mut().unwrap().set_pts(gst::ClockTime::from_mseconds(index * u64::from(AUDIO_FRAME_MS)));
+                input.push_buffer(buffer).unwrap();
+            }
+            input.end_of_stream().unwrap();
+            let mut samples = Vec::new();
+            while let Ok(sample) = output.pull_sample() {
+                let map = sample.buffer().unwrap().map_readable().unwrap();
+                samples.extend(map.chunks(4).map(|b| f64::from(f32::from_le_bytes(b.try_into().unwrap()))));
+            }
+            decoder.set_state(gst::State::Null).unwrap();
+            // 只看 1 kHz 的幅度，用户同时在放别的声音也不容易误判
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, s) in samples.iter().enumerate() {
+                let phase = std::f64::consts::TAU * 1000.0 * i as f64 / 48_000.0;
+                re += s * phase.cos();
+                im += s * phase.sin();
+            }
+            2.0 * re.hypot(im) / samples.len().max(1) as f64
+        };
+        let (normal, relayed) = (tone(false), tone(true));
+        let failed = player.bus().unwrap().pop_filtered(&[gst::MessageType::Error]);
+        player.set_state(gst::State::Null).unwrap();
+        assert!(failed.is_none(), "测试音没有播放出来: {failed:?}");
+        eprintln!("1 kHz amplitude: excluded={normal:.6} relayed={relayed:.6}");
+        assert!(relayed > 0.002, "转发时没有采到本进程播放的声音");
+        assert!(normal < relayed / 10.0, "平时应当排除本进程播放的声音");
     }
 
     /// 用测试音源走一遍同样的编码设置，确认帧长是 `AUDIO_FRAME_MS` 且能装进一个数据报。
