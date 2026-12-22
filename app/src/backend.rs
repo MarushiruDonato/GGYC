@@ -705,6 +705,10 @@ impl Backend {
         let entries: Vec<_> = ids.iter().map(|&id| (id, Some(at))).collect();
         self.store.remove_devices_at(&entries)?;
         let removed = device;
+        // 取消配对后立刻终止对应活跃会话的剪贴板同步
+        if let Some(active) = self.snap.lock().active_sessions.for_device(&removed.id.to_string()) {
+            active.revoke_clipboard();
+        }
         // 记下来：服务这次没连上的话，下次连上时补发删除
         self.mutate_ui_state(|u| {
             u.device_meta.remove(&removed.id.to_string());
@@ -1895,6 +1899,7 @@ impl Backend {
                         on_user_settings: on_user_settings.clone(),
                         chain: self.outgoing_chain(),
                         allow_loop,
+                        allow_clipboard: link.paired,
                         ..Default::default()
                     };
 

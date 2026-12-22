@@ -171,6 +171,8 @@ pub(crate) struct Accepted {
     pub peer: String,
     pub tunnel: Option<Tunnel>,
     pub via_temp_code: bool,
+    pub paired: bool,
+    pub peer_id: Option<peerlink::EndpointId>,
     pub opened: stream_host::OpenedControl,
 }
 
@@ -275,10 +277,15 @@ pub(crate) async fn refuse_while_busy(server: Option<&stream_proto::LanServer>) 
 }
 
 pub(crate) async fn open_control(
-    conn: quinn::Connection, peer: String, tunnel: Option<Tunnel>, via_temp_code: bool,
+    conn: quinn::Connection,
+    peer: String,
+    tunnel: Option<Tunnel>,
+    via_temp_code: bool,
+    paired: bool,
+    peer_id: Option<peerlink::EndpointId>,
 ) -> Option<Accepted> {
     match stream_host::accept_control(&conn).await {
-        Ok(opened) => Some(Accepted { conn, peer, tunnel, via_temp_code, opened }),
+        Ok(opened) => Some(Accepted { conn, peer, tunnel, via_temp_code, paired, peer_id, opened }),
         Err(err) => {
             diag::warn!("host: {peer} control handshake failed: {err:#}");
             conn.close(1u32.into(), b"invalid hello");
@@ -443,7 +450,7 @@ async fn serve(
             temp_wait = Some(Box::pin(async move {
                 let (peer, tunnel, _) = peerlink::tunnel::accept_temp_with_attempts(&ep, &attempts, &approve, stream_transport_config(), &sink).await?;
                 let label = format!("{}（临时连接）", peer.name);
-                Ok(open_control(tunnel.conn.clone(), label, Some(tunnel), true).await)
+                Ok(open_control(tunnel.conn.clone(), label, Some(tunnel), true, false, None).await)
             }));
         }
         let listening = HostStatus::Listening { lan_addr: lan_addr.clone(), p2p_online: p2p.online() };
@@ -528,7 +535,7 @@ async fn serve(
             }
             candidate = p2p.accept() => candidate,
         };
-        let Some(Accepted { conn, peer, tunnel, via_temp_code, opened }) = accepted else { continue };
+        let Some(Accepted { conn, peer, tunnel, via_temp_code, paired, peer_id, opened }) = accepted else { continue };
         if let Err(reason) = hooks.may_accept() {
             diag::warn!("host: refused connection from {peer}: {reason}");
             conn.close(1u32.into(), &stream_proto::host_ended_reason("refused"));
@@ -609,6 +616,12 @@ async fn serve(
             conn.close(0u32.into(), b"probe done");
         } else {
             cfg.video_restart_at = hooks.video_restart_at();
+            cfg.allow_clipboard = paired;
+            cfg.clipboard_allowed_check = peer_id.map(|pid| {
+                let store = hooks.store().clone();
+                Arc::new(move || store.find_by_id(pid).ok().flatten().is_some())
+                    as Arc<dyn Fn() -> bool + Send + Sync>
+            });
             let mut session = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
                 run_host_session_with(conn.clone(), opened, make_factory(&config), cfg),
             ));
@@ -781,8 +794,8 @@ async fn admit_lan(hooks: Arc<dyn HostHooks>, confirm_gate: Arc<Semaphore>, inc:
         conn.close(1u32.into(), b"refused");
         return None;
     }
-    let (ok, reason, label) = match &hs.peer {
-        LanPeer::Paired(device) => (true, String::new(), format!("{}（{addr}）", device.name)),
+    let (ok, reason, label, paired, peer_id) = match &hs.peer {
+        LanPeer::Paired(device) => (true, String::new(), format!("{}（{addr}）", device.name), true, Some(device.id)),
         LanPeer::Unpaired { .. } if stream_proto::quic::paired_lan_only(&conn) => {
             conn.close(1u32.into(), b"not paired");
             return None;
@@ -791,12 +804,12 @@ async fn admit_lan(hooks: Arc<dyn HostHooks>, confirm_gate: Arc<Semaphore>, inc:
             diag::log!("host: unpaired LAN connection from {addr}: {name} {id}");
             let label = format!("{name}（局域网，未配对）");
             match unpaired_lan_policy(hooks.unattended_check()) {
-                UnpairedLan::Refuse(reason) => (false, reason, label),
+                UnpairedLan::Refuse(reason) => (false, reason, label, false, None),
                 UnpairedLan::Ask => match confirm_gate.try_acquire() {
-                    Err(_) => (false, "对方电脑正在处理另一个连接请求，请稍后再试".into(), label),
+                    Err(_) => (false, "对方电脑正在处理另一个连接请求，请稍后再试".into(), label, false, None),
                     Ok(_permit) => {
                         let allowed = hooks.ask_allow(label.clone()).await;
-                        (allowed, if allowed { String::new() } else { "对方电脑上的人没有允许".into() }, label)
+                        (allowed, if allowed { String::new() } else { "对方电脑上的人没有允许".into() }, label, false, None)
                     }
                 },
             }
@@ -812,7 +825,7 @@ async fn admit_lan(hooks: Arc<dyn HostHooks>, confirm_gate: Arc<Semaphore>, inc:
             conn.close(1u32.into(), b"handshake failed");
             return None;
         }
-        return open_control(conn, label, None, false).await;
+        return open_control(conn, label, None, false, paired, peer_id).await;
     }
     diag::warn!("host: LAN connection from {addr} refused: {reason}");
     let _ = tokio::time::timeout(LAN_VERDICT_TIMEOUT, hs.finish(false, &reason)).await;

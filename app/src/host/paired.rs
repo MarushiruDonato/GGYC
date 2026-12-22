@@ -131,7 +131,7 @@ impl PairedHost {
                         let (device, tunnel, report) = request.establish(stream_proto::stream_transport_config()).await?;
                         diag::log!("host: {report}");
                         let peer = format!("{}（{}）", device.name, tunnel.peer_addr());
-                        open_control(tunnel.conn.clone(), peer, Some(tunnel), false).await
+                        open_control(tunnel.conn.clone(), peer, Some(tunnel), false, true, Some(device.id)).await
                     }));
                 }
             }

@@ -122,6 +122,13 @@ impl ActiveSession {
             window.activate();
         }
     }
+
+    pub(crate) fn revoke_clipboard(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(window) = self.window.get().and_then(std::sync::Weak::upgrade) {
+            window.revoke_clipboard();
+        }
+    }
 }
 
 #[cfg(test)]

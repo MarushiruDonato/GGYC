@@ -459,6 +459,7 @@ fn parse_target(raw: &str) -> Target {
 /// 一条到主机的连接，以及维持它所需的端点。
 struct Link {
     conn: quinn::Connection,
+    paired: bool,
     lan: Option<quinn::Endpoint>,
     p2p: Option<(peerlink::punch::Tunnel, peerlink::tunnel::Endpoint)>,
 }
@@ -472,15 +473,21 @@ impl Link {
                 let store = Store::open()?;
                 let host = peerlink::lan_auth::prove(&conn, &store.secret_key()?, &peerlink::host_name()).await?;
                 // 对方身份已核对；按 IP 直连不知道事先该是谁，只能提示是不是已配对的设备
-                match host.paired(&store)? {
-                    Some(d) => diag::warn!("connect: host verified as paired device {} ({})", d.name, host.id),
-                    None => diag::warn!(
-                        "connect: host {addr} is NOT a paired device (claims name {:?}, id {}); make sure this is the machine you meant",
-                        host.name,
-                        host.id
-                    ),
-                }
-                Ok(Self { conn, lan: Some(ep), p2p: None })
+                let paired = match host.paired(&store)? {
+                    Some(d) => {
+                        diag::warn!("connect: host verified as paired device {} ({})", d.name, host.id);
+                        true
+                    }
+                    None => {
+                        diag::warn!(
+                            "connect: host {addr} is NOT a paired device (claims name {:?}, id {}); make sure this is the machine you meant",
+                            host.name,
+                            host.id
+                        );
+                        false
+                    }
+                };
+                Ok(Self { conn, paired, lan: Some(ep), p2p: None })
             }
             Target::Device(name) => {
                 let store = Store::open()?;
@@ -496,7 +503,7 @@ impl Link {
                 match connected {
                     Ok((_device, tunnel, report)) => {
                         diag::warn!("tunnel: {report}");
-                        Ok(Self { conn: tunnel.conn.clone(), lan: None, p2p: Some((tunnel, endpoint)) })
+                        Ok(Self { conn: tunnel.conn.clone(), paired: true, lan: None, p2p: Some((tunnel, endpoint)) })
                     }
                     Err(err) => {
                         endpoint.close().await;
@@ -645,8 +652,8 @@ async fn cli_admit_lan(inc: quinn::Incoming, allow_unpaired: bool, store: Store)
             return None;
         }
     };
-    let peer = match &hs.peer {
-        peerlink::lan_auth::LanPeer::Paired(d) => format!("{} ({addr})", d.name),
+    let (peer, paired, peer_id) = match &hs.peer {
+        peerlink::lan_auth::LanPeer::Paired(d) => (format!("{} ({addr})", d.name), true, Some(d.id)),
         peerlink::lan_auth::LanPeer::Unpaired { id, name } => {
             if !allow_unpaired || stream_proto::quic::paired_lan_only(&conn) {
                 diag::warn!("host: refused unpaired LAN connection from {addr}: {name} {id} (pair first, or start with --allow-unpaired-lan)");
@@ -656,11 +663,11 @@ async fn cli_admit_lan(inc: quinn::Incoming, allow_unpaired: bool, store: Store)
                 conn.close(1u32.into(), b"refused");
                 return None;
             }
-            format!("{name} ({addr}, unpaired {id})")
+            (format!("{name} ({addr}, unpaired {id})"), false, None)
         }
     };
     hs.finish(true, "").await.ok()?;
-    host::open_control(conn, peer, None, false).await
+    host::open_control(conn, peer, None, false, paired, peer_id).await
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -858,7 +865,7 @@ fn run_host_command(cmd: Command) -> Result<()> {
                         }
                         candidate = p2p.accept(), if !no_p2p => candidate,
                     };
-                    let Some(host::Accepted { conn, peer, tunnel, opened, .. }) = accepted else { continue };
+                    let Some(host::Accepted { conn, peer, tunnel, paired, peer_id, opened, .. }) = accepted else { continue };
                     let Ok(lease) = host::SessionLease::claim() else {
                         conn.close(1u32.into(), &stream_proto::host_ended_reason("busy"));
                         continue;
@@ -870,7 +877,13 @@ fn run_host_command(cmd: Command) -> Result<()> {
                     emit(serde_json::json!({ "event": "connected", "peer": peer }));
                     // 会话放到独立任务里：Ctrl+C 时先关闭连接，让会话正常拆除管线后再退出
                     let session_conn = conn.clone();
-                    let (session_factory, session_cfg) = (factory.clone(), cfg.clone());
+                    let (session_factory, mut session_cfg) = (factory.clone(), cfg.clone());
+                    session_cfg.allow_clipboard = paired;
+                    let check_store = lan_store.clone();
+                    session_cfg.clipboard_allowed_check = peer_id.map(|pid| {
+                        Arc::new(move || check_store.find_by_id(pid).ok().flatten().is_some())
+                            as Arc<dyn Fn() -> bool + Send + Sync>
+                    });
                     let mut session = tokio::spawn(async move {
                         if is_probe {
                             stream_proto::probe::serve(session_conn, opened.tx, opened.rx).await?;
@@ -993,6 +1006,8 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             };
             let summary = rt.block_on(async move {
                 let link = Link::open(&target).await?;
+                let mut opts = opts;
+                opts.allow_clipboard = link.paired;
                 let res = run_client_session(link.conn.clone(), sink, opts).await;
                 link.close().await;
                 res
