@@ -72,10 +72,14 @@ internal class OpusAudio(
         var pts = 0L
         var focusHeld = false
         var appliedVolume = 1f
+        // 重建后还没写进过数据又失效时不再重试，避免设备异常时空转。
+        var rebuilt = false
         try {
             while (active()) {
                 val size = Native.read(id, true, buffer, meta, 15)
-                if (size < 0 || !active()) break
+                if (!active()) break
+                if (size == -2) continue // 这一包超出缓冲区，已被原生层丢弃
+                if (size < 0) break
                 if (size > 0 && decoder == null) {
                     decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
                     decoder.configure(format(), null, null, 0)
@@ -87,7 +91,7 @@ internal class OpusAudio(
                     player.play()
                 }
                 val dec = decoder ?: continue
-                val sink = player ?: continue
+                var sink = player ?: continue
                 val requestedVolume = volume
                 if (appliedVolume != requestedVolume) {
                     sink.setVolume(requestedVolume)
@@ -102,8 +106,11 @@ internal class OpusAudio(
                     val index = dec.dequeueInputBuffer(2_000)
                     if (index >= 0) {
                         buffer.clear().limit(size)
-                        dec.getInputBuffer(index)?.apply { clear(); put(buffer) }
-                        dec.queueInputBuffer(index, 0, size, pts, 0)
+                        val input = dec.getInputBuffer(index)?.apply { clear() }
+                        val fits = input != null && size <= input.remaining()
+                        if (fits) input.put(buffer)
+                        // 放不下也要把输入缓冲还给解码器，否则用完后再也取不到。
+                        dec.queueInputBuffer(index, 0, if (fits) size else 0, pts, 0)
                     }
                 }
                 while (active()) {
@@ -114,7 +121,19 @@ internal class OpusAudio(
                     if (samples != null && output.size > 0) {
                         samples.position(output.offset).limit(output.offset + output.size)
                         while (samples.hasRemaining() && active()) {
-                            if (sink.write(samples, samples.remaining(), AudioTrack.WRITE_BLOCKING) <= 0) break
+                            val written = sink.write(samples, samples.remaining(), AudioTrack.WRITE_BLOCKING)
+                            if (written == AudioTrack.ERROR_DEAD_OBJECT && !rebuilt) {
+                                // 输出设备变化后旧的 AudioTrack 不能再用，换一个接着写。
+                                rebuilt = true
+                                sink.release()
+                                sink = track().also { player = it }
+                                sink.setVolume(appliedVolume)
+                                sink.play()
+                                continue
+                            }
+                            check(written >= 0) { "写入声音失败（$written）" }
+                            if (written == 0) break
+                            rebuilt = false
                         }
                     }
                     dec.releaseOutputBuffer(index, false)
