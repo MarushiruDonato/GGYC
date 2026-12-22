@@ -1,13 +1,18 @@
 //! Real authenticated iroh handshakes. No public relay, DNS or paired user data.
 use iroh::{Endpoint, EndpointAddr, address_lookup::memory::MemoryLookup, endpoint::presets};
 use peerlink::{
-    Event, Sink, Store,
-    tunnel::{self, ALPN_PING, ALPN_PRESENCE, ALPN_STREAM, Availability::*, Listener, ProbeResult::*, probe_presence},
+    Event, Platform, Sink, Store,
+    tunnel::{
+        self, ALPN_PING, ALPN_PRESENCE, ALPN_PRESENCE_INFO, ALPN_STREAM, Availability::*, Listener, ProbeResult::*,
+        probe_device, probe_presence,
+    },
 };
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
 
-const HOST: &[&[u8]] = &[ALPN_STREAM, ALPN_PRESENCE, ALPN_PING];
+const HOST: &[&[u8]] = &[ALPN_STREAM, ALPN_PRESENCE_INFO, ALPN_PRESENCE, ALPN_PING];
+/// 还不会报告系统的旧版被控端
+const OLD_HOST: &[&[u8]] = &[ALPN_STREAM, ALPN_PRESENCE, ALPN_PING];
 
 async fn local(lookup: &MemoryLookup, protocols: &[&[u8]]) -> Endpoint {
     let ep = Endpoint::builder(presets::Minimal)
@@ -60,7 +65,7 @@ async fn presence_is_authenticated_and_survives_repeated_accept_cancellation() {
             _ = async {
                 loop {
                     tokio::select! {
-                        _ = listener.next(|| state) => panic!("pings must never initiate a punch"),
+                        _ = listener.next(|_| state) => panic!("pings must never initiate a punch"),
                         _ = tokio::time::sleep(Duration::from_millis(1)) => {}
                     }
                 }
@@ -112,7 +117,7 @@ async fn explicit_removal_is_distinct_from_unknown_and_repair_supersedes_it() {
     };
     tokio::select! {
         result = timeout(Duration::from_secs(6), test) => result.unwrap(),
-        _ = listener.next(|| Available) => panic!("revoked connection reached stream admission"),
+        _ = listener.next(|_| Available) => panic!("revoked connection reached stream admission"),
     }
 }
 
@@ -135,7 +140,39 @@ async fn controller_only_endpoint_answers_removal_without_accepting_media() {
     };
     tokio::select! {
         result = timeout(Duration::from_secs(4), test) => result.unwrap(),
-        _ = listener.next(|| ControllerOnly) => panic!("controller received a stream"),
+        _ = listener.next(|_| ControllerOnly) => panic!("controller received a stream"),
+    }
+}
+
+#[tokio::test]
+async fn only_paired_devices_learn_the_platform_and_old_hosts_still_answer() {
+    let lookup = MemoryLookup::new();
+    let client = local(&lookup, &[]).await;
+    let stranger = local(&lookup, &[]).await;
+    let platform = Platform::current();
+    // 旧版手机不报告系统，“仅主控”本身就说明是安卓
+    let cases = [
+        (HOST, Available, platform),
+        (HOST, Busy, platform),
+        (OLD_HOST, Available, None),
+        (OLD_HOST, Busy, None),
+        (&[ALPN_PRESENCE][..], ControllerOnly, Some(Platform::Android)),
+    ];
+    for (protocols, state, expected) in cases {
+        let host = local(&lookup, protocols).await;
+        let saved = Devices::for_endpoint(&host);
+        saved.0.add_device("pc", client.id()).unwrap();
+        let mut listener = Listener::new(host.clone(), saved.0.clone(), Arc::new(|_| {}));
+        let test = async {
+            assert_eq!(probe_device(&client, host.id()).await, (Responded(state), expected));
+            assert_eq!(probe_device(&stranger, host.id()).await, (NotPaired, None));
+            saved.0.remove_devices(&[client.id()]).unwrap();
+            assert_eq!(probe_device(&client, host.id()).await, (Revoked, None));
+        };
+        tokio::select! {
+            result = timeout(Duration::from_secs(4), test) => result.unwrap(),
+            _ = listener.next(|_| state) => panic!("probe reached stream admission"),
+        }
     }
 }
 
@@ -172,7 +209,7 @@ async fn delayed_authenticated_pong_counts_even_after_the_old_four_second_deadli
     let host = local(&lookup, HOST).await;
     let serve = async {
         let conn = host.accept().await.unwrap().await.unwrap();
-        assert_eq!(conn.alpn(), ALPN_PRESENCE);
+        assert_eq!(conn.alpn(), ALPN_PRESENCE_INFO);
         tokio::time::sleep(Duration::from_millis(4500)).await;
         conn.close(0u32.into(), b"pong");
     };

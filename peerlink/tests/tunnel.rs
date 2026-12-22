@@ -60,6 +60,9 @@ async fn paired_devices_get_a_direct_tunnel_and_strangers_are_rejected() {
     let saved_host = pair::join(&client_store, None, &code, "test-client").await.unwrap();
     assert_eq!(saved_host, "test-host");
     assert_eq!(listening.await.unwrap().unwrap(), "test-client");
+    for store in [&host_store, &client_store] {
+        assert_eq!(store.devices().unwrap()[0].platform, peerlink::Platform::current());
+    }
 
     // ---- 主机上线等待 ----
     let host_ep = tunnel::bind_host(&host_store).await.unwrap();

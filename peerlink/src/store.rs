@@ -11,6 +11,8 @@ use anyhow::{Context, Result, bail};
 use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
+use crate::Platform;
+
 /// 一台已配对的设备。ID 都是对方的公钥，连接时由 TLS 握手验证。
 ///
 /// 装了系统服务的 Windows 机器有两个身份：被控身份由服务保管（开机未登录也在），
@@ -30,6 +32,9 @@ pub struct Device {
     /// 本机完成配对的时间，不来自对端。旧记录为 0，服务据此识别撤销后重放的旧快照。
     #[serde(default)]
     pub paired_at_ns: u64,
+    /// 对方的系统。旧版本配对的记录没有，等对方在线或连过来时补上。
+    #[serde(default, deserialize_with = "Platform::lenient", skip_serializing_if = "Option::is_none")]
+    pub platform: Option<Platform>,
 }
 
 /// 本机墙钟时间（纳秒）。配对时间和撤销时间都用它，同一台机器上的界面、命令行和服务可以互相比较。
@@ -61,6 +66,11 @@ impl Device {
     /// 这台设备连过来时用的身份。
     pub fn controller(&self) -> EndpointId {
         self.controller_id.unwrap_or(self.id)
+    }
+
+    /// 对方只能控制别人、不能被连接。
+    pub fn controller_only(&self) -> bool {
+        self.platform.is_some_and(Platform::controller_only)
     }
 
     /// `remote` 是不是这台设备（被控身份和主控身份都算）。
@@ -313,9 +323,21 @@ impl Store {
         let last_revoked = std::iter::once(id).chain(controller_id)
             .filter_map(|i| revoked.get(&i.to_string()).copied()).max();
         let paired_at_ns = last_revoked.map_or(0, |at| at.saturating_add(1)).max(local_timestamp());
-        devices.push(Device { name: unique.clone(), id, controller_id, known_host_id, paired_at_ns });
+        devices.push(Device { name: unique.clone(), id, controller_id, known_host_id, paired_at_ns, platform: None });
         self.save_devices(&devices)?;
         Ok(unique)
+    }
+
+    /// 记下对方报告的系统（`id` 是它的任一身份）。返回是否有变化，没有这台设备时什么都不做。
+    pub fn set_platform(&self, id: EndpointId, platform: Platform) -> Result<bool> {
+        let _lock = self.lock()?;
+        let mut devices = self.devices()?;
+        let Some(device) = devices.iter_mut().find(|d| d.is(id) && d.platform != Some(platform)) else {
+            return Ok(false);
+        };
+        device.platform = Some(platform);
+        self.save_devices(&devices)?;
+        Ok(true)
     }
 
     /// 合并进给定的设备：同一台设备（按任一身份认出）换成新记录，没有的加上，列表里别的设备不动。
@@ -574,6 +596,27 @@ mod tests {
     }
 
     #[test]
+    fn platform_is_remembered_and_unknown_systems_do_not_break_the_list() {
+        let dir = scratch("platform");
+        let store = Store::at(dir.clone()).unwrap();
+        let (id, stranger) = (SecretKey::generate().public(), SecretKey::generate().public());
+        store.add_device("phone", id).unwrap();
+        assert!(!store.devices().unwrap()[0].controller_only(), "不知道系统时不能拦");
+        assert!(store.set_platform(id, Platform::Android).unwrap());
+        assert!(!store.set_platform(id, Platform::Android).unwrap(), "没变化不用再写");
+        assert!(!store.set_platform(stranger, Platform::Android).unwrap());
+        assert!(store.devices().unwrap()[0].controller_only());
+
+        let path = dir.join("devices.json");
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("\"android\""));
+        fs::write(&path, saved.replace("\"android\"", "\"future-os\"")).unwrap();
+        let devices = store.devices().unwrap();
+        assert_eq!((devices.len(), devices[0].platform), (1, None));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn secret_key_is_stable() {
         let store = Store::at(scratch("key")).unwrap();
         let first = store.secret_key().unwrap().public();
@@ -681,7 +724,7 @@ mod tests {
         let machine = Store::at(scratch("late-revoke")).unwrap();
         let host = SecretKey::generate().public();
         let controller = SecretKey::generate().public();
-        let old = Device { name: "pc".into(), id: host, controller_id: Some(controller), known_host_id: None, paired_at_ns: 100 };
+        let old = Device { name: "pc".into(), id: host, controller_id: Some(controller), known_host_id: None, paired_at_ns: 100, platform: None };
         let unpaired_at = 200;
         let newer = Device { paired_at_ns: 300, ..old.clone() };
         machine.upsert_devices(std::slice::from_ref(&newer)).unwrap();
@@ -728,7 +771,7 @@ mod tests {
         assert!(!store.upsert_devices(&[]).unwrap());
         assert_eq!(store.devices().unwrap().len(), 2);
 
-        let dev = |name: &str, id, controller_id| Device { name: name.into(), id, controller_id, known_host_id: None, paired_at_ns: 0 };
+        let dev = |name: &str, id, controller_id| Device { name: name.into(), id, controller_id, known_host_id: None, paired_at_ns: 0, platform: None };
         // a 重新配对后多了主控身份、改了名，c 是新的；b 不在列表里也留着
         assert!(store.upsert_devices(&[dev("a2", a, Some(a_ctrl)), dev("c", c, None)]).unwrap());
         let all = store.devices().unwrap();

@@ -31,6 +31,9 @@ pub struct Announce {
     pub device_id: String,
     /// 主机局域网串流（QUIC）实际监听的端口。
     pub port: u16,
+    /// 主机的系统（[`std::env::consts::OS`]），只用于显示；旧版主机不带。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub platform: String,
 }
 
 /// 控制端发现的一台主机。
@@ -41,6 +44,8 @@ pub struct FoundHost {
     /// 能连的地址：回答来自的 IP 加主机报告的串流端口。多网卡主机可能有好几个，按 [`addr_rank`] 排好，
     /// 连接时用第一个。
     pub addrs: Vec<SocketAddr>,
+    /// 主机自报的系统，旧版为空
+    pub platform: String,
 }
 
 /// A hint is only a candidate address. Never trust the identity or availability
@@ -152,7 +157,7 @@ async fn collect_replies(
             }
             None => {
                 index.insert(announce.device_id.clone(), found.len());
-                found.push(FoundHost { name: crate::chain::display_name(&announce.name), device_id: announce.device_id, addrs: vec![addr] });
+                found.push(FoundHost { name: crate::chain::display_name(&announce.name), device_id: announce.device_id, addrs: vec![addr], platform: announce.platform });
             }
         }
     }
@@ -213,7 +218,7 @@ mod tests {
     fn automatic_hints_require_a_recent_matching_local_address() {
         let mut host = FoundHost {
             name: "desk".into(), device_id: "exact-id".into(),
-            addrs: vec!["203.0.113.1:50680".parse().unwrap(), "192.168.1.2:0".parse().unwrap()],
+            addrs: vec!["203.0.113.1:50680".parse().unwrap(), "192.168.1.2:0".parse().unwrap()], platform: String::new(),
         };
         let now = Instant::now();
         assert!(LanHint::find(std::slice::from_ref(&host), "exact-id", now).is_none());
@@ -229,7 +234,7 @@ mod tests {
     #[test]
     fn reply_roundtrip_and_garbage_is_ignored() {
         let mut reply = REPLY_PREFIX.to_vec();
-        reply.extend(serde_json::to_vec(&Announce { name: "书房".into(), device_id: "abc".into(), port: 50999 }).unwrap());
+        reply.extend(serde_json::to_vec(&Announce { name: "书房".into(), device_id: "abc".into(), port: 50999, platform: "windows".into() }).unwrap());
         let parsed = parse_reply(&reply).unwrap();
         assert_eq!((parsed.name.as_str(), parsed.port), ("书房", 50999));
         assert!(parse_reply(b"hello").is_none());
@@ -257,6 +262,13 @@ mod tests {
         assert!(!is_local_reply("user-id-2", remote, &ids, &ips));
     }
 
+    #[test]
+    fn announcements_from_hosts_without_a_platform_still_parse() {
+        let old: Announce = serde_json::from_str(r#"{"name":"pc","device_id":"abc","port":1}"#).unwrap();
+        assert_eq!(old.platform, "");
+        assert!(!serde_json::to_string(&old).unwrap().contains("platform"));
+    }
+
     // 使用独立端口。即使电脑上已有正式被控服务，仍会实际收发本机广播的应答格式。
     #[tokio::test]
     async fn local_reply_is_hidden_from_the_list_but_remains_available_to_loopback_tests() {
@@ -264,7 +276,7 @@ mod tests {
         let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut reply = REPLY_PREFIX.to_vec();
         reply.extend(serde_json::to_vec(&Announce {
-            name: "office".into(), device_id: "service-not-yet-known".into(), port: 50680,
+            name: "office".into(), device_id: "service-not-yet-known".into(), port: 50680, platform: String::new(),
         }).unwrap());
         for ids in [None, Some(&[][..])] {
             sender.send_to(&reply, receiver.local_addr().unwrap()).await.unwrap();
@@ -276,7 +288,7 @@ mod tests {
     /// 本机起一个回答者，再广播发现：至少能经回环找到它。
     #[tokio::test]
     async fn finds_a_host_on_this_machine() {
-        let announce = Announce { name: "test-host".into(), device_id: format!("dev-{}", std::process::id()), port: 51234 };
+        let announce = Announce { name: "test-host".into(), device_id: format!("dev-{}", std::process::id()), port: 51234, platform: String::new() };
         let server = tokio::spawn(serve(announce.clone()));
         tokio::time::sleep(Duration::from_millis(100)).await;
         if server.is_finished() {

@@ -35,6 +35,81 @@ pub enum DeviceStatus {
     Reconnecting,
 }
 
+/// 界面上只显示这几种，具体原因放在设备页（[`DeviceStatus::detail`]）。
+/// 安卓端 `DevicePresence.kt` 的分组、文字和颜色与这里一致。按设备列表里的先后排列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StatusGroup {
+    Connected,
+    Online,
+    Busy,
+    Connecting,
+    Checking,
+    Offline,
+    NeedsPairing,
+}
+
+/// 状态的颜色：绿、黄、灰。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusTone {
+    Good,
+    Attention,
+    Muted,
+}
+
+impl StatusGroup {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Connected => "已连接",
+            Self::Online => "在线",
+            Self::Busy => "忙碌",
+            Self::Connecting => "连接中",
+            Self::Checking => "检测中",
+            Self::Offline => "离线",
+            Self::NeedsPairing => "需重新配对",
+        }
+    }
+
+    pub fn tone(self) -> StatusTone {
+        match self {
+            Self::Connected | Self::Online => StatusTone::Good,
+            Self::Busy | Self::Connecting | Self::Checking | Self::NeedsPairing => StatusTone::Attention,
+            Self::Offline => StatusTone::Muted,
+        }
+    }
+}
+
+impl DeviceStatus {
+    pub fn group(self) -> StatusGroup {
+        match self {
+            Self::Connected => StatusGroup::Connected,
+            Self::Available | Self::ControllerOnly => StatusGroup::Online,
+            Self::Busy | Self::Testing => StatusGroup::Busy,
+            Self::Connecting | Self::Reconnecting => StatusGroup::Connecting,
+            Self::Checking | Self::Retrying => StatusGroup::Checking,
+            Self::Unreachable | Self::Unknown | Self::Unsupported | Self::LocalUnavailable => StatusGroup::Offline,
+            Self::NotPaired | Self::Revoked => StatusGroup::NeedsPairing,
+        }
+    }
+
+    /// 设备页上补充说明的具体原因；不需要解释的为空。
+    pub fn detail(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Connected | Self::Available | Self::Connecting | Self::Checking => return None,
+            Self::ControllerOnly => "对方只能用来控制别的电脑，不能被连接。",
+            Self::Busy => "对方正被其他设备控制，暂时接不下新的连接。",
+            Self::Testing => "对方正在进行网络测试，测完才能连接。",
+            Self::Reconnecting => "网络中断，正在恢复连接。",
+            Self::Retrying => "刚才没有回应，正在再查一次。",
+            Self::Unreachable => "对方没有回应，可能已关机、断网或没有打开 GG远程。",
+            Self::Unknown => "还没有查到对方的状态，仍可以尝试连接。",
+            Self::Unsupported => "对方版本较旧，查不到状态，仍可以尝试连接。",
+            Self::LocalUnavailable => "本机还没连上信令服务，暂时查不到对方的状态。同一局域网内仍可以连接。",
+            Self::NotPaired => "对方没有本机的配对记录。重装或更换设备身份后也可能出现这种情况。",
+            Self::Revoked => "对方已取消与本机的配对。本机的设备记录和连接预设已保留。",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activity {
     Connecting,
@@ -315,11 +390,33 @@ mod tests {
             controller_id: None,
             known_host_id: None,
             paired_at_ns: 1,
+            platform: None,
         }
     }
 
     fn at(start: Instant, seconds: u64) -> Instant {
         start + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn only_devices_that_answered_look_online() {
+        use StatusTone::*;
+        for (status, label, tone) in [
+            (State::Available, "在线", Good),
+            (State::ControllerOnly, "在线", Good),
+            (State::Connected, "已连接", Good),
+            (State::Testing, "忙碌", Attention),
+            (State::Retrying, "检测中", Attention),
+            (State::Revoked, "需重新配对", Attention),
+            (State::LocalUnavailable, "离线", Muted),
+            (State::Unsupported, "离线", Muted),
+        ] {
+            assert_eq!((status.group().label(), status.group().tone()), (label, tone), "{status:?}");
+        }
+        // 归进“离线”和“需重新配对”的都要说得出具体原因
+        for status in [State::Unknown, State::Unreachable, State::LocalUnavailable, State::Unsupported, State::NotPaired, State::Revoked] {
+            assert!(status.detail().is_some(), "{status:?}");
+        }
     }
 
     #[test]

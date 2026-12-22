@@ -9,6 +9,7 @@ pub mod lan_auth;
 pub mod net;
 pub mod node;
 pub mod pair;
+mod platform;
 pub mod presence;
 pub mod punch;
 pub mod store;
@@ -18,6 +19,7 @@ pub mod tunnel;
 pub use events::{Event, Sink};
 pub use node::Node;
 pub use iroh::EndpointId;
+pub use platform::Platform;
 pub use store::{Device, Store};
 
 /// 本机主机名，用作配对时默认的设备名。

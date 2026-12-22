@@ -26,7 +26,10 @@ use crate::{
 };
 
 mod listener;
-pub use listener::{ALPN_PRESENCE, Availability, Listener, ProbeResult, StreamRequest, probe_presence, signaling_online};
+pub use listener::{
+    ALPN_PRESENCE, ALPN_PRESENCE_INFO, Availability, Listener, ProbeResult, StreamRequest, probe_device, probe_presence,
+    signaling_online,
+};
 
 pub const ALPN_STREAM: &[u8] = b"ggyc/stream/1";
 /// 轻量在线探测 ALPN：用于界面刷新已配对设备的在线圆点，不触发打洞。
@@ -45,7 +48,7 @@ const CLOSE_FAILED_PREFIX: &str = "failed: ";
 ///
 /// 同一个设备密钥同时只能有一个端点在线，所以主机运行期间不能同时执行配对命令。
 pub async fn bind_host(store: &Store) -> Result<Endpoint> {
-    net::bind(store.secret_key()?, &[ALPN_STREAM, ALPN_PRESENCE, ALPN_PING]).await
+    net::bind(store.secret_key()?, &[ALPN_STREAM, ALPN_PRESENCE_INFO, ALPN_PRESENCE, ALPN_PING]).await
 }
 
 /// 轻量探测一台已配对设备的主机端是否在线（不触发打洞）。
@@ -254,12 +257,12 @@ pub async fn accept(
 ) -> Result<(Device, Tunnel, PunchReport)> {
     let mut listener = Listener::new(endpoint.clone(), store.clone(), sink.clone());
     loop {
-        let request = listener.next(|| Availability::Available).await?;
+        let request = listener.next(|_| Availability::Available).await?;
         tokio::select! {
             result = request.establish(transport.clone()) => {
                 if let Some(done) = result { return Ok(done); }
             }
-            res = listener.next(|| Availability::Busy) => {
+            res = listener.next(|_| Availability::Busy) => {
                 res?;
                 unreachable!("a busy listener cannot accept streams");
             }
@@ -490,7 +493,7 @@ async fn initiate_rounds(
                     bail!("对方的设备列表里没有本机，请重新配对");
                 }
                 if matches!(reason.as_bytes(), listener::CLOSE_BUSY | listener::CLOSE_TESTING) {
-                    bail!("对方电脑正在被控制、连接或测速，请稍后再试");
+                    bail!("对方电脑正在被其他设备控制或测速，暂时接不下新的连接，请稍后再试");
                 }
                 if let Some(theirs) = reason.strip_prefix(CLOSE_FAILED_PREFIX) {
                     return Err(err.context(format!("对方报告：{theirs}")));

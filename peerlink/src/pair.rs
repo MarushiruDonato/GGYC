@@ -18,6 +18,7 @@ use iroh::{Endpoint, EndpointId, SecretKey, endpoint::Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    Platform,
     code::{CodeKind, ShortCode},
     events::{Event, Sink},
     net::{self, ALPN_PAIR},
@@ -40,6 +41,9 @@ struct PairRequest {
     /// 输入方的被控身份；和它连过来用的身份（主控身份）相同时不填。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_id: Option<String>,
+    /// 输入方的系统；旧版本不带
+    #[serde(default, deserialize_with = "Platform::lenient", skip_serializing_if = "Option::is_none")]
+    platform: Option<Platform>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -52,6 +56,23 @@ struct PairReply {
     /// 显示方的主控身份（它以后连输入方时用的）；和 `id` 相同时不填。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     controller_id: Option<String>,
+    /// 显示方的系统；旧版本不带
+    #[serde(default, deserialize_with = "Platform::lenient", skip_serializing_if = "Option::is_none")]
+    platform: Option<Platform>,
+}
+
+/// 保存配对结果。系统类型只用于显示，记不下来不影响配对。
+fn save_peer(
+    store: &Store, name: &str, id: EndpointId, controller: Option<EndpointId>, my_host: Option<EndpointId>,
+    platform: Option<Platform>,
+) -> Result<String> {
+    let saved = store.add_paired(name, id, controller, my_host)?;
+    if let Some(platform) = platform
+        && let Err(err) = store.set_platform(id, platform)
+    {
+        diag::warn!("pair: saving peer platform failed: {err:#}");
+    }
+    Ok(saved)
 }
 
 /// 本机在配对里出示的身份。
@@ -155,7 +176,7 @@ pub(crate) async fn answer(
     let ok = req.secret == secret && me.is_none_or(|me| remote != me.controller);
     let saved = if ok {
         let peer_host = parse_id(req.host_id.as_deref()).unwrap_or(remote);
-        Some(store.add_paired(&req.name, peer_host, Some(remote), me.map(|me| me.host))?)
+        Some(save_peer(store, &req.name, peer_host, Some(remote), me.map(|me| me.host), req.platform)?)
     } else {
         None
     };
@@ -164,6 +185,7 @@ pub(crate) async fn answer(
         name: crate::store::clean_label(my_name, 72),
         id: me.map(|me| me.host.to_string()),
         controller_id: me.filter(|me| me.controller != me.host).map(|me| me.controller.to_string()),
+        platform: Platform::current(),
     };
     tokio::time::timeout(Duration::from_secs(10), net::write_frame(&mut send, &reply)).await.context("配对握手超时")??;
     send.finish()?;
@@ -200,6 +222,7 @@ pub async fn join_with(
         secret: code.token(CodeKind::Pair),
         name: crate::store::clean_label(my_name, 72),
         host_id: host_id.filter(|h| *h != endpoint.id()).map(|h| h.to_string()),
+        platform: Platform::current(),
     };
     tokio::time::timeout(Duration::from_secs(10), net::write_frame(&mut send, &req)).await.context("配对握手超时")??;
     send.finish()?;
@@ -219,7 +242,7 @@ pub async fn join_with(
         bail!("对方拒绝了配对：口令不对");
     }
     let my_host = host_id.unwrap_or(endpoint.id());
-    store.add_paired(&reply.name, id, parse_id(reply.controller_id.as_deref()), Some(my_host))
+    save_peer(store, &reply.name, id, parse_id(reply.controller_id.as_deref()), Some(my_host), reply.platform)
 }
 
 /// 用旧的长配对码 `<设备ID>:<口令>` 配对（[`crate::Node`] 用）：直接连对方的设备端点。
@@ -234,7 +257,7 @@ pub(crate) async fn join_direct(endpoint: &Endpoint, store: &Store, code: &str, 
         .await.context("等待配对连接超时")?
         .context("连接不上对方，确认对方正在等待配对")?;
     let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(10), conn.open_bi()).await.context("配对握手超时")??;
-    let req = PairRequest { secret: secret.to_string(), name: crate::store::clean_label(my_name, 72), host_id: None };
+    let req = PairRequest { secret: secret.to_string(), name: crate::store::clean_label(my_name, 72), host_id: None, platform: Platform::current() };
     tokio::time::timeout(Duration::from_secs(10), net::write_frame(&mut send, &req)).await.context("配对握手超时")??;
     send.finish()?;
     let reply: PairReply = tokio::time::timeout(Duration::from_secs(10), net::read_frame(&mut recv)).await.context("配对握手超时")??;
@@ -243,5 +266,5 @@ pub(crate) async fn join_direct(endpoint: &Endpoint, store: &Store, code: &str, 
     if !reply.ok {
         bail!("对方拒绝了配对：口令不对");
     }
-    store.add_device(&reply.name, id)
+    save_peer(store, &reply.name, id, None, None, reply.platform)
 }
