@@ -169,6 +169,11 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     NSArray *offer;
     NSMenu *activeMenu;
     NSView *card;
+    NSTextField *cardBrand, *cardHeading;
+    NSArray<NSView *> *cardTracks;       // 连接进度的四段横条，其他页面为空
+    NSArray<NSTextField *> *cardSteps;
+    NSScrollView *cardScroll;
+    NSArray<GGButton *> *cardButtons;    // 从右往左排
 }
 
 - (instancetype)initWithVideo:(NSView *)surface name:(NSString *)name {
@@ -253,12 +258,7 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     [super layout];
     CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
     page.frame = self.bounds;
-    if (card && !page.hidden) {
-        NSSize desired = NSMakeSize(MIN(540,w-32),MIN(306,h-28));
-        if (!NSEqualSizes(desired, card.frame.size)) [self showPage];
-        NSSize s = card.frame.size;
-        [card setFrameOrigin:NSMakePoint(round((w-s.width)/2), round((h-s.height)/2))];
-    }
+    if (card && !page.hidden) [self layoutCard];
     CGFloat bw = MIN(860,MAX(1,w-16));
     CGFloat x = MAX(8,MIN(w-bw-8,round(w*(useHandle ? center : 0.5)-bw/2)));
     bar.frame = NSMakeRect(x,h-(showing ? 54 : -2),bw,44);
@@ -660,46 +660,48 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     NSString *title = failed ? @"连接失败" : ended ? @"被对方断开" : connecting ? @"正在连接" :
                       [kind isEqual:@"recovering"] ? @"正在恢复画面" : @"正在重新连接";
     self.window.title = [NSString stringWithFormat:@"GG远程 — %@ · %@",device,title];
-    CGFloat w = MIN(540,MAX(360,self.bounds.size.width-32));
-    CGFloat h = MIN(306,MAX(230,self.bounds.size.height-28));
-    card = [[NSView alloc] initWithFrame:NSMakeRect(0,0,w,h)];
+    // 这里只创建内容，位置和大小都由 layoutCard 设置。
+    card = [NSView new];
     rounded(card,18,NSColor.whiteColor);
     card.layer.borderColor = rgb(0xe2e8f0).CGColor;
     card.layer.borderWidth = 1;
     [page addSubview:card];
-    NSTextField *brand = label(@"GG远程",13,NSFontWeightBold,0x2563eb);
-    brand.frame = NSMakeRect(24,h-40,w-48,19);
-    [card addSubview:brand];
-    NSTextField *heading = label([NSString stringWithFormat:@"%@  ·  %@",title,device],19,NSFontWeightSemibold,
-                                 failed ? 0xbe123c : 0x18181b);
-    heading.frame = NSMakeRect(24,h-76,w-48,28);
-    [card addSubview:heading];
-    CGFloat top = h-86;
+    cardBrand = label(@"GG远程",13,NSFontWeightBold,0x2563eb);
+    [card addSubview:cardBrand];
+    cardHeading = label([NSString stringWithFormat:@"%@  ·  %@",title,device],19,NSFontWeightSemibold,
+                        failed ? 0xbe123c : 0x18181b);
+    [card addSubview:cardHeading];
+    NSMutableArray *tracks = [NSMutableArray array], *steps = [NSMutableArray array];
     if (connecting) {
         NSInteger current = [stage[@"step"] integerValue];
-        CGFloat stepWidth = (w-48)/4;
         for (int i=0;i<4;++i) {
-            CGFloat left = 24+i*stepWidth;
             unsigned color = i < current ? 0x059669 : i == current ? 0x2563eb : 0x94a3b8;
-            NSView *track = [[NSView alloc] initWithFrame:NSMakeRect(left,top-6,stepWidth-5,4)];
+            NSView *track = [NSView new];
             rounded(track,2,rgb(i>current ? 0xe2e8f0 : color));
             [card addSubview:track];
+            [tracks addObject:track];
             NSTextField *step = label(stage[@"steps"][i],12,NSFontWeightMedium,color);
-            step.frame = NSMakeRect(left,top-31,stepWidth,20);
             [card addSubview:step];
+            [steps addObject:step];
         }
-        top -= 39;
     }
+    cardTracks = tracks;
+    cardSteps = steps;
     NSString *text = stage[@"detail"] ?: @"";
     if (failed && ![text hasPrefix:stage[@"reason"]])
         text = [NSString stringWithFormat:@"%@\n%@",stage[@"reason"],text];
     if ([kind isEqual:@"reconnecting"] || (connecting && stage[@"round"] != NSNull.null))
         text = [NSString stringWithFormat:@"第 %@ / %@ 次尝试　%@",stage[@"round"][0],stage[@"round"][1],text];
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(21,66,w-42,top-66)];
-    scroll.drawsBackground = NO;
-    scroll.hasVerticalScroller = YES;
-    scroll.autohidesScrollers = YES;
-    NSTextView *detail = [[NSTextView alloc] initWithFrame:NSMakeRect(0,0,scroll.contentSize.width,top-66)];
+    // 先按最小卡片给一个有效尺寸，文字容器随后跟着滚动区变宽。
+    cardScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(21,66,318,39)];
+    cardScroll.drawsBackground = NO;
+    cardScroll.hasVerticalScroller = YES;
+    cardScroll.autohidesScrollers = YES;
+    NSSize content = cardScroll.contentSize;
+    NSTextView *detail = [[NSTextView alloc] initWithFrame:NSMakeRect(0,0,content.width,content.height)];
+    detail.verticallyResizable = YES;
+    detail.horizontallyResizable = NO;
+    detail.maxSize = NSMakeSize(CGFLOAT_MAX,CGFLOAT_MAX);
     detail.drawsBackground = NO;
     detail.editable = NO;
     detail.selectable = failed;
@@ -708,21 +710,45 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     detail.string = text;
     detail.textContainer.widthTracksTextView = YES;
     detail.autoresizingMask = NSViewWidthSizable;
-    scroll.documentView = detail;
-    [card addSubview:scroll];
+    cardScroll.documentView = detail;
+    [card addSubview:cardScroll];
     NSArray *actions = failed ? @[@[@"重试",@3],@[@"网络诊断",@4],@[@"复制诊断",@5],@[@"关闭",@2]] :
                        @[@[ended ? @"关闭" : @"取消",@2]];
-    CGFloat x = w-22;
+    NSMutableArray *buttons = [NSMutableArray array];
     for (NSArray *action in actions) {
-        CGFloat width = action[0] && [action[0] length]>2 ? 82 : 62;
         GGButton *b = button(action[0],nil,self,@selector(pageAction:));
         b.tag = [action[1] intValue];
+        [self style:b foreground:b.tag == 3 ? 0xffffff : 0x334155 background:b.tag == 3 ? 0x2563eb : 0xf1f5f9];
+        [card addSubview:b];
+        [buttons addObject:b];
+    }
+    cardButtons = buttons;
+    self.needsLayout = YES;
+}
+// 调整窗口大小时只挪动已有内容。重建卡片会冲掉选中的文字和“已复制”，还会在 layout 里反复要求重新布局。
+- (void)layoutCard {
+    CGFloat w = MIN(540,MAX(360,self.bounds.size.width-32));
+    CGFloat h = MIN(306,MAX(230,self.bounds.size.height-28));
+    card.frame = NSMakeRect(round((self.bounds.size.width-w)/2),round((self.bounds.size.height-h)/2),w,h);
+    cardBrand.frame = NSMakeRect(24,h-40,w-48,19);
+    cardHeading.frame = NSMakeRect(24,h-76,w-48,28);
+    CGFloat top = h-86, stepWidth = (w-48)/4;
+    for (NSUInteger i=0;i<cardTracks.count;++i) {
+        CGFloat left = 24+i*stepWidth;
+        cardTracks[i].frame = NSMakeRect(left,top-6,stepWidth-5,4);
+        cardSteps[i].frame = NSMakeRect(left,top-31,stepWidth,20);
+    }
+    if (cardTracks.count) top -= 39;
+    cardScroll.frame = NSMakeRect(21,66,w-42,top-66);
+    NSTextView *detail = cardScroll.documentView;
+    detail.minSize = NSMakeSize(0,cardScroll.contentSize.height);
+    [detail sizeToFit];
+    CGFloat x = w-22;
+    for (GGButton *b in cardButtons) {
+        CGFloat width = b.tag == 4 || b.tag == 5 ? 82 : 62;
         x -= width;
         b.frame = NSMakeRect(x,18,width,34);
         x -= 6;
-        [self style:b foreground:b.tag == 3 ? 0xffffff : 0x334155 background:b.tag == 3 ? 0x2563eb : 0xf1f5f9];
-        [card addSubview:b];
     }
-    self.needsLayout = YES;
 }
 @end
