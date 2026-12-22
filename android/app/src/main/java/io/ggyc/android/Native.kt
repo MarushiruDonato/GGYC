@@ -2,9 +2,14 @@ package io.ggyc.android
 
 import android.app.Application
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.nio.ByteBuffer
@@ -50,25 +55,35 @@ internal object Bridge {
         task: JSONObject,
         started: (Long) -> Unit = {},
         event: (JSONObject) -> Unit = {},
-    ): JSONObject {
+    ): JSONObject = coroutineScope {
         val id = ids.incrementAndGet()
         try {
             // start 只登记任务并交给 Tokio，和 started 同步完成。取消时不会漏掉刚登记的互斥名额。
             currentCoroutineContext().ensureActive()
             result(Native.call(obj("op" to "start", "id" to id, "task" to task).toString()))
-            started(id)
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                val update = withContext(Dispatchers.IO) { result(Native.next(id)) }
-                when (update.text("kind")) {
-                    "" -> continue
-                    "done" -> return update.getJSONObject("result")
-                    "error" -> error(update.getString("message"))
-                    else -> event(update)
-                }
+            // 取消时当场关闭原生任务，不等阻塞的 next 超时返回。否则紧接着发起的在线检测
+            // 会把旧任务占着的设备当成正在检测而跳过。UNDISPATCHED 保证登记后立即生效。
+            launch(Dispatchers.Unconfined, CoroutineStart.UNDISPATCHED) {
+                try { awaitCancellation() } finally { close(id) }
             }
+            started(id)
+            poll(id, event)
         } finally {
             close(id)
+            currentCoroutineContext().cancelChildren()
+        }
+    }
+
+    private suspend fun poll(id: Long, event: (JSONObject) -> Unit): JSONObject {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val update = withContext(Dispatchers.IO) { result(Native.next(id)) }
+            when (update.text("kind")) {
+                "" -> continue
+                "done" -> return update.getJSONObject("result")
+                "error" -> error(update.getString("message"))
+                else -> event(update)
+            }
         }
     }
 }

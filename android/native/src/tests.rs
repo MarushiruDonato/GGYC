@@ -122,6 +122,48 @@ fn cancelling_a_probe_frees_the_slot_before_the_next_event_poll() -> Result<()> 
 }
 
 #[test]
+fn closing_an_online_check_frees_its_devices_before_the_old_task_is_dropped() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let core = Core::open(dir.path().join("app"))?;
+    let remote = Store::at(dir.path().join("remote"))?.secret_key()?.public();
+    core.network.store.add_device("Test", remote)?;
+    let devices = core.network.store.devices()?;
+    let start = |id| {
+        let job = Arc::new(crate::Job {
+            cancel: Default::default(),
+            events: Default::default(),
+            exclusive: false,
+            media: None,
+            tickets: Default::default(),
+        });
+        core.jobs.lock().insert(id, job.clone());
+        job
+    };
+    let schedule = |job: &crate::Job| core.network.schedule(job, &devices, None, None, true);
+
+    let old = start(1);
+    // 握住旧任务的名额，相当于运行时还没来得及析构它。
+    let stale = schedule(&old);
+    assert_eq!(stale.tickets.len(), 1);
+    assert!(schedule(&start(2)).tickets.is_empty());
+    core.request(Request::Close { id: 1 })?;
+    assert!(schedule(&old).tickets.is_empty(), "已关闭的任务不能再占名额");
+
+    let current = schedule(&start(3));
+    assert_eq!(current.tickets.len(), 1);
+    drop(stale);
+    assert!(
+        core.network.presence.lock().finish(
+            current.tickets[0],
+            peerlink::tunnel::ProbeResult::NoReply,
+            std::time::Instant::now(),
+        ),
+        "旧任务析构不能取消新任务的检测"
+    );
+    Ok(())
+}
+
+#[test]
 fn closing_wakes_a_blocked_event_consumer_and_discards_late_events() -> Result<()> {
     let events = Arc::new(crate::Events::default());
     let reader = events.clone();

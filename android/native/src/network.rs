@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use peerlink::{Event, Sink, code::ShortCode, doctor, lan_auth, pair, punch::Tunnel, tunnel};
+use peerlink::{Device, Event, Sink, code::ShortCode, doctor, lan_auth, pair, punch::Tunnel, tunnel};
 use peerlink::presence::{Activity, Ticket};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -139,9 +139,9 @@ impl Events {
     }
 }
 
-struct OnlineChecks<'a> {
+pub(crate) struct OnlineChecks<'a> {
     network: &'a Network,
-    tickets: Vec<Ticket>,
+    pub(crate) tickets: Vec<Ticket>,
 }
 
 impl Drop for OnlineChecks<'_> {
@@ -151,6 +151,30 @@ impl Drop for OnlineChecks<'_> {
 }
 
 impl Network {
+    /// 领取检测名额并登记到任务上。取消检查、领取和登记在同一把锁内完成：
+    /// 关闭任务要么能归还这些名额，要么让后到的旧任务领不到。
+    pub(crate) fn schedule(
+        &self, job: &Job, devices: &[Device], active: Option<&str>, selected: Option<&str>, force: bool,
+    ) -> OnlineChecks<'_> {
+        let mut presence = self.presence.lock();
+        let tickets = if job.cancel.is_cancelled() {
+            Vec::new()
+        } else {
+            presence.schedule(
+                devices,
+                |id| (Some(id) == active).then_some(Activity::Connecting),
+                selected, force, Instant::now(),
+            )
+        };
+        job.tickets.lock().clone_from(&tickets);
+        OnlineChecks { network: self, tickets }
+    }
+
+    /// 归还已取消任务的名额。序号对不上的名额属于后来的任务，不受影响。
+    pub(crate) fn release(&self, job: &Job) {
+        self.presence.lock().cancel(&job.tickets.lock());
+    }
+
     async fn endpoint(&self) -> Result<&tunnel::Endpoint> {
         let client = self.endpoint.get_or_try_init(|| async {
             // 只允许新版在线查询，复用主控身份。既不协商串流，也不开局域网被控端。
@@ -285,14 +309,7 @@ impl Network {
             }
             Task::Online { active, selected, force } => {
                 let devices = self.store.devices()?;
-                let checks = OnlineChecks {
-                    network: self,
-                    tickets: self.presence.lock().schedule(
-                        &devices,
-                        |id| (Some(id) == active.as_deref()).then_some(Activity::Connecting),
-                        selected.as_deref(), force, Instant::now(),
-                    ),
-                };
+                let checks = self.schedule(job, &devices, active.as_deref(), selected.as_deref(), force);
                 let snapshot = || {
                     let mut states = self.presence.lock().statuses(Instant::now());
                     // The UI owns the session phase and first-frame signal.

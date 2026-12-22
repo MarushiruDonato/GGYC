@@ -61,6 +61,8 @@ struct Job {
     events: Arc<Events>,
     exclusive: bool,
     media: Option<Arc<Media>>,
+    /// 在线检测占用的名额。关闭任务时同步归还，不等运行时析构旧任务。
+    tickets: Mutex<Vec<peerlink::presence::Ticket>>,
 }
 
 /// 界面停顿时只保留各类最新快照。媒体流完全不走 JSON。
@@ -183,7 +185,9 @@ impl Core {
                     if let Some(media) = &job.media {
                         media.stop();
                     }
+                    // 先标记取消再归还名额，见 Network::schedule。
                     job.cancel.cancel();
+                    self.network.release(&job);
                 }
             }
         }
@@ -204,6 +208,7 @@ impl Core {
                 None
             },
             events,
+            tickets: Mutex::default(),
         });
         {
             let mut jobs = self.jobs.lock();
@@ -219,7 +224,8 @@ impl Core {
             let result = network.run(&job, task);
             tokio::pin!(result);
             let result = tokio::select! {
-                result = &mut result => result,
+                // 已取消时不再推进任务。
+                biased;
                 _ = job.cancel.cancelled() => {
                     // 让已开流会话有机会按顺序发 ReleaseAll、StopStream，未连通的任务直接丢弃。
                     if job.media.as_ref().is_some_and(|m| m.started()) {
@@ -227,6 +233,7 @@ impl Core {
                     }
                     return;
                 }
+                result = &mut result => result,
             };
             if let Some(media) = &job.media {
                 media.stop();
