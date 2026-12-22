@@ -587,13 +587,19 @@ typedef struct {
         int keycode;
     } mods[] = {{0x0001, 0x3B}, {0x2000, 0x3E}, {0x0002, 0x38}, {0x0004, 0x3C},
                 {0x0020, 0x3A}, {0x0040, 0x3D}, {0x0008, 0x37}, {0x0010, 0x36}};
+    // 只上报这次真正按下的键，和之前上报过的键的抬起。本地快捷键、切换焦点会清空 mod_state，
+    // 那时手指还按着的键不能在松开其中一个时被当成新按下的发给主机。
     uint32_t now = (uint32_t)event.modifierFlags & 0x207F;
     for (size_t i = 0; i < sizeof(mods) / sizeof(mods[0]); i++) {
-        if ((now ^ p->mod_state) & mods[i].mask) {
-            [p emitInput:GGYC_IN_KEY a:mods[i].keycode b:(now & mods[i].mask) ? 1 : 0];
+        uint32_t mask = mods[i].mask;
+        if ((p->mod_state & mask) && !(now & mask)) {
+            p->mod_state &= ~mask;
+            [p emitInput:GGYC_IN_KEY a:mods[i].keycode b:0];
+        } else if (!(p->mod_state & mask) && (now & mask) && mods[i].keycode == event.keyCode) {
+            p->mod_state |= mask;
+            [p emitInput:GGYC_IN_KEY a:mods[i].keycode b:1];
         }
     }
-    p->mod_state = now;
 }
 - (void)mouseMoved:(NSEvent *)event
 {
@@ -1078,6 +1084,7 @@ static void set_qos_interactive(void)
     [appMenu addItem:settings];
     NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"断开连接" action:@selector(quitAction:)
                                            keyEquivalent:@"q"];
+    quit.keyEquivalentModifierMask = chord;
     quit.target = self;
     [appMenu addItem:quit];
     appItem.submenu = appMenu;
