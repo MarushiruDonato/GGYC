@@ -74,7 +74,7 @@ pub fn spawn_host_clipboard(
         let mut sig_tx: Option<quinn::SendStream> = None;
         let (sig_in_tx, mut sig_in_rx) = mpsc::channel::<ClipboardSignal>(32);
         let mut sig_reader: Option<AbortOnDropHandle<()>> = None;
-        let mut fetch_task: Option<(u64, AbortOnDropHandle<()>)> = None;
+        let mut fetch_task: Option<(u64, ClipboardFormat, AbortOnDropHandle<()>)> = None;
         let (fetch_done_tx, mut fetch_done_rx) = mpsc::channel::<FetchOutcome>(4);
         let serve_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SERVE_FETCHES));
         let mut policy_tick = tokio::time::interval(POLICY_CHECK_INTERVAL);
@@ -223,7 +223,7 @@ pub fn spawn_host_clipboard(
                             }
                         }
                         ClipboardSignal::Cancel { seq } => {
-                            if fetch_task.as_ref().is_some_and(|(active_seq, _)| *active_seq == seq) {
+                            if fetch_task.as_ref().is_some_and(|(active_seq, ..)| *active_seq == seq) {
                                 fetch_task = None;
                                 diag::log!("host-clip: cancelled fetch seq={seq}");
                             }
@@ -269,6 +269,12 @@ pub fn spawn_host_clipboard(
                             ) {
                                 continue;
                             }
+                            if fetch_task.as_ref().is_some_and(|(s, f, task)| {
+                                *s == remote_seq && *f == format && !task.is_finished()
+                            }) {
+                                // 粘贴的程序常会连续读几次，让已在途的那次跑完
+                                continue;
+                            }
                             if let Some(tx) = sig_tx.as_mut() {
                                 let _ = write_signal(
                                     tx,
@@ -287,10 +293,10 @@ pub fn spawn_host_clipboard(
                                 let out = run_fetch(conn, sess, remote_seq, format).await;
                                 let _ = done_tx.send(out).await;
                             }));
-                            fetch_task = Some((remote_seq, handle));
+                            fetch_task = Some((remote_seq, format, handle));
                         }
                         HostClipboardEvent::LocalOverride { cancelled_remote_seq } => {
-                            if fetch_task.as_ref().is_some_and(|(s, _)| *s == cancelled_remote_seq) {
+                            if fetch_task.as_ref().is_some_and(|(s, ..)| *s == cancelled_remote_seq) {
                                 fetch_task = None;
                             }
                         }
@@ -599,6 +605,15 @@ mod tests {
         ev_tx.send(HostClipboardEvent::DesktopAvailable(true)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(matches!(fetch_text(&conn, 5).await, ClipboardFetchResponse::Ok { .. }));
+
+        // 一次粘贴触发多次读取时，只向对端取一次
+        for _ in 0..3 {
+            ev_tx.send(HostClipboardEvent::FetchRequested { remote_seq: 7, format: ClipboardFormat::Text }).await.unwrap();
+        }
+        let fetching = read_signal(&mut sig_rx).await.unwrap();
+        assert!(matches!(fetching, ClipboardSignal::Status { kind: ClipboardStatusKind::Fetching, .. }));
+        let _in_flight = conn.accept_bi().await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(200), conn.accept_bi()).await.is_err());
 
         // 取消配对后立刻吊销并拒绝读取
         allowed.store(false, Ordering::Release);

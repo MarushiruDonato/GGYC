@@ -23,13 +23,14 @@ pub const STREAM_TAG_CLIPBOARD_DATA: u8 = 0x03;
 pub const MAX_CLIPBOARD_SIGNAL_FRAME: usize = 16 * 1024;
 pub const MAX_CLIPBOARD_FETCH_HEADER: usize = 4 * 1024;
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_CLIPBOARD_IMAGE_WIRE_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_CLIPBOARD_IMAGE_DECODED_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_CLIPBOARD_IMAGE_WIRE_BYTES: usize = 64 * 1024 * 1024;
+/// 约 3300 万像素，够放下常见的 1200 万和 2400 万像素照片。
+pub const MAX_CLIPBOARD_IMAGE_DECODED_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_CLIPBOARD_IMAGE_DIM: u32 = 8192;
 pub const TEXT_COMPRESS_THRESHOLD: usize = 4 * 1024;
 
 pub const CLIPBOARD_TEXT_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
-pub const CLIPBOARD_IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+pub const CLIPBOARD_IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 

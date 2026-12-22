@@ -15,7 +15,7 @@ use std::{
 
 use stream_proto::clipboard::{
     ClipboardErrorCode, ClipboardFetchRequest, ClipboardFetchResponse, ClipboardFormat,
-    ClipboardPayload, ClipboardSignal, ClipboardStatusKind, STREAM_TAG_CLIPBOARD_DATA,
+    ClipboardPayload, ClipboardSignal, STREAM_TAG_CLIPBOARD_DATA,
     STREAM_TAG_CLIPBOARD_SIGNAL, decode_payload, encode_payload, read_fetch_request,
     read_fetch_response, read_signal, write_fetch_request, write_fetch_response, write_signal,
 };
@@ -55,12 +55,10 @@ pub trait ClientClipboardSession: Send + Sync {
     fn complete_remote_fetch(&self, seq: u64, payload: ClipboardPayload, content_hash: String) -> bool;
     fn read_local(&self, seq: u64, format: ClipboardFormat) -> Result<ClipboardPayload, (ClipboardErrorCode, String)>;
     fn set_sync_active(&self, active: bool);
-    fn notify_status(&self, kind: ClipboardStatusKind, message: String);
 }
 
 #[derive(Debug, Clone, Copy)]
 enum ControlCmd {
-    SetEnabled(bool),
     SetControl(bool),
     Revoke,
 }
@@ -71,10 +69,6 @@ pub struct ClientClipboardControl {
 }
 
 impl ClientClipboardControl {
-    pub fn set_enabled(&self, enabled: bool) {
-        let _ = self.tx.send(ControlCmd::SetEnabled(enabled));
-    }
-
     pub fn set_control(&self, control: bool) {
         let _ = self.tx.send(ControlCmd::SetControl(control));
     }
@@ -95,17 +89,15 @@ enum FetchOutcome {
 pub fn spawn_client_clipboard(
     conn: quinn::Connection,
     mut session: Box<dyn ClientClipboardSession>,
-    initial_enabled: bool,
     initial_control: bool,
 ) -> (ClientClipboardControl, AbortOnDropHandle<()>) {
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
     let mut events_rx = session.take_events();
     let session: Arc<dyn ClientClipboardSession> = Arc::from(session);
     let task = AbortOnDropHandle::new(tokio::spawn(async move {
-        let mut enabled = initial_enabled;
         let mut control = initial_control;
         let mut revoked = false;
-        let active_flag = Arc::new(AtomicBool::new(enabled && control && !revoked));
+        let active_flag = Arc::new(AtomicBool::new(control));
         session.set_sync_active(active_flag.load(Ordering::Acquire));
 
         let opened_sig = tokio::time::timeout(Duration::from_secs(5), async {
@@ -186,7 +178,7 @@ pub fn spawn_client_clipboard(
             }
         }
 
-        let mut fetch_task: Option<(u64, AbortOnDropHandle<()>)> = None;
+        let mut fetch_task: Option<(u64, ClipboardFormat, AbortOnDropHandle<()>)> = None;
         let (fetch_done_tx, mut fetch_done_rx) = mpsc::channel::<FetchOutcome>(4);
 
         loop {
@@ -196,21 +188,16 @@ pub fn spawn_client_clipboard(
                 cmd = ctrl_rx.recv() => {
                     let Some(cmd) = cmd else { break };
                     match cmd {
-                        ControlCmd::SetEnabled(on) => {
-                            enabled = on && !revoked;
-                            let _ = write_signal(&mut sig_tx, &ClipboardSignal::Toggle { enabled }).await;
-                        }
                         ControlCmd::SetControl(on) => {
                             control = on;
                         }
                         ControlCmd::Revoke => {
                             revoked = true;
-                            enabled = false;
                             let _ = write_signal(&mut sig_tx, &ClipboardSignal::Toggle { enabled: false }).await;
                             diag::log!("client-clip: revoked");
                         }
                     }
-                    let now_active = enabled && control && !revoked;
+                    let now_active = control && !revoked;
                     active_flag.store(now_active, Ordering::Release);
                     if !now_active {
                         fetch_task = None;
@@ -227,7 +214,7 @@ pub fn spawn_client_clipboard(
                             }
                         }
                         ClipboardSignal::Cancel { seq } => {
-                            if fetch_task.as_ref().is_some_and(|(s, _)| *s == seq) {
+                            if fetch_task.as_ref().is_some_and(|(s, ..)| *s == seq) {
                                 fetch_task = None;
                             }
                             session.on_remote_cancel(seq);
@@ -237,8 +224,9 @@ pub fn spawn_client_clipboard(
                                 fetch_task = None;
                             }
                         }
-                        ClipboardSignal::Status { kind, message } => {
-                            session.notify_status(kind, message);
+                        // 剪贴板在后台同步，不打扰用户，只留日志
+                        ClipboardSignal::Status { kind, .. } => {
+                            diag::log!("client-clip: host status {kind:?}");
                         }
                     }
                 }
@@ -261,10 +249,12 @@ pub fn spawn_client_clipboard(
                             if !active_flag.load(Ordering::Acquire) {
                                 continue;
                             }
-                            session.notify_status(
-                                ClipboardStatusKind::Fetching,
-                                "正在获取远端剪贴板…".into(),
-                            );
+                            if fetch_task.as_ref().is_some_and(|(s, f, task)| {
+                                *s == remote_seq && *f == format && !task.is_finished()
+                            }) {
+                                // 粘贴的程序常会连续读几次，让已在途的那次跑完
+                                continue;
+                            }
                             // 新拉取取消旧拉取
                             drop(fetch_task.take());
                             let conn = conn.clone();
@@ -274,10 +264,10 @@ pub fn spawn_client_clipboard(
                                 let out = run_fetch(conn, sess, remote_seq, format).await;
                                 let _ = done_tx.send(out).await;
                             }));
-                            fetch_task = Some((remote_seq, handle));
+                            fetch_task = Some((remote_seq, format, handle));
                         }
                         ClientClipboardEvent::LocalOverride { cancelled_remote_seq } => {
-                            if fetch_task.as_ref().is_some_and(|(s, _)| *s == cancelled_remote_seq) {
+                            if fetch_task.as_ref().is_some_and(|(s, ..)| *s == cancelled_remote_seq) {
                                 fetch_task = None;
                                 let _ = write_signal(
                                     &mut sig_tx,
@@ -292,21 +282,15 @@ pub fn spawn_client_clipboard(
                     match outcome {
                         FetchOutcome::Ready { seq, format, bytes, elapsed_ms } => {
                             diag::log!("client-clip: fetched seq={seq} format={} bytes={bytes} elapsed_ms={elapsed_ms}", format.label());
-                            session.notify_status(
-                                ClipboardStatusKind::Ready,
-                                "远端剪贴板已就绪，请再次粘贴".into(),
-                            );
                         }
                         FetchOutcome::Skipped { seq } => {
                             diag::log!("client-clip: skipped stale fetch seq={seq}");
                         }
                         FetchOutcome::TooLarge { seq, message } => {
-                            diag::log!("client-clip: fetch seq={seq} too large");
-                            session.notify_status(ClipboardStatusKind::TooLarge, message);
+                            diag::log!("client-clip: fetch seq={seq} too large: {message}");
                         }
                         FetchOutcome::Failed { seq, message } => {
-                            diag::log!("client-clip: fetch seq={seq} failed");
-                            session.notify_status(ClipboardStatusKind::Failed, message);
+                            diag::log!("client-clip: fetch seq={seq} failed: {message}");
                         }
                     }
                 }
@@ -461,7 +445,6 @@ mod tests {
         local_text: Mutex<Option<(u64, String)>>,
         remote_offers: Mutex<Vec<(u64, Vec<ClipboardFormat>)>>,
         fetched: Mutex<Vec<(u64, ClipboardPayload)>>,
-        statuses: Mutex<Vec<(ClipboardStatusKind, String)>>,
         active: AtomicBool,
     }
 
@@ -493,9 +476,6 @@ mod tests {
         fn set_sync_active(&self, active: bool) {
             self.active.store(active, Ordering::Release);
         }
-        fn notify_status(&self, kind: ClipboardStatusKind, message: String) {
-            self.statuses.lock().unwrap().push((kind, message));
-        }
     }
 
     struct SharedClientClip(Arc<FakeClientClip>);
@@ -516,7 +496,6 @@ mod tests {
             self.0.read_local(seq, format)
         }
         fn set_sync_active(&self, active: bool) { self.0.set_sync_active(active); }
-        fn notify_status(&self, kind: ClipboardStatusKind, message: String) { self.0.notify_status(kind, message); }
     }
 
     #[tokio::test]
@@ -566,7 +545,7 @@ mod tests {
             write_fetch_response(&mut rtx, &enc.response_header(), Some(&enc.wire)).await.unwrap();
             let _ = rtx.finish();
 
-            // 3. 收到主控端关闭开关后的 Toggle(false)
+            // 3. 主控端停止同步后收到 Toggle(false)
             let toggle = read_signal(&mut sig_rx).await.unwrap();
             assert_eq!(toggle, ClipboardSignal::Toggle { enabled: false });
         });
@@ -578,10 +557,9 @@ mod tests {
             local_text: Mutex::new(Some((1, long_text))),
             remote_offers: Mutex::new(Vec::new()),
             fetched: Mutex::new(Vec::new()),
-            statuses: Mutex::new(Vec::new()),
             active: AtomicBool::new(false),
         });
-        let (ctrl, _task) = spawn_client_clipboard(conn, Box::new(SharedClientClip(state.clone())), true, true);
+        let (ctrl, _task) = spawn_client_clipboard(conn, Box::new(SharedClientClip(state.clone())), true);
 
         // 等待主机 PNG Offer 到达
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -601,7 +579,7 @@ mod tests {
         }).await.unwrap();
         assert_eq!(*state.fetched.lock().unwrap(), vec![(42, ClipboardPayload::ImagePng(png_bytes))]);
 
-        ctrl.set_enabled(false);
+        ctrl.revoke();
         host_task.await.unwrap();
         assert!(!state.active.load(Ordering::Acquire));
     }

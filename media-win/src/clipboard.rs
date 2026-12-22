@@ -4,12 +4,15 @@
 //!   （远端复制不立即写本机占位，失焦切回本机才写入，减少惊动微信/豆包输入法与 `Win+V`）。
 //! - 被控端使用每会话独立的 [`WinHostClipboardSession`]，绑定 `Default` 桌面，
 //!   锁屏/UAC/切换用户时立即暂停并取消在途请求，恢复后不补发旧内容。
-//! - 绝不在 `WM_RENDERFORMAT` / `WM_RENDERALLFORMATS` 中等待网络；写回前严格校验
-//!   `GetClipboardSequenceNumber() == expected_os_seq`，用户新复制始终优先。
-//! - 单元测试通过 [`ClipboardOs`] trait 使用 `FakeClipboardOs`，绝不污染开发者剪贴板。
+//! - 绝不在 `WM_RENDERFORMAT` / `WM_RENDERALLFORMATS` 中等待网络；取回后只在占位仍归自己时补写，
+//!   用户新复制始终优先。
+//! - 状态机测试通过 [`ClipboardOs`] trait 使用内存假实现，真实 Win32 行为在独立窗口站的子进程里测，
+//!   绝不污染开发者剪贴板。
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
     io::Cursor,
     ptr::{null, null_mut},
     sync::{
@@ -24,7 +27,7 @@ use anyhow::{Context, Result, bail};
 use stream_client::clipboard::{ClientClipboardEvent, ClientClipboardSession};
 use stream_host::{HostClipboardEvent, HostClipboardSession};
 use stream_proto::clipboard::{
-    ClipboardErrorCode, ClipboardFormat, ClipboardPayload, ClipboardStatusKind,
+    ClipboardErrorCode, ClipboardFormat, ClipboardPayload,
     MAX_CLIPBOARD_IMAGE_DECODED_BYTES, MAX_CLIPBOARD_IMAGE_DIM, MAX_CLIPBOARD_IMAGE_WIRE_BYTES,
     MAX_CLIPBOARD_TEXT_BYTES, RecentHashCache, content_hash,
 };
@@ -34,7 +37,7 @@ use windows_sys::Win32::{
     System::{
         DataExchange::{
             AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-            GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+            GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
             RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
         },
         LibraryLoader::GetModuleHandleW,
@@ -61,6 +64,12 @@ const TIMER_DESKTOP: usize = 2;
 
 const DEBOUNCE_MS: u32 = 40;
 const DESKTOP_CHECK_MS: u32 = 250;
+/// 剪贴板被其他程序占用时，隔这么久再查一次变化，之后每次加倍。
+const BUSY_RETRY_MS: u32 = 200;
+/// 连续这么多次都查不到就放弃（共约 13 秒），等下一次变化通知。锁屏或程序卡住时可能一直打不开。
+const BUSY_RETRY_MAX: u32 = 6;
+/// 远端复制后立刻切回本机时，通知可能比失焦晚到，这段时间内到达仍写入本机。
+const LATE_OFFER_GRACE: Duration = Duration::from_secs(1);
 const MAX_HASH_PRECOMPUTE_BYTES: usize = 256 * 1024;
 const OPEN_RETRY_DELAYS_MS: [u64; 4] = [10, 15, 25, 30];
 
@@ -71,12 +80,16 @@ pub(crate) struct FormatFlags {
     pub has_hdrop: bool,
     pub has_exclude: bool,
     pub has_internal: bool,
+    /// 写入方要求不记入系统剪贴板历史（Win+V）
+    pub no_history: bool,
 }
 
 impl FormatFlags {
+    /// 可以同步的格式，只有文件时为空。看图软件和浏览器复制图片时会同时放入图片和文件路径，
+    /// 这时只同步图片，伴随的文字多半是本机路径。
     pub fn supported_formats(self) -> Vec<ClipboardFormat> {
         let mut out = Vec::new();
-        if self.has_text {
+        if self.has_text && !self.has_hdrop {
             out.push(ClipboardFormat::Text);
         }
         if self.has_image {
@@ -97,8 +110,18 @@ pub(crate) trait ClipboardOs: Send {
     fn inspect_formats(&self) -> Option<FormatFlags>;
     fn read_text_utf8(&self) -> Result<String, (ClipboardErrorCode, String)>;
     fn read_image_raw(&self) -> Result<RawImage, (ClipboardErrorCode, String)>;
-    fn write_delayed_placeholder(&mut self, formats: &[ClipboardFormat]) -> Option<u32>;
-    fn write_materialized(&mut self, payload: &ClipboardPayload) -> Option<u32>;
+    /// 清空剪贴板并写入延迟呈现占位。
+    fn write_placeholder(&mut self, formats: &[ClipboardFormat]) -> bool;
+    /// 占位仍归自己时换成真实内容，`formats` 中还没取到的格式继续占位；`record` 为是否允许记入
+    /// 系统剪贴板历史（Win+V）。`contents` 是 `filled` 转成的 [`system_formats`]。
+    /// 剪贴板已被别人改写则返回 `false`。
+    fn fill_placeholder(
+        &mut self,
+        formats: &[ClipboardFormat],
+        filled: &[ClipboardPayload],
+        contents: &[SystemFormat],
+        record: bool,
+    ) -> bool;
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -183,20 +206,36 @@ unsafe fn set_global_bytes(format: u32, bytes: &[u8]) -> bool {
     }
 }
 
-unsafe fn set_privacy_markers(fmts: &RegisteredFormats) {
-    let zero_dword = 0u32.to_le_bytes();
-    unsafe {
-        if fmts.internal != 0 {
-            let _ = set_global_bytes(fmts.internal, &[1u8]);
+/// 标明内容由本程序写入，并限制谁可以读走。
+///
+/// 占位期间不让剪贴板历史来读，否则一复制就会触发传输。取到内容后可以放行 Win+V（`record`），
+/// 但始终不上传云剪贴板，也请第三方剪贴板工具忽略，免得它们改写后又传回对端。
+unsafe fn set_markers(fmts: &RegisteredFormats, record: bool) {
+    let zero = 0u32.to_le_bytes();
+    let restrict = if record { [fmts.viewer_ignore, 0] } else { [fmts.can_history, fmts.exclude_monitor] };
+    for format in [fmts.internal, fmts.can_cloud].into_iter().chain(restrict) {
+        if format != 0 {
+            unsafe { set_global_bytes(format, &zero) };
         }
-        if fmts.can_history != 0 {
-            let _ = set_global_bytes(fmts.can_history, &zero_dword);
-        }
-        if fmts.can_cloud != 0 {
-            let _ = set_global_bytes(fmts.can_cloud, &zero_dword);
-        }
-        if fmts.exclude_monitor != 0 {
-            let _ = set_global_bytes(fmts.exclude_monitor, &zero_dword);
+    }
+}
+
+/// 剪贴板已打开时，为各格式登记“用到时再给内容”的占位。
+unsafe fn set_delayed(formats: impl Iterator<Item = ClipboardFormat>) {
+    let png = RegisteredFormats::get().png;
+    for format in formats {
+        unsafe {
+            match format {
+                ClipboardFormat::Text => {
+                    SetClipboardData(CF_UNICODETEXT, null_mut());
+                }
+                ClipboardFormat::Image => {
+                    SetClipboardData(CF_DIB, null_mut());
+                    if png != 0 {
+                        SetClipboardData(png, null_mut());
+                    }
+                }
+            }
         }
     }
 }
@@ -226,25 +265,25 @@ unsafe fn read_global_bytes(format: u32, max_bytes: usize) -> Result<Vec<u8>, (C
     }
 }
 
-unsafe fn write_payload_already_open(payload: &ClipboardPayload) -> bool {
-    let fmts = RegisteredFormats::get();
-    unsafe {
-        match payload {
-            ClipboardPayload::Text(text) => {
-                let utf16 = wide(text);
-                let byte_slice = std::slice::from_raw_parts(utf16.as_ptr().cast::<u8>(), utf16.len() * 2);
-                set_global_bytes(CF_UNICODETEXT, byte_slice)
+/// 一个系统格式的编号和内容。
+type SystemFormat<'a> = (u32, Cow<'a, [u8]>);
+
+/// 转成要写入的各个系统格式。解码较慢，在打开剪贴板之前做完。
+fn system_formats(payload: &ClipboardPayload) -> Vec<SystemFormat<'_>> {
+    match payload {
+        ClipboardPayload::Text(text) => {
+            vec![(CF_UNICODETEXT, wide(text).into_iter().flat_map(u16::to_ne_bytes).collect::<Vec<_>>().into())]
+        }
+        ClipboardPayload::ImagePng(png) => {
+            let mut out = Vec::new();
+            if let Ok(dib) = png_to_dib(png) {
+                out.push((CF_DIB, dib.into()));
             }
-            ClipboardPayload::ImagePng(png) => {
-                let mut ok = false;
-                if let Ok(dib) = png_to_dib(png) {
-                    ok |= set_global_bytes(CF_DIB, &dib);
-                }
-                if fmts.png != 0 {
-                    ok |= set_global_bytes(fmts.png, png);
-                }
-                ok
+            let png_format = RegisteredFormats::get().png;
+            if png_format != 0 {
+                out.push((png_format, png.into()));
             }
+            out
         }
     }
 }
@@ -265,12 +304,15 @@ impl ClipboardOs for Win32ClipboardOs {
         let _guard = ClipboardGuard::open_with_backoff(self.hwnd)?;
         unsafe {
             let has = |f: u32| f != 0 && IsClipboardFormatAvailable(f) != 0;
+            let refuses_history = has(fmts.can_history)
+                && read_global_bytes(fmts.can_history, 64).is_ok_and(|v| v.starts_with(&0u32.to_le_bytes()));
             Some(FormatFlags {
                 has_text: has(CF_UNICODETEXT),
                 has_image: has(fmts.png) || has(CF_DIB) || has(CF_DIBV5),
                 has_hdrop: has(CF_HDROP),
                 has_exclude: has(fmts.exclude_monitor) || has(fmts.viewer_ignore),
                 has_internal: has(fmts.internal),
+                no_history: has(fmts.exclude_monitor) || refuses_history,
             })
         }
     }
@@ -313,43 +355,43 @@ impl ClipboardOs for Win32ClipboardOs {
         Err((ClipboardErrorCode::UnsupportedFormat, "剪贴板中没有可用图片".into()))
     }
 
-    fn write_delayed_placeholder(&mut self, formats: &[ClipboardFormat]) -> Option<u32> {
-        let fmts = RegisteredFormats::get();
-        let _guard = ClipboardGuard::open_with_backoff(self.hwnd)?;
+    fn write_placeholder(&mut self, formats: &[ClipboardFormat]) -> bool {
+        let Some(_guard) = ClipboardGuard::open_with_backoff(self.hwnd) else { return false };
         unsafe {
+            // 旧占位也是自己写的时候，这里会同步回调本窗口的 WM_DESTROYCLIPBOARD
             if EmptyClipboard() == 0 {
-                return None;
+                return false;
             }
-            for &fmt in formats {
-                match fmt {
-                    ClipboardFormat::Text => {
-                        SetClipboardData(CF_UNICODETEXT, null_mut());
-                    }
-                    ClipboardFormat::Image => {
-                        SetClipboardData(CF_DIB, null_mut());
-                        if fmts.png != 0 {
-                            SetClipboardData(fmts.png, null_mut());
-                        }
-                    }
-                }
-            }
-            set_privacy_markers(fmts);
-            Some(GetClipboardSequenceNumber())
+            set_delayed(formats.iter().copied());
+            set_markers(RegisteredFormats::get(), false);
         }
+        true
     }
 
-    fn write_materialized(&mut self, payload: &ClipboardPayload) -> Option<u32> {
-        let fmts = RegisteredFormats::get();
-        let _guard = ClipboardGuard::open_with_backoff(self.hwnd)?;
+    fn fill_placeholder(
+        &mut self,
+        formats: &[ClipboardFormat],
+        filled: &[ClipboardPayload],
+        contents: &[SystemFormat],
+        record: bool,
+    ) -> bool {
+        let Some(_guard) = ClipboardGuard::open_with_backoff(self.hwnd) else { return false };
         unsafe {
+            // 打开期间别人改不了，归属仍是自己就说明用户没有复制新内容
+            if GetClipboardOwner() != self.hwnd {
+                return false;
+            }
+            // 占位上的“不记入历史”标记只有清空才能去掉
             if EmptyClipboard() == 0 {
-                return None;
+                return false;
             }
-            if !write_payload_already_open(payload) {
-                return None;
+            let mut ok = false;
+            for (format, bytes) in contents {
+                ok |= set_global_bytes(*format, bytes);
             }
-            set_privacy_markers(fmts);
-            Some(GetClipboardSequenceNumber())
+            set_delayed(formats.iter().copied().filter(|f| filled.iter().all(|p| p.format() != *f)));
+            set_markers(RegisteredFormats::get(), record);
+            ok
         }
     }
 }
@@ -368,8 +410,8 @@ fn channel_shift_and_scale(mask: u32) -> Option<(u32, u32)> {
     Some((shift, max_val))
 }
 
-/// 将 Windows `CF_DIB` / `CF_DIBV5` 无损编码为 PNG（支持 24/32 位、`BI_RGB` 与 `BI_BITFIELDS`）。
-pub(crate) fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>> {
+/// 将 Windows `CF_DIB` / `CF_DIBV5` 解码为自顶向下的 RGBA（支持 24/32 位、`BI_RGB` 与 `BI_BITFIELDS`）。
+fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     if dib.len() < 40 {
         bail!("DIB 头部过短");
     }
@@ -488,15 +530,27 @@ pub(crate) fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>> {
             bail!("不支持的 24 位 BI_BITFIELDS DIB");
         }
     }
+    Ok((width, height, rgba))
+}
 
+/// 将 Windows `CF_DIB` / `CF_DIBV5` 无损编码为 PNG。
+pub(crate) fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>> {
+    let (width, height, rgba) = dib_to_rgba(dib)?;
     let mut out = Vec::new();
     {
+        let opaque = rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
         let mut enc = png::Encoder::new(&mut out, width, height);
-        enc.set_color(png::ColorType::Rgba);
+        enc.set_color(if opaque { png::ColorType::Rgb } else { png::ColorType::Rgba });
         enc.set_depth(png::BitDepth::Eight);
         enc.set_compression(png::Compression::Fast);
         let mut writer = enc.write_header().context("写入 PNG 头失败")?;
-        writer.write_image_data(&rgba).context("编码 PNG 失败")?;
+        if opaque {
+            // 照片和截图都不透明，去掉透明通道能明显变小
+            let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
+            writer.write_image_data(&rgb).context("编码 PNG 失败")?;
+        } else {
+            writer.write_image_data(&rgba).context("编码 PNG 失败")?;
+        }
     }
     if out.len() > MAX_CLIPBOARD_IMAGE_WIRE_BYTES {
         bail!("编码后的 PNG 图片超出上限");
@@ -608,7 +662,7 @@ fn read_local_payload(os: &dyn ClipboardOs, format: ClipboardFormat) -> Result<C
         ClipboardFormat::Image => match os.read_image_raw()? {
             RawImage::Png(bytes) => {
                 if bytes.len() > MAX_CLIPBOARD_IMAGE_WIRE_BYTES {
-                    return Err((ClipboardErrorCode::TooLarge, "剪贴板图片超过上限（16 MB）".into()));
+                    return Err((ClipboardErrorCode::TooLarge, "剪贴板图片超过上限".into()));
                 }
                 Ok(ClipboardPayload::ImagePng(bytes))
             }
@@ -616,7 +670,7 @@ fn read_local_payload(os: &dyn ClipboardOs, format: ClipboardFormat) -> Result<C
                 .map(ClipboardPayload::ImagePng)
                 .map_err(|err| {
                     if err.to_string().contains("上限") {
-                        (ClipboardErrorCode::TooLarge, "剪贴板图片超过上限（16 MB）".into())
+                        (ClipboardErrorCode::TooLarge, "剪贴板图片超过上限".into())
                     } else {
                         (ClipboardErrorCode::UnsupportedFormat, "无法转换剪贴板图片格式".into())
                     }
@@ -625,8 +679,174 @@ fn read_local_payload(os: &dyn ClipboardOs, format: ClipboardFormat) -> Result<C
     }
 }
 
+/// 用来判断两份内容是否相同。不同工具写出的换行和图片编码可能不同，所以比较统一换行后的文字和解码后的像素。
+fn text_key(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.replace("\r\n", "\n").hash(&mut hasher);
+    hasher.finish()
+}
+
+fn image_key(dib: &[u8]) -> Option<u64> {
+    let mut hasher = DefaultHasher::new();
+    // 透明度各工具写法不一，不比较
+    if let Some((width, height, pixels)) = plain_bgra(dib) {
+        (width, height).hash(&mut hasher);
+        for row in pixels.chunks_exact(width as usize * 4).rev() {
+            for &[b, g, r, _] in row.as_chunks::<4>().0 {
+                hasher.write(&[r, g, b]);
+            }
+        }
+    } else {
+        let (width, height, rgba) = dib_to_rgba(dib).ok()?;
+        (width, height).hash(&mut hasher);
+        for px in rgba.as_chunks::<4>().0 {
+            hasher.write(&px[..3]);
+        }
+    }
+    Some(hasher.finish())
+}
+
+/// 自底向上的 32 位 `BI_RGB`（[`png_to_dib`] 的输出和多数截图）可以直接读像素，不必先转换出一份。
+fn plain_bgra(dib: &[u8]) -> Option<(u32, u32, &[u8])> {
+    let (header, pixels) = dib.split_at_checked(40)?;
+    let field = |at: usize| u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]);
+    let (width, height) = (field(4), field(8));
+    let in_range = |n: u32| (1..=MAX_CLIPBOARD_IMAGE_DIM).contains(&n);
+    // 14 字节处是位深，16 字节处是压缩方式
+    if field(0) != 40 || header[14..20] != [32, 0, 0, 0, 0, 0] || !in_range(width) || !in_range(height) {
+        return None;
+    }
+    let len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    Some((width, height, pixels.get(..len)?))
+}
+
+/// 剪贴板历史（Win+V）最新一条的内容。
+///
+/// 不直接查询系统历史：被控端以系统服务身份运行，读不到登录用户的历史。
+/// 写占位之前剪贴板里可记入历史的内容，就是历史里最新的一条。
+#[derive(Default)]
+struct HistoryTop {
+    text: Option<u64>,
+    image: Option<u64>,
+}
+
+impl HistoryTop {
+    /// `contents` 是 `filled` 转成的系统格式，图片已在其中解码好。
+    fn of(filled: &[ClipboardPayload], contents: &[SystemFormat]) -> Self {
+        Self {
+            text: filled.iter().find_map(|p| match p {
+                ClipboardPayload::Text(text) => Some(text_key(text)),
+                ClipboardPayload::ImagePng(_) => None,
+            }),
+            image: contents.iter().find(|(format, _)| *format == CF_DIB).and_then(|(_, dib)| image_key(dib)),
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        (self.text.is_some() && self.text == other.text) || (self.image.is_some() && self.image == other.image)
+    }
+}
+
+/// 记住哪些内容两端已经都有，避免来回传，也避免和其他剪贴板同步工具重复写入。
+#[derive(Default)]
+struct SyncedContent {
+    /// 当前剪贴板内容取自远端时的哈希，剪贴板换成别的内容后即清空。
+    recent: RecentHashCache,
+    /// 最近一次写成占位的远端内容，可能还没取回。
+    offered: Option<String>,
+    history_top: HistoryTop,
+}
+
+impl SyncedContent {
+    fn forget(&mut self) {
+        self.recent.clear();
+        self.offered = None;
+    }
+
+    /// 本机刚出现的内容其实来自远端，由输入法等工具改写或抢先同步过来。
+    fn came_from_remote(&mut self, hash: &str, now: Instant) -> bool {
+        self.recent.contains(hash, now) || self.offered.as_deref() == Some(hash)
+    }
+
+    /// 写入远端内容的占位。本机剪贴板里已经是同样的内容时不写，直接算成功。
+    /// 返回是否写了占位，剪贴板忙时为 `None`。
+    fn write_placeholder(
+        &mut self,
+        os: &mut dyn ClipboardOs,
+        formats: &[ClipboardFormat],
+        hash: Option<&str>,
+        now: Instant,
+    ) -> Option<bool> {
+        if hash.is_some_and(|h| self.recent.contains(h, now)) {
+            return Some(false);
+        }
+        let flags = os.inspect_formats()?;
+        if !flags.has_internal && !flags.no_history {
+            let text = if flags.has_text { os.read_text_utf8().ok() } else { None };
+            if formats == [ClipboardFormat::Text]
+                && let (Some(text), Some(hash)) = (&text, hash)
+                && content_hash(text.as_bytes()) == hash
+            {
+                self.forget();
+                self.recent.remember(hash, now);
+                return Some(false);
+            }
+            let image = if flags.has_image && formats.contains(&ClipboardFormat::Image) {
+                os.read_image_raw().ok()
+            } else {
+                None
+            };
+            if flags.has_text || flags.has_image {
+                self.history_top = HistoryTop {
+                    text: text.as_deref().map(text_key),
+                    image: image.and_then(|image| match image {
+                        RawImage::Png(png) => image_key(&png_to_dib(&png).ok()?),
+                        RawImage::Dib(dib) => image_key(&dib),
+                    }),
+                };
+            }
+        }
+        if !os.write_placeholder(formats) {
+            return None;
+        }
+        self.forget();
+        self.offered = hash.map(str::to_owned);
+        Some(true)
+    }
+
+    /// 把新取到的内容并入已写入的内容，重写剪贴板。历史里最新一条已是同样内容时不再记入。
+    fn add_content(
+        &mut self,
+        os: &mut dyn ClipboardOs,
+        formats: &[ClipboardFormat],
+        filled: &mut Vec<ClipboardPayload>,
+        payload: ClipboardPayload,
+        hash: String,
+        now: Instant,
+    ) -> bool {
+        if filled.iter().any(|p| p.format() == payload.format()) {
+            return true;
+        }
+        filled.push(payload);
+        let contents: Vec<_> = filled.iter().flat_map(system_formats).collect();
+        let content = HistoryTop::of(filled, &contents);
+        let record = !content.matches(&self.history_top);
+        let written = os.fill_placeholder(formats, filled, &contents, record);
+        drop(contents);
+        if !written {
+            filled.pop();
+            return false;
+        }
+        if record {
+            self.history_top = content;
+        }
+        self.recent.remember(hash, now);
+        true
+    }
+}
+
 fn probe_text_hash(os: &dyn ClipboardOs, flags: FormatFlags) -> Option<String> {
-    if !flags.has_text {
+    if !flags.supported_formats().contains(&ClipboardFormat::Text) {
         return None;
     }
     let text = os.read_text_utf8().ok()?;
@@ -644,15 +864,12 @@ enum LocalOrigin {
         formats: Vec<ClipboardFormat>,
         content_hash: Option<String>,
     },
-    RemotePlaceholder {
+    Remote {
         session_id: u64,
         remote_seq: u64,
-        expected_os_seq: u32,
         formats: Vec<ClipboardFormat>,
-        cached: Option<ClipboardPayload>,
-    },
-    RemoteMaterialized {
-        cached: ClipboardPayload,
+        /// 已经取到并写入的内容
+        filled: Vec<ClipboardPayload>,
     },
 }
 
@@ -663,9 +880,16 @@ struct PendingRemoteOffer {
     content_hash: Option<String>,
 }
 
+/// 最近一次从远程窗口切回本机。
+struct LastBlur {
+    session_id: u64,
+    at: Instant,
+    /// 当时（或之后自己写完占位时）的系统剪贴板序号。对不上说明本机已有新内容，哪怕通知还没处理到。
+    os_seq: u32,
+}
+
 struct ControllerSessionEntry {
     tx: mpsc::Sender<ClientClipboardEvent>,
-    on_status: Arc<dyn Fn(&str) + Send + Sync>,
     active: bool,
     pending_remote_offer: Option<PendingRemoteOffer>,
     last_sent_local_seq: Option<u64>,
@@ -677,8 +901,9 @@ pub(crate) struct ControllerClipboardCore {
     origin: LocalOrigin,
     last_seen_os_seq: u32,
     focused_session: Option<u64>,
+    last_blurred: Option<LastBlur>,
     sessions: HashMap<u64, ControllerSessionEntry>,
-    recent_hashes: RecentHashCache,
+    synced: SyncedContent,
 }
 
 impl ControllerClipboardCore {
@@ -688,20 +913,15 @@ impl ControllerClipboardCore {
             origin: LocalOrigin::None,
             last_seen_os_seq: initial_os_seq,
             focused_session: None,
+            last_blurred: None,
             sessions: HashMap::new(),
-            recent_hashes: RecentHashCache::default(),
+            synced: SyncedContent::default(),
         }
     }
 
-    pub fn register(
-        &mut self,
-        session_id: u64,
-        tx: mpsc::Sender<ClientClipboardEvent>,
-        on_status: Arc<dyn Fn(&str) + Send + Sync>,
-    ) {
+    pub fn register(&mut self, session_id: u64, tx: mpsc::Sender<ClientClipboardEvent>) {
         self.sessions.insert(session_id, ControllerSessionEntry {
             tx,
-            on_status,
             active: false,
             pending_remote_offer: None,
             last_sent_local_seq: None,
@@ -725,10 +945,12 @@ impl ControllerClipboardCore {
         }
     }
 
-    pub fn notify_status(&self, session_id: u64, kind: ClipboardStatusKind, message: String) {
-        let _ = kind;
-        if let Some(entry) = self.sessions.get(&session_id) {
-            (entry.on_status)(&message);
+    /// 本机剪贴板有了更新的内容：较早的远端条目作废，不能在失焦时再盖上去。
+    fn local_content_changed(&mut self) {
+        self.synced.forget();
+        self.last_blurred = None;
+        for entry in self.sessions.values_mut() {
+            entry.pending_remote_offer = None;
         }
     }
 
@@ -740,7 +962,7 @@ impl ControllerClipboardCore {
             return Some((seq, formats.clone(), content_hash.clone()));
         }
         let flags = os.inspect_formats()?;
-        if flags.has_internal || flags.has_hdrop || flags.has_exclude {
+        if flags.has_internal || flags.has_exclude {
             return None;
         }
         let formats = flags.supported_formats();
@@ -748,6 +970,7 @@ impl ControllerClipboardCore {
             return None;
         }
         let hash = probe_text_hash(os, flags);
+        self.local_content_changed();
         let seq = self.next_local_seq;
         self.next_local_seq += 1;
         self.last_seen_os_seq = os_seq;
@@ -783,18 +1006,44 @@ impl ControllerClipboardCore {
         seq: u64,
         formats: Vec<ClipboardFormat>,
         content_hash: Option<String>,
+        os: &mut dyn ClipboardOs,
         now: Instant,
     ) {
-        if let Some(hash) = content_hash.as_deref()
-            && self.recent_hashes.contains(hash, now)
-        {
-            return;
-        }
         let Some(entry) = self.sessions.get_mut(&session_id) else { return };
         if !entry.active || formats.is_empty() {
             return;
         }
         entry.pending_remote_offer = Some(PendingRemoteOffer { seq, formats, content_hash });
+        if self.focused_session.is_none()
+            && let Some(blur) = &self.last_blurred
+            && blur.session_id == session_id
+            && now.saturating_duration_since(blur.at) < LATE_OFFER_GRACE
+            && blur.os_seq == os.sequence_number()
+        {
+            let at = blur.at;
+            self.publish_pending(session_id, os, now);
+            self.last_blurred = Some(LastBlur { session_id, at, os_seq: os.sequence_number() });
+        }
+    }
+
+    fn publish_pending(&mut self, session_id: u64, os: &mut dyn ClipboardOs, now: Instant) {
+        let Some(entry) = self.sessions.get_mut(&session_id) else { return };
+        let Some(offer) = entry.pending_remote_offer.take() else { return };
+        if !entry.active {
+            return;
+        }
+        match self.synced.write_placeholder(os, &offer.formats, offer.content_hash.as_deref(), now) {
+            Some(true) => {
+                self.origin = LocalOrigin::Remote {
+                    session_id,
+                    remote_seq: offer.seq,
+                    formats: offer.formats,
+                    filled: Vec::new(),
+                };
+            }
+            Some(false) => {}
+            None => entry.pending_remote_offer = Some(offer),
+        }
     }
 
     pub fn on_remote_cancel(&mut self, session_id: u64, seq: u64) {
@@ -805,7 +1054,7 @@ impl ControllerClipboardCore {
         }
         if matches!(
             &self.origin,
-            LocalOrigin::RemotePlaceholder { session_id: s, remote_seq, .. }
+            LocalOrigin::Remote { session_id: s, remote_seq, .. }
             if *s == session_id && *remote_seq == seq
         ) {
             self.origin = LocalOrigin::None;
@@ -836,34 +1085,13 @@ impl ControllerClipboardCore {
         if self.focused_session == Some(session_id) {
             self.focused_session = None;
         }
-        let offer = {
-            let Some(entry) = self.sessions.get_mut(&session_id) else { return };
-            if !entry.active {
-                entry.pending_remote_offer = None;
-                return;
-            }
-            entry.pending_remote_offer.take()
-        };
-        let Some(offer) = offer else { return };
-        if let Some(hash) = offer.content_hash.as_deref()
-            && self.recent_hashes.contains(hash, now)
-        {
-            return;
-        }
-        if let Some(expected_os_seq) = os.write_delayed_placeholder(&offer.formats) {
-            self.last_seen_os_seq = expected_os_seq;
-            self.origin = LocalOrigin::RemotePlaceholder {
-                session_id,
-                remote_seq: offer.seq,
-                expected_os_seq,
-                formats: offer.formats,
-                cached: None,
-            };
-        }
+        self.publish_pending(session_id, os, now);
+        self.last_blurred = Some(LastBlur { session_id, at: now, os_seq: os.sequence_number() });
     }
 
+    /// 占位被其他程序的新内容替换。自己换占位时的回调在窗口过程里就被忽略，不会到这里。
     pub fn on_destroy_clipboard(&mut self) {
-        if let LocalOrigin::RemotePlaceholder { session_id, remote_seq, .. } = &self.origin {
+        if let LocalOrigin::Remote { session_id, remote_seq, .. } = &self.origin {
             if let Some(entry) = self.sessions.get(session_id) {
                 let _ = entry.tx.try_send(ClientClipboardEvent::LocalOverride {
                     cancelled_remote_seq: *remote_seq,
@@ -873,35 +1101,42 @@ impl ControllerClipboardCore {
         }
     }
 
-    pub fn on_clipboard_updated(&mut self, os: &dyn ClipboardOs, now: Instant) {
+    /// 返回 `false` 表示剪贴板正被占用、没能查看，需要稍后再试。
+    pub fn on_clipboard_updated(&mut self, os: &dyn ClipboardOs, now: Instant) -> bool {
         let os_seq = os.sequence_number();
         if os_seq == self.last_seen_os_seq {
-            return;
+            return true;
         }
-        let Some(flags) = os.inspect_formats() else { return };
-        if flags.has_internal {
+        let Some(flags) = os.inspect_formats() else { return false };
+        if flags.has_internal && matches!(self.origin, LocalOrigin::Remote { .. }) {
+            // 自己写的占位或补写的内容
             self.last_seen_os_seq = os_seq;
-            return;
-        }
-        if flags.has_hdrop || flags.has_exclude {
-            self.last_seen_os_seq = os_seq;
-            self.origin = LocalOrigin::None;
-            return;
+            return true;
         }
         let formats = flags.supported_formats();
-        if formats.is_empty() {
+        if flags.has_internal || flags.has_exclude || formats.is_empty() {
+            diag::log!(
+                "clipboard: local copy not synced files={} image={} excluded={} from_ggyc={}",
+                flags.has_hdrop, flags.has_image, flags.has_exclude, flags.has_internal
+            );
             self.last_seen_os_seq = os_seq;
             self.origin = LocalOrigin::None;
-            return;
+            self.local_content_changed();
+            return true;
         }
         let hash = probe_text_hash(os, flags);
         if let Some(h) = hash.as_deref()
-            && self.recent_hashes.contains(h, now)
+            && (self.synced.came_from_remote(h, now)
+                || self.sessions.values().any(|entry| {
+                    entry.pending_remote_offer.as_ref().and_then(|o| o.content_hash.as_deref()) == Some(h)
+                }))
         {
-            // 微信/豆包输入法把刚同步的内容重新写回剪贴板：命中滑窗直接丢弃防乒乓。
+            // 输入法等工具改写了刚同步的内容，或抢先把远端的内容同步了过来：不是用户新复制的，不回传。
             self.last_seen_os_seq = os_seq;
-            return;
+            self.origin = LocalOrigin::None;
+            return true;
         }
+        self.local_content_changed();
         let seq = self.next_local_seq;
         self.next_local_seq += 1;
         self.last_seen_os_seq = os_seq;
@@ -919,36 +1154,24 @@ impl ControllerClipboardCore {
         {
             entry.last_sent_local_seq = Some(seq);
         }
+        true
     }
 
-    /// 非阻塞响应 `WM_RENDERFORMAT`：缓存命中返回数据立刻写，未命中触发异步拉取并返回 `None`。
-    pub fn on_render_format(&mut self, format: ClipboardFormat) -> Option<ClipboardPayload> {
-        match &self.origin {
-            LocalOrigin::RemoteMaterialized { cached, .. } if cached.format() == format => {
-                Some(cached.clone())
-            }
-            LocalOrigin::RemotePlaceholder { session_id, remote_seq, cached, formats, .. } => {
-                if let Some(payload) = cached.as_ref()
-                    && payload.format() == format
-                {
-                    return Some(payload.clone());
-                }
-                if formats.contains(&format)
-                    && let Some(entry) = self.sessions.get(session_id)
-                    && entry.active
-                {
-                    let _ = entry.tx.try_send(ClientClipboardEvent::FetchRequested {
-                        remote_seq: *remote_seq,
-                        format,
-                    });
-                }
-                None
-            }
-            _ => None,
+    /// 响应 `WM_RENDERFORMAT`：占位还没有内容，只发起后台拉取，不等待。
+    pub fn on_render_format(&mut self, format: ClipboardFormat) {
+        if let LocalOrigin::Remote { session_id, remote_seq, formats, .. } = &self.origin
+            && formats.contains(&format)
+            && let Some(entry) = self.sessions.get(session_id)
+            && entry.active
+        {
+            let _ = entry.tx.try_send(ClientClipboardEvent::FetchRequested {
+                remote_seq: *remote_seq,
+                format,
+            });
         }
     }
 
-    /// 后台拉取完成后的安全写回：核对会话仍启用、仍为同一占位且 `sequence_number` 未被用户改写。
+    /// 后台拉取完成后的安全写回：核对会话仍启用、仍为同一占位且未被用户改写。
     pub fn complete_remote_fetch(
         &mut self,
         session_id: u64,
@@ -962,21 +1185,12 @@ impl ControllerClipboardCore {
         if !entry.active {
             return false;
         }
-        let expected_os_seq = match &self.origin {
-            LocalOrigin::RemotePlaceholder { session_id: s, remote_seq: r, expected_os_seq, .. }
-                if *s == session_id && *r == remote_seq => *expected_os_seq,
-            _ => return false,
-        };
-        if os.sequence_number() != expected_os_seq {
-            return false;
-        }
-        let Some(new_os_seq) = os.write_materialized(&payload) else {
+        let LocalOrigin::Remote { session_id: s, remote_seq: r, formats, filled } = &mut self.origin else {
             return false;
         };
-        self.last_seen_os_seq = new_os_seq;
-        self.recent_hashes.remember(hash, now);
-        self.origin = LocalOrigin::RemoteMaterialized { cached: payload };
-        true
+        *s == session_id
+            && *r == remote_seq
+            && self.synced.add_content(os, formats, filled, payload, hash, now)
     }
 
     pub fn read_local(
@@ -1009,14 +1223,11 @@ enum HostOrigin {
         seq: u64,
         os_seq: u32,
     },
-    RemotePlaceholder {
+    Remote {
         remote_seq: u64,
-        expected_os_seq: u32,
         formats: Vec<ClipboardFormat>,
-        cached: Option<ClipboardPayload>,
-    },
-    RemoteMaterialized {
-        cached: ClipboardPayload,
+        /// 已经取到并写入的内容
+        filled: Vec<ClipboardPayload>,
     },
 }
 
@@ -1027,7 +1238,7 @@ pub(crate) struct HostClipboardCore {
     origin: HostOrigin,
     last_seen_os_seq: u32,
     tx: mpsc::Sender<HostClipboardEvent>,
-    recent_hashes: RecentHashCache,
+    synced: SyncedContent,
 }
 
 impl HostClipboardCore {
@@ -1039,17 +1250,16 @@ impl HostClipboardCore {
             origin: HostOrigin::None,
             last_seen_os_seq: initial_os_seq,
             tx,
-            recent_hashes: RecentHashCache::default(),
+            synced: SyncedContent::default(),
         }
     }
 
     pub fn set_enabled(&mut self, enabled: bool, os: &dyn ClipboardOs) {
         self.enabled = enabled;
         self.last_seen_os_seq = os.sequence_number();
-        if !enabled {
-            if matches!(self.origin, HostOrigin::RemotePlaceholder { .. }) {
-                self.origin = HostOrigin::None;
-            }
+        self.synced.forget();
+        if !enabled && matches!(self.origin, HostOrigin::Remote { .. }) {
+            self.origin = HostOrigin::None;
         }
     }
 
@@ -1059,7 +1269,8 @@ impl HostClipboardCore {
         }
         self.desktop_available = avail;
         self.last_seen_os_seq = os.sequence_number();
-        if !avail && matches!(self.origin, HostOrigin::RemotePlaceholder { .. }) {
+        self.synced.forget();
+        if !avail && matches!(self.origin, HostOrigin::Remote { .. }) {
             self.origin = HostOrigin::None;
         }
         let _ = self.tx.try_send(HostClipboardEvent::DesktopAvailable(avail));
@@ -1076,24 +1287,14 @@ impl HostClipboardCore {
         if !self.enabled || !self.desktop_available || formats.is_empty() {
             return;
         }
-        if let Some(h) = content_hash.as_deref()
-            && self.recent_hashes.contains(h, now)
-        {
-            return;
-        }
-        if let Some(expected_os_seq) = os.write_delayed_placeholder(&formats) {
-            self.last_seen_os_seq = expected_os_seq;
-            self.origin = HostOrigin::RemotePlaceholder {
-                remote_seq: seq,
-                expected_os_seq,
-                formats,
-                cached: None,
-            };
+        if self.synced.write_placeholder(os, &formats, content_hash.as_deref(), now) == Some(true) {
+            self.origin = HostOrigin::Remote { remote_seq: seq, formats, filled: Vec::new() };
         }
     }
 
+    /// 占位被其他程序的新内容替换。自己换占位时的回调在窗口过程里就被忽略，不会到这里。
     pub fn on_destroy_clipboard(&mut self) {
-        if let HostOrigin::RemotePlaceholder { remote_seq, .. } = self.origin {
+        if let HostOrigin::Remote { remote_seq, .. } = self.origin {
             let _ = self.tx.try_send(HostClipboardEvent::LocalOverride {
                 cancelled_remote_seq: remote_seq,
             });
@@ -1101,37 +1302,41 @@ impl HostClipboardCore {
         }
     }
 
-    pub fn on_clipboard_updated(&mut self, os: &dyn ClipboardOs, now: Instant) {
+    /// 返回 `false` 表示剪贴板正被占用、没能查看，需要稍后再试。
+    pub fn on_clipboard_updated(&mut self, os: &dyn ClipboardOs, now: Instant) -> bool {
         if !self.enabled || !self.desktop_available {
-            return;
+            return true;
         }
         let os_seq = os.sequence_number();
         if os_seq == self.last_seen_os_seq {
-            return;
+            return true;
         }
-        let Some(flags) = os.inspect_formats() else { return };
-        if flags.has_internal {
+        let Some(flags) = os.inspect_formats() else { return false };
+        if flags.has_internal && matches!(self.origin, HostOrigin::Remote { .. }) {
+            // 自己写的占位或补写的内容
             self.last_seen_os_seq = os_seq;
-            return;
-        }
-        if flags.has_hdrop || flags.has_exclude {
-            self.last_seen_os_seq = os_seq;
-            self.origin = HostOrigin::None;
-            return;
+            return true;
         }
         let formats = flags.supported_formats();
-        if formats.is_empty() {
+        if flags.has_internal || flags.has_exclude || formats.is_empty() {
+            diag::log!(
+                "clipboard: local copy not synced files={} image={} excluded={} from_ggyc={}",
+                flags.has_hdrop, flags.has_image, flags.has_exclude, flags.has_internal
+            );
             self.last_seen_os_seq = os_seq;
             self.origin = HostOrigin::None;
-            return;
+            self.synced.forget();
+            return true;
         }
         let hash = probe_text_hash(os, flags);
         if let Some(h) = hash.as_deref()
-            && self.recent_hashes.contains(h, now)
+            && self.synced.came_from_remote(h, now)
         {
             self.last_seen_os_seq = os_seq;
-            return;
+            self.origin = HostOrigin::None;
+            return true;
         }
+        self.synced.forget();
         let seq = self.next_local_seq;
         self.next_local_seq += 1;
         self.last_seen_os_seq = os_seq;
@@ -1141,31 +1346,17 @@ impl HostClipboardCore {
             formats,
             content_hash: hash,
         });
+        true
     }
 
-    pub fn on_render_format(&mut self, format: ClipboardFormat) -> Option<ClipboardPayload> {
-        if !self.enabled || !self.desktop_available {
-            return None;
-        }
-        match &self.origin {
-            HostOrigin::RemoteMaterialized { cached } if cached.format() == format => {
-                Some(cached.clone())
-            }
-            HostOrigin::RemotePlaceholder { remote_seq, formats, cached, .. } => {
-                if let Some(payload) = cached.as_ref()
-                    && payload.format() == format
-                {
-                    return Some(payload.clone());
-                }
-                if formats.contains(&format) {
-                    let _ = self.tx.try_send(HostClipboardEvent::FetchRequested {
-                        remote_seq: *remote_seq,
-                        format,
-                    });
-                }
-                None
-            }
-            _ => None,
+    /// 响应 `WM_RENDERFORMAT`：占位还没有内容，只发起后台拉取，不等待。
+    pub fn on_render_format(&mut self, format: ClipboardFormat) {
+        if self.enabled
+            && self.desktop_available
+            && let HostOrigin::Remote { remote_seq, formats, .. } = &self.origin
+            && formats.contains(&format)
+        {
+            let _ = self.tx.try_send(HostClipboardEvent::FetchRequested { remote_seq: *remote_seq, format });
         }
     }
 
@@ -1180,22 +1371,8 @@ impl HostClipboardCore {
         if !self.enabled || !self.desktop_available {
             return false;
         }
-        let expected_os_seq = match &self.origin {
-            HostOrigin::RemotePlaceholder { remote_seq: r, expected_os_seq, .. } if *r == remote_seq => {
-                *expected_os_seq
-            }
-            _ => return false,
-        };
-        if os.sequence_number() != expected_os_seq {
-            return false;
-        }
-        let Some(new_os_seq) = os.write_materialized(&payload) else {
-            return false;
-        };
-        self.last_seen_os_seq = new_os_seq;
-        self.recent_hashes.remember(hash, now);
-        self.origin = HostOrigin::RemoteMaterialized { cached: payload };
-        true
+        let HostOrigin::Remote { remote_seq: r, formats, filled } = &mut self.origin else { return false };
+        *r == remote_seq && self.synced.add_content(os, formats, filled, payload, hash, now)
     }
 
     pub fn read_local(
@@ -1246,15 +1423,90 @@ enum CtrlThreadCmd {
     },
 }
 
+/// 剪贴板被占用时的重试次数，每次收到新的变化通知后重新计。
+#[derive(Default)]
+struct BusyRetry(u32);
+
+impl BusyRetry {
+    /// 查完一次后多久再查，不用再查时为 `None`。
+    fn retry_after(&mut self, done: bool) -> Option<u32> {
+        if done {
+            self.0 = 0;
+            return None;
+        }
+        if self.0 >= BUSY_RETRY_MAX {
+            diag::warn!("clipboard: still held by another program, skipping this change");
+            return None;
+        }
+        let delay = BUSY_RETRY_MS << self.0;
+        self.0 += 1;
+        Some(delay)
+    }
+}
+
 struct CtrlWorkerState {
     os: Win32ClipboardOs,
     core: Arc<Mutex<ControllerClipboardCore>>,
     rx: std::sync::mpsc::Receiver<CtrlThreadCmd>,
+    busy: BusyRetry,
+}
+
+impl CtrlWorkerState {
+    fn core(&self) -> std::sync::MutexGuard<'_, ControllerClipboardCore> {
+        self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 执行一条排队的命令，队列为空时返回 `false`。
+    fn run_next(&mut self) -> bool {
+        let Ok(cmd) = self.rx.try_recv() else { return false };
+        let now = Instant::now();
+        let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        let os = &mut self.os;
+        match cmd {
+            CtrlThreadCmd::FocusGained { session_id } => core.on_focus_gained(session_id),
+            CtrlThreadCmd::FocusLost { session_id } => core.on_focus_lost(session_id, os, now),
+            CtrlThreadCmd::RemoteOffer { session_id, seq, formats, content_hash } => {
+                core.on_remote_offer(session_id, seq, formats, content_hash, os, now);
+            }
+            CtrlThreadCmd::CompleteFetch { session_id, seq, payload, hash, reply } => {
+                let _ = reply.send(core.complete_remote_fetch(session_id, seq, payload, hash, os, now));
+            }
+            CtrlThreadCmd::InitialOffer { session_id, reply } => {
+                let _ = reply.send(core.initial_offer(session_id, os));
+            }
+            CtrlThreadCmd::ReadLocal { session_id, seq, format, reply } => {
+                let _ = reply.send(core.read_local(session_id, seq, format, os));
+            }
+        }
+        true
+    }
 }
 
 thread_local! {
     static CTRL_STATE: std::cell::RefCell<Option<CtrlWorkerState>> = const { std::cell::RefCell::new(None) };
     static HOST_STATE: std::cell::RefCell<Option<HostWorkerState>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 在窗口过程里取用线程状态。
+///
+/// 清空或读取剪贴板时，系统可能同步回调同一个窗口，此时状态正被外层占用。这类回调直接忽略：
+/// 要么是自己换掉自己的占位，要么是读到自己尚无内容的占位，都没有要处理的事。
+/// panic 也在这里截住，否则会越过系统回调的边界，让整个远控进程中止。
+fn with_state<S, R>(
+    state: &'static std::thread::LocalKey<std::cell::RefCell<Option<S>>>,
+    f: impl FnOnce(&mut S) -> R,
+) -> Option<R> {
+    state.with(|cell| {
+        let mut guard = cell.try_borrow_mut().ok()?;
+        let st = guard.as_mut()?;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(st))) {
+            Ok(out) => Some(out),
+            Err(_) => {
+                diag::warn!("clipboard: handler panicked, request dropped");
+                None
+            }
+        }
+    })
 }
 
 fn format_from_wm_render(wparam: WPARAM) -> Option<ClipboardFormat> {
@@ -1272,37 +1524,28 @@ fn format_from_wm_render(wparam: WPARAM) -> Option<ClipboardFormat> {
 unsafe extern "system" fn ctrl_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLIPBOARDUPDATE => {
+            with_state(&CTRL_STATE, |st| st.busy = BusyRetry::default());
             unsafe { SetTimer(hwnd, TIMER_DEBOUNCE, DEBOUNCE_MS, None) };
             return 0;
         }
         WM_DESTROYCLIPBOARD => {
-            CTRL_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.core.lock().unwrap_or_else(|e| e.into_inner()).on_destroy_clipboard();
-                }
-            });
+            with_state(&CTRL_STATE, |st| st.core().on_destroy_clipboard());
             return 0;
         }
         WM_TIMER if wparam == TIMER_DEBOUNCE => {
             unsafe { KillTimer(hwnd, TIMER_DEBOUNCE) };
-            CTRL_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.core.lock().unwrap_or_else(|e| e.into_inner()).on_clipboard_updated(&st.os, Instant::now());
-                }
+            let retry = with_state(&CTRL_STATE, |st| {
+                let done = st.core().on_clipboard_updated(&st.os, Instant::now());
+                st.busy.retry_after(done)
             });
+            if let Some(delay) = retry.flatten() {
+                unsafe { SetTimer(hwnd, TIMER_DEBOUNCE, delay, None) };
+            }
             return 0;
         }
         WM_RENDERFORMAT => {
             if let Some(fmt) = format_from_wm_render(wparam) {
-                let cached = CTRL_STATE.with(|cell| {
-                    cell.borrow_mut()
-                        .as_mut()
-                        .and_then(|st| st.core.lock().unwrap_or_else(|e| e.into_inner()).on_render_format(fmt))
-                });
-                if let Some(payload) = cached {
-                    // 仅在内存缓存命中时直接写入；未命中立即返回空，绝不等待网络
-                    unsafe { let _ = write_payload_already_open(&payload); }
-                }
+                with_state(&CTRL_STATE, |st| st.core().on_render_format(fmt));
             }
             return 0;
         }
@@ -1311,40 +1554,7 @@ unsafe extern "system" fn ctrl_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             return 0;
         }
         WM_APP_RUN_CMD => {
-            CTRL_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    while let Ok(cmd) = st.rx.try_recv() {
-                        match cmd {
-                            CtrlThreadCmd::FocusGained { session_id } => {
-                                st.core.lock().unwrap_or_else(|e| e.into_inner()).on_focus_gained(session_id);
-                            }
-                            CtrlThreadCmd::FocusLost { session_id } => {
-                                st.core.lock().unwrap_or_else(|e| e.into_inner())
-                                    .on_focus_lost(session_id, &mut st.os, Instant::now());
-                            }
-                            CtrlThreadCmd::RemoteOffer { session_id, seq, formats, content_hash } => {
-                                st.core.lock().unwrap_or_else(|e| e.into_inner())
-                                    .on_remote_offer(session_id, seq, formats, content_hash, Instant::now());
-                            }
-                            CtrlThreadCmd::CompleteFetch { session_id, seq, payload, hash, reply } => {
-                                let ok = st.core.lock().unwrap_or_else(|e| e.into_inner())
-                                    .complete_remote_fetch(session_id, seq, payload, hash, &mut st.os, Instant::now());
-                                let _ = reply.send(ok);
-                            }
-                            CtrlThreadCmd::InitialOffer { session_id, reply } => {
-                                let offer = st.core.lock().unwrap_or_else(|e| e.into_inner())
-                                    .initial_offer(session_id, &st.os);
-                                let _ = reply.send(offer);
-                            }
-                            CtrlThreadCmd::ReadLocal { session_id, seq, format, reply } => {
-                                let res = st.core.lock().unwrap_or_else(|e| e.into_inner())
-                                    .read_local(session_id, seq, format, &st.os);
-                                let _ = reply.send(res);
-                            }
-                        }
-                    }
-                }
-            });
+            while with_state(&CTRL_STATE, CtrlWorkerState::run_next) == Some(true) {}
             return 0;
         }
         WM_APP_STOP => {
@@ -1423,6 +1633,7 @@ impl ControllerClipboardHub {
                         os: Win32ClipboardOs { hwnd },
                         core: core.clone(),
                         rx: cmd_rx,
+                        busy: BusyRetry::default(),
                     });
                 });
                 let _ = ready_tx.send(Some((hwnd as usize, core)));
@@ -1450,13 +1661,10 @@ impl ControllerClipboardHub {
         unsafe { PostMessageW(self.hwnd, WM_APP_RUN_CMD, 0, 0) != 0 }
     }
 
-    pub fn register_session(
-        &'static self,
-        on_status: Arc<dyn Fn(&str) + Send + Sync>,
-    ) -> (WinClientClipboardControl, Box<dyn ClientClipboardSession>) {
+    pub fn register_session(&'static self) -> (WinClientClipboardControl, Box<dyn ClientClipboardSession>) {
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         let (ev_tx, ev_rx) = mpsc::channel(32);
-        self.core.lock().unwrap_or_else(|e| e.into_inner()).register(session_id, ev_tx, on_status);
+        self.core.lock().unwrap_or_else(|e| e.into_inner()).register(session_id, ev_tx);
         let ctrl = WinClientClipboardControl { hub: self, session_id };
         let session = Box::new(WinClientClipboardSession {
             hub: self,
@@ -1554,10 +1762,6 @@ impl ClientClipboardSession for WinClientClipboardSession {
     fn set_sync_active(&self, active: bool) {
         self.hub.core.lock().unwrap_or_else(|e| e.into_inner()).set_sync_active(self.session_id, active);
     }
-
-    fn notify_status(&self, kind: ClipboardStatusKind, message: String) {
-        self.hub.core.lock().unwrap_or_else(|e| e.into_inner()).notify_status(self.session_id, kind, message);
-    }
 }
 
 // ---------- Win32 STA 消息窗口：被控端每会话独立实例 ----------
@@ -1578,79 +1782,84 @@ enum HostThreadCmd {
     },
 }
 
+/// 剪贴板测试跑在没有输入桌面的独立窗口站里，那里视为可用。
+fn desktop_available() -> bool {
+    #[cfg(test)]
+    if std::env::var_os(real_clipboard::ISOLATED).is_some() {
+        return true;
+    }
+    crate::desktop::is_default_input_desktop()
+}
+
 struct HostWorkerState {
     os: Win32ClipboardOs,
     core: HostClipboardCore,
     rx: std::sync::mpsc::Receiver<HostThreadCmd>,
     desktop_ok: Arc<AtomicBool>,
+    busy: BusyRetry,
+}
+
+impl HostWorkerState {
+    /// 执行一条排队的命令，队列为空时返回 `false`。
+    fn run_next(&mut self) -> bool {
+        let Ok(cmd) = self.rx.try_recv() else { return false };
+        let now = Instant::now();
+        let (core, os) = (&mut self.core, &mut self.os);
+        match cmd {
+            HostThreadCmd::SetEnabled(on) => core.set_enabled(on, os),
+            HostThreadCmd::SetRemoteOffer { seq, formats, content_hash } => {
+                core.set_remote_offer(seq, formats, content_hash, os, now);
+            }
+            HostThreadCmd::CompleteFetch { seq, payload, hash, reply } => {
+                let _ = reply.send(core.complete_remote_fetch(seq, payload, hash, os, now));
+            }
+            HostThreadCmd::ReadLocal { seq, format, reply } => {
+                let _ = reply.send(core.read_local(seq, format, os));
+            }
+        }
+        true
+    }
 }
 
 unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLIPBOARDUPDATE => {
+            with_state(&HOST_STATE, |st| st.busy = BusyRetry::default());
             unsafe { SetTimer(hwnd, TIMER_DEBOUNCE, DEBOUNCE_MS, None) };
             return 0;
         }
         WM_DESTROYCLIPBOARD => {
-            HOST_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.core.on_destroy_clipboard();
-                }
-            });
+            with_state(&HOST_STATE, |st| st.core.on_destroy_clipboard());
             return 0;
         }
         WM_TIMER if wparam == TIMER_DEBOUNCE => {
             unsafe { KillTimer(hwnd, TIMER_DEBOUNCE) };
-            HOST_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.core.on_clipboard_updated(&st.os, Instant::now());
-                }
+            let retry = with_state(&HOST_STATE, |st| {
+                let done = st.core.on_clipboard_updated(&st.os, Instant::now());
+                st.busy.retry_after(done)
             });
+            if let Some(delay) = retry.flatten() {
+                unsafe { SetTimer(hwnd, TIMER_DEBOUNCE, delay, None) };
+            }
             return 0;
         }
         WM_TIMER if wparam == TIMER_DESKTOP => {
-            let avail = crate::desktop::is_default_input_desktop();
-            HOST_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.desktop_ok.store(avail, Ordering::Release);
-                    st.core.on_desktop_available(avail, &st.os);
-                }
+            let avail = desktop_available();
+            with_state(&HOST_STATE, |st| {
+                st.desktop_ok.store(avail, Ordering::Release);
+                st.core.on_desktop_available(avail, &st.os);
             });
             return 0;
         }
         WM_RENDERFORMAT => {
             if let Some(fmt) = format_from_wm_render(wparam) {
-                let cached = HOST_STATE.with(|cell| {
-                    cell.borrow_mut().as_mut().and_then(|st| st.core.on_render_format(fmt))
-                });
-                if let Some(payload) = cached {
-                    unsafe { let _ = write_payload_already_open(&payload); }
-                }
+                with_state(&HOST_STATE, |st| st.core.on_render_format(fmt));
             }
             return 0;
         }
         WM_RENDERALLFORMATS => return 0,
         WM_APP_RUN_CMD => {
-            HOST_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    while let Ok(cmd) = st.rx.try_recv() {
-                        match cmd {
-                            HostThreadCmd::SetEnabled(on) => st.core.set_enabled(on, &st.os),
-                            HostThreadCmd::SetRemoteOffer { seq, formats, content_hash } => {
-                                st.core.set_remote_offer(seq, formats, content_hash, &mut st.os, Instant::now());
-                            }
-                            HostThreadCmd::CompleteFetch { seq, payload, hash, reply } => {
-                                let ok = st.core.complete_remote_fetch(seq, payload, hash, &mut st.os, Instant::now());
-                                let _ = reply.send(ok);
-                            }
-                            HostThreadCmd::ReadLocal { seq, format, reply } => {
-                                let res = st.core.read_local(seq, format, &st.os);
-                                let _ = reply.send(res);
-                            }
-                        }
-                    }
-                }
-            });
+            while with_state(&HOST_STATE, HostWorkerState::run_next) == Some(true) {}
             return 0;
         }
         WM_APP_STOP => {
@@ -1683,7 +1892,7 @@ impl WinHostClipboardSession {
         let (ev_tx, ev_rx) = mpsc::channel(32);
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Option<usize>>();
-        let desktop_ok = Arc::new(AtomicBool::new(crate::desktop::is_default_input_desktop()));
+        let desktop_ok = Arc::new(AtomicBool::new(desktop_available()));
         let desk_flag = desktop_ok.clone();
 
         let thread = std::thread::Builder::new()
@@ -1722,7 +1931,7 @@ impl WinHostClipboardSession {
                     return;
                 }
                 SetTimer(hwnd, TIMER_DESKTOP, DESKTOP_CHECK_MS, None);
-                let initial_desktop = crate::desktop::is_default_input_desktop();
+                let initial_desktop = desktop_available();
                 desk_flag.store(initial_desktop, Ordering::Release);
                 HOST_STATE.with(|cell| {
                     *cell.borrow_mut() = Some(HostWorkerState {
@@ -1730,6 +1939,7 @@ impl WinHostClipboardSession {
                         core: HostClipboardCore::new(GetClipboardSequenceNumber(), initial_desktop, ev_tx),
                         rx: cmd_rx,
                         desktop_ok: desk_flag,
+                        busy: BusyRetry::default(),
                     });
                 });
                 let _ = ready_tx.send(Some(hwnd as usize));
@@ -1819,8 +2029,11 @@ mod tests {
         flags: FormatFlags,
         text: Option<String>,
         image: Option<Vec<u8>>,
+        /// 当前占位是不是引擎自己写的
+        owned: bool,
+        /// 每次写入真实内容时是否允许记入历史
+        recorded: Vec<bool>,
         placeholder_writes: Vec<Vec<ClipboardFormat>>,
-        materialized: Vec<ClipboardPayload>,
     }
 
     impl FakeOs {
@@ -1830,13 +2043,15 @@ mod tests {
                 flags: FormatFlags::default(),
                 text: None,
                 image: None,
+                owned: false,
+                recorded: Vec::new(),
                 placeholder_writes: Vec::new(),
-                materialized: Vec::new(),
             }
         }
 
         fn user_copy_text(&mut self, s: &str) {
             self.seq += 1;
+            self.owned = false;
             self.text = Some(s.into());
             self.image = None;
             self.flags = FormatFlags { has_text: true, ..Default::default() };
@@ -1852,8 +2067,9 @@ mod tests {
         fn read_image_raw(&self) -> Result<RawImage, (ClipboardErrorCode, String)> {
             self.image.clone().map(RawImage::Png).ok_or_else(|| (ClipboardErrorCode::Stale, "empty".into()))
         }
-        fn write_delayed_placeholder(&mut self, formats: &[ClipboardFormat]) -> Option<u32> {
+        fn write_placeholder(&mut self, formats: &[ClipboardFormat]) -> bool {
             self.seq += 1;
+            self.owned = true;
             self.text = None;
             self.image = None;
             self.flags = FormatFlags {
@@ -1862,26 +2078,32 @@ mod tests {
                 has_internal: true,
                 has_exclude: true,
                 has_hdrop: false,
+                no_history: true,
             };
             self.placeholder_writes.push(formats.to_vec());
-            Some(self.seq)
+            true
         }
-        fn write_materialized(&mut self, payload: &ClipboardPayload) -> Option<u32> {
+        fn fill_placeholder(
+            &mut self,
+            _formats: &[ClipboardFormat],
+            filled: &[ClipboardPayload],
+            _contents: &[SystemFormat],
+            record: bool,
+        ) -> bool {
+            if !self.owned {
+                return false;
+            }
             self.seq += 1;
-            match payload {
-                ClipboardPayload::Text(s) => {
-                    self.text = Some(s.clone());
-                    self.image = None;
-                    self.flags = FormatFlags { has_text: true, has_internal: true, has_exclude: true, ..Default::default() };
-                }
-                ClipboardPayload::ImagePng(b) => {
-                    self.image = Some(b.clone());
-                    self.text = None;
-                    self.flags = FormatFlags { has_image: true, has_internal: true, has_exclude: true, ..Default::default() };
+            self.flags.has_exclude = false;
+            self.flags.no_history = !record;
+            self.recorded.push(record);
+            for payload in filled {
+                match payload {
+                    ClipboardPayload::Text(s) => self.text = Some(s.clone()),
+                    ClipboardPayload::ImagePng(b) => self.image = Some(b.clone()),
                 }
             }
-            self.materialized.push(payload.clone());
-            Some(self.seq)
+            true
         }
     }
 
@@ -1939,8 +2161,8 @@ mod tests {
         let mut core = ControllerClipboardCore::new(os.seq);
         let (tx_a, mut rx_a) = mpsc::channel(8);
         let (tx_b, mut rx_b) = mpsc::channel(8);
-        core.register(1, tx_a, Arc::new(|_| {}));
-        core.register(2, tx_b, Arc::new(|_| {}));
+        core.register(1, tx_a);
+        core.register(2, tx_b);
         core.set_sync_active(1, true);
         core.set_sync_active(2, true);
 
@@ -1952,7 +2174,7 @@ mod tests {
 
         // 聚焦 A 时收到 A 的远端 Offer：不立即写本机占位（避免惊动输入法/Win+V）
         core.on_focus_gained(1);
-        core.on_remote_offer(1, 10, vec![ClipboardFormat::Text], None, Instant::now());
+        core.on_remote_offer(1, 10, vec![ClipboardFormat::Text], None, &mut os, Instant::now());
         assert!(os.placeholder_writes.is_empty());
 
         // A 失焦切回本机应用：此刻才写延迟呈现占位
@@ -1981,22 +2203,22 @@ mod tests {
         let mut os = FakeOs::new();
         let mut core = ControllerClipboardCore::new(os.seq);
         let (tx, mut rx) = mpsc::channel(8);
-        core.register(1, tx, Arc::new(|_| {}));
+        core.register(1, tx);
         core.set_sync_active(1, true);
         let now = Instant::now();
 
         // 远端 Offer + 失焦占位
-        core.on_remote_offer(1, 20, vec![ClipboardFormat::Text], None, now);
+        core.on_remote_offer(1, 20, vec![ClipboardFormat::Text], None, &mut os, now);
         core.on_focus_lost(1, &mut os, now);
 
-        // 第一次粘贴未命中缓存：立即返回 None 并异步发起 FetchRequested
-        assert!(core.on_render_format(ClipboardFormat::Text).is_none());
+        // 第一次粘贴时占位还没有内容：只异步发起 FetchRequested
+        core.on_render_format(ClipboardFormat::Text);
         assert!(matches!(
             rx.try_recv().unwrap(),
             ClientClipboardEvent::FetchRequested { remote_seq: 20, format: ClipboardFormat::Text }
         ));
 
-        // 拉取期间用户在本机新复制：sequence_number 变化 → 写回必须丢弃，用户内容完整保留
+        // 拉取期间用户在本机新复制：占位不再归自己 → 写回必须丢弃，用户内容完整保留
         os.user_copy_text("user-wins");
         let applied = core.complete_remote_fetch(
             1,
@@ -2010,7 +2232,7 @@ mod tests {
         assert_eq!(os.text.as_deref(), Some("user-wins"));
 
         // 正常完成写回 + 模拟微信输入法把刚同步的内容复写回剪贴板 → 哈希滑窗去重不回传
-        core.on_remote_offer(1, 21, vec![ClipboardFormat::Text], None, now);
+        core.on_remote_offer(1, 21, vec![ClipboardFormat::Text], None, &mut os, now);
         core.on_focus_lost(1, &mut os, now);
         let hash = content_hash(b"synced-hello");
         assert!(core.complete_remote_fetch(
@@ -2034,10 +2256,220 @@ mod tests {
         core.on_clipboard_updated(&os, now + Duration::from_millis(100));
         assert!(rx.try_recv().is_err());
 
+        // 看图软件复制图片时会同时放入图片和文件路径：只同步图片，不带路径
+        os.seq += 1;
+        os.flags = FormatFlags { has_text: true, has_hdrop: true, has_image: true, ..Default::default() };
+        os.text = Some("C:\\private\\a.jpg".into());
+        core.on_clipboard_updated(&os, now + Duration::from_millis(120));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientClipboardEvent::LocalOffer { formats, content_hash: None, .. }) if formats == [ClipboardFormat::Image]
+        ));
+
         os.seq += 1;
         os.flags = FormatFlags { has_text: true, has_exclude: true, ..Default::default() };
         core.on_clipboard_updated(&os, now + Duration::from_millis(150));
         assert!(rx.try_recv().is_err());
+    }
+
+    fn controller(os: &FakeOs) -> (ControllerClipboardCore, mpsc::Receiver<ClientClipboardEvent>) {
+        let mut core = ControllerClipboardCore::new(os.seq);
+        let (tx, rx) = mpsc::channel(8);
+        core.register(1, tx);
+        core.set_sync_active(1, true);
+        (core, rx)
+    }
+
+    #[test]
+    fn older_remote_offer_never_replaces_newer_local_copy() {
+        let mut os = FakeOs::new();
+        let (mut core, mut rx) = controller(&os);
+        let now = Instant::now();
+        core.on_remote_offer(1, 1, vec![ClipboardFormat::Text], None, &mut os, now);
+        os.user_copy_text("local-newer");
+        assert!(core.on_clipboard_updated(&os, now));
+
+        // 切进远程窗口粘贴，再切回本机：本机内容还在，远端也仍能取到
+        core.on_focus_gained(1);
+        let ClientClipboardEvent::LocalOffer { seq, .. } = rx.try_recv().unwrap() else { panic!() };
+        core.on_focus_lost(1, &mut os, now);
+        assert!(os.placeholder_writes.is_empty());
+        assert!(core.read_local(1, seq, ClipboardFormat::Text, &os).is_ok());
+    }
+
+    #[test]
+    fn remote_offer_arriving_just_after_focus_lost_is_published() {
+        let mut os = FakeOs::new();
+        let (mut core, _rx) = controller(&os);
+        let now = Instant::now();
+        let offer = |core: &mut ControllerClipboardCore, os: &mut FakeOs, seq, at| {
+            core.on_remote_offer(1, seq, vec![ClipboardFormat::Text], None, os, at);
+            os.placeholder_writes.len()
+        };
+        core.on_focus_gained(1);
+        core.on_focus_lost(1, &mut os, now);
+        assert_eq!(offer(&mut core, &mut os, 1, now + Duration::from_millis(200)), 1);
+        // 早已切回本机：远端后台的复制不打扰本机
+        assert_eq!(offer(&mut core, &mut os, 2, now + Duration::from_secs(5)), 1);
+        // 切回后用户已在本机复制过
+        core.on_focus_gained(1);
+        core.on_focus_lost(1, &mut os, now + Duration::from_secs(6));
+        assert_eq!(os.placeholder_writes.len(), 2);
+        os.user_copy_text("mine");
+        core.on_clipboard_updated(&os, now + Duration::from_secs(6));
+        assert_eq!(offer(&mut core, &mut os, 3, now + Duration::from_millis(6200)), 2);
+    }
+
+    #[test]
+    fn late_remote_offer_never_replaces_a_copy_still_being_debounced() {
+        let mut os = FakeOs::new();
+        let (mut core, _rx) = controller(&os);
+        let now = Instant::now();
+        let text = vec![ClipboardFormat::Text];
+        core.on_focus_gained(1);
+        core.on_focus_lost(1, &mut os, now);
+        // 连着两条迟到的都写入：自己写占位不算本机有新内容
+        for seq in 1..=2 {
+            core.on_remote_offer(1, seq, text.clone(), None, &mut os, now);
+        }
+        assert_eq!(os.placeholder_writes.len(), 2);
+        // 本机刚复制，防抖或剪贴板忙，还没处理到
+        os.user_copy_text("mine");
+        core.on_remote_offer(1, 3, text, None, &mut os, now);
+        assert_eq!(os.placeholder_writes.len(), 2);
+        assert!(core.on_clipboard_updated(&os, now));
+        assert!(matches!(core.origin, LocalOrigin::User { .. }));
+    }
+
+    #[test]
+    fn busy_clipboard_is_retried_a_limited_number_of_times() {
+        let mut busy = BusyRetry::default();
+        let delays: Vec<_> = std::iter::from_fn(|| busy.retry_after(false)).collect();
+        assert_eq!(delays, [200, 400, 800, 1600, 3200, 6400]);
+        assert_eq!(busy.retry_after(false), None);
+        assert_eq!(busy.retry_after(true), None);
+        assert_eq!(busy.retry_after(false), Some(200));
+    }
+
+    #[test]
+    fn copying_synced_content_again_after_other_content_is_sent() {
+        let mut os = FakeOs::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut core = HostClipboardCore::new(os.seq, true, tx);
+        core.set_enabled(true, &os);
+        let now = Instant::now();
+        let hash = content_hash(b"A");
+        core.set_remote_offer(1, vec![ClipboardFormat::Text], Some(hash.clone()), &mut os, now);
+        assert!(core.complete_remote_fetch(1, ClipboardPayload::Text("A".into()), hash.clone(), &mut os, now));
+        assert!(core.on_clipboard_updated(&os, now));
+
+        for text in ["B", "A", "B"] {
+            os.user_copy_text(text);
+            assert!(core.on_clipboard_updated(&os, now));
+            assert!(matches!(rx.try_recv(), Ok(HostClipboardEvent::LocalChanged { .. })), "{text}");
+        }
+        // 远端也一样：换过内容后再次复制 A，仍要写入
+        core.set_remote_offer(2, vec![ClipboardFormat::Text], Some(hash), &mut os, now);
+        assert_eq!(os.placeholder_writes.len(), 2);
+    }
+
+    #[test]
+    fn content_already_delivered_by_another_tool_is_not_written_again() {
+        let mut os = FakeOs::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut core = HostClipboardCore::new(os.seq, true, tx);
+        core.set_enabled(true, &os);
+        let now = Instant::now();
+        let text = vec![ClipboardFormat::Text];
+
+        // 别的工具先到：不再写占位，本机可直接粘贴
+        os.user_copy_text("A");
+        core.set_remote_offer(1, text.clone(), Some(content_hash(b"A")), &mut os, now);
+        assert!(os.placeholder_writes.is_empty());
+
+        // 别的工具后到，内容还没取回：不当成本机新复制传回对端
+        core.set_remote_offer(2, text.clone(), Some(content_hash(b"B")), &mut os, now);
+        os.user_copy_text("B");
+        core.on_destroy_clipboard();
+        assert!(matches!(rx.try_recv(), Ok(HostClipboardEvent::LocalOverride { .. })));
+        core.on_clipboard_updated(&os, now);
+        assert!(rx.try_recv().is_err());
+
+        // 没带哈希的大段文字：换行写法不同也认得出，能粘贴但不重复记入历史
+        os.user_copy_text("C\n1");
+        core.set_remote_offer(3, text.clone(), None, &mut os, now);
+        assert!(core.complete_remote_fetch(3, ClipboardPayload::Text("C\r\n1".into()), "c".into(), &mut os, now));
+        // 新内容照常记入，连续再来一次则不再记
+        for seq in 4..=5 {
+            core.set_remote_offer(seq, text.clone(), None, &mut os, now);
+            assert!(core.complete_remote_fetch(seq, ClipboardPayload::Text("D".into()), "d".into(), &mut os, now));
+        }
+        assert_eq!(os.recorded, [false, true, false]);
+    }
+
+    #[test]
+    fn controller_ignores_remote_content_delivered_by_another_tool() {
+        let mut os = FakeOs::new();
+        let (mut core, mut rx) = controller(&os);
+        let now = Instant::now();
+        core.on_focus_gained(1);
+        core.on_remote_offer(1, 1, vec![ClipboardFormat::Text], Some(content_hash(b"A")), &mut os, now);
+        os.user_copy_text("A");
+        core.on_clipboard_updated(&os, now);
+        assert!(rx.try_recv().is_err());
+        core.on_focus_lost(1, &mut os, now);
+        assert!(os.placeholder_writes.is_empty());
+        assert_eq!(os.text.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn noisy_photo_from_a_phone_fits() {
+        let (width, height) = (4032usize, 3024usize);
+        let mut dib = vec![0u8; 40 + width * height * 4];
+        dib[0] = 40;
+        dib[4..8].copy_from_slice(&(width as u32).to_le_bytes());
+        dib[8..12].copy_from_slice(&(height as u32).to_le_bytes());
+        dib[12] = 1;
+        dib[14] = 32;
+        let mut noise = 1u32;
+        for px in dib[40..].as_chunks_mut::<4>().0 {
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            *px = (noise & 0x0F0F_0F0F).to_le_bytes();
+        }
+        let png = dib_to_png(&dib).unwrap();
+        assert!(png.len() > 16 * 1024 * 1024);
+        assert_eq!(image_key(&png_to_dib(&png).unwrap()), image_key(&dib));
+    }
+
+    #[test]
+    fn same_picture_in_different_encodings_matches() {
+        let mut dib = vec![0u8; 40 + 16];
+        dib[0] = 40;
+        dib[4] = 2;
+        dib[8] = 2;
+        dib[12] = 1;
+        dib[14] = 32;
+        dib[40..44].copy_from_slice(&[1, 2, 3, 0]);
+        dib[48..52].copy_from_slice(&[4, 5, 6, 255]);
+        let key = image_key(&dib);
+        assert!(key.is_some());
+        assert_eq!(image_key(&png_to_dib(&dib_to_png(&dib).unwrap()).unwrap()), key);
+        // 同一张图写成自顶向下、或 24 位（每行补齐到 4 字节）
+        let mut top_down = dib.clone();
+        top_down[8..12].copy_from_slice(&(-2i32).to_le_bytes());
+        top_down[40..56].rotate_left(8);
+        assert_eq!(image_key(&top_down), key);
+        let mut rgb = dib[..40].to_vec();
+        rgb[14] = 24;
+        for row in dib[40..].chunks(8) {
+            rgb.extend([&row[..3], &row[4..7], &[0, 0]].concat());
+        }
+        assert_eq!(image_key(&rgb), key);
+        dib[40] = 9;
+        assert_ne!(image_key(&dib), key);
+        assert_eq!(image_key(&dib[..50]), None);
     }
 
     #[test]
@@ -2065,5 +2497,225 @@ mod tests {
         assert!(matches!(rx.try_recv().unwrap(), HostClipboardEvent::DesktopAvailable(true)));
         core.on_clipboard_updated(&os, Instant::now());
         assert!(rx.try_recv().is_err());
+    }
+}
+
+/// 用真实的 Win32 剪贴板验证：序号变化和同步回调这类行为，内存里的假剪贴板测不出来。
+#[cfg(test)]
+mod real_clipboard {
+    use super::*;
+    use windows_sys::Win32::{
+        Foundation::GENERIC_ALL,
+        System::StationsAndDesktops::{CreateDesktopW, CreateWindowStationW, SetProcessWindowStation, SetThreadDesktop},
+    };
+
+    pub(super) const ISOLATED: &str = "GGYC_TEST_ISOLATED_CLIPBOARD";
+
+    /// 每个窗口站有自己的剪贴板。在子进程里新建一个再跑测试内容，不碰开发者正在用的剪贴板；
+    /// 窗口过程里 panic 会直接中止进程，也只影响子进程。
+    fn isolated(test: &str, body: impl FnOnce()) {
+        if std::env::var_os(ISOLATED).is_some() {
+            unsafe {
+                let station = CreateWindowStationW(null(), 0, 0x000F_037F, null());
+                assert!(!station.is_null() && SetProcessWindowStation(station) != 0);
+                let desktop = CreateDesktopW(wide("Default").as_ptr(), null(), null(), 0, GENERIC_ALL, null());
+                assert!(!desktop.is_null() && SetThreadDesktop(desktop) != 0);
+            }
+            return body();
+        }
+        // 普通权限只能用系统按登录会话命名的那一个窗口站，几个子进程会共用它，所以依次跑
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&format!("clipboard::real_clipboard::{test}"), "--exact", "--nocapture"])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && stdout.contains("1 passed"), "{}\n{stdout}\n{stderr}", out.status);
+    }
+
+    /// 模拟另一个程序：自己有窗口，会读也会写剪贴板。
+    struct OtherApp(Win32ClipboardOs);
+
+    impl OtherApp {
+        fn new() -> Self {
+            let class = wide("STATIC");
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0, class.as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), null_mut(), null(),
+                )
+            };
+            assert!(!hwnd.is_null());
+            Self(Win32ClipboardOs { hwnd })
+        }
+
+        /// 写完就关窗口：测试线程不处理消息，留着窗口会让之后清空剪贴板的一方等它回应。
+        fn copy(&self, text: &str) {
+            self.copy_formats(system_formats(&ClipboardPayload::Text(text.into())));
+        }
+
+        fn copy_formats(&self, contents: Vec<SystemFormat>) {
+            let writer = Self::new();
+            let _guard = ClipboardGuard::open_with_backoff(writer.0.hwnd).unwrap();
+            unsafe {
+                assert!(EmptyClipboard() != 0);
+                for (format, bytes) in contents {
+                    assert!(set_global_bytes(format, &bytes));
+                }
+            }
+            drop(_guard);
+            unsafe { DestroyWindow(writer.0.hwnd) };
+        }
+
+        fn paste(&self) -> Option<String> {
+            self.0.read_text_utf8().ok()
+        }
+
+        /// (能否进 Win+V, 能否上传云剪贴板)
+        fn history_and_cloud_allowed(&self) -> (bool, bool) {
+            let fmts = RegisteredFormats::get();
+            let has = |f: u32| unsafe { IsClipboardFormatAvailable(f) != 0 };
+            let excluded = has(fmts.exclude_monitor);
+            (!excluded && !has(fmts.can_history), !excluded && !has(fmts.can_cloud))
+        }
+
+        fn paste_image(&self) -> bool {
+            self.0.read_image_raw().is_ok()
+        }
+    }
+
+    fn test_png() -> Vec<u8> {
+        let mut dib = vec![0u8; 40 + 16];
+        dib[0] = 40;
+        dib[4] = 2;
+        dib[8] = 2;
+        dib[12] = 1;
+        dib[14] = 32;
+        dib_to_png(&dib).unwrap()
+    }
+
+    const BOTH: [ClipboardFormat; 2] = [ClipboardFormat::Text, ClipboardFormat::Image];
+
+    #[test]
+    fn host_pastes_after_fetch_and_yields_to_new_copy() {
+        isolated("host_pastes_after_fetch_and_yields_to_new_copy", || {
+            let app = OtherApp::new();
+            let mut host = WinHostClipboardSession::start().unwrap();
+            let mut events = host.take_events().unwrap();
+            host.set_enabled(true);
+            // 连续三条：每条都会换掉自己的上一个占位
+            for seq in 1..=3 {
+                host.set_remote_offer(seq, BOTH.to_vec(), None);
+                let _ = host.read_local(0, ClipboardFormat::Text); // 等上一条处理完
+            }
+            assert_eq!(app.history_and_cloud_allowed(), (false, false));
+            assert_eq!(app.paste(), None);
+            assert!(matches!(
+                events.blocking_recv(),
+                Some(HostClipboardEvent::FetchRequested { remote_seq: 3, format: ClipboardFormat::Text })
+            ));
+            assert!(!host.complete_remote_fetch(2, ClipboardPayload::Text("旧".into()), "old".into()));
+            assert!(host.complete_remote_fetch(3, ClipboardPayload::Text("你好🙂".into()), "h".into()));
+            assert_eq!(app.paste().as_deref(), Some("你好🙂"));
+            // 粘贴过的内容进 Win+V，但不上传云剪贴板
+            assert_eq!(app.history_and_cloud_allowed(), (true, false));
+
+            // 取了文本后图片仍可按需取
+            assert!(!app.paste_image());
+            assert!(matches!(
+                events.blocking_recv(),
+                Some(HostClipboardEvent::FetchRequested { remote_seq: 3, format: ClipboardFormat::Image })
+            ));
+            assert!(host.complete_remote_fetch(3, ClipboardPayload::ImagePng(test_png()), "p".into()));
+            assert!(app.paste_image());
+            assert_eq!(app.paste().as_deref(), Some("你好🙂"));
+
+            // 自己写的内容不回传；其他程序新复制的内容不被迟到的结果盖掉，并照常同步
+            std::thread::sleep(Duration::from_millis(150));
+            let extra = events.try_recv().ok();
+            assert!(extra.is_none(), "{extra:?}");
+            // 连续两次同样的图片：都能粘贴，只有第一次记入历史
+            for (seq, recorded) in [(10, true), (11, false)] {
+                host.set_remote_offer(seq, vec![ClipboardFormat::Image], None);
+                assert!(host.complete_remote_fetch(seq, ClipboardPayload::ImagePng(test_png()), "p".into()));
+                assert!(app.paste_image());
+                assert_eq!(app.history_and_cloud_allowed(), (recorded, false));
+            }
+            // 其他工具先送到了同样的大段文字：不重复记入
+            app.copy("别的工具\n送来的");
+            host.set_remote_offer(12, vec![ClipboardFormat::Text], None);
+            assert!(host.complete_remote_fetch(12, ClipboardPayload::Text("别的工具\r\n送来的".into()), "t".into()));
+            assert_eq!(app.paste().as_deref(), Some("别的工具\r\n送来的"));
+            assert_eq!(app.history_and_cloud_allowed(), (false, false));
+            std::thread::sleep(Duration::from_millis(150));
+            while events.try_recv().is_ok() {}
+
+            host.set_remote_offer(4, BOTH.to_vec(), None);
+            let _ = host.read_local(0, ClipboardFormat::Text);
+            app.copy("用户新复制");
+            assert!(!host.complete_remote_fetch(4, ClipboardPayload::Text("迟到".into()), "late".into()));
+            assert_eq!(app.paste().as_deref(), Some("用户新复制"));
+            assert!(matches!(
+                events.blocking_recv(),
+                Some(HostClipboardEvent::LocalOverride { cancelled_remote_seq: 4 })
+            ));
+            let Some(HostClipboardEvent::LocalChanged { seq, .. }) = events.blocking_recv() else { panic!() };
+            assert_eq!(
+                host.read_local(seq, ClipboardFormat::Text),
+                Ok(ClipboardPayload::Text("用户新复制".into()))
+            );
+        });
+    }
+
+    #[test]
+    fn picture_copied_with_its_file_is_synced() {
+        isolated("picture_copied_with_its_file_is_synced", || {
+            let app = OtherApp::new();
+            let mut host = WinHostClipboardSession::start().unwrap();
+            let mut events = host.take_events().unwrap();
+            host.set_enabled(true);
+            let _ = host.read_local(0, ClipboardFormat::Text);
+            // DROPFILES：20 字节头 + 以空字符结尾的宽字符路径列表
+            let mut files = vec![0u8; 20];
+            files[0] = 20;
+            files[16] = 1;
+            files.extend(wide("C:\\a.jpg").into_iter().chain([0]).flat_map(u16::to_ne_bytes));
+
+            app.copy_formats(vec![(CF_HDROP, files.clone().into())]);
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(events.try_recv().is_err());
+
+            let dib = png_to_dib(&test_png()).unwrap();
+            app.copy_formats(vec![(CF_HDROP, files.into()), (CF_DIB, dib.into())]);
+            let Some(HostClipboardEvent::LocalChanged { seq, formats, .. }) = events.blocking_recv() else { panic!() };
+            assert_eq!(formats, [ClipboardFormat::Image]);
+            assert!(matches!(host.read_local(seq, ClipboardFormat::Image), Ok(ClipboardPayload::ImagePng(_))));
+        });
+    }
+
+    #[test]
+    fn controller_pastes_after_fetch() {
+        isolated("controller_pastes_after_fetch", || {
+            let app = OtherApp::new();
+            let hub = ControllerClipboardHub::global().unwrap();
+            let (ctrl, mut session) = hub.register_session();
+            let mut events = session.take_events().unwrap();
+            session.set_sync_active(true);
+            for seq in 1..=3 {
+                ctrl.on_focus_gained();
+                session.on_remote_offer(seq, vec![ClipboardFormat::Text], None);
+                ctrl.on_focus_lost();
+                let _ = session.read_local(0, ClipboardFormat::Text); // 等上一条处理完
+            }
+            assert_eq!(app.paste(), None);
+            assert!(matches!(
+                events.blocking_recv(),
+                Some(ClientClipboardEvent::FetchRequested { remote_seq: 3, .. })
+            ));
+            assert!(session.complete_remote_fetch(3, ClipboardPayload::Text("远端内容".into()), "h".into()));
+            assert_eq!(app.paste().as_deref(), Some("远端内容"));
+            assert_eq!(app.history_and_cloud_allowed(), (true, false));
+        });
     }
 }

@@ -321,8 +321,6 @@ struct Shared {
     hud: Mutex<Option<HudSnapshot>>,
     control: AtomicBool,
     audio_enabled: AtomicBool,
-    clipboard_available: AtomicBool,
-    clipboard_enabled: AtomicBool,
     clipboard_ctrl: Mutex<Option<crate::clipboard::WinClientClipboardControl>>,
     /// 测试用：解码用的显卡（`gpus::available_decoders` 里的 device），None 为默认
     decoder_device: Mutex<Option<u32>>,
@@ -631,13 +629,6 @@ impl Shared {
         self.request_overlay_refresh();
     }
 
-    fn set_clipboard_enabled(&self, on: bool) {
-        self.clipboard_enabled.store(on, Ordering::Relaxed);
-        self.push_action(UiAction::SetClipboard(on));
-        self.toolbar_key.lock().clear();
-        self.render_toolbar();
-    }
-
     fn show_toast(&self, msg: String, duration: Duration) {
         let until = Instant::now() + duration;
         *self.toast.lock() = Some((msg, until));
@@ -881,8 +872,6 @@ impl Shared {
             hud: hud.as_ref(),
             control: self.control.load(Ordering::Relaxed),
             audio_enabled: self.audio_enabled.load(Ordering::Relaxed),
-            clipboard_available: self.clipboard_available.load(Ordering::Relaxed),
-            clipboard_enabled: self.clipboard_enabled.load(Ordering::Relaxed),
             fullscreen: self.is_fullscreen(),
             pinned: self.toolbar_pinned.load(Ordering::Relaxed),
             hover,
@@ -893,13 +882,11 @@ impl Shared {
         // 工具条上显示的东西没变（只是窗口挪了、统计数字变了）就不重画：
         // 重画在窗口线程上做，太频繁会让视频子窗口跟着卡
         let key = format!(
-            "{}x{}@{scale}|{}{}{}{}{}{}|{:?}|{:?}|{:?}|{}",
+            "{}x{}@{scale}|{}{}{}{}|{:?}|{:?}|{:?}|{}",
             rc.right,
             rc.bottom,
             info.control,
             info.audio_enabled,
-            info.clipboard_available,
-            info.clipboard_enabled,
             info.fullscreen,
             info.pinned,
             info.hover,
@@ -1231,10 +1218,6 @@ unsafe extern "system" fn toolbar_proc(
                     ToolbarItemKind::Audio => {
                         let next = !shared.audio_enabled.load(Ordering::Relaxed);
                         shared.set_audio(next);
-                    }
-                    ToolbarItemKind::Clipboard => {
-                        let next = !shared.clipboard_enabled.load(Ordering::Relaxed);
-                        shared.set_clipboard_enabled(next);
                     }
                     ToolbarItemKind::Quality => {
                         let k = overlay_scale(&shared);
@@ -2352,8 +2335,6 @@ impl WinSessionHandle {
             hud: Mutex::new(None),
             control: AtomicBool::new(control),
             audio_enabled: AtomicBool::new(audio_enabled),
-            clipboard_available: AtomicBool::new(false),
-            clipboard_enabled: AtomicBool::new(true),
             clipboard_ctrl: Mutex::new(None),
             // 测试用：环境变量 GGYC_DECODER_DEVICE 指定一开始用第几块显卡解码（菜单里也能换）
             decoder_device: Mutex::new(std::env::var("GGYC_DECODER_DEVICE").ok().and_then(|v| v.trim().parse().ok())),
@@ -2475,13 +2456,7 @@ impl WinSessionHandle {
         let control = self.shared.control.load(Ordering::Relaxed);
         self.shared.push_action(UiAction::SetControl(control));
         let clipboard_session = crate::clipboard::ControllerClipboardHub::global().map(|hub| {
-            let weak_shared = Arc::downgrade(&self.shared);
-            let on_status = Arc::new(move |msg: &str| {
-                if let Some(sh) = weak_shared.upgrade() {
-                    sh.show_toast(msg.to_string(), Duration::from_millis(2500));
-                }
-            });
-            let (ctrl, sess) = hub.register_session(on_status);
+            let (ctrl, sess) = hub.register_session();
             *self.shared.clipboard_ctrl.lock() = Some(ctrl);
             sess
         });
@@ -2558,14 +2533,10 @@ impl WinSessionHandle {
 
     /// 取消配对时立即吊销当前会话的剪贴板同步（不清空本机用户剪贴板）。
     pub fn revoke_clipboard(&self) {
-        self.shared.clipboard_available.store(false, Ordering::Relaxed);
-        self.shared.clipboard_enabled.store(false, Ordering::Relaxed);
         if let Some(ctrl) = self.shared.clipboard_ctrl.lock().as_ref() {
             ctrl.revoke();
         }
-        self.shared.push_action(UiAction::SetClipboard(false));
-        self.shared.toolbar_key.lock().clear();
-        self.shared.request_overlay_refresh();
+        self.shared.push_action(UiAction::RevokeClipboard);
     }
 }
 
@@ -3074,13 +3045,6 @@ impl VideoSink for WinVideoSink {
         self.clipboard_session.take()
     }
 
-    fn set_clipboard_available(&mut self, available: bool, enabled: bool) {
-        self.shared.clipboard_available.store(available, Ordering::Relaxed);
-        self.shared.clipboard_enabled.store(enabled, Ordering::Relaxed);
-        self.shared.toolbar_key.lock().clear();
-        self.shared.request_overlay_refresh();
-    }
-
     fn push_audio(&mut self, seq: u32, payload: &[u8]) {
         if self.audio_failed || self.finished || !self.shared.audio_enabled.load(Ordering::Relaxed) {
             return;
@@ -3129,7 +3093,6 @@ impl VideoSink for WinVideoSink {
         self.finished = true;
         self.audio = None;
         self.clipboard_session = None;
-        self.shared.clipboard_available.store(false, Ordering::Relaxed);
         if let Some(ctrl) = self.shared.clipboard_ctrl.lock().take() {
             ctrl.revoke();
             ctrl.unregister();

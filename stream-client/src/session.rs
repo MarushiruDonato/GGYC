@@ -687,6 +687,7 @@ async fn run_session(
     let client_caps = Capabilities {
         codecs: sink.supported_codecs(),
         clipboard: opts.allow_clipboard && sink.supports_clipboard(),
+        platform: std::env::consts::OS.into(),
         ..opts.capabilities.clone()
     };
     write_control(
@@ -821,15 +822,13 @@ async fn run_session(
         write_control(&mut ctrl_tx, &ControlMessage::SetCursorMode { embedded: !on }).await?;
     }
     early_actions.retain(|a| !matches!(a, UiAction::SetControl(_)));
-    let clip_available = client_caps.clipboard && host_caps.clipboard;
-    sink.set_clipboard_available(clip_available, clip_available);
-    let (clipboard_ctrl, _clipboard_task) = if clip_available
+    let (clipboard_ctrl, _clipboard_task) = if client_caps.clipboard
+        && host_caps.clipboard
         && let Some(clip_session) = sink.take_clipboard_session()
     {
         let (ctrl, task) = crate::clipboard::spawn_client_clipboard(
             conn.clone(),
             clip_session,
-            true,
             initial_control.unwrap_or(false),
         );
         (Some(ctrl), Some(task))
@@ -1295,9 +1294,9 @@ async fn run_session(
                                 ctrl.set_control(on);
                             }
                         }
-                        UiAction::SetClipboard(on) => {
+                        UiAction::RevokeClipboard => {
                             if let Some(ctrl) = clipboard_ctrl.as_ref() {
-                                ctrl.set_enabled(on);
+                                ctrl.revoke();
                             }
                         }
                         UiAction::SetLatencyMode(mode) => {
