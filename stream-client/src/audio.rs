@@ -241,10 +241,11 @@ impl AudioJitter {
                 }
                 Some(pts) if pts <= backlog_limit => {}
                 Some(pts) if pts <= backlog_limit + AUDIO_RESYNC_AHEAD => {
-                    // 积压太多：丢掉这一包，起点前移一帧，后面的包接上不留空当
+                    // 积压太多：丢掉这一包，后面的包接上不留空当。推进起点序号而不是回退起点时间戳：
+                    // 管线预热时运行时钟停在 0，时间戳减到 0 就减不动了，之后每个包都会超限被丢，整场静音。
                     self.stats.dropped_backlog += 1;
-                    self.base = Some((base_seq, base_pts.saturating_sub(dur)));
-                    self.last_index = Some(index);
+                    self.base = Some((base_seq.wrapping_add(1), base_pts));
+                    self.last_index = Some(index - 1);
                     return None;
                 }
                 _ => {
@@ -448,5 +449,43 @@ mod audio_jitter_tests {
         // 短暂缺口不压缩后面的声音。
         assert_eq!(j.place(4, DUR, DUR * 4).unwrap(), (DUR * 6, false));
         assert!(j.place(3, DUR, DUR * 4).is_none());
+    }
+
+    /// 管线预热时运行时钟一直是 0，到的包全按 now = 0 排期；时钟走起来后必须恢复出声。
+    #[test]
+    fn backlog_during_pipeline_warmup_does_not_mute_the_session() {
+        for limits in [AudioLimits::WASAPI, AudioLimits::CORE_AUDIO] {
+            for warmup in 1..60 {
+                let mut j = AudioJitter::new(limits);
+                for seq in 0..warmup {
+                    j.place(seq, DUR, Duration::ZERO);
+                }
+                let mut last = None;
+                for i in 0..100 {
+                    let now = DUR * i;
+                    let placed = j.place(warmup + i, DUR, now);
+                    if i > 0 {
+                        let (pts, _) = placed.unwrap_or_else(|| panic!("muted, warmup={warmup}"));
+                        assert!(pts > now && last.is_none_or(|l| pts > l));
+                        last = Some(pts);
+                    }
+                }
+                assert_eq!(j.stats.resynced, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn dropped_backlog_packet_leaves_no_gap_and_stays_dropped() {
+        let mut j = AudioJitter::new(AudioLimits::WASAPI);
+        let burst: Vec<_> = (0..7)
+            .map(|seq| j.place(seq, DUR, Duration::ZERO))
+            .collect();
+        let dropped = burst.iter().position(Option::is_none).unwrap() as u32;
+        let (before, _) = burst[dropped as usize - 1].unwrap();
+        assert!(j.place(dropped, DUR, DUR * 2).is_none());
+        let next = burst.len() as u32;
+        let (after, discont) = j.place(next, DUR, DUR * 4).unwrap();
+        assert_eq!((after, discont), (before + DUR, false));
     }
 }
