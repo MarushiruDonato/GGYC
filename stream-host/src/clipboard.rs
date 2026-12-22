@@ -23,6 +23,8 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::task::AbortOnDropHandle;
 
 const MAX_CONCURRENT_SERVE_FETCHES: usize = 2;
+/// 对端的 Offer 可能先于切到控制态的消息到达，等这么久；再晚到的控制态不使用旧 Offer。
+const PENDING_OFFER_TTL: Duration = Duration::from_secs(2);
 const POLICY_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
@@ -93,6 +95,7 @@ pub fn spawn_host_clipboard(
             desktop_available,
         );
         session.set_enabled(last_effective);
+        let mut pending_offer: Option<(Instant, u64, Vec<ClipboardFormat>, Option<String>)> = None;
 
         loop {
             tokio::select! {
@@ -212,14 +215,9 @@ pub fn spawn_host_clipboard(
                                 session.set_enabled(false);
                                 continue;
                             }
-                            if effective(
-                                revoked,
-                                sync_enabled,
-                                control_active.load(Ordering::Acquire),
-                                desktop_available,
-                            ) {
-                                session.set_remote_offer(seq, formats, content_hash);
-                                diag::log!("host-clip: remote offer seq={seq}");
+                            // 控制态走另一条流，可能还没到，先记下，由循环末尾统一应用
+                            if effective(revoked, sync_enabled, true, desktop_available) {
+                                pending_offer = Some((Instant::now(), seq, formats, content_hash));
                             }
                         }
                         ClipboardSignal::Cancel { seq } => {
@@ -368,6 +366,23 @@ pub fn spawn_host_clipboard(
                         }
                     }
                 }
+            }
+
+            // 刚进入控制态时会话还没启用，会直接丢弃 Offer，所以必须先启用再应用。
+            if effective(
+                revoked,
+                sync_enabled,
+                control_active.load(Ordering::Acquire),
+                desktop_available,
+            ) && let Some((received, seq, formats, content_hash)) = pending_offer.take()
+                && received.elapsed() < PENDING_OFFER_TTL
+            {
+                if !last_effective {
+                    last_effective = true;
+                    session.set_enabled(true);
+                }
+                session.set_remote_offer(seq, formats, content_hash);
+                diag::log!("host-clip: remote offer seq={seq}");
             }
         }
         drop(sig_reader);
@@ -529,7 +544,10 @@ mod tests {
         }
         fn is_desktop_available(&self) -> bool { self.0.desktop_ok.load(Ordering::Acquire) }
         fn set_remote_offer(&self, seq: u64, formats: Vec<ClipboardFormat>, _h: Option<String>) {
-            self.0.offers.lock().unwrap().push((seq, formats));
+            // 与真实实现一致：未启用时直接丢弃
+            if self.0.enabled.load(Ordering::Acquire) {
+                self.0.offers.lock().unwrap().push((seq, formats));
+            }
         }
         fn complete_remote_fetch(&self, _seq: u64, _payload: ClipboardPayload, _h: String) -> bool { true }
         fn read_local(&self, seq: u64, format: ClipboardFormat) -> Result<ClipboardPayload, (ClipboardErrorCode, String)> {
@@ -624,6 +642,62 @@ mod tests {
             ClipboardFetchResponse::Err { code: ClipboardErrorCode::Disabled, .. }
         ));
         assert!(!state.enabled.load(Ordering::Acquire));
+
+        conn.close(0u32.into(), b"done");
+        host_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn offer_racing_with_control_is_applied_unless_stale() {
+        let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr();
+        let control_active = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(FakeHostClip {
+            rx: Mutex::new(None),
+            desktop_ok: AtomicBool::new(true),
+            enabled: AtomicBool::new(false),
+            offers: Mutex::new(Vec::new()),
+            local_text: Mutex::new(None),
+        });
+        let (st_h, ctrl_h) = (state.clone(), control_active.clone());
+        let host_task = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let _clip = spawn_host_clipboard(conn.clone(), Box::new(SharedHostClip(st_h)), ctrl_h, None);
+            conn.closed().await;
+        });
+        let (_ep, conn) = connect_lan(addr).await.unwrap();
+        let (mut sig_tx, _sig_rx) = conn.open_bi().await.unwrap();
+        sig_tx.write_all(&[STREAM_TAG_CLIPBOARD_SIGNAL]).await.unwrap();
+        let offer = |seq| ClipboardSignal::Offer { seq, formats: vec![ClipboardFormat::Text], content_hash: None };
+        let seqs = || state.offers.lock().unwrap().iter().map(|(seq, _)| *seq).collect::<Vec<_>>();
+        let settle = || tokio::time::sleep(POLICY_CHECK_INTERVAL * 2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 刚切到控制态，策略检查还没轮到，Offer 就到了
+        control_active.store(true, Ordering::Release);
+        write_signal(&mut sig_tx, &offer(1)).await.unwrap();
+        settle().await;
+        assert_eq!(seqs(), [1]);
+
+        // Offer 比控制态先到：仅观看期间不应用，进入控制后补上，且只应用一次
+        control_active.store(false, Ordering::Release);
+        settle().await;
+        write_signal(&mut sig_tx, &offer(2)).await.unwrap();
+        settle().await;
+        assert_eq!(seqs(), [1]);
+        control_active.store(true, Ordering::Release);
+        settle().await;
+        settle().await;
+        assert_eq!(seqs(), [1, 2]);
+
+        // 过了很久才进入控制，旧 Offer 不能覆盖被控机的剪贴板
+        control_active.store(false, Ordering::Release);
+        settle().await;
+        write_signal(&mut sig_tx, &offer(3)).await.unwrap();
+        tokio::time::sleep(PENDING_OFFER_TTL + Duration::from_millis(200)).await;
+        control_active.store(true, Ordering::Release);
+        settle().await;
+        assert_eq!(seqs(), [1, 2]);
 
         conn.close(0u32.into(), b"done");
         host_task.await.unwrap();
