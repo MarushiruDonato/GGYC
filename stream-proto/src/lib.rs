@@ -1,6 +1,7 @@
 //! GGYC 会话协议、分片与 XOR FEC、按需重传、时钟同步与 QUIC 传输封装。
 
 pub mod chain;
+pub mod clipboard;
 pub mod clock;
 pub mod control;
 pub mod cursor;

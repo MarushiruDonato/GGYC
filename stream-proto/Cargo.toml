@@ -7,8 +7,10 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+blake3 = "1.8.9"
 bytes.workspace = true
 diag = { path = "../diag" }
+flate2 = "1.1.11"
 netdev = "0.48.1"
 quinn.workspace = true
 rcgen.workspace = true

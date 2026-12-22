@@ -384,7 +384,7 @@ fn next_keyframe_streak(streak: u32, last_forced_at: Option<Instant>) -> u32 {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HostSessionConfig {
     pub source: CaptureSource,
     pub capture_api: CaptureApi,
@@ -406,6 +406,22 @@ pub struct HostSessionConfig {
     /// 把收到的键鼠事件（鼠标移动只计数）追加写到这个文件，用于排查按键问题。
     /// 会记录每一次按键，只在调试时打开。
     pub input_log: Option<std::path::PathBuf>,
+    /// 是否允许本次会话协商剪贴板同步（仅已配对且桌面采集会话才应开启）。
+    pub allow_clipboard: bool,
+    /// 运行中动态校验当前对端是否仍允许使用剪贴板（例如取消配对后立即返回 false）。
+    pub clipboard_allowed_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl std::fmt::Debug for HostSessionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostSessionConfig")
+            .field("source", &self.source)
+            .field("default_monitor", &self.default_monitor)
+            .field("default_profile", &self.default_profile)
+            .field("allow_clipboard", &self.allow_clipboard)
+            .field("has_clipboard_check", &self.clipboard_allowed_check.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for HostSessionConfig {
@@ -427,6 +443,8 @@ impl Default for HostSessionConfig {
             layout_settle_delay: LAYOUT_SETTLE_DELAY,
             video_restart_at: None,
             input_log: None,
+            allow_clipboard: false,
+            clipboard_allowed_check: None,
         }
     }
 }
@@ -671,6 +689,11 @@ pub async fn run_host_session_with(
     }
 
     let injector = factory.create_input_injector();
+    let clipboard_session = if config.allow_clipboard && config.source == CaptureSource::Desktop {
+        factory.create_clipboard_session()
+    } else {
+        None
+    };
     let host_caps = Capabilities {
         codecs: factory.supported_codecs(),
         max_height: 2160,
@@ -679,6 +702,7 @@ pub async fn run_host_session_with(
         encoders: factory.encoders(),
         latency_modes: true,
         unicode_input: injector.as_ref().is_some_and(|i| i.supports_unicode_input()),
+        clipboard: clipboard_session.is_some(),
     };
     // 控制端选的编码器；None 是自动选
     let mut active_encoder: Option<String> = None;
@@ -862,6 +886,20 @@ pub async fn run_host_session_with(
             config.input_log.clone(),
         )))
     });
+    let control_active = Arc::new(AtomicBool::new(false));
+    let _clipboard_task = if host_caps.clipboard && client_caps.clipboard {
+        clipboard_session.map(|sess| {
+            crate::clipboard::spawn_host_clipboard(
+                conn.clone(),
+                sess,
+                control_active.clone(),
+                config.clipboard_allowed_check.clone(),
+            )
+        })
+    } else {
+        drop(clipboard_session);
+        None
+    };
 
     let mut cursor_requested = false;
     let mut cursor_embedded = true;
@@ -1280,6 +1318,7 @@ pub async fn run_host_session_with(
                     }
                     Some(ControlMessage::SetCursorMode { embedded }) => {
                         cursor_requested = !embedded;
+                        control_active.store(!embedded, Ordering::Release);
                     }
                     Some(ControlMessage::RequestKeyframe) => {
                         stat_kf_requests += 1;

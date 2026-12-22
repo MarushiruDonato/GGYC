@@ -11,11 +11,14 @@ use stream_proto::{Codec, CompletedFrame, CursorShape, LatencyMode, MonitorInfo,
 pub use session::{input_channel, LocalInputReceiver, LocalInputSender};
 
 pub mod audio;
+pub mod clipboard;
 #[cfg(any(test, feature = "software-hud"))]
 pub mod hud;
 pub mod playout;
 pub mod session;
 pub mod window;
+
+pub use clipboard::{ClientClipboardControl, ClientClipboardEvent, ClientClipboardSession};
 
 #[cfg(any(test, feature = "software-hud"))]
 pub use hud::render_hud_bgra;
@@ -92,6 +95,8 @@ pub enum UiAction {
     SetControl(bool),
     /// 打开 / 关闭系统声音传输。
     SetAudio(bool),
+    /// 打开 / 关闭双向剪贴板同步。
+    SetClipboard(bool),
     /// 测试用：在本机模拟一条限速线路（kbps，None 为不限），超出的视频和声音包直接丢掉，
     /// 用来看自动调码率的表现。
     SetBandwidthLimit(Option<u32>),
@@ -249,6 +254,19 @@ pub trait VideoSink: Send {
 
     /// 收到主机首条 HostState 后、获取输入队列前通知。旧主机不能接收 Text。
     fn set_unicode_input_supported(&mut self, _supported: bool) {}
+
+    /// 后端是否支持双向剪贴板同步。
+    fn supports_clipboard(&self) -> bool {
+        false
+    }
+
+    /// 取出剪贴板同步会话桥接对象（仅在双方都支持且允许时调用一次）。
+    fn take_clipboard_session(&mut self) -> Option<Box<dyn ClientClipboardSession>> {
+        None
+    }
+
+    /// 通知后端当前会话是否支持并开启了剪贴板同步（用于控制工具条按钮）。
+    fn set_clipboard_available(&mut self, _available: bool, _enabled: bool) {}
 
     /// 键鼠事件来源，会话开始时取一次。返回 None 表示这个后端不采集键鼠（会话就不开输入流）。
     fn take_input_events(&mut self) -> Option<LocalInputReceiver> {

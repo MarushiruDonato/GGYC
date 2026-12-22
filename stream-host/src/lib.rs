@@ -5,10 +5,12 @@ use bytes::Bytes;
 use stream_proto::{CursorShape, InputEvent, MonitorInfo, VideoProfile};
 use tokio::sync::mpsc;
 
+pub mod clipboard;
 pub mod rate;
 pub mod session;
 mod video_recovery;
 
+pub use clipboard::{HostClipboardEvent, HostClipboardSession};
 pub use session::{HostSessionConfig, HostSessionSummary, OpenedControl, accept_control, run_host_session, run_host_session_with};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +197,11 @@ pub trait VideoPipelineFactory: Send + Sync {
     /// 开始监视光标：立刻发送当前形状与显隐，之后只在变化时发送。丢弃返回值即停止。
     /// 返回 None 表示这个后端不支持单独下发光标（控制端只能看画进视频里的光标）。
     fn watch_cursor(&self, _tx: mpsc::Sender<CursorUpdate>) -> Option<Box<dyn Send>> {
+        None
+    }
+
+    /// 创建剪贴板同步会话（Windows 被控端返回独立 STA 消息窗口线程实现）。
+    fn create_clipboard_session(&self) -> Option<Box<dyn HostClipboardSession>> {
         None
     }
 }

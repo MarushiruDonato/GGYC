@@ -62,6 +62,8 @@ pub struct ClientOptions {
     pub chain: Vec<stream_proto::ChainHop>,
     /// 用户已经确认过：是回环也照样连
     pub allow_loop: bool,
+    /// 是否允许本次会话协商剪贴板同步（仅已配对设备才应开启）。
+    pub allow_clipboard: bool,
 }
 
 impl Default for ClientOptions {
@@ -86,6 +88,7 @@ impl Default for ClientOptions {
             on_user_settings: None,
             chain: Vec::new(),
             allow_loop: false,
+            allow_clipboard: false,
         }
     }
 }
@@ -681,7 +684,11 @@ async fn run_session(
     opts: ClientOptions,
 ) -> Result<ClientSessionSummary> {
     let (mut ctrl_tx, mut ctrl_rx) = conn.open_bi().await.context("打开控制流失败")?;
-    let client_caps = Capabilities { codecs: sink.supported_codecs(), ..opts.capabilities.clone() };
+    let client_caps = Capabilities {
+        codecs: sink.supported_codecs(),
+        clipboard: opts.allow_clipboard && sink.supports_clipboard(),
+        ..opts.capabilities.clone()
+    };
     write_control(
         &mut ctrl_tx,
         &ControlMessage::Hello {
@@ -806,13 +813,29 @@ async fn run_session(
             user_closed: true, route_kind, active_profile_label: active_profile.display_label(), ..Default::default()
         });
     }
-    if let Some(on) = early_actions.iter().rev().find_map(|a| match a {
+    let initial_control = early_actions.iter().rev().find_map(|a| match a {
         UiAction::SetControl(on) => Some(*on),
         _ => None,
-    }) {
+    });
+    if let Some(on) = initial_control {
         write_control(&mut ctrl_tx, &ControlMessage::SetCursorMode { embedded: !on }).await?;
     }
     early_actions.retain(|a| !matches!(a, UiAction::SetControl(_)));
+    let clip_available = client_caps.clipboard && host_caps.clipboard;
+    sink.set_clipboard_available(clip_available, clip_available);
+    let (clipboard_ctrl, _clipboard_task) = if clip_available
+        && let Some(clip_session) = sink.take_clipboard_session()
+    {
+        let (ctrl, task) = crate::clipboard::spawn_client_clipboard(
+            conn.clone(),
+            clip_session,
+            true,
+            initial_control.unwrap_or(false),
+        );
+        (Some(ctrl), Some(task))
+    } else {
+        (None, None)
+    };
     write_control(
         &mut ctrl_tx,
         &ControlMessage::StartStream {
@@ -1268,6 +1291,14 @@ async fn run_session(
                         UiAction::SetControl(on) => {
                             // 控制时本地绘制光标（没有视频延迟），仅观看时让主机把光标画进视频
                             let _ = write_control(&mut ctrl_tx, &ControlMessage::SetCursorMode { embedded: !on }).await;
+                            if let Some(ctrl) = clipboard_ctrl.as_ref() {
+                                ctrl.set_control(on);
+                            }
+                        }
+                        UiAction::SetClipboard(on) => {
+                            if let Some(ctrl) = clipboard_ctrl.as_ref() {
+                                ctrl.set_enabled(on);
+                            }
                         }
                         UiAction::SetLatencyMode(mode) => {
                             if mode != playout.mode() {
