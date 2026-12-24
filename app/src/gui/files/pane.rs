@@ -17,10 +17,10 @@ use gpui_kit::{
 
 use super::{
     FilesView, Side,
-    logic::{self, SortKey, format_size},
+    logic::{self, SortKey, Trail, format_size},
     manage::Job,
     motion::{self, Flow},
-    small_icon,
+    small_icon, tinted_icon,
 };
 use crate::{
     files::link::LinkState,
@@ -55,7 +55,7 @@ pub(super) struct Pane {
     side: Side,
     /// 当前目录；空串是“此电脑”
     pub(super) path: String,
-    pub(super) history: Vec<String>,
+    pub(super) trail: Trail,
     /// 远端栏：连上后定过初始目录没有
     started: bool,
     pub(super) entries: Vec<Entry>,
@@ -135,7 +135,7 @@ impl Pane {
         Self {
             side,
             path: String::new(),
-            history: Vec::new(),
+            trail: Trail::default(),
             started: false,
             entries: Vec::new(),
             access: None,
@@ -316,14 +316,24 @@ impl FilesView {
     pub(super) fn navigate(&mut self, side: Side, path: String, cx: &mut Context<Self>) {
         let from = self.pane(side).path.clone();
         if from != path {
-            self.pane_mut(side).history.push(from);
+            self.pane_mut(side).trail.leave(from);
         }
         self.show_path(side, path, cx);
     }
 
-    fn back(&mut self, side: Side, cx: &mut Context<Self>) {
-        if let Some(path) = self.pane_mut(side).history.pop() {
+    /// 后退或前进一步。
+    fn step(&mut self, side: Side, forward: bool, cx: &mut Context<Self>) {
+        let pane = self.pane_mut(side);
+        if let Some(path) = pane.trail.step(forward, &pane.path) {
             self.show_path(side, path, cx);
+        }
+    }
+
+    /// 鼠标侧键：指着哪一栏，哪一栏后退或前进。弹窗、菜单和队列气泡自己挡住鼠标，到不了这里。
+    fn side_button(&mut self, side: Side, forward: bool, window: &Window, cx: &mut Context<Self>) {
+        if window.is_window_active() && !cx.has_active_drag() {
+            self.active = side;
+            self.step(side, forward, cx);
         }
     }
 
@@ -499,13 +509,23 @@ impl FilesView {
         if event.click_count() < 2 {
             return self.toggle_row(side, &name, range, cx);
         }
+        if !dir && event.click_count() > 2 {
+            return;
+        }
+        // 对方的文件不在这台电脑上，没有位置可打开：双击只选中
+        if !dir && side == Side::Remote {
+            if !self.pane(side).selected.contains(&name) {
+                self.toggle_row(side, &name, false, cx);
+            }
+            return;
+        }
         // 双击的第一下已经改过一次选中，改回来
         self.toggle_row(side, &name, false, cx);
+        let path = logic::join(&self.pane(side).path, &name);
         if dir {
-            let path = logic::join(&self.pane(side).path, &name);
             self.navigate(side, path, cx);
         } else {
-            self.send(side, &HashSet::from([name]), cx);
+            self.reveal(path.into(), cx);
         }
     }
 
@@ -710,8 +730,9 @@ fn icon_action(
         .flex()
         .items_center()
         .justify_center()
-        .child(small_icon(icon, 14.0, c_ink_sub()))
-        .when(enabled, |el| el.cursor_pointer().hover(|s| s.bg(c_card())).on_click(on_click))
+        .text_color(c_ink_sub())
+        .child(tinted_icon(icon, 14.0))
+        .when(enabled, |el| el.cursor_pointer().hover(|s| s.bg(c_card()).text_color(c_ink())).on_click(on_click))
         .when(!enabled, |el| el.opacity(0.35))
 }
 
@@ -937,6 +958,14 @@ impl FilesView {
             .p(px(10.0))
             .rounded(px(14.0))
             .bg(c_block())
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(move |this, _, window, cx| this.side_button(side, false, window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(move |this, _, window, cx| this.side_button(side, true, window, cx)),
+            )
             .can_drop(move |drag, _, _| drag.is::<DragFiles>() && drop_allowed == Some(true))
             .on_drop(cx.listener(move |this, drag: &DragFiles, _, cx| {
                 if drag.from == side {
@@ -986,6 +1015,7 @@ impl FilesView {
                         .invisible()
                         .drag_over::<DragFiles>(|s, _, _, _| s.visible())
                         .child(pixel_corner_ornament())
+                        .when(allowed, |el| el.child(small_icon(IconName::Download, 24.0, c_blue())))
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c_blue_hover()).child(target))
                         .child(div().max_w(relative(0.85)).truncate().text_xs().text_color(c_blue()).child(pane.path.clone())),
                 )
@@ -1009,8 +1039,9 @@ impl FilesView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(enabled, |el| el.cursor_pointer().hover(|s| s.bg(rgb(0xebf0f6))))
-                .child(small_icon(icon, 14.0, if enabled { c_ink_sub() } else { rgb(0xcbd5e1).into() }))
+                .text_color(if enabled { c_ink_sub() } else { rgb(0xcbd5e1).into() })
+                .when(enabled, |el| el.cursor_pointer().hover(|s| s.bg(rgb(0xebf0f6)).text_color(c_ink())))
+                .child(tinted_icon(icon, 14.0))
         };
         let up = logic::parent(&pane.path);
         let starred = pane.favorites.iter().any(|f| logic::same_path(f, &pane.path));
@@ -1057,7 +1088,8 @@ impl FilesView {
                         .py(px(2.0))
                         .rounded(px(5.0))
                         .cursor_pointer()
-                        .hover(|s| s.bg(c_block()))
+                        .text_color(if i == last { c_ink() } else { c_ink_sub() })
+                        .hover(|s| s.bg(c_block()).text_color(c_ink()))
                         .when(i == last, |el| el.bg(c_block()).font_weight(FontWeight::SEMIBOLD))
                         .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1089,8 +1121,8 @@ impl FilesView {
             .items_center()
             .gap(px(6.0))
             .child(
-                nav_btn("ft-back", IconName::ArrowLeft, !pane.history.is_empty())
-                    .on_click(cx.listener(move |this, _, _, cx| this.back(side, cx))),
+                nav_btn("ft-back", IconName::ArrowLeft, pane.trail.can_back())
+                    .on_click(cx.listener(move |this, _, _, cx| this.step(side, false, cx))),
             )
             .child(nav_btn("ft-up", IconName::ArrowUp, up.is_some()).on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(up) = logic::parent(&this.pane(side).path) {
@@ -1124,7 +1156,7 @@ impl FilesView {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(c_block()))
                                     .child(small_icon(IconName::Folder, 14.0, c_amber()))
-                                    .child(small_icon(IconName::ChevronDown, 12.0, c_ink_sub()))
+                                    .child(small_icon(IconName::ChevronDown, 12.0, rgb(0x94a3b8).into()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.reload_favorites(side);
                                         this.queue_open = false;
@@ -1145,7 +1177,9 @@ impl FilesView {
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .child(small_icon(IconName::Pencil, 12.0, rgb(0xa1a1aa).into()))
+                                    .text_color(rgb(0xa1a1aa))
+                                    .hover(|s| s.text_color(c_ink()))
+                                    .child(tinted_icon(IconName::Pencil, 12.0))
                                     .on_click(cx.listener(move |this, _, window, cx| this.edit_path(side, window, cx))),
                             )
                             .child(
@@ -1158,11 +1192,9 @@ impl FilesView {
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .child(if starred {
-                                        small_icon(IconName::StarFill, 14.0, c_amber())
-                                    } else {
-                                        small_icon(IconName::Star, 14.0, rgb(0xa1a1aa).into())
-                                    })
+                                    .text_color(if starred { c_amber() } else { rgb(0xa1a1aa).into() })
+                                    .hover(|s| s.text_color(c_amber()))
+                                    .child(tinted_icon(if starred { IconName::StarFill } else { IconName::Star }, 14.0))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let path = this.pane(side).path.clone();
                                         if !path.is_empty() {
@@ -1190,7 +1222,7 @@ impl FilesView {
     /// 收藏的文件夹和常用位置。
     fn render_places(&self, side: Side, shown: f32, cx: &mut Context<Self>) -> AnyElement {
         let pane = self.pane(side);
-        let heading = |text: &'static str| div().px(px(12.0)).py(px(4.0)).text_color(c_ink_muted()).child(text);
+        let heading = |text: &'static str| div().px(px(12.0)).py(px(4.0)).font_weight(FontWeight::MEDIUM).text_color(c_ink_muted()).child(text);
         let row = |id: String, path: &str| {
             let active = logic::same_path(path, &pane.path);
             div()
@@ -1234,8 +1266,14 @@ impl FilesView {
         let places = pane.places.iter().enumerate().map(|(i, place)| {
             let go = place.path.clone();
             row(format!("ft-place-{}-{i}", side.ix()), &place.path)
+                .px(px(12.0))
                 .justify_between()
-                .child(div().flex_shrink_0().child(place.label.clone()))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .when(logic::same_path(&place.path, &pane.path), |el| el.font_weight(FontWeight::SEMIBOLD))
+                        .child(place.label.clone()),
+                )
                 .child(div().min_w_0().truncate().text_color(c_ink_muted()).child(place.path.clone()))
                 .on_click(cx.listener(move |this, _, _, cx| this.navigate(side, go.clone(), cx)))
         });
@@ -1506,7 +1544,7 @@ impl FilesView {
                 .border_color(rgba(0x0f172a0a))
                 .text_xs()
                 .when(checked || renaming, |el| el.bg(c_blue_soft()))
-                .when(!checked && !renaming, |el| el.hover(|s| s.bg(rgb(0xf8fafc))))
+                .when(!checked && !renaming, |el| el.hover(|s| s.bg(c_block())))
                 .child(
                     div()
                         .w(px(name_w))

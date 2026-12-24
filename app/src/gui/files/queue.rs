@@ -10,12 +10,12 @@ use super::{
     logic::{format_ago, format_remaining, format_size},
     motion,
     pane::file_icon,
-    small_icon,
+    tinted_icon,
 };
 use crate::gui::{
-    c_amber, c_amber_soft, c_amber_text, c_block, c_block_hover, c_blue, c_blue_soft, c_card, c_green, c_green_text,
+    c_amber, c_amber_soft, c_amber_text, c_block, c_block_hover, c_blue, c_blue_hover, c_blue_soft, c_card, c_green, c_green_text,
     c_hairline, c_ink, c_ink_muted, c_ink_sub, c_rose, c_rose_soft, c_seg_track,
-    pixel::{pixel_accent_bar, pixel_dot},
+    pixel::{pixel_accent_bar, pixel_dot, pixel_p2p_bridge},
 };
 
 const WIDTH: f32 = 560.0;
@@ -84,20 +84,20 @@ impl FilesView {
         let has = |f: fn(&TaskState) -> bool| tasks.iter().any(|t| f(&t.state));
         let pct = percent(self.snap.fraction());
         let done = self.files_done();
-        // （底色, 强调色, 文字色, 点, 文字, 进度条宽度）
-        let (bg, strong, ink, dot, label, bar): (Hsla, Hsla, Hsla, Hsla, String, Option<f32>) =
+        // （底色, 悬停底色, 强调色, 文字色, 点, 文字, 进度条宽度）
+        let (bg, hover, strong, ink, dot, label, bar): (Hsla, Hsla, Hsla, Hsla, Hsla, String, Option<f32>) =
             if has(|s| s.can_pause()) {
-                (c_blue_soft(), c_blue(), c_blue(), c_blue(), format!("传输中 {pct}%"), Some(28.0))
+                (c_blue_soft(), rgb(0xdbeafe).into(), c_blue(), c_blue(), c_blue(), format!("传输中 {pct}%"), Some(28.0))
             } else if has(|s| *s == TaskState::Interrupted) {
-                (c_rose_soft(), c_rose(), c_rose(), c_rose(), "已中断".into(), Some(22.0))
+                (c_rose_soft(), rgb(0xffe4e6).into(), c_rose(), c_rose(), c_rose(), "已中断".into(), Some(22.0))
             } else if has(|s| *s == TaskState::Paused) {
-                (c_amber_soft(), c_amber(), c_amber_text(), c_amber(), format!("已暂停 {pct}%"), Some(22.0))
+                (c_amber_soft(), rgb(0xfef3c7).into(), c_amber(), c_amber_text(), c_amber(), format!("已暂停 {pct}%"), Some(22.0))
             } else if has(|s| matches!(s, TaskState::Failed(_))) {
-                (c_rose_soft(), c_rose(), c_rose(), c_rose(), "传输失败".into(), None)
+                (c_rose_soft(), rgb(0xffe4e6).into(), c_rose(), c_rose(), c_rose(), "传输失败".into(), None)
             } else if done > 0 {
-                (c_block(), c_ink(), c_ink_sub(), c_green(), format!("已传输 {done}"), None)
+                (c_block(), c_block_hover(), c_ink(), c_ink_sub(), c_green(), format!("已传输 {done}"), None)
             } else {
-                (c_block(), c_ink(), c_ink_muted(), rgb(0xcbd5e1).into(), "传输队列".into(), None)
+                (c_block(), c_block_hover(), c_ink(), c_ink_muted(), rgb(0xcbd5e1).into(), "传输队列".into(), None)
             };
         let white: Hsla = rgb(0xffffff).into();
         let fill = if open { white } else { strong };
@@ -115,6 +115,7 @@ impl FilesView {
             .font_weight(FontWeight::MEDIUM)
             .bg(if open { strong } else { bg })
             .text_color(if open { white } else { ink })
+            .when(!open, |el| el.hover(move |s| s.bg(hover)))
             .child(pixel_dot(5.0, if open { white } else { dot }))
             .child(label)
             .when_some(bar, |el, width| {
@@ -143,8 +144,8 @@ impl FilesView {
                 .py(px(4.0))
                 .rounded(px(7.0))
                 .cursor_pointer()
-                .when(selected, |el| el.bg(c_card()).font_weight(FontWeight::SEMIBOLD))
-                .when(!selected, |el| el.text_color(c_ink_sub()))
+                .when(selected, |el| el.bg(c_card()).shadow_xs().font_weight(FontWeight::SEMIBOLD))
+                .when(!selected, |el| el.text_color(c_ink_sub()).hover(|s| s.bg(rgba(0xffffff8c))))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.queue_filter = filter;
@@ -202,6 +203,7 @@ impl FilesView {
                 .justify_center()
                 .gap(px(8.0))
                 .text_xs()
+                .child(pixel_p2p_bridge(false))
                 .child(div().text_color(c_ink_sub()).font_weight(FontWeight::MEDIUM).child(if tasks.is_empty() {
                     "暂无传输任务"
                 } else {
@@ -220,13 +222,16 @@ impl FilesView {
         };
 
         let foot = |id: &'static str, label: &'static str, enabled: bool, action: fn(&mut FilesView)| {
+            // 清除记录找不回来，悬停时用红色提醒
+            let (hover_bg, hover_ink) =
+                if id == "ft-clear" { (c_rose_soft(), c_rose()) } else { (c_block_hover(), c_ink()) };
             div()
                 .id(id)
                 .px(px(10.0))
                 .py(px(5.0))
                 .rounded(px(6.0))
                 .text_color(if enabled { c_ink_sub() } else { rgb(0xcbd5e1).into() })
-                .when(enabled, |el| el.cursor_pointer().hover(|s| s.bg(c_block_hover())))
+                .when(enabled, |el| el.cursor_pointer().hover(move |s| s.bg(hover_bg).text_color(hover_ink)))
                 .child(label)
                 .when(enabled, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| {
@@ -347,9 +352,6 @@ impl FilesView {
             TaskState::Failed(reason) => (c_rose(), c_rose(), reason.clone()),
             _ => (rgb(0xcbd5e1).into(), c_ink_muted(), "等待中".into()),
         };
-        if task.restarted {
-            status.push_str(" · 已重新开始");
-        }
         // 正在走的有速度和剩余时间，停下的说明停了多久
         let ago = format_ago(task.at, now_ms());
         if task.state.can_resume() && !ago.is_empty() {
@@ -388,6 +390,7 @@ impl FilesView {
                 .font_weight(FontWeight::MEDIUM)
                 .bg(if primary { c_blue() } else { c_blue_soft() })
                 .text_color(if primary { rgb(0xffffff).into() } else { c_blue() })
+                .hover(move |s| s.bg(if primary { c_blue_hover() } else { rgb(0xdbeafe).into() }))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.session.resume(id);
@@ -396,14 +399,14 @@ impl FilesView {
                 }))
         };
         let pause = task.state.can_pause().then(|| {
-            row_btn(("ft-pause", id as usize), IconName::Pause).on_click(cx.listener(move |this, _, _, cx| {
+            row_btn(("ft-pause", id as usize), IconName::Pause, false).on_click(cx.listener(move |this, _, _, cx| {
                 this.session.queue().pause(id);
                 this.refresh_queue(cx);
                 cx.notify();
             }))
         });
         let resume = task.state.can_resume().then(|| text_btn("继续", task.state == TaskState::Interrupted));
-        let cancel = row_btn(("ft-cancel", id as usize), IconName::X).on_click(cx.listener(move |this, _, _, cx| {
+        let cancel = row_btn(("ft-cancel", id as usize), IconName::X, true).on_click(cx.listener(move |this, _, _, cx| {
             this.session.queue().cancel(id);
             this.refresh_queue(cx);
             cx.notify();
@@ -446,7 +449,16 @@ impl FilesView {
                     .justify_between()
                     .gap(px(8.0))
                     .child(div().flex_shrink_0().text_color(c_ink_muted()).child(amount))
-                    .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(status_color).child(status)),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .gap(px(4.0))
+                            .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(status_color).child(status))
+                            .when(task.restarted, |el| {
+                                el.child(div().flex_shrink_0().text_color(c_ink_muted()).child("· 已重新开始"))
+                            }),
+                    ),
             )
             .into_any_element()
     }
@@ -510,11 +522,11 @@ impl FilesView {
                     .gap(px(4.0))
                     .when(done, |el| {
                         el.child(
-                            row_btn(("ft-locate", id as usize), IconName::FolderOpen)
+                            row_btn(("ft-locate", id as usize), IconName::FolderOpen, false)
                                 .on_click(cx.listener(move |this, _, _, cx| this.reveal_task(id, cx))),
                         )
                     })
-                    .child(row_btn(("ft-remove", id as usize), IconName::Trash).on_click(cx.listener(
+                    .child(row_btn(("ft-remove", id as usize), IconName::Trash, true).on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.session.queue().remove(id);
                             this.refresh_queue(cx);
@@ -527,7 +539,13 @@ impl FilesView {
 
     /// 在系统的资源管理器里选中任务的文件：收到的是保存的位置，发出的是本机的原文件。
     fn reveal_task(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(path) = self.session.queue().local_path(id) else { return };
+        if let Some(path) = self.session.queue().local_path(id) {
+            self.reveal(path, cx);
+        }
+    }
+
+    /// 在系统的资源管理器里打开本机文件所在的文件夹并选中它。
+    pub(super) fn reveal(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
         // 网络盘可能很慢，不在界面线程上碰文件
         cx.spawn(async move |this, cx| {
             let found = cx.background_executor().spawn(async move { crate::platform::reveal(&path) }).await;
@@ -572,7 +590,8 @@ fn route(task: &TaskView) -> Div {
         .child(end(to))
 }
 
-fn row_btn(id: impl Into<ElementId>, icon: IconName) -> Stateful<Div> {
+/// 任务行里的图标按钮；`danger` 是取消、移除这类，悬停时变红。
+fn row_btn(id: impl Into<ElementId>, icon: IconName, danger: bool) -> Stateful<Div> {
     div()
         .id(id)
         .size(px(28.0))
@@ -581,6 +600,7 @@ fn row_btn(id: impl Into<ElementId>, icon: IconName) -> Stateful<Div> {
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(|s| s.bg(c_block()))
-        .child(small_icon(icon, 15.0, c_ink_sub()))
+        .text_color(if danger { c_ink_muted() } else { c_ink_sub() })
+        .hover(move |s| if danger { s.bg(c_rose_soft()).text_color(c_rose()) } else { s.bg(c_block_hover()).text_color(c_ink()) })
+        .child(tinted_icon(icon, 15.0))
 }

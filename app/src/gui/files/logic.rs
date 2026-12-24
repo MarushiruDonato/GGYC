@@ -26,6 +26,37 @@ pub(super) fn normalize(raw: &str) -> String {
     out
 }
 
+/// 去过的目录：后退和前进各一摞，最近的在末尾。
+#[derive(Default)]
+pub(super) struct Trail {
+    back: Vec<String>,
+    ahead: Vec<String>,
+}
+
+impl Trail {
+    /// 从 `from` 打开了别的目录，之前能前进到的作废。
+    pub(super) fn leave(&mut self, from: String) {
+        self.back.push(from);
+        self.ahead.clear();
+    }
+
+    /// 后退或前进一步，返回要去的目录；没有时什么也不变。
+    pub(super) fn step(&mut self, forward: bool, current: &str) -> Option<String> {
+        let (take, put) = if forward { (&mut self.ahead, &mut self.back) } else { (&mut self.back, &mut self.ahead) };
+        let path = take.pop()?;
+        put.push(current.to_owned());
+        Some(path)
+    }
+
+    pub(super) fn can_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    pub(super) fn paths_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        self.back.iter_mut().chain(&mut self.ahead)
+    }
+}
+
 pub(super) fn is_drive_root(path: &str) -> bool {
     let b = path.as_bytes();
     b.len() == 3 && b[0].is_ascii_alphabetic() && &b[1..] == b":\\"
@@ -324,6 +355,22 @@ mod tests {
         assert_eq!(moved("C:\\ab中文"), None);
         assert_eq!([stem_len("a.tar.gz", false), stem_len("a.b", true), stem_len(".env", false)], [5, 3, 4]);
         assert!(name_problem("").is_some() && name_problem("a?").is_some() && name_problem("报告 (1).pdf").is_none());
+    }
+
+    #[test]
+    fn trail_steps_back_and_forward() {
+        let mut trail = Trail::default();
+        assert!(trail.step(false, "a").is_none() && trail.step(true, "a").is_none() && !trail.can_back());
+        trail.leave("a".into());
+        trail.leave("b".into());
+        assert_eq!(trail.step(false, "c").as_deref(), Some("b"));
+        assert_eq!(trail.step(false, "b").as_deref(), Some("a"));
+        assert_eq!(trail.step(true, "a").as_deref(), Some("b"));
+        assert_eq!(trail.paths_mut().map(|p| p.as_str()).collect::<Vec<_>>(), ["a", "c"]);
+        // 从中间去了别处，原来前面的不再能去
+        trail.leave("b".into());
+        assert!(trail.step(true, "d").is_none());
+        assert_eq!(trail.step(false, "d").as_deref(), Some("b"));
     }
 
     #[test]

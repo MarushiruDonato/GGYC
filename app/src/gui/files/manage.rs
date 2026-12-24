@@ -407,7 +407,7 @@ impl FilesView {
             clip.items.iter_mut().for_each(|i| moved(&mut i.path));
         }
         let pane = self.pane_mut(side);
-        pane.history.iter_mut().for_each(&moved);
+        pane.trail.paths_mut().for_each(&moved);
         if logic::same_path(&pane.path, dir) {
             if let Some(entry) = pane.entries.iter_mut().find(|e| e.name == old) {
                 entry.name = new.to_owned();

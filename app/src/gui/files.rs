@@ -56,8 +56,10 @@ const TOAST: Duration = Duration::from_millis(3200);
 /// 底行（提示文字和队列胶囊）的高度，以及它离窗口下沿的空隙
 const FOOT_H: f32 = 30.0;
 const FOOT_GAP: f32 = 14.0;
-/// 气泡、提示条浮在底行上方
+/// 队列气泡浮在底行上方
 const ABOVE_FOOT: f32 = FOOT_GAP + FOOT_H + 8.0;
+/// 底行右侧留给队列胶囊的宽度，提示条不伸进去
+const PILL_ROOM: f32 = 184.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Side {
@@ -603,13 +605,14 @@ impl FilesView {
             .into_any_element()
     }
 
-    fn render_toast(&self, shown: f32, cx: &mut Context<Self>) -> AnyElement {
+    /// 盖在底行的操作提示上：不挡栏底的已选项，也不碰队列气泡和胶囊。
+    fn render_toast(&self, shown: f32, window_w: f32, cx: &mut Context<Self>) -> AnyElement {
         div()
             .absolute()
-            .bottom(px(ABOVE_FOOT - 10.0 * (1.0 - shown)))
+            .bottom(px(FOOT_GAP - 3.0 - 10.0 * (1.0 - shown)))
             .opacity(shown)
             .left(px(16.0))
-            .max_w(px(420.0))
+            .max_w(px(window_w - 16.0 - PILL_ROOM))
             .px(px(14.0))
             .py(px(8.0))
             .rounded(px(10.0))
@@ -619,7 +622,7 @@ impl FilesView {
             .gap(px(10.0))
             .occlude()
             .child(pixel_nav_indicator())
-            .child(div().min_w_0().text_xs().text_color(rgb(0xf8fafc)).child(self.toast_text.clone()))
+            .child(div().min_w_0().truncate().text_xs().text_color(rgb(0xf8fafc)).child(self.toast_text.clone()))
             .child(
                 div()
                     .id("ft-toast-close")
@@ -836,7 +839,8 @@ impl Render for FilesView {
         let pill = self.render_queue_pill(cx);
         let popover = motion::shown("ft-queue-in", self.queue_open, window, cx)
             .map(|shown| self.render_queue(shown, width, height, window, cx));
-        let toast = motion::shown("ft-toast-in", self.toast.is_some(), window, cx).map(|shown| self.render_toast(shown, cx));
+        let toasted = motion::shown("ft-toast-in", self.toast.is_some(), window, cx);
+        let toast = toasted.map(|shown| self.render_toast(shown, width, cx));
         let menu = motion::shown("ft-menu-in", self.menu.is_some(), window, cx)
             .zip(self.last_menu.clone())
             .map(|(shown, m)| self.render_menu(&m, shown, cx));
@@ -882,6 +886,8 @@ impl Render for FilesView {
                                 div()
                                     .min_w_0()
                                     .truncate()
+                                    // 提示条盖在这行字上，字让开，免得露出半句
+                                    .opacity(1.0 - toasted.unwrap_or(0.0))
                                     .text_xs()
                                     .text_color(rgb(0xa1a1aa))
                                     .child("双击进入文件夹 · 悬停/拖拽互传 · 右键管理文件"),
@@ -900,4 +906,9 @@ impl Render for FilesView {
 
 fn small_icon(name: IconName, size: f32, color: Hsla) -> Icon {
     Icon::new(name).size(px(size)).text_color(color)
+}
+
+/// 跟着外层文字颜色走的图标，悬停时一起变色。
+fn tinted_icon(name: IconName, size: f32) -> Icon {
+    Icon::new(name).size(px(size))
 }
