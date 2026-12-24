@@ -17,3 +17,5 @@
 /android/**/*.jks
 /android/**/*.keystore
 /android/**/keystore.properties
+# NAT 打洞实验室：只在本机用，不进仓库
+/tools/natlab/

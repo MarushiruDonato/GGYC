@@ -342,11 +342,11 @@ impl Network {
                     for &ticket in &checks.tickets {
                         let ep = ep.cloned();
                         jobs.spawn(async move {
-                            let (result, platform) = match ep {
+                            let (result, info) = match ep {
                                 Some(ep) => tunnel::probe_device(&ep, ticket.id).await,
-                                None => (tunnel::ProbeResult::LocalUnavailable, None),
+                                None => (tunnel::ProbeResult::LocalUnavailable, tunnel::PeerInfo::default()),
                             };
-                            (ticket, result, platform)
+                            (ticket, result, info.platform)
                         });
                     }
                     while let Some(check) = jobs.join_next().await {

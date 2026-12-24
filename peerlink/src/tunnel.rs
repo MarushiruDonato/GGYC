@@ -27,11 +27,13 @@ use crate::{
 
 mod listener;
 pub use listener::{
-    ALPN_PRESENCE, ALPN_PRESENCE_INFO, Availability, Listener, ProbeResult, StreamRequest, probe_device, probe_presence,
+    ALPN_PRESENCE, ALPN_PRESENCE_FEATURES, ALPN_PRESENCE_INFO, Availability, Listener, PeerInfo, ProbeResult, StreamRequest, probe_device, probe_presence,
     signaling_online,
 };
 
 pub const ALPN_STREAM: &[u8] = b"ggyc/stream/1";
+/// 文件传输。和串流用同样的打洞流程，另开一条直连通道。
+pub const ALPN_FILES: &[u8] = b"ggyc/files/1";
 /// 轻量在线探测 ALPN：用于界面刷新已配对设备的在线圆点，不触发打洞。
 pub const ALPN_PING: &[u8] = b"ggyc/ping/1";
 
@@ -48,7 +50,7 @@ const CLOSE_FAILED_PREFIX: &str = "failed: ";
 ///
 /// 同一个设备密钥同时只能有一个端点在线，所以主机运行期间不能同时执行配对命令。
 pub async fn bind_host(store: &Store) -> Result<Endpoint> {
-    net::bind(store.secret_key()?, &[ALPN_STREAM, ALPN_PRESENCE_INFO, ALPN_PRESENCE, ALPN_PING]).await
+    net::bind(store.secret_key()?, &[ALPN_STREAM, ALPN_FILES, ALPN_PRESENCE_FEATURES, ALPN_PRESENCE_INFO, ALPN_PRESENCE, ALPN_PING]).await
 }
 
 /// 轻量探测一台已配对设备的主机端是否在线（不触发打洞）。
@@ -258,13 +260,20 @@ pub async fn accept(
     let mut listener = Listener::new(endpoint.clone(), store.clone(), sink.clone());
     loop {
         let request = listener.next(|_| Availability::Available).await?;
-        tokio::select! {
-            result = request.establish(transport.clone()) => {
-                if let Some(done) = result { return Ok(done); }
-            }
-            res = listener.next(|_| Availability::Busy) => {
-                res?;
-                unreachable!("a busy listener cannot accept streams");
+        if request.is_files() {
+            request.refuse("not streaming");
+            continue;
+        }
+        let establishing = request.establish(transport.clone());
+        tokio::pin!(establishing);
+        loop {
+            tokio::select! {
+                result = &mut establishing => {
+                    if let Some(done) = result { return Ok(done); }
+                    break;
+                }
+                // 忙的时候只可能是来传文件的
+                other = listener.next(|_| Availability::Busy) => other?.refuse("not streaming"),
             }
         }
     }
@@ -348,7 +357,7 @@ pub async fn connect(
     transport: Arc<quinn::TransportConfig>,
     sink: &Sink,
 ) -> Result<(Device, Tunnel, PunchReport)> {
-    connect_device(endpoint, store, store.find(device)?, transport, sink).await
+    connect_device(endpoint, store, store.find(device)?, ALPN_STREAM, transport, sink).await
 }
 
 fn check_pairing(store: &Store, original: &Device) -> Result<()> {
@@ -364,7 +373,7 @@ pub async fn connect_by_id(
     endpoint: &Endpoint, store: &Store, id: iroh::EndpointId,
     transport: Arc<quinn::TransportConfig>, sink: &Sink,
 ) -> Result<(Device, Tunnel, PunchReport)> {
-    connect_device(endpoint, store, store.paired_host(id)?, transport, sink).await
+    connect_device(endpoint, store, store.paired_host(id)?, ALPN_STREAM, transport, sink).await
 }
 
 /// Desktop and Android share the same routing policy. Neither future is
@@ -374,6 +383,27 @@ pub async fn connect_prefer_lan(
     store: &Store, id: iroh::EndpointId, my_name: &str,
     candidate: impl Future<Output = Result<(quinn::Endpoint, quinn::Connection)>>,
     signaling: impl Future<Output = Result<Endpoint>>,
+    transport: Arc<quinn::TransportConfig>, sink: &Sink,
+) -> Result<Tunnel> {
+    prefer_lan(store, id, my_name, candidate, signaling, ALPN_STREAM, transport, sink).await
+}
+
+/// 同 [`connect_prefer_lan`]，建立传文件用的通道。`candidate` 也要是传文件用的局域网连接。
+pub async fn connect_files(
+    store: &Store, id: iroh::EndpointId, my_name: &str,
+    candidate: impl Future<Output = Result<(quinn::Endpoint, quinn::Connection)>>,
+    signaling: impl Future<Output = Result<Endpoint>>,
+    transport: Arc<quinn::TransportConfig>, sink: &Sink,
+) -> Result<Tunnel> {
+    prefer_lan(store, id, my_name, candidate, signaling, ALPN_FILES, transport, sink).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prefer_lan(
+    store: &Store, id: iroh::EndpointId, my_name: &str,
+    candidate: impl Future<Output = Result<(quinn::Endpoint, quinn::Connection)>>,
+    signaling: impl Future<Output = Result<Endpoint>>,
+    alpn: &'static [u8],
     transport: Arc<quinn::TransportConfig>, sink: &Sink,
 ) -> Result<Tunnel> {
     let paired = store.paired_host(id)?;
@@ -390,21 +420,26 @@ pub async fn connect_prefer_lan(
     }
     let endpoint = signaling.await?;
     check_pairing(store, &paired)?;
-    Ok(connect_device(&endpoint, store, paired, transport, sink).await?.1)
+    Ok(connect_device(&endpoint, store, paired, alpn, transport, sink).await?.1)
 }
 
 async fn connect_device(
-    endpoint: &Endpoint, store: &Store, device: Device,
+    endpoint: &Endpoint, store: &Store, device: Device, alpn: &'static [u8],
     transport: Arc<quinn::TransportConfig>, sink: &Sink,
 ) -> Result<(Device, Tunnel, PunchReport)> {
     sink(Event::Connecting { device: device.name.clone() });
     diag::log!("tunnel: contacting {} ({}) via signaling", device.name, device.id);
 
-    let conn = tokio::time::timeout(SIGNAL_TIMEOUT, endpoint.connect(device.id, ALPN_STREAM))
+    // 0.1.2 及更早的被控端在有画面连接时不接听别的连接，传文件时只会等到超时
+    let silent = if alpn == ALPN_FILES {
+        "对方没有应答，请确认对方的 GG远程 正在运行，并且已更新到支持传文件的版本"
+    } else {
+        "联系不上对方：信令超时，确认对方的主机程序正在运行并且能上网"
+    };
+    let conn = tokio::time::timeout(SIGNAL_TIMEOUT, listener::connect_signaling(endpoint, device.id, alpn))
         .await
         .ok()
-        .context("联系不上对方：信令超时，确认对方的主机程序正在运行并且能上网")?
-        .context("联系不上对方，确认对方的主机程序正在运行")?;
+        .context(silent)??;
     sink(Event::Exchanging);
     sink(Event::Punching);
     diag::log!("tunnel: reached {} ({}) via signaling, punching", device.name, device.id);

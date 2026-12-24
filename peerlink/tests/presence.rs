@@ -3,14 +3,16 @@ use iroh::{Endpoint, EndpointAddr, address_lookup::memory::MemoryLookup, endpoin
 use peerlink::{
     Event, Platform, Sink, Store,
     tunnel::{
-        self, ALPN_PING, ALPN_PRESENCE, ALPN_PRESENCE_INFO, ALPN_STREAM, Availability::*, Listener, ProbeResult::*,
+        self, ALPN_PING, ALPN_PRESENCE, ALPN_PRESENCE_FEATURES, ALPN_PRESENCE_INFO, ALPN_STREAM, Availability::*, Listener, PeerInfo, ProbeResult::*,
         probe_device, probe_presence,
     },
 };
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
 
-const HOST: &[&[u8]] = &[ALPN_STREAM, ALPN_PRESENCE_INFO, ALPN_PRESENCE, ALPN_PING];
+const HOST: &[&[u8]] = &[ALPN_STREAM, ALPN_PRESENCE_FEATURES, ALPN_PRESENCE_INFO, ALPN_PRESENCE, ALPN_PING];
+/// 会报告系统、还不能传文件的被控端（0.1.3）
+const NO_FILES_HOST: &[&[u8]] = &[ALPN_STREAM, ALPN_PRESENCE_INFO, ALPN_PRESENCE, ALPN_PING];
 /// 还不会报告系统的旧版被控端
 const OLD_HOST: &[&[u8]] = &[ALPN_STREAM, ALPN_PRESENCE, ALPN_PING];
 
@@ -152,22 +154,23 @@ async fn only_paired_devices_learn_the_platform_and_old_hosts_still_answer() {
     let platform = Platform::current();
     // 旧版手机不报告系统，“仅主控”本身就说明是安卓
     let cases = [
-        (HOST, Available, platform),
-        (HOST, Busy, platform),
-        (OLD_HOST, Available, None),
-        (OLD_HOST, Busy, None),
-        (&[ALPN_PRESENCE][..], ControllerOnly, Some(Platform::Android)),
+        (HOST, Available, platform, cfg!(windows)),
+        (HOST, Busy, platform, cfg!(windows)),
+        (NO_FILES_HOST, Available, platform, false),
+        (OLD_HOST, Available, None, false),
+        (OLD_HOST, Busy, None, false),
+        (&[ALPN_PRESENCE][..], ControllerOnly, Some(Platform::Android), false),
     ];
-    for (protocols, state, expected) in cases {
+    for (protocols, state, platform, files) in cases {
         let host = local(&lookup, protocols).await;
         let saved = Devices::for_endpoint(&host);
         saved.0.add_device("pc", client.id()).unwrap();
         let mut listener = Listener::new(host.clone(), saved.0.clone(), Arc::new(|_| {}));
         let test = async {
-            assert_eq!(probe_device(&client, host.id()).await, (Responded(state), expected));
-            assert_eq!(probe_device(&stranger, host.id()).await, (NotPaired, None));
+            assert_eq!(probe_device(&client, host.id()).await, (Responded(state), PeerInfo { platform, files: Some(files) }));
+            assert_eq!(probe_device(&stranger, host.id()).await, (NotPaired, PeerInfo::default()));
             saved.0.remove_devices(&[client.id()]).unwrap();
-            assert_eq!(probe_device(&client, host.id()).await, (Revoked, None));
+            assert_eq!(probe_device(&client, host.id()).await, (Revoked, PeerInfo::default()));
         };
         tokio::select! {
             result = timeout(Duration::from_secs(4), test) => result.unwrap(),
@@ -209,7 +212,7 @@ async fn delayed_authenticated_pong_counts_even_after_the_old_four_second_deadli
     let host = local(&lookup, HOST).await;
     let serve = async {
         let conn = host.accept().await.unwrap().await.unwrap();
-        assert_eq!(conn.alpn(), ALPN_PRESENCE_INFO);
+        assert_eq!(conn.alpn(), ALPN_PRESENCE_FEATURES);
         tokio::time::sleep(Duration::from_millis(4500)).await;
         conn.close(0u32.into(), b"pong");
     };

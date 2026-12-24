@@ -9,6 +9,7 @@ pub mod lan_auth;
 pub mod net;
 pub mod node;
 pub mod pair;
+pub mod path;
 mod platform;
 pub mod presence;
 pub mod punch;

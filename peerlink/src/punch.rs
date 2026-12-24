@@ -156,7 +156,10 @@ impl Tunnel {
 
     pub async fn close(self) {
         self.conn.close(0u32.into(), b"done");
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.wait_idle()).await;
+        // 同一条线路上还有别的连接时，套接字由它们留着，不用等
+        if self.endpoint.open_connections() <= 1 {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.wait_idle()).await;
+        }
     }
 }
 
@@ -320,10 +323,9 @@ where
     }
 }
 
-/// 设备列表发起的局域网串流沿用打洞套接字，不经过按 IP 直连的 connect_lan。
-/// 在把该套接字交给 QUIC 前也留出接收关键帧突发的空间，失败保留系统默认值。
-#[cfg(target_os = "macos")]
-fn prepare_lan_receiver(socket: &UdpSocket) {
+/// 系统默认的接收缓冲只有几十 KB，关键帧突发、或者同时在收文件时，程序稍慢一点就会丢包。
+/// 在把套接字交给 QUIC 前放大，失败保留系统默认值。
+fn grow_receive_buffer(socket: &UdpSocket) {
     let socket = socket2::SockRef::from(socket);
     let before = socket.recv_buffer_size().unwrap_or_default();
     for size in [4 << 20, 2 << 20, 1 << 20] {
@@ -331,7 +333,7 @@ fn prepare_lan_receiver(socket: &UdpSocket) {
             break;
         }
     }
-    diag::log!("punch: LAN UDP receive buffer {before} -> {} bytes", socket.recv_buffer_size().unwrap_or_default());
+    diag::log!("punch: UDP receive buffer {before} -> {} bytes", socket.recv_buffer_size().unwrap_or_default());
 }
 
 async fn establish_inner<W, R>(
@@ -352,6 +354,9 @@ where
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
     // IPv6 套接字开不出来（系统没有 IPv6）就只走 IPv4
     let socket6 = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await.ok();
+    for socket in std::iter::once(&socket).chain(&socket6) {
+        grow_receive_buffer(socket);
+    }
     let (v4, my_v6) = tokio::join!(stun_probe(&socket), async {
         match &socket6 {
             Some(socket6) => probe_v6_on(socket6).await,
@@ -369,9 +374,7 @@ where
         if initiator { "initiator" } else { "responder" }
     );
 
-    let cert = rcgen::generate_simple_self_signed(vec!["ggyc".to_string()])?;
-    let cert_der = cert.cert.der().clone();
-    let key_der = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    let (cert_der, key_der) = self_signed()?;
 
     let mine = Hello {
         fixed,
@@ -417,10 +420,6 @@ where
     // 公网 IP 不同也可能在同一个局域网（路由器有多条出口时就是这样）。双方有同网段的
     // 地址时，局域网地址和公网地址一起试；碰巧同网段的两个不同局域网只是多发几个包。
     let try_lan = same_nat || shares_subnet(&mine.local, &peer.local);
-    #[cfg(target_os = "macos")]
-    if initiator && try_lan {
-        prepare_lan_receiver(&socket);
-    }
 
     // 双方都有公网 IPv6 时先试 IPv6 直连：地址和端口都是确定的，两边同时往对方发包，
     // 各自的防火墙就会放行回程，不需要猜端口。同一个局域网时不走这条路（局域网地址更直接）。
@@ -566,9 +565,25 @@ where
     result
 }
 
-fn quic_server_config(
+/// 握手时协商的协议。
+pub(crate) fn negotiated(conn: &quinn::Connection) -> Option<Vec<u8>> {
+    conn.handshake_data()?.downcast::<quinn::crypto::rustls::HandshakeData>().ok()?.protocol
+}
+
+/// 是不是打洞打通的连接。
+pub(crate) fn is_punched(conn: &quinn::Connection) -> bool {
+    negotiated(conn).as_deref() == Some(ALPN)
+}
+
+pub(crate) fn self_signed() -> Result<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)> {
+    let cert = rcgen::generate_simple_self_signed(vec!["ggyc".to_string()])?;
+    Ok((cert.cert.der().clone(), PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())))
+}
+
+pub(crate) fn quic_server_config(
     cert: CertificateDer<'static>,
     key: PrivatePkcs8KeyDer<'static>,
+    alpns: Vec<Vec<u8>>,
     transport: Arc<quinn::TransportConfig>,
 ) -> Result<quinn::ServerConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -576,21 +591,24 @@ fn quic_server_config(
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(vec![cert], key.into())?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = alpns;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     config.transport_config(transport);
     Ok(config)
 }
 
-fn quic_client_config(cert_fp: &str, transport: Arc<quinn::TransportConfig>) -> Result<quinn::ClientConfig> {
+/// `cert_fp` 为空时不核对证书是谁的，调用方连上后必须另外核对对方身份（见 [`crate::path`]）。
+pub(crate) fn quic_client_config(
+    cert_fp: Option<&str>, alpn: &[u8], transport: Arc<quinn::TransportConfig>,
+) -> Result<quinn::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = PinnedCert { fingerprint: cert_fp.to_string(), provider: provider.clone() };
+    let verifier = PinnedCert { fingerprint: cert_fp.map(str::to_string), provider: provider.clone() };
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     config.transport_config(transport);
     Ok(config)
@@ -634,7 +652,7 @@ async fn accept_v6<R: AsyncRead + Unpin>(
     let sprayer = socket.try_clone()?;
     let endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
-        Some(quic_server_config(cert, key, transport)?),
+        Some(quic_server_config(cert, key, vec![ALPN.to_vec()], transport)?),
         socket,
         Arc::new(quinn::TokioRuntime),
     )?;
@@ -706,7 +724,7 @@ async fn dial_v6(
 ) -> Result<Tunnel> {
     let mut endpoint =
         quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, Arc::new(quinn::TokioRuntime))?;
-    endpoint.set_default_client_config(quic_client_config(cert_fp, transport)?);
+    endpoint.set_default_client_config(quic_client_config(Some(cert_fp), ALPN, transport)?);
     let target = SocketAddr::V6(peer);
     diag::log!("punch: IPv6 dialing {target}");
     let mut attempts = tokio::task::JoinSet::new();
@@ -972,7 +990,7 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
     transport: Arc<quinn::TransportConfig>,
     report: &mut PunchReport,
 ) -> Result<Tunnel> {
-    let config = quic_server_config(cert, key, transport)?;
+    let config = quic_server_config(cert, key, vec![ALPN.to_vec()], transport)?;
     let sprayer = socket.try_clone()?;
     let endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
@@ -1187,7 +1205,7 @@ async fn dial(
     report.probe_port = port;
     let socket = socket.into_std()?;
 
-    let config = quic_client_config(cert_fp, transport)?;
+    let config = quic_client_config(Some(cert_fp), ALPN, transport)?;
     let mut endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         None,
@@ -1260,7 +1278,8 @@ fn transport() -> Arc<quinn::TransportConfig> {
 /// 只接受指纹与信令中一致的那张证书。
 #[derive(Debug)]
 struct PinnedCert {
-    fingerprint: String,
+    /// 为空时不核对
+    fingerprint: Option<String>,
     provider: Arc<CryptoProvider>,
 }
 
@@ -1273,7 +1292,7 @@ impl ServerCertVerifier for PinnedCert {
         _ocsp: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if blake3::hash(end_entity).to_hex().as_str() == self.fingerprint {
+        if self.fingerprint.as_deref().is_none_or(|expected| blake3::hash(end_entity).to_hex().as_str() == expected) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General("对方证书与信令中的指纹不一致".into()))
@@ -1393,13 +1412,12 @@ mod tests {
 
     use super::*;
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn paired_lan_socket_keeps_its_port_and_existing_buffer() {
+    async fn growing_the_receive_buffer_keeps_the_socket() {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = socket.local_addr().unwrap();
         let before = socket2::SockRef::from(&socket).recv_buffer_size().unwrap();
-        prepare_lan_receiver(&socket);
+        grow_receive_buffer(&socket);
         let after = socket2::SockRef::from(&socket).recv_buffer_size().unwrap();
         assert!(after >= before);
         assert_eq!(socket.local_addr().unwrap(), addr);
@@ -1559,7 +1577,7 @@ mod tests {
                 Arc::new(quinn::TokioRuntime),
             )
             .unwrap();
-            endpoint.set_default_client_config(quic_client_config(&fp, transport()).unwrap());
+            endpoint.set_default_client_config(quic_client_config(Some(&fp), ALPN, transport()).unwrap());
             let conn = endpoint.connect(SocketAddr::V6(server_addr), "ggyc").unwrap().await.unwrap();
             // 候选已经在校验口令时，对方转去 IPv4（发 Ready），随后出示错误的口令
             write_frame(&mut writer, &Signal::Ready).await.unwrap();

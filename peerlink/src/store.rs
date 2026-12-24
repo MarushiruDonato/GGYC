@@ -35,6 +35,9 @@ pub struct Device {
     /// 对方的系统。旧版本配对的记录没有，等对方在线或连过来时补上。
     #[serde(default, deserialize_with = "Platform::lenient", skip_serializing_if = "Option::is_none")]
     pub platform: Option<Platform>,
+    /// 对方支持传文件。在线时由对方报告，不支持的旧版不会报告。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files: bool,
 }
 
 /// 本机墙钟时间（纳秒）。配对时间和撤销时间都用它，同一台机器上的界面、命令行和服务可以互相比较。
@@ -323,7 +326,7 @@ impl Store {
         let last_revoked = std::iter::once(id).chain(controller_id)
             .filter_map(|i| revoked.get(&i.to_string()).copied()).max();
         let paired_at_ns = last_revoked.map_or(0, |at| at.saturating_add(1)).max(local_timestamp());
-        devices.push(Device { name: unique.clone(), id, controller_id, known_host_id, paired_at_ns, platform: None });
+        devices.push(Device { name: unique.clone(), id, controller_id, known_host_id, paired_at_ns, platform: None, files: false });
         self.save_devices(&devices)?;
         Ok(unique)
     }
@@ -336,6 +339,18 @@ impl Store {
             return Ok(false);
         };
         device.platform = Some(platform);
+        self.save_devices(&devices)?;
+        Ok(true)
+    }
+
+    /// 记下对方支不支持传文件，其余同 [`Self::set_platform`]。
+    pub fn set_files(&self, id: EndpointId, files: bool) -> Result<bool> {
+        let _lock = self.lock()?;
+        let mut devices = self.devices()?;
+        let Some(device) = devices.iter_mut().find(|d| d.is(id) && d.files != files) else {
+            return Ok(false);
+        };
+        device.files = files;
         self.save_devices(&devices)?;
         Ok(true)
     }
@@ -607,6 +622,10 @@ mod tests {
         assert!(!store.set_platform(stranger, Platform::Android).unwrap());
         assert!(store.devices().unwrap()[0].controller_only());
 
+        assert!(!store.devices().unwrap()[0].files, "没报告过就当不支持");
+        assert!(store.set_files(id, true).unwrap() && !store.set_files(id, true).unwrap());
+        assert!(store.devices().unwrap()[0].files);
+
         let path = dir.join("devices.json");
         let saved = fs::read_to_string(&path).unwrap();
         assert!(saved.contains("\"android\""));
@@ -724,7 +743,7 @@ mod tests {
         let machine = Store::at(scratch("late-revoke")).unwrap();
         let host = SecretKey::generate().public();
         let controller = SecretKey::generate().public();
-        let old = Device { name: "pc".into(), id: host, controller_id: Some(controller), known_host_id: None, paired_at_ns: 100, platform: None };
+        let old = Device { name: "pc".into(), id: host, controller_id: Some(controller), known_host_id: None, paired_at_ns: 100, platform: None, files: false };
         let unpaired_at = 200;
         let newer = Device { paired_at_ns: 300, ..old.clone() };
         machine.upsert_devices(std::slice::from_ref(&newer)).unwrap();
@@ -771,7 +790,7 @@ mod tests {
         assert!(!store.upsert_devices(&[]).unwrap());
         assert_eq!(store.devices().unwrap().len(), 2);
 
-        let dev = |name: &str, id, controller_id| Device { name: name.into(), id, controller_id, known_host_id: None, paired_at_ns: 0, platform: None };
+        let dev = |name: &str, id, controller_id| Device { name: name.into(), id, controller_id, known_host_id: None, paired_at_ns: 0, platform: None, files: false };
         // a 重新配对后多了主控身份、改了名，c 是新的；b 不在列表里也留着
         assert!(store.upsert_devices(&[dev("a2", a, Some(a_ctrl)), dev("c", c, None)]).unwrap());
         let all = store.devices().unwrap();

@@ -390,7 +390,7 @@ mod tests {
             controller_id: None,
             known_host_id: None,
             paired_at_ns: 1,
-            platform: None,
+            platform: None, files: false,
         }
     }
 

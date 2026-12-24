@@ -1,6 +1,6 @@
 //! One accept loop per device identity. Authentication can proceed concurrently,
 //! while only the caller may allocate a punch or a media session.
-use super::{ALPN_PING, ALPN_STREAM, CLOSE_NOT_PAIRED, SIGNAL_TIMEOUT};
+use super::{ALPN_FILES, ALPN_PING, ALPN_STREAM, CLOSE_NOT_PAIRED, SIGNAL_TIMEOUT};
 use crate::{Platform, Device, Event, Sink, Store, store::PeerAccess};
 use anyhow::{Context, Result};
 use iroh::{
@@ -13,6 +13,12 @@ use tokio::{task::JoinSet, time::timeout};
 pub const ALPN_PRESENCE: &[u8] = b"ggyc/ping/2";
 /// 同 ping/2，给已配对设备的答复后面多带 `;系统类型`。两端按各自支持的协商，旧版照常用 ping/2。
 pub const ALPN_PRESENCE_INFO: &[u8] = b"ggyc/ping/3";
+/// 同 ping/3，系统类型后面还可以跟 `;功能` 若干个，目前只有 [`FEATURE_FILES`]。旧版要求系统类型
+/// 后面没有别的内容，所以另开一版。
+pub const ALPN_PRESENCE_FEATURES: &[u8] = b"ggyc/ping/4";
+/// 能让已配对设备读写本机的文件。
+const FEATURE_FILES: &str = "files";
+const FILES_SUPPORTED: bool = cfg!(target_os = "windows");
 pub(super) const CLOSE_BUSY: &[u8] = b"busy";
 pub(super) const CLOSE_TESTING: &[u8] = b"testing";
 pub(super) const CLOSE_REVOKED: &[u8] = b"revoked";
@@ -40,6 +46,15 @@ pub enum ProbeResult {
     Unknown,
 }
 
+/// 已配对设备在线检测时报告的情况。没联系上时都是空的。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeerInfo {
+    /// 对方的系统（旧版被控端不报告）
+    pub platform: Option<Platform>,
+    /// 支不支持传文件。旧版不会报告，联系上了就算不支持
+    pub files: Option<bool>,
+}
+
 /// A live home relay is evidence about our own network only. A direct peer
 /// may be reachable even when no relay is connected.
 pub fn signaling_online(ep: &Endpoint) -> bool {
@@ -52,12 +67,14 @@ pub async fn probe_presence(endpoint: &Endpoint, id: EndpointId) -> ProbeResult 
     probe_device(endpoint, id).await.0
 }
 
-/// 同 [`probe_presence`]，另外返回对方的系统（旧版被控端不报告）。
-pub async fn probe_device(endpoint: &Endpoint, id: EndpointId) -> (ProbeResult, Option<Platform>) {
-    let mut platform = None;
+/// 同 [`probe_presence`]，另外返回对方报告的情况。
+pub async fn probe_device(endpoint: &Endpoint, id: EndpointId) -> (ProbeResult, PeerInfo) {
+    let mut info = PeerInfo::default();
     let probe = async {
-        let opts = ConnectOptions::new().with_additional_alpns(vec![ALPN_PRESENCE.to_vec(), ALPN_PING.to_vec()]);
-        let Ok(connecting) = endpoint.connect_with_opts(id, ALPN_PRESENCE_INFO, opts).await else {
+        let opts = ConnectOptions::new().with_additional_alpns(
+            [ALPN_PRESENCE_INFO, ALPN_PRESENCE, ALPN_PING].map(<[u8]>::to_vec).to_vec(),
+        );
+        let Ok(connecting) = endpoint.connect_with_opts(id, ALPN_PRESENCE_FEATURES, opts).await else {
             return ProbeResult::NoReply;
         };
         let conn = match connecting.await {
@@ -67,17 +84,19 @@ pub async fn probe_device(endpoint: &Endpoint, id: EndpointId) -> (ProbeResult, 
             Err(ConnectingError::ConnectionError {
                 source: ConnectionError::ConnectionClosed(close),
                 ..
-            }) if u64::from(close.error_code) == 0x100 + 120 => return ProbeResult::Unsupported,
+            }) if u64::from(close.error_code) == NO_ALPN => return ProbeResult::Unsupported,
             Err(_) => return ProbeResult::NoReply,
         };
         let detailed = conn.alpn() != ALPN_PING;
-        let has_info = conn.alpn() == ALPN_PRESENCE_INFO;
+        let has_info = matches!(conn.alpn(), ALPN_PRESENCE_INFO | ALPN_PRESENCE_FEATURES);
         let ConnectionError::ApplicationClosed(close) = conn.closed().await else {
             return ProbeResult::NoReply;
         };
         let mut reason = close.reason.as_ref();
         if has_info && let Some(at) = reason.iter().position(|b| *b == b';') {
-            platform = std::str::from_utf8(&reason[at + 1..]).ok().and_then(Platform::parse);
+            let mut parts = std::str::from_utf8(&reason[at + 1..]).unwrap_or_default().split(';');
+            info.platform = parts.next().and_then(Platform::parse);
+            info.files = Some(parts.any(|f| f == FEATURE_FILES));
             reason = &reason[..at];
         }
         match (close.error_code.into_inner(), reason) {
@@ -96,17 +115,41 @@ pub async fn probe_device(endpoint: &Endpoint, id: EndpointId) -> (ProbeResult, 
     };
     // 旧版安卓不报告系统，但会这样答复的只有它。
     if result == ProbeResult::Responded(Availability::ControllerOnly) {
-        platform = platform.or(Some(Platform::Android));
+        info.platform = info.platform.or(Some(Platform::Android));
     }
-    (result, platform)
+    if matches!(result, ProbeResult::Responded(_)) {
+        info.files.get_or_insert(false);
+    }
+    (result, info)
 }
 
-/// 答复已配对设备。新协议带上本机系统，旧协议的答复必须一字不差。
+/// QUIC CRYPTO_ERROR 加 TLS 的 no_application_protocol：对方在线，但不认识这个协议。
+const NO_ALPN: u64 = 0x100 + 120;
+
+pub(super) async fn connect_signaling(endpoint: &Endpoint, id: EndpointId, alpn: &[u8]) -> Result<Connection> {
+    const UNREACHABLE: &str = "联系不上对方，确认对方的主机程序正在运行";
+    let connecting = endpoint.connect_with_opts(id, alpn, ConnectOptions::new()).await.context(UNREACHABLE)?;
+    match connecting.await {
+        Err(ConnectingError::ConnectionError { source: ConnectionError::ConnectionClosed(close), .. })
+            if alpn == ALPN_FILES && u64::from(close.error_code) == NO_ALPN =>
+        {
+            anyhow::bail!("对方的 GG远程 版本太旧，不支持传文件，请更新后再试")
+        }
+        conn => conn.context(UNREACHABLE),
+    }
+}
+
+/// 答复已配对设备。新协议带上本机系统和功能，旧协议的答复必须一字不差。
 fn answer(conn: &Connection, code: u32, status: &[u8]) {
     let mut reason = status.to_vec();
-    if conn.alpn() == ALPN_PRESENCE_INFO && let Some(platform) = Platform::current() {
+    let features = conn.alpn() == ALPN_PRESENCE_FEATURES;
+    if (features || conn.alpn() == ALPN_PRESENCE_INFO) && let Some(platform) = Platform::current() {
         reason.push(b';');
         reason.extend(platform.wire().as_bytes());
+        if features && FILES_SUPPORTED {
+            reason.push(b';');
+            reason.extend(FEATURE_FILES.as_bytes());
+        }
     }
     conn.close(code.into(), &reason);
 }
@@ -130,6 +173,15 @@ pub struct StreamRequest {
 impl StreamRequest {
     pub fn device_id(&self) -> EndpointId {
         self.device.id
+    }
+
+    /// 对方要传文件，不是看画面。
+    pub fn is_files(&self) -> bool {
+        self.conn.alpn() == ALPN_FILES
+    }
+
+    pub fn refuse(self, reason: &str) {
+        self.conn.close(4u32.into(), reason.as_bytes());
     }
 }
 
@@ -171,7 +223,7 @@ impl Listener {
             };
             let device = match self.store.peer_access(conn.remote_id()) {
                 Ok(PeerAccess::Paired(device)) => device,
-                Ok(PeerAccess::Revoked) if matches!(conn.alpn(), ALPN_PRESENCE_INFO | ALPN_PRESENCE | ALPN_STREAM) => {
+                Ok(PeerAccess::Revoked) if matches!(conn.alpn(), ALPN_PRESENCE_FEATURES | ALPN_PRESENCE_INFO | ALPN_PRESENCE | ALPN_STREAM | ALPN_FILES) => {
                     // Report only the authenticated caller's own revocation.
                     // Legacy ping/1 keeps the previous generic rejection.
                     conn.close(5u32.into(), CLOSE_REVOKED);
@@ -192,14 +244,18 @@ impl Listener {
             };
             match (conn.alpn(), availability(device.id)) {
                 (_, Availability::ControllerOnly) => answer(&conn, 6, CLOSE_CONTROLLER),
-                (ALPN_PING | ALPN_PRESENCE | ALPN_PRESENCE_INFO | ALPN_STREAM, Availability::Busy) => {
+                (ALPN_PING | ALPN_PRESENCE | ALPN_PRESENCE_INFO | ALPN_PRESENCE_FEATURES | ALPN_STREAM, Availability::Busy) => {
                     answer(&conn, 2, CLOSE_BUSY);
                 }
-                (ALPN_PING | ALPN_PRESENCE | ALPN_PRESENCE_INFO | ALPN_STREAM, Availability::Testing) => {
+                (
+                    ALPN_PING | ALPN_PRESENCE | ALPN_PRESENCE_INFO | ALPN_PRESENCE_FEATURES | ALPN_STREAM | ALPN_FILES,
+                    Availability::Testing,
+                ) => {
                     answer(&conn, 3, CLOSE_TESTING);
                 }
-                (ALPN_PING | ALPN_PRESENCE | ALPN_PRESENCE_INFO, _) => answer(&conn, 0, b"pong"),
-                (ALPN_STREAM, _) => {
+                (ALPN_PING | ALPN_PRESENCE | ALPN_PRESENCE_INFO | ALPN_PRESENCE_FEATURES, _) => answer(&conn, 0, b"pong"),
+                // 传文件不占控制名额，忙的时候也接
+                (ALPN_STREAM | ALPN_FILES, _) => {
                     return Ok(StreamRequest {
                         conn,
                         device,
