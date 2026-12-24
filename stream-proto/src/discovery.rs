@@ -70,6 +70,15 @@ impl LanHint {
 /// Try a recent local hint, or a single short discovery when a user actually
 /// connects. The caller must still verify the host's exact paired key.
 pub async fn connect_candidate(id: &str, hint: Option<LanHint>) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    crate::quic::connect_paired_lan(candidate(id, hint).await?).await
+}
+
+/// 同 [`connect_candidate`]，建立传文件用的连接。
+pub async fn connect_files_candidate(id: &str, hint: Option<LanHint>) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    crate::quic::connect_files_lan(candidate(id, hint).await?).await
+}
+
+async fn candidate(id: &str, hint: Option<LanHint>) -> Result<SocketAddr> {
     let candidate = match hint.filter(|hint| hint.seen.elapsed() < Duration::from_secs(30)) {
         Some(hint) => hint,
         None => {
@@ -77,7 +86,7 @@ pub async fn connect_candidate(id: &str, hint: Option<LanHint>) -> Result<(quinn
             LanHint::find(&hosts, id, Instant::now()).context("局域网中未发现此设备")?
         }
     };
-    crate::quic::connect_paired_lan(candidate.addr).await
+    Ok(candidate.addr)
 }
 
 /// 主机端：在 [`DISCOVERY_PORT`] 上回答发现请求，直到任务被取消。

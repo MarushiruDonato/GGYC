@@ -13,12 +13,12 @@ diag = { path = "../diag" }
 flate2 = "1.1.11"
 netdev = "0.48.1"
 quinn.workspace = true
+# quinn 没有转出拥塞控制接口里的 RttEstimator，版本要和它用的一致
+quinn-proto = { version = "0.11.19", default-features = false }
 rcgen.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2 = "0.6"
 tokio.workspace = true
 tokio-util.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-socket2 = "0.6"

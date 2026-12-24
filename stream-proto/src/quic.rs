@@ -11,35 +11,91 @@ use rustls::{
     pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
 };
 
+use crate::courtesy;
+
 pub const DATAGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const INITIAL_WINDOW: u64 = 256 * 1024;
 
 pub const STREAM_ALPN: &[u8] = b"ggyc-stream/1";
 /// Automatic LAN attempts are paired-only, even if the host permits manual
 /// access. A legacy host cannot negotiate this protocol or show a prompt.
 const PAIRED_LAN_ALPN: &[u8] = b"ggyc-lan-paired/1";
+/// 传文件，同样只接受已配对的设备。
+const FILES_LAN_ALPN: &[u8] = b"ggyc-lan-files/1";
 
-pub fn paired_lan_only(conn: &quinn::Connection) -> bool {
+fn negotiated(conn: &quinn::Connection, alpn: &[u8]) -> bool {
     conn.handshake_data()
         .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
-        .is_some_and(|data| data.protocol.as_deref() == Some(PAIRED_LAN_ALPN))
+        .is_some_and(|data| data.protocol.as_deref() == Some(alpn))
+}
+
+/// 只接受已配对设备、不能弹窗询问的连接。
+pub fn paired_lan_only(conn: &quinn::Connection) -> bool {
+    negotiated(conn, PAIRED_LAN_ALPN) || is_files(conn)
+}
+
+/// 局域网来的连接是不是要传文件。
+pub fn is_files(conn: &quinn::Connection) -> bool {
+    negotiated(conn, FILES_LAN_ALPN)
+}
+
+/// 发画面和文件的一方用的判丢等待时间，是往返时间的倍数。
+const PATIENT: f32 = 2.5;
+/// 看画面的一方用的。键鼠在这条连接上，真丢包时要等这么久才补发，所以短一些；
+/// 上传文件也在这条连接上，再短就会把乱序当成丢包。
+const PROMPT: f32 = 1.75;
+
+/// 画面和文件可能共用同一条乱序线路，任一端也都可能是发送方。
+fn base_transport(time_threshold: f32) -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    // Quinn 按包号差、等待时间两者中先达到的判丢。RTT 约 10 ms 时，晚到 4～8 ms
+    // 的包可能被一帧里的几十个包赶过。要同时留出余量，避免 BBR 和文件让路误判。
+    // 真丢包仍由时间阈值兜底，视频分片的 NACK 和补发不依赖这个计时器。
+    transport.packet_threshold(128).time_threshold(time_threshold);
+    transport.congestion_controller_factory(Arc::new(courtesy::Factory::new(INITIAL_WINDOW)));
+    transport
 }
 
 /// 低延迟串流专用 QUIC 传输参数：
 /// - 4 MB datagram 收发缓冲，避免高码率 IDR 突发被丢弃
 /// - BBR 拥塞控制 + 256 KB 初始窗口，减少局域网/公网突发拥塞排队
 /// - 500 ms 保活与 5 s 空闲超时
+///
+/// 只给看画面的一方用，被控端用 [`host_transport_config`]。
 pub fn stream_transport_config() -> Arc<quinn::TransportConfig> {
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = base_transport(PROMPT);
     transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_BYTES));
     transport.datagram_send_buffer_size(DATAGRAM_BUFFER_BYTES);
     transport.keep_alive_interval(Some(Duration::from_millis(500)));
     transport.max_idle_timeout(Some(Duration::from_secs(5).try_into().unwrap()));
-
-    let mut bbr = quinn::congestion::BbrConfig::default();
-    bbr.initial_window(256 * 1024);
-    transport.congestion_controller_factory(Arc::new(bbr));
-
     Arc::new(transport)
+}
+
+/// 传文件用的参数：断线判定放宽，短暂抖动不打断传输。
+pub fn file_transport_config() -> Arc<quinn::TransportConfig> {
+    let mut transport = base_transport(PATIENT);
+    transport.keep_alive_interval(Some(Duration::from_secs(2)));
+    fit_files(&mut transport);
+    Arc::new(transport)
+}
+
+/// 被控端接受连接用的参数。握手前还不知道对方要看画面还是传文件，所以两样都要能用；
+/// 断线判定按两端里短的算，看画面的一方仍是 5 秒。
+pub fn host_transport_config() -> Arc<quinn::TransportConfig> {
+    let mut transport = base_transport(PATIENT);
+    transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_BYTES));
+    transport.datagram_send_buffer_size(DATAGRAM_BUFFER_BYTES);
+    transport.keep_alive_interval(Some(Duration::from_millis(500)));
+    fit_files(&mut transport);
+    Arc::new(transport)
+}
+
+/// 窗口放大，高延迟的公网线路也能跑满。
+fn fit_files(transport: &mut quinn::TransportConfig) {
+    transport.max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
+    transport.stream_receive_window((8u32 << 20).into());
+    transport.receive_window((32u32 << 20).into());
+    transport.send_window(16 << 20);
 }
 
 pub struct LanServer {
@@ -58,12 +114,15 @@ impl LanServer {
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
             .with_single_cert(vec![cert_der], key_der.into())?;
-        tls.alpn_protocols = vec![STREAM_ALPN.to_vec(), PAIRED_LAN_ALPN.to_vec()];
+        tls.alpn_protocols = vec![STREAM_ALPN.to_vec(), PAIRED_LAN_ALPN.to_vec(), FILES_LAN_ALPN.to_vec()];
 
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-        server_cfg.transport_config(stream_transport_config());
+        server_cfg.transport_config(host_transport_config());
 
-        let endpoint = quinn::Endpoint::server(server_cfg, addr)
+        let endpoint = udp_socket(addr)
+            .and_then(|socket| quinn::Endpoint::new(
+                quinn::EndpointConfig::default(), Some(server_cfg), socket, Arc::new(quinn::TokioRuntime),
+            ))
             .with_context(|| format!("无法在 {addr} 启动 QUIC 监听"))?;
         let local_addr = endpoint.local_addr()?;
         Ok(Self {
@@ -91,10 +150,10 @@ impl LanServer {
     }
 }
 
-// macOS 默认 UDP 接收缓冲小于一个 4K 关键帧。QUIC 的队列只能保护已从内核取走的包。
-// 只对本次会话申请更大的缓冲。系统不允许时保留原设置，不能因为调优失败阻止连接。
-#[cfg(target_os = "macos")]
-fn mac_client_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+/// 系统默认的 UDP 接收缓冲只有几十 KB，装不下一个 4K 关键帧，同时收文件时更容易溢出。
+/// QUIC 的队列只能保护已从内核取走的包，所以把系统缓冲也放大。系统不允许时保留原设置，
+/// 不能因为调优失败阻止连接。
+pub(crate) fn udp_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {
@@ -107,7 +166,7 @@ fn mac_client_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
             break;
         }
     }
-    diag::log!("client: UDP receive buffer {} -> {} bytes", before, socket.recv_buffer_size().unwrap_or(0));
+    diag::log!("quic: UDP receive buffer {} -> {} bytes", before, socket.recv_buffer_size().unwrap_or(0));
     Ok(socket.into())
 }
 
@@ -115,14 +174,23 @@ fn mac_client_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
 /// 但握手签名照常核对（对方必须持有所出示证书的私钥）。连上以后必须再用
 /// `peerlink::lan_auth::prove_expect` 双向核对身份，核对过之前不能用这条连接发输入。
 pub async fn connect_lan(addr: SocketAddr) -> Result<(quinn::Endpoint, quinn::Connection)> {
-    connect_lan_with(addr, STREAM_ALPN).await
+    connect_lan_with(addr, STREAM_ALPN, stream_transport_config()).await
 }
 
 pub(crate) async fn connect_paired_lan(addr: SocketAddr) -> Result<(quinn::Endpoint, quinn::Connection)> {
-    connect_lan_with(addr, PAIRED_LAN_ALPN).await
+    connect_lan_with(addr, PAIRED_LAN_ALPN, stream_transport_config()).await
 }
 
-async fn connect_lan_with(addr: SocketAddr, alpn: &[u8]) -> Result<(quinn::Endpoint, quinn::Connection)> {
+pub(crate) async fn connect_files_lan(addr: SocketAddr) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    connect_lan_with(addr, FILES_LAN_ALPN, file_transport_config()).await
+}
+
+#[doc(hidden)]
+pub async fn connect_files_for_test(addr: SocketAddr, transport: Arc<quinn::TransportConfig>) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    connect_lan_with(addr, FILES_LAN_ALPN, transport).await
+}
+
+fn lan_client_config(alpn: &[u8], transport: Arc<quinn::TransportConfig>) -> Result<quinn::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -132,18 +200,28 @@ async fn connect_lan_with(addr: SocketAddr, alpn: &[u8]) -> Result<(quinn::Endpo
     tls.alpn_protocols = vec![alpn.to_vec()];
 
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    client_cfg.transport_config(stream_transport_config());
+    client_cfg.transport_config(transport);
+    Ok(client_cfg)
+}
 
+/// 在已有的端点上再连一次 `addr`，和真实情况一样共用一个套接字。
+#[cfg(test)]
+pub(crate) async fn connect_files_on(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<quinn::Connection> {
+    let config = lan_client_config(FILES_LAN_ALPN, file_transport_config())?;
+    Ok(endpoint.connect_with(config, addr, "ggyc-lan")?.await?)
+}
+
+async fn connect_lan_with(
+    addr: SocketAddr, alpn: &[u8], transport: Arc<quinn::TransportConfig>,
+) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    let client_cfg = lan_client_config(alpn, transport)?;
     let bind_ip = if addr.is_ipv6() {
         SocketAddr::from(([0u16; 8], 0))
     } else {
         SocketAddr::from(([0u8; 4], 0))
     };
-    #[cfg(not(target_os = "macos"))]
-    let mut endpoint = quinn::Endpoint::client(bind_ip)?;
-    #[cfg(target_os = "macos")]
     let mut endpoint = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(), None, mac_client_socket(bind_ip)?, Arc::new(quinn::TokioRuntime),
+        quinn::EndpointConfig::default(), None, udp_socket(bind_ip)?, Arc::new(quinn::TokioRuntime),
     )?;
     endpoint.set_default_client_config(client_cfg);
     let conn = endpoint

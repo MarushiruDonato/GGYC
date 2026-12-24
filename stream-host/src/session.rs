@@ -335,6 +335,7 @@ async fn run_pacer<S: DatagramSink>(
         tokens -= need;
         let len = packet.len();
         counters.sent_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        stream_proto::courtesy::note_video_sent(len);
         match sink.send(packet) {
             Ok(()) => {}
             // 路径 MTU 变小了（或者包是按旧的大小切的）：丢掉这一个包接着发。
@@ -1352,6 +1353,7 @@ pub async fn run_host_session_with(
                         keyframe_pending = true;
                     }
                     Some(ControlMessage::ReceiverReport { received, lost, rx_kbps }) => {
+                        stream_proto::courtesy::note_video_loss(received.into(), lost.into());
                         // 新帧/定时采样可能刚刚改变节奏。用这个报告周期实际采用的峰值判断是否由我方限速。
                         let measured = std::mem::take(&mut report_peak);
                         let pace = if !smooth_bursts || measured == 0 { pace_rate.load(Ordering::Relaxed) } else { measured };

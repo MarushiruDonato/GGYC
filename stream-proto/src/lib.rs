@@ -4,6 +4,7 @@ pub mod chain;
 pub mod clipboard;
 pub mod clock;
 pub mod control;
+pub mod courtesy;
 pub mod cursor;
 pub mod datagram;
 pub mod discovery;
@@ -24,7 +25,7 @@ pub use datagram::{
 pub use fec::{packetize_frame, recover_group_shard};
 pub use input::{InputEvent, MouseButton};
 pub use profile::{Capabilities, Codec, EncoderOption, LatencyMode, MonitorInfo, Quality, VideoProfile, choose_codec, fps_within, negotiate_codec};
-pub use quic::{LanServer, STREAM_ALPN, connect_lan, stream_transport_config};
+pub use quic::{LanServer, STREAM_ALPN, connect_lan, file_transport_config, host_transport_config, stream_transport_config};
 
 /// 主机主动结束会话（被控端点了断开、关了“允许远程控制”、超时自动断开）时，关闭连接用的理由前缀。
 /// 控制端看到它就不自动重连。

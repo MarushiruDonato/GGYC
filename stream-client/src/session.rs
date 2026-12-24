@@ -1403,6 +1403,7 @@ async fn run_session(
                 // 迟到的包会把之前算的丢包扣回去，所以累计值可能变小
                 let lost = st.packets_lost_raw.saturating_sub(report_base.1);
                 report_base = (st.packets_received, st.packets_lost_raw);
+                stream_proto::courtesy::note_video_loss(received, lost);
                 report_bytes = 0;
                 report_at = Some(now);
                 let report = ControlMessage::ReceiverReport {

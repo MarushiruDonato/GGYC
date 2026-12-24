@@ -7705,6 +7705,7 @@ dependencies = [
  "flate2",
  "netdev",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "rustls",
  "serde",
