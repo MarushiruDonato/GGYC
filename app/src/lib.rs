@@ -5,6 +5,7 @@
 //! - `ggyc-cli.exe`：命令行程序。在终端里跑子命令用，输出直接打在终端里。
 
 mod backend;
+mod files;
 mod gui;
 /// GUI、CLI 和服务共用的默认局域网串流端口。
 const DEFAULT_HOST_PORT: u16 = 50680;
@@ -170,6 +171,14 @@ enum Command {
         peer: String,
         #[arg(long)]
         timeout: u32,
+    },
+    /// 内部用：以登录用户身份读取，只用普通权限修改文件，见 src/files/worker.rs。
+    #[command(hide = true)]
+    FileWorker {
+        #[arg(long)]
+        pipe: String,
+        #[arg(long)]
+        parent: u32,
     },
     /// 设备配对。不带参数：显示配对码并等待对方；带配对码：向显示配对码的设备发起配对。
     /// 配对期间本机的主机程序不能同时运行。
@@ -638,7 +647,9 @@ type CliLanAdmitted = host::Accepted;
 /// 命令行主机的局域网准入：完成握手、双向核对身份。已配对设备通过；没配对的默认拒绝，
 /// 只有 `--allow-unpaired-lan` 时放行（命令行主机没有确认窗口）。拒绝时已经答复并断开。
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-async fn cli_admit_lan(inc: quinn::Incoming, allow_unpaired: bool, store: Store) -> Option<CliLanAdmitted> {
+async fn cli_admit_lan(
+    inc: quinn::Incoming, allow_unpaired: bool, store: Store, files: Arc<files::host::FileHost>,
+) -> Option<CliLanAdmitted> {
     let addr = inc.remote_address();
     let conn = match tokio::time::timeout(std::time::Duration::from_secs(10), inc).await {
         Ok(Ok(conn)) => conn,
@@ -674,6 +685,12 @@ async fn cli_admit_lan(inc: quinn::Incoming, allow_unpaired: bool, store: Store)
             (format!("{name} ({addr}, unpaired {id})"), false, None)
         }
     };
+    if stream_proto::quic::is_files(&conn) {
+        let device = peer_id.filter(|_| files.supported());
+        hs.finish(device.is_some(), "这台电脑暂不支持传文件").await.ok()?;
+        files.serve(conn, device?, None);
+        return None;
+    }
     hs.finish(true, "").await.ok()?;
     host::open_control(conn, peer, None, false, paired, peer_id).await
 }
@@ -832,7 +849,12 @@ fn run_host_command(cmd: Command) -> Result<()> {
                 // 已配对设备经信令找到本机后打洞直连；信令端点起不来时只保留局域网 IP 直连
                 let lan_store = Store::open()?;
                 let slots = Arc::new(host::Slots::new(host::SessionLease::default_name(&lan_store)));
-                let mut p2p = host::PairedHost::new(lan_store.clone(), cli_sink(), slots.clone(), {
+                let quit = tokio_util::sync::CancellationToken::new();
+                let files = files::host::FileHost::new(lan_store.clone(), Default::default(), quit.child_token(), {
+                    let slots = slots.clone();
+                    move || slots.traffic()
+                });
+                let mut p2p = host::PairedHost::new(lan_store.clone(), cli_sink(), slots.clone(), files.clone(), {
                     let store = lan_store.clone();
                     move || {
                         let store = store.clone();
@@ -861,7 +883,6 @@ fn run_host_command(cmd: Command) -> Result<()> {
                 let mut lan_pending: tokio::task::JoinSet<Option<CliLanAdmitted>> = tokio::task::JoinSet::new();
                 // 每个控制端一个任务；结束时返回它的名字和结果
                 let mut sessions = tokio::task::JoinSet::new();
-                let quit = tokio_util::sync::CancellationToken::new();
                 let report_ended = |ended: Result<(String, Result<stream_host::HostSessionSummary>), tokio::task::JoinError>| match ended {
                     Ok((peer, Ok(summary))) => {
                         info(format!("session end peer={peer} {summary:?}"));
@@ -883,7 +904,7 @@ fn run_host_command(cmd: Command) -> Result<()> {
                             if lan_pending.len() >= 8 || slots.testing() {
                                 inc.refuse();
                             } else {
-                                lan_pending.spawn(cli_admit_lan(inc, allow_unpaired_lan, lan_store.clone()));
+                                lan_pending.spawn(cli_admit_lan(inc, allow_unpaired_lan, lan_store.clone(), files.clone()));
                             }
                             continue 'accept;
                         }
@@ -1149,6 +1170,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             print_summary(&summary, json)
         }
         Command::Gui
+        | Command::FileWorker { .. }
         | Command::ScanGstPlugins
         | Command::ElevationTask { .. }
         | Command::Service { .. }
@@ -1233,6 +1255,7 @@ fn run_macos_command(cmd: Command) -> Result<()> {
             bail!("bench 与 probe-encoders 仅适用于 Windows。Mac 可用 host --source test 测试编码")
         }
         Command::Gui
+        | Command::FileWorker { .. }
         | Command::ScanGstPlugins
         | Command::ElevationTask { .. }
         | Command::Service { .. }
@@ -1287,6 +1310,7 @@ pub fn run() -> Result<()> {
     }
     #[cfg(target_os = "windows")]
     match &cmd {
+        Command::FileWorker { pipe, parent } => return files::worker::run(pipe, *parent),
         Command::Service { action } => {
             return match action {
                 ServiceAction::Run => service::run(),

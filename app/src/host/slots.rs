@@ -65,6 +65,11 @@ impl Slots {
         SessionLease::testing(&self.lease)
     }
 
+    /// 传文件该用多快：测速时停下，本机有画面在传（不管哪个进程）时让路。
+    pub fn traffic(&self) -> stream_proto::courtesy::Mode {
+        traffic(&self.lease, !self.is_empty())
+    }
+
     /// 还能不能再接 `device`（没配对的传 `None`）。已经连着的设备重连时顶掉自己的旧会话，不受名额限制。
     pub fn check(&self, device: Option<EndpointId>) -> Result<(), String> {
         self.room(&self.lock(), device)
@@ -152,6 +157,14 @@ impl Slots {
             HostStatus::Controlled { sessions, p2p_online, lan_addr }
         }
     }
+}
+
+/// 见 [`Slots::traffic`]。`streaming` 是调用方自己知道的画面，另外再看本机别的进程。
+pub(crate) fn traffic(lease: &str, streaming: bool) -> stream_proto::courtesy::Mode {
+    use stream_proto::courtesy::Mode;
+    #[cfg(target_os = "windows")]
+    let streaming = streaming || SessionLease::exists(lease);
+    if SessionLease::testing(lease) { Mode::Hold } else if streaming { Mode::Yield } else { Mode::Free }
 }
 
 /// 一个控制端占着的名额。

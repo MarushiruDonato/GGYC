@@ -256,6 +256,8 @@ impl BackendSnapshot {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod files;
 mod persistence;
 mod sessions;
 
@@ -299,6 +301,10 @@ pub struct Backend {
     agent_ask: Mutex<Option<(u64, tokio::task::AbortHandle)>>,
     /// 本进程唯一的信令端点（见 [`signal_endpoint`]）。
     signal: SignalSlot,
+    #[cfg(target_os = "windows")]
+    files: files::FileSessions,
+    /// 已经打通的线路，看画面和传文件谁先连上都能给另一个用
+    paths: Arc<peerlink::path::Paths>,
     /// 递增版本号，UI 定时轮询时仅在变化时重绘。
     version: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -481,6 +487,9 @@ impl Backend {
             #[cfg(target_os = "windows")]
             agent_ask: Mutex::new(None),
             signal: Arc::new(tokio::sync::Mutex::new(None)),
+            #[cfg(target_os = "windows")]
+            files: Default::default(),
+            paths: Default::default(),
             version: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         });
 
@@ -759,6 +768,9 @@ impl Backend {
         let entries: Vec<_> = ids.iter().map(|&id| (id, Some(at))).collect();
         self.store.remove_devices_at(&entries)?;
         let removed = device;
+        #[cfg(target_os = "windows")]
+        self.paths.forget(removed.id);
+        self.forget_files(&removed.id.to_string());
         // 取消配对后立刻终止对应活跃会话的剪贴板同步
         if let Some(active) = self.snap.lock().active_sessions.for_device(&removed.id.to_string()) {
             active.revoke_clipboard();
@@ -766,6 +778,7 @@ impl Backend {
         // 记下来：服务这次没连上的话，下次连上时补发删除
         self.mutate_ui_state(|u| {
             u.device_meta.remove(&removed.id.to_string());
+            u.files.remote_favorites.remove(&removed.id.to_string());
         });
         #[cfg(target_os = "windows")]
         if let Some(link) = self.agent.lock().as_ref() {
@@ -796,7 +809,7 @@ impl Backend {
     /// The main window drives this only while visible. Never hold a lock
     /// across network I/O or create a second identity endpoint for probing.
     pub fn probe_due(self: &Arc<Self>, selected: Option<&str>, force: bool) {
-        use peerlink::{presence::Activity, tunnel::{ProbeResult, probe_device}};
+        use peerlink::{presence::Activity, tunnel::{PeerInfo, ProbeResult, probe_device}};
         let (tickets, changed, scan) = {
             let mut snap = self.snap.lock();
             let mut presence = self.presence.lock();
@@ -836,11 +849,12 @@ impl Backend {
                 let this = this.clone();
                 let ep = ep.clone();
                 tokio::spawn(async move {
-                    let (result, platform) = match ep {
+                    let (result, info) = match ep {
                         Some(ep) => probe_device(&ep, ticket.id).await,
-                        None => (ProbeResult::LocalUnavailable, None),
+                        None => (ProbeResult::LocalUnavailable, PeerInfo::default()),
                     };
-                    this.learn_platform(ticket.id, platform);
+                    this.learn_platform(ticket.id, info.platform);
+                    this.learn_files(ticket.id, info.files);
                     // The next visible tick merges the result with the live
                     // window state. A hidden window need not wake or redraw.
                     this.presence.lock().finish(ticket, result, Instant::now());
@@ -860,6 +874,19 @@ impl Backend {
             Ok(true) => self.refresh_devices(),
             Ok(false) => {}
             Err(err) => diag::warn!("gui: saving peer platform failed: {err:#}"),
+        }
+    }
+
+    /// 记下已配对设备支不支持传文件，决定显不显示“文件传输”。
+    fn learn_files(self: &Arc<Self>, id: peerlink::EndpointId, files: Option<bool>) {
+        let Some(files) = files else { return };
+        if !self.snap.lock().devices.iter().any(|d| d.is(id) && d.files != files) {
+            return;
+        }
+        match self.store.set_files(id, files) {
+            Ok(true) => self.refresh_devices(),
+            Ok(false) => {}
+            Err(err) => diag::warn!("gui: saving file transfer support failed: {err:#}"),
         }
     }
 
@@ -1933,6 +1960,8 @@ impl Backend {
                     }
                 }
                 ConnectAttempt::Connected(link) => {
+                    #[cfg(target_os = "windows")]
+                    self.offer_file_transfer(&handle, link.peer_id);
                     let starting = match &link.notice {
                         Some(notice) => {
                             self.set_banner(notice.clone());
@@ -2180,6 +2209,39 @@ impl Backend {
         }
     }
 
+    /// 对方是已配对、并且报告过支持传文件的设备时，让会话工具条显示“文件传输”。
+    #[cfg(target_os = "windows")]
+    fn offer_file_transfer(self: &Arc<Self>, handle: &Arc<SessionHandle>, peer_id: Option<peerlink::EndpointId>) {
+        self.show_file_transfer(handle, peer_id);
+        // 看画面期间不做在线检测，对方可能刚更新过，所以连上后问一次。0.1.2 及更早的版本这时不会应答
+        let Some(id) = peer_id.filter(|id| self.store.paired_host(*id).is_ok()) else { return };
+        let (this, handle) = (self.clone(), Arc::downgrade(handle));
+        self.rt.spawn(async move {
+            let Ok(ep) = signal_endpoint(&this.signal, &this.store).await else { return };
+            let (_, info) = peerlink::tunnel::probe_device(&ep, id).await;
+            this.learn_files(id, info.files);
+            if info.files.is_some() && let Some(handle) = handle.upgrade() {
+                this.show_file_transfer(&handle, Some(id));
+            }
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    fn show_file_transfer(self: &Arc<Self>, handle: &SessionHandle, peer_id: Option<peerlink::EndpointId>) {
+        let device = peer_id.and_then(|id| self.store.paired_host(id).ok()).filter(|d| d.files);
+        let Some(device) = device else {
+            // 手动填的地址重连后可能换了一台机器
+            handle.clear_file_transfer();
+            return;
+        };
+        let (weak, id) = (Arc::downgrade(self), device.id.to_string());
+        handle.on_file_transfer(move || {
+            if let Some(this) = weak.upgrade() {
+                this.request_files(&id);
+            }
+        });
+    }
+
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     async fn open_link_with_progress(
         &self,
@@ -2196,6 +2258,7 @@ impl Backend {
         };
         let handle_c = handle.clone();
         let rounds_c = punch_rounds.clone();
+        let paths = self.paths.clone();
 
         let connect_fut = async move {
             match target_c {
@@ -2230,6 +2293,7 @@ impl Backend {
                     }
                     Ok::<GuiLink, anyhow::Error>(GuiLink {
                         paired: paired && expect.is_some(),
+                        peer_id: Some(host.id),
                         tunnel: peerlink::punch::Tunnel { conn, endpoint: ep },
                         notice,
                     })
@@ -2286,14 +2350,21 @@ impl Backend {
                         _ => {}
                     });
                     let paired = matches!(remote, ConnectTarget::Device { .. });
+                    let peer_id = match &remote {
+                        ConnectTarget::Device { id_str, .. } => id_str.parse().ok(),
+                        _ => None,
+                    };
                     let tunnel = match remote {
                         ConnectTarget::Device { id_str, .. } => {
                             let id = id_str.parse().ok().context("被控设备 ID 无效")?;
-                            peerlink::tunnel::connect_prefer_lan(
-                                &store, id, &peerlink::host_name(),
+                            let name = peerlink::host_name();
+                            let dial = peerlink::tunnel::connect_prefer_lan(
+                                &store, id, &name,
                                 stream_proto::discovery::connect_candidate(&id_str, hint),
                                 signal_endpoint(&signal, &store), stream_transport_config(), &sink,
-                            ).await?
+                            );
+                            // 正在传文件的话线路已经通了，直接用
+                            paths.connect(id, peerlink::path::Use::Stream, stream_transport_config(), dial).await?
                         }
                         ConnectTarget::Temp(code) => {
                             let endpoint = signal_endpoint(&signal, &store).await?;
@@ -2309,7 +2380,7 @@ impl Backend {
                         }
                         ConnectTarget::Lan { .. } => unreachable!("局域网直连在上一个分支处理"),
                     };
-                    Ok(GuiLink { paired, tunnel, notice: None })
+                    Ok(GuiLink { paired, peer_id, tunnel, notice: None })
                 }
             }
         };
@@ -2406,6 +2477,9 @@ fn should_retry_video(failure: Option<stream_proto::VideoFailure>, paired: bool,
 struct GuiLink {
     /// 自动恢复只连回身份已经固定的已配对设备，避免换 IP 后连错主机或重复请求授权。
     paired: bool,
+    /// 握手核实过身份的对方设备；临时连接没有。决定工具条上有没有“文件传输”。
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    peer_id: Option<peerlink::EndpointId>,
     /// 独立的局域网或打洞直连通道。共享信令端点不随会话关闭。
     tunnel: peerlink::punch::Tunnel,
     /// 连上以后要提醒用户的事（比如手动 IP 连到了没配对过的电脑）

@@ -595,13 +595,9 @@ impl Drop for UserPrompt {
     }
 }
 
-pub(crate) fn start_user_prompt(peer: &str, timeout: u32) -> Result<UserPrompt> {
+/// 当前控制台会话里登录用户的普通权限令牌。只有 SYSTEM 能取到，没人登录时报错。
+pub(crate) fn console_user_token() -> Result<OwnedHandle> {
     use windows_sys::Win32::System::RemoteDesktop::WTSQueryUserToken;
-    let exe = std::env::current_exe()?;
-    let app = wide(&exe.to_string_lossy());
-    // The name is a display label, never an executable path or a command option.
-    let label = stream_proto::chain::display_name(peer).replace('"', "”").replace('\\', "＼");
-    let mut cmd = wide(&format!("\"{}\" prompt-allow --peer=\"{label}\" --timeout={timeout}", exe.display()));
     unsafe {
         let mut session = u32::MAX;
         if ProcessIdToSessionId(std::process::id(), &mut session) == 0
@@ -612,7 +608,34 @@ pub(crate) fn start_user_prompt(peer: &str, timeout: u32) -> Result<UserPrompt> 
         if WTSQueryUserToken(session, &mut token) == 0 {
             bail!("无法取得登录用户的令牌（错误 {}）", GetLastError());
         }
-        let user = OwnedHandle::from_raw_handle(token);
+        Ok(OwnedHandle::from_raw_handle(token))
+    }
+}
+
+/// 以 `user` 的身份起进程时用的环境变量，见 [`prompt_environment`]。
+pub(crate) fn user_environment(user: &OwnedHandle, exe: &std::path::Path) -> Result<Vec<u16>> {
+    let mut block = null_mut();
+    let user_vars = unsafe {
+        if CreateEnvironmentBlock(&mut block, user.as_raw_handle(), 0) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let vars = environment_entries(block as *const u16);
+        DestroyEnvironmentBlock(block);
+        vars
+    };
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let exe_dir = exe.parent().map(|p| p.display().to_string()).unwrap_or_default();
+    Ok(prompt_environment(user_vars, std::env::vars(), &exe_dir, &system_root))
+}
+
+pub(crate) fn start_user_prompt(peer: &str, timeout: u32) -> Result<UserPrompt> {
+    let exe = std::env::current_exe()?;
+    let app = wide(&exe.to_string_lossy());
+    // The name is a display label, never an executable path or a command option.
+    let label = stream_proto::chain::display_name(peer).replace('"', "”").replace('\\', "＼");
+    let mut cmd = wide(&format!("\"{}\" prompt-allow --peer=\"{label}\" --timeout={timeout}", exe.display()));
+    unsafe {
+        let user = console_user_token()?;
         // The user's own token runs at medium integrity, where any program of the
         // same user could click "Allow" with SendInput or inject into the prompt.
         // Raise a copy to high integrity so UIPI and the no-write-up label keep
@@ -633,15 +656,7 @@ pub(crate) fn start_user_prompt(peer: &str, timeout: u32) -> Result<UserPrompt> 
         }
         // User environment variables are writable from medium integrity. Keep
         // them from steering DLL or plugin loading in the raised prompt.
-        let mut block = null_mut();
-        if CreateEnvironmentBlock(&mut block, user.as_raw_handle(), 0) == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let user_vars = environment_entries(block as *const u16);
-        DestroyEnvironmentBlock(block);
-        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        let exe_dir = exe.parent().map(|p| p.display().to_string()).unwrap_or_default();
-        let mut env = prompt_environment(user_vars, std::env::vars(), &exe_dir, &system_root);
+        let mut env = user_environment(&user, &exe)?;
         let mut desktop = wide("winsta0\\default");
         let mut si: STARTUPINFOW = zeroed();
         si.cb = size_of::<STARTUPINFOW>() as u32;

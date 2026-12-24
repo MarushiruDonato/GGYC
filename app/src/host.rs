@@ -15,7 +15,7 @@ use std::{
 
 use anyhow::Result;
 use peerlink::{Sink, Store, code::ShortCode, lan_auth::LanPeer, punch::Tunnel};
-use stream_proto::stream_transport_config;
+use stream_proto::host_transport_config;
 use tokio::{
     sync::{Notify, Semaphore, watch},
     task::JoinSet,
@@ -31,6 +31,10 @@ mod paired;
 mod slots;
 pub(crate) use paired::PairedHost;
 pub(crate) use slots::{SessionLease, SlotGuard, Slots};
+#[cfg(target_os = "windows")]
+pub(crate) use slots::traffic;
+
+use crate::files::host::{FileHost, Files};
 
 /// 被控服务重启代理和主控端自动重连共用的冷却时间。
 pub(crate) const VIDEO_RESTART_COOLDOWN: Duration = Duration::from_secs(120);
@@ -241,7 +245,7 @@ async fn run(
     } else {
         None
     };
-    serve(hooks, cancel, slots, server, make_factory).await
+    serve(hooks, cancel, slots, server, Files::default(), make_factory).await
 }
 
 async fn serve(
@@ -249,6 +253,7 @@ async fn serve(
     cancel: CancellationToken,
     slots: Arc<Slots>,
     server: Option<stream_proto::LanServer>,
+    files: Files,
     make_factory: impl Fn(&HostConfig) -> Arc<dyn stream_host::VideoPipelineFactory>,
 ) -> Result<()> {
     use stream_host::HostSessionConfig;
@@ -259,7 +264,14 @@ async fn serve(
     let lan_addr = server.as_ref().map(|s| s.local_addr().to_string()).unwrap_or_default();
 
     let p2p_sink: Sink = Arc::new(|ev| diag::log!("host-p2p: {ev:?}"));
-    let mut p2p = PairedHost::new(hooks.store().clone(), p2p_sink.clone(), slots.clone(), {
+    // 随本循环一起停：取消令牌在函数返回时触发
+    let files_cancel = cancel.child_token();
+    let _stop_files = files_cancel.clone().drop_guard();
+    let files = FileHost::new(hooks.store().clone(), files, files_cancel, {
+        let slots = slots.clone();
+        move || slots.traffic()
+    });
+    let mut p2p = PairedHost::new(hooks.store().clone(), p2p_sink.clone(), slots.clone(), files.clone(), {
         let hooks = hooks.clone();
         move || hooks.signal_endpoint()
     });
@@ -361,7 +373,7 @@ async fn serve(
         if temp_wait.is_none() && !slots.testing() && let (Some(ep), Some(attempts)) = (temp.clone(), attempts.clone()) {
             let (approve, sink) = (approver.clone(), p2p_sink.clone());
             temp_wait = Some(Box::pin(async move {
-                let (peer, tunnel, _) = peerlink::tunnel::accept_temp_with_attempts(&ep, &attempts, &approve, stream_transport_config(), &sink).await?;
+                let (peer, tunnel, _) = peerlink::tunnel::accept_temp_with_attempts(&ep, &attempts, &approve, host_transport_config(), &sink).await?;
                 let label = format!("{}（临时连接）", peer.name);
                 Ok(open_control(tunnel.conn.clone(), label, Some(tunnel), true, false, None).await)
             }));
@@ -389,7 +401,7 @@ async fn serve(
             _ = refresh.tick() => continue,
             // DXGI 枚举可能被重载中的驱动阻塞。只在空闲时发起一次，不影响接入和停止。
             _ = gpu_check.tick(), if cfg!(target_os = "windows") => {
-                if slots.is_empty() && gpu_probes.is_empty() && lan_pending.is_empty() && confirm_gate.available_permits() > 0
+                if slots.is_empty() && files.is_idle() && gpu_probes.is_empty() && lan_pending.is_empty() && confirm_gate.available_permits() > 0
                     && hooks.video_restart_at().is_some_and(|at| Instant::now() >= at)
                 {
                     #[cfg(target_os = "windows")]
@@ -402,7 +414,7 @@ async fn serve(
             // 热插拔和驱动升级可能分几个阶段完成，等两次结果稳定，且没有用户正在确认接入。
             Some(result) = gpu_probes.join_next(), if !gpu_probes.is_empty() => {
                 if confirmed_gpu_change(&mut changed_gpu, result.ok().flatten())
-                    && slots.is_empty() && lan_pending.is_empty() && confirm_gate.available_permits() > 0
+                    && slots.is_empty() && files.is_idle() && lan_pending.is_empty() && confirm_gate.available_permits() > 0
                     && !cancel.is_cancelled() && hooks.request_video_restart()
                 {
                     diag::log!("host: GPU adapters changed while idle, refreshing agent");
@@ -438,7 +450,7 @@ async fn serve(
                     inc.refuse();
                     continue;
                 }
-                lan_pending.spawn(admit_lan(hooks.clone(), slots.clone(), confirm_gate.clone(), inc));
+                lan_pending.spawn(admit_lan(hooks.clone(), slots.clone(), files.clone(), confirm_gate.clone(), inc));
                 continue;
             }
             Some(joined) = lan_pending.join_next(), if !lan_pending.is_empty() => {
@@ -685,7 +697,7 @@ fn unpaired_lan_policy(unattended: Result<(), String>) -> UnpairedLan {
 /// 处理（同一时刻只弹一个确认窗口，已经有窗口在等时直接拒绝）。
 /// 通过后在本任务中完成答复与 Hello 握手，再交回主循环。
 async fn admit_lan(
-    hooks: Arc<dyn HostHooks>, slots: Arc<Slots>, confirm_gate: Arc<Semaphore>, inc: quinn::Incoming,
+    hooks: Arc<dyn HostHooks>, slots: Arc<Slots>, files: Arc<FileHost>, confirm_gate: Arc<Semaphore>, inc: quinn::Incoming,
 ) -> Option<Accepted> {
     let addr = inc.remote_address();
     let conn = match tokio::time::timeout(LAN_HANDSHAKE_TIMEOUT, inc).await {
@@ -711,6 +723,22 @@ async fn admit_lan(
         LanPeer::Paired(device) => Some(device.id),
         LanPeer::Unpaired { .. } => None,
     };
+    if stream_proto::quic::is_files(&conn) {
+        // 传文件不占控制名额。没配对的不弹窗，直接断开
+        let Some(device) = device else {
+            conn.close(1u32.into(), b"not paired");
+            return None;
+        };
+        let refused = if files.supported() { hooks.may_accept().err() } else { Some("这台电脑暂不支持传文件".into()) };
+        match hs.finish(refused.is_none(), refused.as_deref().unwrap_or_default()).await {
+            Ok(()) if refused.is_none() => files.serve(conn, device, None),
+            _ => {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                conn.close(1u32.into(), b"refused");
+            }
+        }
+        return None;
+    }
     // 本机不能再接入（比如名额满了）：不弹窗，直接带原因拒绝
     if let Err(reason) = hooks.may_accept().and_then(|()| slots.check(device)) {
         diag::warn!("host: LAN connection from {addr} refused: {reason}");

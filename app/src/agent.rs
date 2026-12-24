@@ -493,15 +493,20 @@ pub fn run(stop_event: Option<&str>, gpu_cooldown_secs: u64) -> Result<bool> {
 
 /// 管道的访问权限：只有 SYSTEM 和管理员能连（界面是以管理员权限运行的）。
 fn pipe_security() -> Result<windows_sys::Win32::Security::SECURITY_ATTRIBUTES> {
-    use windows_sys::Win32::Security::{
-        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
-        PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    };
     // 测试时（数据目录指到别处）也让交互登录的普通用户连，方便不用管理员权限试管道协议
     let mut sddl = String::from("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     if crate::service::debug_machine_home().is_some() {
         sddl.push_str("(A;;GA;;;IU)");
     }
+    security_attributes(&sddl)
+}
+
+/// 按描述生成安全属性。用完由调用方用 `LocalFree` 释放描述符。
+pub(crate) fn security_attributes(sddl: &str) -> Result<windows_sys::Win32::Security::SECURITY_ATTRIBUTES> {
+    use windows_sys::Win32::Security::{
+        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+        PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    };
     let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) }
@@ -509,7 +514,6 @@ fn pipe_security() -> Result<windows_sys::Win32::Security::SECURITY_ATTRIBUTES> 
     {
         bail!("管道权限描述无效");
     }
-    // serve_pipe 在创建单个管道实例后释放描述符。
     Ok(SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 })
 }
 
@@ -631,6 +635,8 @@ fn open_agent_pipe(pipe: &str) -> Result<tokio::net::windows::named_pipe::NamedP
     Ok(client)
 }
 
+pub(crate) use pipe_server::running_as_system;
+
 mod pipe_server {
     use std::{os::windows::io::AsRawHandle, ptr::null_mut};
 
@@ -671,6 +677,11 @@ mod pipe_server {
 
     fn sid_of(user: &[u64]) -> windows_sys::Win32::Security::PSID {
         unsafe { (*(user.as_ptr() as *const TOKEN_USER)).User.Sid }
+    }
+
+    /// 本进程是不是 SYSTEM 身份（服务拉起的代理）。
+    pub(crate) fn running_as_system() -> bool {
+        unsafe { token_user(GetCurrentProcess()).is_ok_and(|user| IsWellKnownSid(sid_of(&user), WinLocalSystemSid) != 0) }
     }
 
     pub(super) fn verify(pipe: &impl AsRawHandle, allow_current_user: bool) -> Result<()> {
@@ -1097,7 +1108,7 @@ mod review_regressions {
         let name = format!(r"\\.\pipe\ggyc-late-revoke-{}", std::process::id());
         let key = agent.store.secret_key().unwrap().public();
         let unpaired_at = peerlink::store::timestamp_ns();
-        let newer = Device { name: "pc".into(), id: key, controller_id: None, known_host_id: None, paired_at_ns: unpaired_at + 1, platform: None };
+        let newer = Device { name: "pc".into(), id: key, controller_id: None, known_host_id: None, paired_at_ns: unpaired_at + 1, platform: None, files: false };
         agent.apply(ToAgent::UpsertDevices { devices: vec![newer.clone()] });
         let server = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&name).unwrap();
         let serving = tokio::spawn({

@@ -1,21 +1,75 @@
 //! One owner of the shared signaling accept queue, including during a LAN
 //! session. Keep binding, handshakes and punching alive across unrelated wakes.
-use super::{Accepted, BoxFuture, RETRY_AFTER, Slots, open_control, poll_slot};
+use super::{Accepted, BoxFuture, FileHost, RETRY_AFTER, Slots, open_control, poll_slot};
 use anyhow::Result;
 use peerlink::{
-    EndpointId, Sink, Store,
+    Device, EndpointId, Sink, Store,
+    path::{self, Use},
+    punch::Tunnel,
     tunnel::{Endpoint, Listener, signaling_online},
 };
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
+    sync::mpsc,
     task::{self, JoinSet},
     time::{Instant, Interval, MissedTickBehavior},
 };
+use tokio_util::sync::{CancellationToken, DropGuard};
+
+const MAX_FILE_PUNCHES: usize = 4;
+
+/// 在打通的线路上接对方再开的连接：看画面的交回主循环走同样的准入，传文件的直接服务。
+struct Reuse {
+    store: Store,
+    slots: Arc<Slots>,
+    files: Arc<FileHost>,
+    streams: mpsc::UnboundedSender<Accepted>,
+    cancel: CancellationToken,
+}
+
+impl Reuse {
+    fn watch(self: &Arc<Self>, device: &Device, tunnel: &Tunnel) {
+        let (this, id, name, paired_at) = (self.clone(), device.id, device.name.clone(), device.paired_at_ns);
+        let allowed = {
+            let this = self.clone();
+            move |purpose| {
+                let paired = matches!(this.store.find_by_id(id), Ok(Some(d)) if d.paired_at_ns == paired_at);
+                paired && match purpose {
+                    Use::Stream => this.slots.check(Some(id)).is_ok(),
+                    Use::Files => this.files.supported() && !this.slots.testing(),
+                }
+            }
+        };
+        let on = move |purpose, tunnel: Tunnel| match purpose {
+            Use::Files => this.files.serve(tunnel.conn.clone(), id, Some(tunnel)),
+            Use::Stream => {
+                let (this, peer) = (this.clone(), format!("{}（{}）", name, tunnel.peer_addr()));
+                tokio::spawn(async move {
+                    if let Some(accepted) = open_control(tunnel.conn.clone(), peer, Some(tunnel), false, true, Some(id)).await {
+                        let _ = this.streams.send(accepted);
+                    }
+                });
+            }
+        };
+        let serving = path::serve(tunnel.conn.clone(), tunnel.endpoint.clone(), stream_proto::host_transport_config(), allowed, on);
+        let cancel = self.cancel.clone();
+        tokio::spawn(async move {
+            if let Some(Err(err)) = cancel.run_until_cancelled(serving).await {
+                diag::warn!("host: cannot share the path to {}: {err:#}", id.fmt_short());
+            }
+        });
+    }
+}
 
 pub(crate) struct PairedHost {
     store: Store,
     sink: Sink,
     slots: Arc<Slots>,
+    files: Arc<FileHost>,
+    reuse: Arc<Reuse>,
+    /// 在已有线路上连进来看画面的
+    reused: mpsc::UnboundedReceiver<Accepted>,
+    _stop_reuse: DropGuard,
     bind: Box<dyn Fn() -> BoxFuture<Result<Endpoint>> + Send + Sync>,
     binding: Option<BoxFuture<Result<Endpoint>>>,
     retry_at: Instant,
@@ -24,6 +78,8 @@ pub(crate) struct PairedHost {
     negotiating: JoinSet<Option<Accepted>>,
     /// 每个打洞任务对应的设备
     punching: HashMap<task::Id, EndpointId>,
+    /// 正在为传文件打洞的设备，不占控制名额
+    file_punching: JoinSet<()>,
     relay_check: Interval,
 }
 
@@ -32,20 +88,29 @@ impl PairedHost {
         store: Store,
         sink: Sink,
         slots: Arc<Slots>,
+        files: Arc<FileHost>,
         bind: impl Fn() -> BoxFuture<Result<Endpoint>> + Send + Sync + 'static,
     ) -> Self {
         let mut relay_check = tokio::time::interval(Duration::from_secs(3));
         relay_check.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let (streams, reused) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let reuse = Reuse { store: store.clone(), slots: slots.clone(), files: files.clone(), streams, cancel: cancel.clone() };
         Self {
             store,
             sink,
             slots,
+            files,
+            reuse: Arc::new(reuse),
+            reused,
+            _stop_reuse: cancel.drop_guard(),
             bind: Box::new(bind),
             binding: None,
             retry_at: Instant::now(),
             listener: None,
             negotiating: JoinSet::new(),
             punching: HashMap::new(),
+            file_punching: JoinSet::new(),
             relay_check,
         }
     }
@@ -80,17 +145,20 @@ impl PairedHost {
     /// Return on a candidate or a change in local signaling state.
     pub async fn accept(&mut self) -> Option<Accepted> {
         let Some(listener) = &mut self.listener else {
-            self.ensure_bound().await;
-            return None;
+            // 信令断了不影响已经打通的线路，隔一会儿看一次有没有从那里连进来的
+            let _ = tokio::time::timeout(Duration::from_millis(500), self.ensure_bound()).await;
+            return self.reused.try_recv().ok();
         };
         loop {
             tokio::select! {
                 _ = self.relay_check.tick() => return None,
+                Some(accepted) = self.reused.recv() => return Some(accepted),
                 Some(result) = self.negotiating.join_next_with_id(), if !self.negotiating.is_empty() => {
                     let id = result.as_ref().map_or_else(|err| err.id(), |(id, _)| *id);
                     self.punching.remove(&id);
                     return result.ok().and_then(|(_, accepted)| accepted);
                 }
+                Some(_) = self.file_punching.join_next(), if !self.file_punching.is_empty() => {}
                 result = listener.next(|device| self.slots.availability(device, self.punching.values().copied())) => {
                     let request = match result {
                         Ok(request) => request,
@@ -102,10 +170,27 @@ impl PairedHost {
                             return None;
                         }
                     };
-                    let device = request.device_id();
+                    if request.is_files() {
+                        if !self.files.supported() {
+                            request.refuse("failed: 这台电脑暂不支持传文件");
+                        } else if self.file_punching.len() >= MAX_FILE_PUNCHES {
+                            request.refuse("busy");
+                        } else {
+                            let (files, reuse) = (self.files.clone(), self.reuse.clone());
+                            self.file_punching.spawn(async move {
+                                if let Some((device, tunnel, _)) = request.establish(stream_proto::file_transport_config()).await {
+                                    reuse.watch(&device, &tunnel);
+                                    files.serve(tunnel.conn.clone(), device.id, Some(tunnel));
+                                }
+                            });
+                        }
+                        continue;
+                    }
+                    let (device, reuse) = (request.device_id(), self.reuse.clone());
                     let task = self.negotiating.spawn(async move {
-                        let (device, tunnel, report) = request.establish(stream_proto::stream_transport_config()).await?;
+                        let (device, tunnel, report) = request.establish(stream_proto::host_transport_config()).await?;
                         diag::log!("host: {report}");
+                        reuse.watch(&device, &tunnel);
                         let peer = format!("{}（{}）", device.name, tunnel.peer_addr());
                         open_control(tunnel.conn.clone(), peer, Some(tunnel), false, true, Some(device.id)).await
                     });

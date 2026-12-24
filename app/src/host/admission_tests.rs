@@ -63,6 +63,14 @@ fn test_lease(host: &Hooks, name: &str) -> String {
     }
 }
 
+fn local_files() -> Files {
+    Files::Local(Arc::new(file_transfer::FileServer::new(|| false)))
+}
+
+fn file_host(hooks: &Hooks) -> Arc<FileHost> {
+    FileHost::new(hooks.store.clone(), local_files(), CancellationToken::new(), || stream_proto::courtesy::Mode::Free)
+}
+
 fn hello(version: u16, role: &str, chain: Vec<ChainHop>, allow_loop: bool) -> ControlMessage {
     ControlMessage::Hello {
         protocol_version: version, role: role.into(), capabilities: Default::default(), chain, allow_loop,
@@ -100,9 +108,9 @@ async fn admission_with(
     let host = async {
         let incoming = server.accept().await.unwrap();
         if let Some(allow) = cli {
-            crate::cli_admit_lan(incoming, allow, hooks.store.clone()).await
+            crate::cli_admit_lan(incoming, allow, hooks.store.clone(), file_host(&hooks)).await
         } else {
-            admit_lan(hooks.clone(), Arc::new(Slots::new(test_lease(&hooks, lease))), gate, incoming).await
+            admit_lan(hooks.clone(), Arc::new(Slots::new(test_lease(&hooks, lease))), file_host(&hooks), gate, incoming).await
         }
     };
     let controller = async {
@@ -197,4 +205,6 @@ async fn stopping_a_waiting_restart_preserves_the_first_exit_barrier() {
     assert!(!slot.is_running());
 }
 
+#[cfg(target_os = "windows")]
+mod files;
 mod recovery;

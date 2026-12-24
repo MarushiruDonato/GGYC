@@ -9,7 +9,7 @@ use stream_proto::{
 use crate::host::slots::MAX_CONTROLLERS;
 use tokio::time::timeout;
 
-struct NoCapture;
+pub(super) struct NoCapture;
 
 impl VideoPipelineFactory for NoCapture {
     fn enumerate_monitors(&self) -> Vec<stream_proto::MonitorInfo> {
@@ -23,7 +23,7 @@ impl VideoPipelineFactory for NoCapture {
     }
 }
 
-async fn signaling(hooks: &Hooks, lookup: &MemoryLookup) -> Endpoint {
+pub(super) async fn signaling(hooks: &Hooks, lookup: &MemoryLookup) -> Endpoint {
     let ep = Endpoint::builder(presets::Minimal)
         .clear_ip_transports()
         .bind_addr("127.0.0.1:0")
@@ -32,6 +32,7 @@ async fn signaling(hooks: &Hooks, lookup: &MemoryLookup) -> Endpoint {
         .address_lookup(lookup.clone())
         .alpns(vec![
             tunnel::ALPN_STREAM.to_vec(),
+            tunnel::ALPN_FILES.to_vec(),
             tunnel::ALPN_PRESENCE.to_vec(),
             tunnel::ALPN_PING.to_vec(),
         ])
@@ -58,7 +59,7 @@ async fn automatic_lan(client: &Hooks, id: iroh::EndpointId, addr: SocketAddr) -
         "controller",
         connect_candidate(&id.to_string(), Some(hint)),
         async { anyhow::bail!("test LAN miss") },
-        stream_transport_config(),
+        stream_proto::stream_transport_config(),
         &quiet,
     )
     .await
@@ -116,7 +117,7 @@ async fn several_controllers_share_one_host() {
     let addr = server.local_addr();
     let cancel = CancellationToken::new();
     let slots = Arc::new(Slots::new(test_lease(&host, "Several")));
-    let service = serve(host.clone(), cancel.clone(), slots.clone(), Some(server), |_| Arc::new(NoCapture));
+    let service = serve(host.clone(), cancel.clone(), slots.clone(), Some(server), local_files(), |_| Arc::new(NoCapture));
     let scenario = async {
         wait_for_idle(&host).await;
         let probe = || tunnel::probe_presence(&observer, ep.id());
@@ -194,6 +195,7 @@ async fn real_host_releases_its_lease_and_accepts_the_next_device() {
         cancel.clone(),
         slots.clone(),
         Some(server),
+        local_files(),
         |_| Arc::new(NoCapture),
     );
     let scenario = async {
@@ -289,7 +291,7 @@ async fn stale_or_false_lan_hint_never_prompts_or_admits_a_different_identity() 
         let slots = Arc::new(Slots::new(test_lease(&host, "Stale")));
         let serve = async {
             let inc = server.accept().await.unwrap();
-            admit_lan(host.clone(), slots, Arc::new(Semaphore::new(1)), inc).await
+            admit_lan(host.clone(), slots, file_host(&host), Arc::new(Semaphore::new(1)), inc).await
         };
         let controller = automatic_lan(&client, expected, server.local_addr());
         let (accepted, attempt) = timeout(Duration::from_secs(3), async { tokio::join!(serve, controller) })

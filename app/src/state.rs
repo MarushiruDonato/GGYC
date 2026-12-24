@@ -367,6 +367,34 @@ pub struct UiState {
     /// 服务据此保留之后（比如另一个账户）重新配对的记录。旧版本记下的没有时间，按服务收到时撤销。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unpaired_at: BTreeMap<String, u64>,
+    /// 文件传输窗口记住的东西。
+    #[serde(default)]
+    pub files: FilesUi,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FilesUi {
+    #[serde(default)]
+    pub local_favorites: Vec<String>,
+    /// 远端收藏的文件夹按设备分开
+    #[serde(default)]
+    pub remote_favorites: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub local_columns: FileColumns,
+    #[serde(default)]
+    pub remote_columns: FileColumns,
+    /// 上次文件传输窗口的大小（逻辑像素）
+    #[serde(default)]
+    pub window_size: Option<(u32, u32)>,
+}
+
+/// 用户拖过的列宽；没拖过为空，用默认值。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct FileColumns {
+    #[serde(default)]
+    pub name: Option<f32>,
+    #[serde(default)]
+    pub mtime: Option<f32>,
 }
 
 impl UiState {
@@ -575,17 +603,17 @@ mod tests {
     fn unpaired_ids_are_remembered_and_forgotten() {
         let key = || peerlink::code::ShortCode::generate().endpoint_id(peerlink::code::CodeKind::Pair);
         let (host, ctrl, other) = (key(), key(), key());
-        let dev = peerlink::Device { name: "pc".into(), id: host, controller_id: Some(ctrl), known_host_id: None, paired_at_ns: 0, platform: None };
+        let dev = peerlink::Device { name: "pc".into(), id: host, controller_id: Some(ctrl), known_host_id: None, paired_at_ns: 0, platform: None, files: false };
         let mut state = UiState::default();
         state.remember_unpaired(&dev, 7);
         state.remember_unpaired(&dev, 5);
         assert_eq!(state.unpaired_ids, vec![host.to_string(), ctrl.to_string()]);
         assert_eq!(state.pending_revocations(), vec![(host.to_string(), Some(7)), (ctrl.to_string(), Some(7))]);
         // 别的设备不影响；重新配对（按任一身份）后去掉
-        let other_dev = peerlink::Device { name: "x".into(), id: other, controller_id: None, known_host_id: None, paired_at_ns: 0, platform: None };
+        let other_dev = peerlink::Device { name: "x".into(), id: other, controller_id: None, known_host_id: None, paired_at_ns: 0, platform: None, files: false };
         state.forget_unpaired(std::slice::from_ref(&other_dev));
         assert_eq!(state.unpaired_ids.len(), 2);
-        let again = peerlink::Device { name: "pc".into(), id: key(), controller_id: Some(ctrl), known_host_id: None, paired_at_ns: 0, platform: None };
+        let again = peerlink::Device { name: "pc".into(), id: key(), controller_id: Some(ctrl), known_host_id: None, paired_at_ns: 0, platform: None, files: false };
         state.forget_unpaired(&[again]);
         assert_eq!(state.unpaired_ids, vec![host.to_string()]);
         assert!(!state.unpaired_at.contains_key(&ctrl.to_string()));
@@ -595,7 +623,7 @@ mod tests {
         state.clear_unpaired(&[other.to_string()]);
         // 有上限
         for _ in 0..100 {
-            state.remember_unpaired(&peerlink::Device { name: "y".into(), id: key(), controller_id: None, known_host_id: None, paired_at_ns: 0, platform: None }, 1);
+            state.remember_unpaired(&peerlink::Device { name: "y".into(), id: key(), controller_id: None, known_host_id: None, paired_at_ns: 0, platform: None, files: false }, 1);
         }
         assert_eq!(state.unpaired_ids.len(), 101);
         assert_eq!(state.unpaired_ids[0], host.to_string(), "未确认的撤销不能因超过 64 条被丢弃");
