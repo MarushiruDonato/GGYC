@@ -16,7 +16,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use iroh::EndpointId;
-use tokio::{sync::watch, task::JoinSet, time::timeout};
+use tokio::{sync::watch, task::JoinSet, time::{Instant, timeout}};
 
 use crate::punch::{self, Tunnel};
 
@@ -42,6 +42,8 @@ const SECRET_LABEL: &[u8] = b"ggyc path secret 1";
 const BIND_LABEL: &[u8] = b"ggyc path bind 1";
 /// 线路是通的话一两个往返就能连上。超过这个时间就当它断了，或者对方是旧版本。
 const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+/// 刚打通时对方可能还没准备好接新连接，会直接拒绝，隔一会儿再试。
+const RETRY_NOT_READY: [Duration; 3] = [Duration::from_millis(200), Duration::from_millis(500), Duration::from_secs(1)];
 const PROVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 一条线路上同时处理的、还没核对身份的连接数。
 const MAX_PENDING: usize = 4;
@@ -118,6 +120,13 @@ impl Path {
     }
 }
 
+/// 对方不认识这种用途：线路刚打通、还没换上 [`serve`] 的配置，或者对方是旧版本。
+fn not_ready(err: &anyhow::Error) -> bool {
+    const NO_APPLICATION_PROTOCOL: u8 = 120;
+    matches!(err.downcast_ref(), Some(quinn::ConnectionError::ConnectionClosed(close))
+        if close.error_code == quinn::TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL))
+}
+
 /// 主控端：按设备记着已经打通的线路。
 pub struct Paths {
     open: Mutex<HashMap<EndpointId, Arc<Path>>>,
@@ -172,16 +181,27 @@ impl Paths {
         tokio::pin!(dial);
         let mut changed = self.changed.subscribe();
         let mut tried = None;
+        let mut delays = RETRY_NOT_READY.iter();
+        let mut retry_at: Option<Instant> = None;
         loop {
             changed.borrow_and_update();
-            if let Some(path) = self.get(id).filter(|p| tried != Some(p.id)) {
-                tried = Some(path.id);
+            let retry = retry_at.take_if(|at| *at <= Instant::now()).is_some();
+            if let Some(path) = self.get(id).filter(|p| retry || tried != Some(p.id)) {
+                if tried.replace(path.id) != Some(path.id) {
+                    delays = RETRY_NOT_READY.iter();
+                }
+                retry_at = None;
                 let error = match timeout(OPEN_TIMEOUT, path.open(purpose, transport.clone())).await {
                     Ok(Ok(tunnel)) => {
                         diag::log!("path: {purpose:?} reuses the open path to {}", path.peer);
                         return Ok(tunnel);
                     }
-                    Ok(Err(err)) => format!("{err:#}"),
+                    Ok(Err(err)) => {
+                        if not_ready(&err) {
+                            retry_at = delays.next().map(|delay| Instant::now() + *delay);
+                        }
+                        format!("{err:#}")
+                    }
                     Err(_) => "timed out".into(),
                 };
                 diag::log!("path: cannot reuse {} for {purpose:?}: {error}", path.peer);
@@ -193,6 +213,12 @@ impl Paths {
                     return Ok(tunnel);
                 }
                 _ = changed.changed() => {}
+                _ = async {
+                    match retry_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
             }
         }
     }
@@ -359,6 +385,44 @@ mod tests {
         let _stream = paths.connect(id, Use::Stream, transport(), async { Ok(here) }).await.unwrap();
         let files = timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap().unwrap();
         works(&files, &incoming.recv().await.unwrap().1).await;
+    }
+
+    /// 主控端握手一完成就来借线路，这时对方往往还没开始接新连接。
+    #[tokio::test]
+    async fn a_waiting_dial_retries_until_the_host_is_ready() {
+        for host_opened in [true, false] {
+            let (opener, dialer) = punched().await;
+            let (there, here) = if host_opened { (opener, dialer) } else { (dialer, opener) };
+            let (paths, id) = (Arc::new(Paths::default()), id());
+            let waiting = tokio::spawn({
+                let paths = paths.clone();
+                async move { paths.connect(id, Use::Files, transport(), std::future::pending()).await }
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _stream = paths.connect(id, Use::Stream, transport(), async { Ok(here) }).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!waiting.is_finished());
+            let mut incoming = host(&there, true);
+            let files = timeout(Duration::from_secs(5), waiting).await.expect("没有再试").unwrap().unwrap();
+            works(&files, &incoming.recv().await.unwrap().1).await;
+        }
+    }
+
+    /// 对方一直不接（旧版本）：试几次就停，不耽误自己打洞。
+    #[tokio::test]
+    async fn retries_stop_and_dialing_goes_on_when_the_host_never_gets_ready() {
+        let (there, here) = punched().await;
+        let (paths, id) = (Arc::new(Paths::default()), id());
+        let _stream = paths.connect(id, Use::Stream, transport(), async { Ok(here) }).await.unwrap();
+        let (_other, fresh) = punched().await;
+        let addr = fresh.peer_addr();
+        let dial = async {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            Ok(fresh)
+        };
+        let files = timeout(Duration::from_secs(5), paths.connect(id, Use::Files, transport(), dial)).await.unwrap().unwrap();
+        assert_eq!(files.peer_addr(), addr);
+        drop(there);
     }
 
     #[tokio::test]
