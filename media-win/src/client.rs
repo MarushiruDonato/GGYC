@@ -342,6 +342,9 @@ struct Shared {
     /// 用户换了角标样子时通知（图形界面用来按设备记住）
     #[allow(clippy::type_complexity)] // 仅此一处用到，不值得单独起类型别名
     on_stats_mode: Mutex<Option<Box<dyn Fn(StatsMode) + Send + Sync>>>,
+    /// 点工具条“文件传输”时调用；没注册就不显示这个按钮
+    #[allow(clippy::type_complexity)]
+    on_file_transfer: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     menu_open: AtomicBool,
     video_w: AtomicU32,
     video_h: AtomicU32,
@@ -884,18 +887,20 @@ impl Shared {
             hover,
             toast: toast.as_deref(),
             suggest: suggest.as_deref(),
+            file_transfer: self.on_file_transfer.lock().is_some(),
         };
         let scale = overlay_scale(self);
         // 工具条上显示的东西没变（只是窗口挪了、统计数字变了）就不重画：
         // 重画在窗口线程上做，太频繁会让视频子窗口跟着卡
         let key = format!(
-            "{}x{}@{scale}|{}{}{}{}|{:?}|{:?}|{:?}|{}",
+            "{}x{}@{scale}|{}{}{}{}{}|{:?}|{:?}|{:?}|{}",
             rc.right,
             rc.bottom,
             info.control,
             info.audio_enabled,
             info.fullscreen,
             info.pinned,
+            info.file_transfer,
             info.hover,
             info.toast,
             info.suggest,
@@ -1293,6 +1298,11 @@ unsafe extern "system" fn toolbar_proc(
                         }
                         *shared.peek_until.lock() = None;
                         shared.render_toolbar();
+                    }
+                    ToolbarItemKind::FileTransfer => {
+                        if let Some(cb) = shared.on_file_transfer.lock().as_ref() {
+                            cb();
+                        }
                     }
                     ToolbarItemKind::Disconnect => {
                         shared.push_action(UiAction::Quit);
@@ -2395,6 +2405,7 @@ impl WinSessionHandle {
             // 状态角标默认展开，显示全部统计
             stats_mode: AtomicU8::new(initial_stats_mode().to_u8()),
             on_stats_mode: Mutex::new(None),
+            on_file_transfer: Mutex::new(None),
             menu_open: AtomicBool::new(false),
             video_w: AtomicU32::new(0),
             video_h: AtomicU32::new(0),
@@ -2556,6 +2567,18 @@ impl WinSessionHandle {
     /// 用户在会话里换角标样子时调用 `f`。
     pub fn on_stats_mode_changed(&self, f: impl Fn(StatsMode) + Send + Sync + 'static) {
         *self.shared.on_stats_mode.lock() = Some(Box::new(f));
+    }
+
+    /// 用户点工具条上的“文件传输”时调用 `f`（在窗口线程上，不能阻塞）。注册后工具条才显示这个按钮。
+    pub fn on_file_transfer(&self, f: impl Fn() + Send + Sync + 'static) {
+        *self.shared.on_file_transfer.lock() = Some(Box::new(f));
+        self.shared.render_toolbar();
+    }
+
+    /// 撤掉 [`Self::on_file_transfer`] 注册的回调，按钮随之隐藏。
+    pub fn clear_file_transfer(&self) {
+        *self.shared.on_file_transfer.lock() = None;
+        self.shared.render_toolbar();
     }
 
     /// 顶部工具条用“小把手”模式：平时只在顶边 `center`（客户区宽度的比例，None 为正中）处显示一个

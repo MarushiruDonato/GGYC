@@ -49,6 +49,8 @@ pub enum ToolbarItemKind {
     Fullscreen,
     Pin,
     Disconnect,
+    /// 打开和被控端互传文件的窗口
+    FileTransfer,
     /// 状态角标：详细 / 精简 / 隐藏
     Stats,
     /// 线路带不动时提示里的“降到 1080p”按钮
@@ -65,7 +67,7 @@ pub struct HitRect<T> {
 
 pub const TOOLBAR_HEIGHT: i32 = 44;
 /// 工具条最宽多少（逻辑像素）。
-pub const TOOLBAR_MAX_W: i32 = 860;
+pub const TOOLBAR_MAX_W: i32 = 928;
 pub const TOOLBAR_TOP_MARGIN: i32 = 12;
 /// “小把手”模式下顶边那个半圆的大小（逻辑像素，宽是高的两倍）。
 pub const HANDLE_W: i32 = 40;
@@ -892,6 +894,8 @@ pub struct ToolbarDrawInfo<'a> {
     pub toast: Option<&'a str>,
     /// 线路带不动当前档位时，建议降到的档位名（“1080p”）；工具条中间显示提示和按钮
     pub suggest: Option<&'a str>,
+    /// 显示“文件传输”按钮（对方是已配对的 Windows 设备时）
+    pub file_transfer: bool,
 }
 
 /// 绘制顶部居中胶囊工具条，返回命中矩形。直接画在 `hdc` 上，坐标是 96 DPI 下的逻辑像素
@@ -940,7 +944,7 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
         }
         // 设备名只在放得下时显示：按钮优先（窗口模式下标题栏里已经有设备名）
         let monitors_w = info.hud.map_or(0, |h| h.monitors.len().min(4) as i32 * 58);
-        let right_w = TOOLBAR_RIGHT_W;
+        let right_w = if info.file_transfer { TOOLBAR_RIGHT_W } else { TOOLBAR_RIGHT_W - FILE_TRANSFER_W - 6 };
         let room = w - 32 - 22 - monitors_w - right_w - 8;
         let name_w = (info.device_name.chars().count() as i32 * 10).clamp(64, 148).min(room);
         let mut lx = if name_w >= 56 {
@@ -1000,13 +1004,14 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
     hits
 }
 
-/// 工具条右侧那组按钮占的宽度（逻辑像素）：按钮、间距和右边留白。
-const TOOLBAR_RIGHT_W: i32 = 58 + 54 + 62 + 60 + 54 + 60 + 62 + 66 + 8 * 6 + 12;
+const FILE_TRANSFER_W: i32 = 62;
+/// 工具条右侧那组按钮全部显示时占的宽度（逻辑像素）：按钮、间距和右边留白。
+const TOOLBAR_RIGHT_W: i32 = 58 + 54 + 62 + 60 + 54 + 60 + 62 + 66 + FILE_TRANSFER_W + 9 * 6 + 12;
 
 /// 工具条右侧胶囊操作组（从右往左排），排到 `lx` 放不下就不排了（最左边的几个先省掉）。
 fn paint_toolbar_right(hdc: HDC, w: i32, h: i32, lx: i32, info: &ToolbarDrawInfo<'_>, hits: &mut Vec<HitRect<ToolbarItemKind>>) {
     // 右侧胶囊操作组（从右往左排）
-    let right_items: [(ToolbarItemKind, &str, i32, u8); 8] = [
+    let right_items: [(ToolbarItemKind, &str, i32, u8); 9] = [
         (ToolbarItemKind::Disconnect, "断开", 58, 3),
         (
             ToolbarItemKind::Pin,
@@ -1035,10 +1040,15 @@ fn paint_toolbar_right(hdc: HDC, w: i32, h: i32, lx: i32, info: &ToolbarDrawInfo
             66,
             if info.control { 1 } else { 2 },
         ),
+        // 排在最左边：窗口窄时最先省掉它，原有按钮不受影响
+        (ToolbarItemKind::FileTransfer, "文件传输", FILE_TRANSFER_W, 0),
     ];
 
     let mut rx = w - 12;
     for (kind, label, bw, style) in right_items {
+        if kind == ToolbarItemKind::FileTransfer && !info.file_transfer {
+            continue;
+        }
         if rx - bw < lx + 4 {
             break;
         }
@@ -1888,6 +1898,7 @@ mod gdi_tests {
             hover: None,
             toast: None,
             suggest: None,
+            file_transfer: true,
         };
         let suggest = ToolbarDrawInfo { suggest: Some("1080p"), ..info };
         let toast = ToolbarDrawInfo { toast: Some("已复制连接错误详情"), ..info };
@@ -1913,6 +1924,102 @@ mod gdi_tests {
         unsafe { DeleteDC(dc) };
         // 留一点余量给并行跑的其他测试
         assert!(after < before + ROUNDS / 4, "GDI objects grew from {before} to {after}");
+    }
+
+    #[test]
+    fn file_transfer_button_fits_every_width_and_takes_no_room_when_hidden() {
+        let dc = unsafe { CreateCompatibleDC(null_mut()) };
+        assert!(!dc.is_null());
+        let hud = HudSnapshot {
+            capture_ms: None,
+            encode_ms: None,
+            rtt_ms: None,
+            decode_ms: None,
+            capture_to_decode_ms: None,
+            decode_to_present_ms: None,
+            show_present_row: false,
+            rx_mbps: 0.0,
+            fps: 60.0,
+            net_loss_pct: None,
+            final_loss_pct: None,
+            rtt_history: Vec::new(),
+            profile_label: "1080p60".into(),
+            active_profile: VideoProfile::default(),
+            monitors: (0..4)
+                .map(|index| stream_proto::MonitorInfo {
+                    index,
+                    name: format!("屏 {}", index + 1),
+                    width: 1920,
+                    height: 1080,
+                    is_primary: index == 0,
+                })
+                .collect(),
+            active_monitor: 0,
+            route_kind: RouteKind::Lan,
+            audio_enabled: true,
+            available_codecs: Vec::new(),
+            host_max_fps: 60,
+            elapsed_secs: 1,
+            follow_host_resolution: false,
+            encoder_kbps: None,
+            bandwidth_limit_kbps: None,
+            host_encoders: Vec::new(),
+            chosen_encoder: None,
+            host_encoder: None,
+            bandwidth_limited: false,
+            latency_mode: LatencyMode::LowLatency,
+            playout_ms: None,
+            audio_offset_ms: 0,
+        };
+        let paint = |w: i32, file_transfer: bool, toast: Option<&str>, suggest: Option<&str>| {
+            let info = ToolbarDrawInfo {
+                device_name: "很长的设备名字书房电脑",
+                hud: Some(&hud),
+                control: true,
+                audio_enabled: true,
+                fullscreen: true,
+                pinned: true,
+                hover: None,
+                toast,
+                suggest,
+                file_transfer,
+            };
+            paint_toolbar(dc, RECT { left: 0, top: 0, right: w, bottom: TOOLBAR_HEIGHT }, &info)
+        };
+        let find = |hits: &[HitRect<ToolbarItemKind>], kind| hits.iter().find(|h| h.kind == kind).map(|h| h.rect);
+        for w in 240..=TOOLBAR_MAX_W {
+            for (toast, suggest) in [(None, None), (Some("已复制连接错误详情"), None), (None, Some("1080p"))] {
+                let shown = paint(w, true, toast, suggest);
+                for (i, a) in shown.iter().enumerate() {
+                    // 屏幕切换按钮在极窄时本来就会超出右边，这里不管它
+                    if !matches!(a.kind, ToolbarItemKind::Monitor(_)) {
+                        assert!(a.rect.left >= 0 && a.rect.right <= w, "{w}: {:?} 出界", a.kind);
+                    }
+                    for b in &shown[i + 1..] {
+                        assert!(
+                            a.rect.right <= b.rect.left || b.rect.right <= a.rect.left,
+                            "{w}: {:?} 和 {:?} 重叠",
+                            a.kind,
+                            b.kind
+                        );
+                    }
+                }
+                let hidden = paint(w, false, toast, suggest);
+                assert!(find(&hidden, ToolbarItemKind::FileTransfer).is_none());
+            }
+        }
+        // 最宽时全部按钮都在，按钮中心点得中它
+        let shown = paint(TOOLBAR_MAX_W, true, None, None);
+        let button = find(&shown, ToolbarItemKind::FileTransfer).expect("最宽时应该显示");
+        let (x, y) = ((button.left + button.right) / 2, (button.top + button.bottom) / 2);
+        let hit: Vec<_> = shown.iter().filter(|h| pt_in_rect(&h.rect, x, y)).map(|h| h.kind).collect();
+        assert_eq!(hit, [ToolbarItemKind::FileTransfer]);
+        assert!(find(&shown, ToolbarItemKind::Control).is_some());
+        // 不显示时其他按钮和原来一样靠右排
+        let hidden = paint(TOOLBAR_MAX_W, false, None, None);
+        let (a, b) = (find(&shown, ToolbarItemKind::Control), find(&hidden, ToolbarItemKind::Control));
+        assert_eq!(a.map(|r| (r.left, r.right)), b.map(|r| (r.left, r.right)));
+        unsafe { DeleteDC(dc) };
     }
 }
 
