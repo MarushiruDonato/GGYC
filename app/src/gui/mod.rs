@@ -1,5 +1,7 @@
 //! GPUI 桌面主窗口入口、柔光浅色平面 + 透明磨玻璃主题、状态管理与极简双栏布局。
 
+#[cfg(target_os = "windows")]
+mod files;
 mod link_test;
 mod prompt;
 pub use prompt::run_prompt_allow;
@@ -352,6 +354,22 @@ impl GgycApp {
                         }
                     });
                 }
+                // 会话工具条上点了“文件传输”：主窗口藏在托盘里时也开窗，不把主窗口叫出来
+                #[cfg(target_os = "windows")]
+                {
+                    if files::quitting() {
+                        break;
+                    }
+                    for id in backend_poll.take_files_requests() {
+                        let display = win_handle.update(cx, |_, window, cx| window.display(cx).map(|d| d.id())).ok().flatten();
+                        cx.update(|cx| {
+                            if let Err(err) = files::open(backend_poll.clone(), &id, display, cx) {
+                                diag::warn!("gui: cannot open file transfer window: {err:#}");
+                                backend_poll.flash_banner(format!("打不开文件传输：{err:#}"));
+                            }
+                        });
+                    }
+                }
                 let ver = backend_poll.version();
                 let mut visible = win_handle.update(cx, |_, window, _| window_on_screen(window)).unwrap_or(true);
                 let mut bring_to_front = false;
@@ -396,6 +414,12 @@ impl GgycApp {
                                     visible = true;
                                     view.backend.request_service_restart();
                                 }
+                                #[cfg(target_os = "windows")]
+                                TrayEvent::QuitApp => {
+                                    let backend = view.backend.clone();
+                                    files::confirm_leave(&view.backend, false, cx, move |cx| files::quit(&backend, cx));
+                                }
+                                #[cfg(not(target_os = "windows"))]
                                 TrayEvent::QuitApp => {
                                     quitting = true;
                                     view.backend.stop_host();
@@ -407,6 +431,9 @@ impl GgycApp {
                         // 安装包已经启动：退出，好让它覆盖文件（装完它会重新打开程序）。藏在托盘里时也要退
                         if matches!(view.update.status(), crate::update::UpdateStatus::Launched(_)) {
                             diag::log!("gui: installer launched, quitting for update");
+                            // 要不要装在确认框那里问过了，这里只管存好进度
+                            #[cfg(target_os = "windows")]
+                            files::shutdown(&view.backend, cx);
                             view.backend.stop_host();
                             cx.quit();
                             // 只退一次：stop_host 会唤醒本循环，不结束循环会一直空转
@@ -1640,6 +1667,15 @@ pub fn run_gui(start_in_tray: bool) -> Result<()> {
                     && crate::platform::hide_to_tray(&*window)
                 {
                     return false;
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    if b_should_close.unfinished_files(None) > 0 {
+                        let backend = b_should_close.clone();
+                        files::confirm_leave(&b_should_close, false, cx, move |cx| files::quit(&backend, cx));
+                        return false;
+                    }
+                    files::shutdown(&b_should_close, cx);
                 }
                 b_should_close.stop_host();
                 cx.quit();

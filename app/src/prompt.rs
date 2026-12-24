@@ -12,6 +12,9 @@ use tokio::sync::oneshot;
 pub enum PromptKind {
     #[cfg(target_os = "windows")]
     RestartService,
+    /// 还有 `count` 个文件传输任务没传完，就要退出程序（`update` 为真时是为了安装更新）。
+    #[cfg(target_os = "windows")]
+    LeaveTransfers { count: usize, update: bool },
     /// 有人用临时连接码请求控制本机。`timeout_secs` 秒内不选按拒绝处理。
     AllowIncoming { peer: String, timeout_secs: u32, view_only: bool, system_audio: bool },
     /// 本机往外连时发现绕回了本机（本机连本机、A → B → A）。`what` 是要继续的事（“连接”“网络测试”）。

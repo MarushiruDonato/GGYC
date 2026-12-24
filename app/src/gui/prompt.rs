@@ -33,6 +33,8 @@ fn dialog_height(kind: &PromptKind) -> f32 {
     match kind {
         #[cfg(target_os = "windows")]
         PromptKind::RestartService => 276.0,
+        #[cfg(target_os = "windows")]
+        PromptKind::LeaveTransfers { .. } => 260.0,
         PromptKind::AllowIncoming { .. } => 296.0,
         PromptKind::Loop { found, .. } => 304.0 + 22.0 * found.path.len().min(5) as f32,
     }
@@ -58,6 +60,8 @@ pub(crate) fn open_prompt_window(req: PromptRequest, display: Option<DisplayId>,
     let title = match &req.kind {
         #[cfg(target_os = "windows")]
         PromptKind::RestartService => "重启被控服务",
+        #[cfg(target_os = "windows")]
+        PromptKind::LeaveTransfers { .. } => "文件还没传完",
         PromptKind::AllowIncoming { view_only: true, .. } => "屏幕共享请求",
         PromptKind::AllowIncoming { .. } => "远程控制请求",
         PromptKind::Loop { .. } => "回环连接",
@@ -90,6 +94,8 @@ impl PromptDialog {
         let deadline = match &req.kind {
             #[cfg(target_os = "windows")]
             PromptKind::RestartService => None,
+            #[cfg(target_os = "windows")]
+            PromptKind::LeaveTransfers { .. } => None,
             PromptKind::AllowIncoming { timeout_secs, .. } => {
                 Some(Instant::now() + Duration::from_secs(u64::from(*timeout_secs)))
             }
@@ -167,6 +173,23 @@ impl Render for PromptDialog {
                 ],
                 "取消",
                 "确认重启".into(),
+            ),
+            #[cfg(target_os = "windows")]
+            PromptKind::LeaveTransfers { count, update } => (
+                IconName::ArrowRightLeft,
+                c_amber(),
+                c_amber_soft(),
+                "文件还没传完".into(),
+                vec![
+                    div().text_sm().text_color(c_ink())
+                        .child(format!("还有 {count} 个任务没完成，退出后传输会暂停，复制会取消。"))
+                        .into_any_element(),
+                    div().text_sm().text_color(c_ink_sub())
+                        .child("进度会保存，下次打开文件传输可以继续。")
+                        .into_any_element(),
+                ],
+                "继续传输",
+                if *update { "暂停并更新" } else { "暂停并退出" }.into(),
             ),
             PromptKind::AllowIncoming { peer, view_only, system_audio, .. } => (
                 IconName::Shield,

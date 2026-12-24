@@ -1142,6 +1142,8 @@ impl GgycApp {
                                                 removed.name
                                             ));
                                             this.nav = NavPage::LocalHost;
+                                            #[cfg(target_os = "windows")]
+                                            super::files::close_window(&removed.id.to_string(), cx);
                                         }
                                         this.confirm_unpair = None;
                                         this.device_more_open = false;
@@ -1228,6 +1230,7 @@ impl GgycApp {
                                 move |_, _, _| session.activate(),
                             ))
                         })
+                        .children(self.render_files_button(&device, cx))
                         .child(soft_btn(
                             "btn-link-test",
                             Some(IconName::Activity),
@@ -2247,6 +2250,54 @@ impl GgycApp {
             .children(buttons)
     }
 
+    /// 设备页上的“文件传输”按钮。对方报告过支持传文件才显示。
+    /// 设备离线也能打开，看得到暂停着的任务。
+    fn render_files_button(&self, device: &peerlink::Device, cx: &mut Context<Self>) -> Option<AnyElement> {
+        #[cfg(target_os = "windows")]
+        if device.files {
+            let id = device.id.to_string();
+            return Some(
+                soft_btn(
+                    "btn-file-transfer",
+                    Some(IconName::ArrowRightLeft),
+                    "文件传输",
+                    cx.listener(move |this, _, window, cx| {
+                        let display = window.display(cx).map(|d| d.id());
+                        if let Err(err) = super::files::open(this.backend.clone(), &id, display, cx) {
+                            diag::warn!("gui: cannot open file transfer window: {err:#}");
+                            this.show_toast(format!("打不开文件传输：{err:#}"));
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+        let _ = (device, cx);
+        None
+    }
+
+    /// 安装时程序会退出：有没传完的文件传输任务时先问，用户不同意就不装。
+    fn start_update(&mut self, release: crate::update::Release, cx: &mut Context<Self>) {
+        #[cfg(target_os = "windows")]
+        {
+            let app = cx.weak_entity();
+            super::files::confirm_leave(&self.backend, true, cx, move |cx| {
+                let _ = app.update(cx, |this, cx| {
+                    this.update.install(release);
+                    this.update_status = this.update.status();
+                    cx.notify();
+                });
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = cx;
+            self.update.install(release);
+            self.update_status = self.update.status();
+        }
+    }
+
     /// 自动更新的确认框：说明会发生什么，正在远程连接时提醒会断开。
     pub(crate) fn render_update_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let release = self.update_status.installable()?.clone();
@@ -2350,8 +2401,7 @@ impl GgycApp {
                                             "立即更新",
                                             cx.listener(move |this, _, _, cx| {
                                                 this.confirm_update = false;
-                                                this.update.install(release.clone());
-                                                this.update_status = this.update.status();
+                                                this.start_update(release.clone(), cx);
                                                 cx.notify();
                                             }),
                                         )),
@@ -2777,6 +2827,8 @@ impl GgycApp {
                                                         "已移除：{}",
                                                         r.name
                                                     ));
+                                                    #[cfg(target_os = "windows")]
+                                                    super::files::close_window(&r.id.to_string(), cx);
                                                 }
                                                 cx.notify();
                                             })),

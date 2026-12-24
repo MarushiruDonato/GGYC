@@ -197,6 +197,43 @@ mod imp {
         });
     }
 
+    /// 在资源管理器里打开所在的文件夹并选中这个文件或文件夹。会阻塞，放到后台线程调用；不存在时返回 `false`。
+    ///
+    /// 日志里不写路径：这里打开的是用户传输的文件。
+    pub fn reveal(path: &Path) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        // 斜杠和相对写法先理顺，系统接口只认标准写法
+        let Ok(path) = std::path::absolute(path) else { return false };
+        if std::fs::symlink_metadata(&path).is_err() {
+            return false;
+        }
+        let file: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // 另起线程的原因同 `shell_open`
+        let worker = std::thread::Builder::new().name("ggyc-reveal".into()).spawn(move || unsafe {
+            use windows_sys::Win32::{
+                System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
+                UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems},
+            };
+            let com = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+            let item = ILCreateFromPathW(file.as_ptr());
+            let result = if item.is_null() { -1 } else { SHOpenFolderAndSelectItems(item, 0, null(), 0) };
+            ILFree(item);
+            if com >= 0 {
+                CoUninitialize();
+            }
+            result
+        });
+        let result = worker.ok().and_then(|w| w.join().ok()).unwrap_or(-1);
+        if result < 0 {
+            // 路径太长等情况选不中，至少打开所在的文件夹
+            diag::warn!("platform: selecting a file in Explorer failed ({result:#x})");
+            if let Some(folder) = path.parent() {
+                shell_open(folder);
+            }
+        }
+        true
+    }
+
     /// 带参数运行安装包，等到它真正启动（或用户在 UAC 确认框里点了“否”）才返回。
     /// 安装包的清单要求管理员权限，`ShellExecute` 会弹 UAC；`CreateProcess` 做不到这一点。
     pub fn run_installer(exe: &Path, params: &str) -> anyhow::Result<()> {
@@ -959,6 +996,11 @@ pub fn open_directory(path: &Path) {
     imp::open_directory(path)
 }
 
+#[cfg(target_os = "windows")]
+pub fn reveal(path: &Path) -> bool {
+    imp::reveal(path)
+}
+
 /// 同一个数据目录只允许一个主程序（比如按住 Shift 点任务栏图标会再启动一个）。
 /// 已经有一个在运行时返回 false，调用方应直接退出；`activate` 时顺便把它的主窗口叫到前台
 /// （开机自启时不叫，免得弹窗）。
@@ -999,10 +1041,8 @@ static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsiz
 /// 记下主窗口句柄。
 pub fn remember_main_window(window: &impl raw_window_handle::HasWindowHandle) {
     #[cfg(target_os = "windows")]
-    if let Ok(handle) = window.window_handle()
-        && let raw_window_handle::RawWindowHandle::Win32(h) = handle.as_raw()
-    {
-        MAIN_HWND.store(h.hwnd.get(), std::sync::atomic::Ordering::Relaxed);
+    if let Some(hwnd) = window_hwnd(window) {
+        MAIN_HWND.store(hwnd, std::sync::atomic::Ordering::Relaxed);
     }
     #[cfg(target_os = "macos")]
     mac_tray::bind(window);
@@ -1042,19 +1082,34 @@ pub fn show_from_tray() {
     mac_tray::show();
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-        };
         let hwnd = MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed);
         if hwnd != 0 {
-            unsafe {
-                ShowWindow(hwnd as _, SW_SHOW);
-                if IsIconic(hwnd as _) != 0 {
-                    ShowWindow(hwnd as _, SW_RESTORE);
-                }
-                SetForegroundWindow(hwnd as _);
-            }
+            raise(hwnd);
         }
+    }
+}
+
+/// 窗口句柄，交给 [`raise`] 用。
+#[cfg(target_os = "windows")]
+pub fn window_hwnd(window: &impl raw_window_handle::HasWindowHandle) -> Option<isize> {
+    match window.window_handle().ok()?.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
+/// 显示本程序的一个窗口并放到前台，最小化的先还原。
+#[cfg(target_os = "windows")]
+pub fn raise(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    };
+    unsafe {
+        ShowWindow(hwnd as _, SW_SHOW);
+        if IsIconic(hwnd as _) != 0 {
+            ShowWindow(hwnd as _, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd as _);
     }
 }
 
