@@ -6,13 +6,13 @@
 use std::time::{Duration, Instant};
 
 use gstreamer::{self as gst, glib, prelude::*};
-use stream_host::{CaptureConfig, CaptureSource, PipelineEvent, VideoPipelineFactory};
+use stream_host::{CaptureConfig, CaptureSource, NalStats, PipelineEvent};
 use stream_proto::{Codec, Quality, VideoProfile};
 use tokio::sync::mpsc;
 
 use crate::{
-    capture::{WinPipelineFactory, configure_encoder, int_range},
-    gpus::{EncoderChoice, EncoderVendor, available_decoders, available_encoders},
+    capture::{WinCapturePipeline, configure_encoder, int_range},
+    gpus::{EncoderChoice, EncoderVendor, available_decoders, available_encoders, hardware_encoders},
 };
 
 /// 把 GStreamer 自己的日志也写进诊断日志：所有类别的警告和错误（主机启动时已经开了，见
@@ -133,41 +133,68 @@ fn dump_properties(element_name: &str) {
 /// 还没出帧就结束或出错时最多试几次（正式会话里管线会自动重建，这里也照样重试）
 const MAX_ATTEMPTS: u32 = 3;
 
-fn run_encoder(id: &str, codec: Codec, source: CaptureSource, height: u16, fps: u8, secs: u64) {
-    run_encoder_attempt(id, codec, source, height, fps, secs, 1);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeSource {
+    Test,
+    Static,
+    Desktop,
 }
 
-fn run_encoder_attempt(id: &str, codec: Codec, source: CaptureSource, height: u16, fps: u8, secs: u64, attempt: u32) {
+fn report(source: ProbeSource, label: &str, result: std::fmt::Arguments<'_>) {
+    diag::log!("probe: RESULT {label}: {result}");
+    if source == ProbeSource::Static {
+        // 无界面诊断即使写不了日志，也把结果直接留在终端。
+        println!("{label}  {result}");
+    }
+}
+
+fn run_encoder(choice: &EncoderChoice, codec: Codec, source: ProbeSource, height: u16, fps: u8, secs: u64) {
+    run_encoder_attempt(choice, codec, source, height, fps, secs, 1);
+}
+
+fn run_encoder_attempt(choice: &EncoderChoice, codec: Codec, source: ProbeSource, height: u16, fps: u8, secs: u64, attempt: u32) {
+    let id = choice.id();
+    let label = format!("{id} {codec} {height}p{fps} {source:?}");
     let profile = VideoProfile { height, fps, quality: Quality::Standard, codec };
     let cfg = CaptureConfig {
-        source,
+        source: if source == ProbeSource::Desktop { CaptureSource::Desktop } else { CaptureSource::Test },
         profile,
-        encoder_id: Some(id.to_string()),
+        encoder_id: Some(id),
         ..CaptureConfig::default()
     };
-    let label = format!("{id} {codec} {height}p{fps} {source:?}");
     let (tx, mut rx) = mpsc::channel(64);
-    let pipe = match WinPipelineFactory.create(&cfg, tx) {
+    let static_probe = (source == ProbeSource::Static).then_some(choice);
+    let pipe = match WinCapturePipeline::start_with_probe(&cfg, tx, static_probe) {
         Ok(p) => p,
         Err(err) => {
-            diag::log!("probe: RESULT {label}: failed to start: {err:#}");
+            report(source, &label, format_args!("failed to start: {err:#}"));
             return;
         }
     };
     let started = Instant::now();
-    let (mut frames, mut keyframes, mut bytes) = (0u64, 0u64, 0u64);
+    let (mut frames, mut keyframes) = (0u64, 0u64);
+    let mut nal_stats = NalStats::default();
     let mut encode_us: Vec<u32> = Vec::new();
     let mut zero_timings = 0u64;
     let mut keyframe_at: Vec<f64> = Vec::new();
     let mut first_frame: Option<f64> = None;
     let mut error = None;
-    while started.elapsed() < Duration::from_secs(secs) {
+    // 静止图不把启动时的关键帧和随后的画质收敛算进稳态码率。
+    let warmup = if source == ProbeSource::Static { Duration::from_secs(1) } else { Duration::ZERO };
+    let mut duration = Duration::from_secs(secs).saturating_add(warmup);
+    while started.elapsed() < duration {
         match rx.try_recv() {
-            Ok(PipelineEvent::Frame(f)) => {
-                let t = started.elapsed().as_secs_f64();
-                first_frame.get_or_insert(t);
+            Ok(PipelineEvent::Frame(mut f)) => {
+                let elapsed = started.elapsed();
+                let t = elapsed.as_secs_f64();
+                if first_frame.is_none() && source == ProbeSource::Static {
+                    duration = duration.saturating_add(elapsed);
+                }
+                if t - *first_frame.get_or_insert(t) < warmup.as_secs_f64() {
+                    continue;
+                }
                 frames += 1;
-                bytes += f.data.len() as u64;
+                nal_stats.strip_filler(codec, &mut f.data);
                 if f.is_keyframe {
                     keyframes += 1;
                     if keyframe_at.len() < 20 {
@@ -193,12 +220,17 @@ fn run_encoder_attempt(id: &str, codec: Codec, source: CaptureSource, height: u1
         }
     }
     // 第一帧之后才算帧率和码率，管线启动的时间不算
-    let span = started.elapsed().as_secs_f64() - first_frame.unwrap_or(0.0);
+    let span = started.elapsed().as_secs_f64() - first_frame.unwrap_or(0.0) - warmup.as_secs_f64();
     drop(pipe);
     if frames == 0 && attempt < MAX_ATTEMPTS && let Some(err) = &error {
         diag::log!("probe: {label}: attempt {attempt} ended before any frame ({err}), retrying");
         std::thread::sleep(Duration::from_millis(500));
-        return run_encoder_attempt(id, codec, source, height, fps, secs, attempt + 1);
+        return run_encoder_attempt(choice, codec, source, height, fps, secs, attempt + 1);
+    }
+    if frames == 0 && source == ProbeSource::Static {
+        let why = error.as_deref().unwrap_or("no frames after warmup");
+        report(source, &label, format_args!("frames=0 attempts={attempt} error={why}"));
+        return;
     }
     encode_us.sort_unstable();
     let pct = |p: f64| {
@@ -206,18 +238,33 @@ fn run_encoder_attempt(id: &str, codec: Codec, source: CaptureSource, height: u1
             format!("{:.1}", f64::from(*v) / 1000.0)
         })
     };
-    diag::log!(
-        "probe: RESULT {label}: frames={frames} fps={:.1} keyframes={keyframes} mbps={:.2} \
+    report(source, &label, format_args!(
+        "frames={frames} fps={:.1} keyframes={keyframes} mbps={:.2} \
+         payload_mbps={:.2} filler_mbps={:.2} nal_bytes={nal_stats} \
          encode_ms p50={} p95={} max={} frames_without_timing={zero_timings} first_frame_s={:.2} attempts={attempt}{}",
         frames as f64 / span.max(0.001),
-        bytes as f64 * 8.0 / 1e6 / span.max(0.001),
+        nal_stats.raw_bytes as f64 * 8.0 / 1e6 / span.max(0.001),
+        (nal_stats.raw_bytes - nal_stats.filler_bytes) as f64 * 8.0 / 1e6 / span.max(0.001),
+        nal_stats.filler_bytes as f64 * 8.0 / 1e6 / span.max(0.001),
         pct(0.5),
         pct(0.95),
         pct(1.0),
         first_frame.unwrap_or(-1.0),
         error.map(|e| format!(" error={e}")).unwrap_or_default()
-    );
+    ));
     diag::log!("probe:   keyframes at seconds {keyframe_at:?}");
+}
+
+/// 仅使用固定测试图和正常串流的编码参数。只记录 NAL 类型和聚合统计，不保存码流。
+pub fn probe_static_encoders(secs: u64) {
+    diag::log!("probe: ==== static smpte75, 1440p60, 24000 kbps, 1 s warmup ====");
+    for e in hardware_encoders() {
+        diag::log!("probe: encoder {} = {} codecs={:?}", e.id(), e.label(), e.codecs);
+        for &codec in &e.codecs {
+            run_encoder(e, codec, ProbeSource::Static, 1440, 60, secs.max(1));
+        }
+    }
+    diag::log!("probe: ==== done ====");
 }
 
 /// 跑完整个诊断。`secs` 是每个编码器每种格式跑多久。
@@ -252,13 +299,13 @@ pub fn probe_encoders(secs: u64) {
     diag::log!("probe: ==== encode tests (test pattern, 1440p 90 fps, standard quality) ====");
     for e in encoders {
         for codec in &e.codecs {
-            run_encoder(&e.id(), *codec, CaptureSource::Test, 1440, 90, secs);
+            run_encoder(e, *codec, ProbeSource::Test, 1440, 90, secs);
         }
     }
     diag::log!("probe: ==== encode tests (desktop capture, 1440p 60 fps; move a window around for more frames) ====");
     for e in encoders {
         let codec = if e.codecs.contains(&Codec::Hevc) { Codec::Hevc } else { Codec::H264 };
-        run_encoder(&e.id(), codec, CaptureSource::Desktop, 1440, 60, secs.min(6));
+        run_encoder(e, codec, ProbeSource::Desktop, 1440, 60, secs.min(6));
     }
     diag::log!("probe: ==== done ====");
 }

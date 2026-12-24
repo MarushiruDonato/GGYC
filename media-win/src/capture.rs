@@ -201,7 +201,39 @@ fn remember_fallback(monitor_index: i32, codec: Codec, id: Option<String>) {
 pub use crate::gpus::EncoderVendor;
 use crate::gpus::{EncoderChoice, available_encoders};
 
-/// 按编码接口设低延迟参数（AMF 的参数写在管线描述里，这里不用设）。
+/// 限制编码器为小面积变化追求近乎无损的量化精度。画面复杂时仍可按码率把
+/// QP 提到原有上限。显式指定更低的 --max-qp 时优先遵守它。
+fn min_qp(max_qp: i32) -> i32 {
+    max_qp.clamp(0, 20)
+}
+
+fn min_qp_names(vendor: EncoderVendor, encoder: &gst::Element) -> &'static [&'static str] {
+    match vendor {
+        EncoderVendor::Nvidia => &["qp-min-i", "qp-min-p"],
+        // AMF H.264 和 Media Foundation 给所有帧设同一属性，AMF HEVC 分 I / P。
+        EncoderVendor::Amf if encoder.find_property("min-qp").is_some() => &["min-qp"],
+        EncoderVendor::Amf | EncoderVendor::Qsv => &["min-qp-i", "min-qp-p"],
+        EncoderVendor::MediaFoundation => &["min-qp"],
+    }
+}
+
+fn read_qp(encoder: &gst::Element, name: &str) -> Option<String> {
+    if !encoder.find_property(name)?.flags().contains(gst::glib::ParamFlags::READABLE) {
+        return None;
+    }
+    encoder.property_value(name).serialize().ok().map(|v| v.to_string())
+}
+
+fn configure_min_qp(vendor: EncoderVendor, encoder: &gst::Element, max_qp: i32) {
+    let value = min_qp(max_qp).to_string();
+    for &name in min_qp_names(vendor, encoder) {
+        if read_qp(encoder, name).as_deref() != Some(&value) {
+            set_encoder_option(encoder, name, &value);
+        }
+    }
+}
+
+/// 按编码接口设低延迟参数（AMF 的预设写在管线描述里）。
 ///
 /// `smooth` 是控制端选了流畅模式：控制端攒着几十毫秒，编码器不必每帧都抢最快，
 /// 换成同样不排队、但画质更稳的预设（NVIDIA 用 p3 + 低延迟调校，Intel 用均衡档，MF 速度画质各半）。
@@ -231,6 +263,8 @@ pub(crate) fn configure_encoder(
             set_encoder_option(encoder, name, value);
         }
     }
+    // 预设可能重置 QP 相关参数，最后再设。旧插件缺少属性时同样能启动。
+    configure_min_qp(vendor, encoder, max_qp);
 }
 
 /// Intel QSV 编码器的低延迟设置。开发机上没有 Intel 显卡，是照着插件的属性名写的，没有的属性会跳过。
@@ -509,6 +543,18 @@ fn encoder_fps(profile: VideoProfile, max_mbs_per_second: Option<u32>) -> Result
 
 impl WinCapturePipeline {
     pub fn start(config: &CaptureConfig, tx: mpsc::Sender<PipelineEvent>) -> Result<Self> {
+        Self::start_with_probe(config, tx, None)
+    }
+
+    /// 仅静态诊断允许指定未在界面列出的同卡编码接口，且必须使用测试源。
+    pub(crate) fn start_with_probe(
+        config: &CaptureConfig,
+        tx: mpsc::Sender<PipelineEvent>,
+        static_probe: Option<&EncoderChoice>,
+    ) -> Result<Self> {
+        if static_probe.is_some() && config.source != CaptureSource::Test {
+            bail!("静止图诊断只允许使用测试源");
+        }
         if !config.profile.is_valid() {
             bail!("不支持的档位: {:?}", config.profile);
         }
@@ -528,6 +574,10 @@ impl WinCapturePipeline {
                     CaptureMode::Tick => "tick",
                 };
                 let border = if api == "wgc" { " show-border=false" } else { "" };
+                diag::log!(
+                    "capture: api={api} monitor={} show-cursor={}",
+                    config.monitor_index, config.cursor_embedded,
+                );
                 // 指定显示器时传 HMONITOR（插件的 monitor-index 按 DXGI 顺序计数，和我们的序号对不上）
                 let target = if config.monitor_index < 0 {
                     "monitor-index=-1".to_string()
@@ -545,8 +595,9 @@ impl WinCapturePipeline {
             CaptureSource::Test => {
                 // 测试图案可以用环境变量换，可以带 videotestsrc 的参数，比如
                 // "zone-plate kx2=20 ky2=20 kt=1"（一直在动的同心圆，测自动调码率用）
-                let pattern = std::env::var("GGYC_TEST_PATTERN")
-                    .ok()
+                // smpte75 是纯色条，普通 smpte 图案含有一直变化的噪声块。
+                let pattern = static_probe.map(|_| "smpte75".to_owned())
+                    .or_else(|| std::env::var("GGYC_TEST_PATTERN").ok())
                     .filter(|p| p.chars().all(|c| c.is_ascii_alphanumeric() || " -=".contains(c)))
                     .unwrap_or_else(|| "ball".to_string());
                 format!(
@@ -556,9 +607,10 @@ impl WinCapturePipeline {
         };
 
         let codec = config.profile.codec;
-        let choice = match &config.encoder_id {
-            Some(id) => EncoderChoice::by_id(id).with_context(|| format!("这台机器上没有编码器 {id}"))?,
-            None => EncoderChoice::auto().context("这台机器上没有可用的硬件编码器")?,
+        let choice = match (static_probe, &config.encoder_id) {
+            (Some(probe), _) => probe.clone(),
+            (_, Some(id)) => EncoderChoice::by_id(id).with_context(|| format!("这台机器上没有编码器 {id}"))?,
+            (_, None) => EncoderChoice::auto().context("这台机器上没有可用的硬件编码器")?,
         };
         if !choice.codecs.contains(&codec) {
             bail!("编码器 {} 不支持 {codec}", choice.label());
@@ -784,6 +836,13 @@ impl WinCapturePipeline {
                     };
 
                     pulled += 1;
+                    if pulled == 1 && diag::enabled() && let Some(enc) = pipe_clone.by_name("encoder") {
+                        // 插件开始出帧后读回设置。这是插件配置，不能当成驱动每一帧用的实际 QP。
+                        for &name in min_qp_names(vendor, &enc) {
+                            let value = read_qp(&enc, name).unwrap_or_else(|| "-".into());
+                            diag::log!("capture: encoder property {name}={value} requested={}", min_qp(max_qp));
+                        }
+                    }
                     let Some(buf) = sample.buffer() else {
                         continue;
                     };
@@ -880,6 +939,7 @@ impl VideoPipeline for WinCapturePipeline {
                 self.encoder.set_property("gop-size", gop_size);
             }
         }
+        configure_min_qp(self.vendor, &self.encoder, max_qp);
         self.current_bitrate_kbps.store(bitrate, Ordering::Relaxed);
         self.fps.store(u32::from(fps), Ordering::Relaxed);
 
@@ -1024,6 +1084,21 @@ mod tests {
     use stream_proto::{CompletedFrame, Quality};
 
     #[test]
+    fn minimum_qp_respects_the_explicit_quality_limit() {
+        assert_eq!(min_qp(51), 20);
+        assert_eq!(min_qp(18), 18);
+        assert_eq!(min_qp(0), 0);
+    }
+
+    #[test]
+    fn static_probe_rejects_desktop_before_initializing_the_pipeline() {
+        let (tx, _rx) = mpsc::channel(1);
+        let probe = EncoderChoice { vendor: EncoderVendor::Nvidia, device: 0, adapter: String::new(), codecs: vec![] };
+        let result = WinCapturePipeline::start_with_probe(&CaptureConfig::default(), tx, Some(&probe));
+        assert!(result.is_err_and(|e| e.to_string().contains("只允许使用测试源")));
+    }
+
+    #[test]
     fn amf_level_only_limits_unrepresentable_h264_profiles() {
         let mut p = VideoProfile { height: 2160, fps: 144, ..Default::default() };
         assert_eq!(encoder_fps(p, Some(2_073_600)).unwrap(), 60);
@@ -1050,6 +1125,15 @@ mod tests {
         set_encoder_option(&encoder, "bitrate", "not-a-number");
         set_encoder_option(&encoder, "usage", "no-such-preset");
         assert_eq!(encoder.property::<u32>("bitrate"), 4321);
+        configure_min_qp(EncoderVendor::Amf, &encoder, 51);
+        assert_eq!(read_qp(&encoder, "min-qp-i").as_deref(), Some("20"));
+        assert_eq!(read_qp(&encoder, "min-qp-p").as_deref(), Some("20"));
+        configure_min_qp(EncoderVendor::Amf, &encoder, 18);
+        assert_eq!(read_qp(&encoder, "min-qp-i").as_deref(), Some("18"));
+        assert_eq!(read_qp(&encoder, "min-qp-p").as_deref(), Some("18"));
+        let h264 = gst::ElementFactory::make("amfh264enc").build().unwrap();
+        configure_min_qp(EncoderVendor::Amf, &h264, 51);
+        assert_eq!(read_qp(&h264, "min-qp").as_deref(), Some("20"));
     }
 
     #[tokio::test]

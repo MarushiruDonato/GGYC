@@ -90,6 +90,8 @@ Mac 被控端使用 ScreenCaptureKit 和 VideoToolbox，支持 H.264 和可用�
 
 安装目录里的 `ggyc-cli.exe` 是命令行入口，用法见 `ggyc-cli --help`。
 
+在 Windows 安装目录运行 `.\ggyc-cli.exe probe-encoders --static-only --seconds 10`，可用 1440p60 静止测试图逐个检查可用的 H.264 和 HEVC 编码器。命令不会采集桌面，结束时会输出报告路径。报告中的 `payload_mbps` 是去除填充后的视频码率，`filler_mbps` 是去除的填充码率。实际网络流量还包括纠错、重传和其他协议开销。
+
 串流默认使用 UDP 50680，局域网发现使用 UDP 50681。Windows 安装包会添加防火墙规则。Mac 如提示是否允许传入连接，请按需允许。
 
 ### 设备状态与断开后重新连接

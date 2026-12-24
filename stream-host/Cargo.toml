@@ -8,6 +8,7 @@ license.workspace = true
 diag = { path = "../diag" }
 anyhow.workspace = true
 bytes.workspace = true
+memchr = "2"
 quinn.workspace = true
 serde.workspace = true
 stream-proto = { path = "../stream-proto" }

@@ -187,11 +187,14 @@ enum Command {
     /// 网络诊断：信令是否在线、局域网地址、公网地址与 NAT 类型。
     Doctor,
     /// 编码器诊断：列出本机每个硬件编码器的属性和取值范围，并把每个编码器各试跑几秒，
-    /// 结果写进日志（跑完自动用记事本打开）。
+    /// 结果写进日志（默认跑完自动用记事本打开）。
     ProbeEncoders {
         /// 每个编码器每种格式跑几秒
         #[arg(long, default_value_t = 8)]
         seconds: u64,
+        /// 只用 1440p60 静止测试图检查码率和填充，不采集桌面，不打开记事本
+        #[arg(long)]
+        static_only: bool,
     },
     /// 启动主机端：等待局域网直连，以及已配对设备经打洞建立的直连。
     Host {
@@ -1042,13 +1045,20 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             print_summary(&summary, json)
         }
 
-        Command::ProbeEncoders { seconds } => {
+        Command::ProbeEncoders { seconds, static_only } => {
             init_gstreamer(&resolve_plugin_dir(None)?)?;
-            eprintln!("正在检测编码器，大约要一两分钟……");
-            media_win::probe::probe_encoders(seconds);
+            if static_only {
+                eprintln!("正在用静止测试图检测编码器……");
+                media_win::probe::probe_static_encoders(seconds);
+            } else {
+                eprintln!("正在检测编码器，大约要一两分钟……");
+                media_win::probe::probe_encoders(seconds);
+            }
             if let Some(path) = diag::current_path() {
                 eprintln!("报告：{}", path.display());
-                let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
+                if !static_only {
+                    let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
+                }
             }
             Ok(())
         }
@@ -1413,6 +1423,14 @@ fn run_platform_command(cmd: Command) -> Result<()> {
 #[cfg(test)]
 mod command_tests {
     use super::*;
+
+    #[test]
+    fn static_probe_is_opt_in() {
+        let defaults = Cli::try_parse_from(["ggyc-cli", "probe-encoders"]).unwrap();
+        assert!(matches!(defaults.cmd, Some(Command::ProbeEncoders { static_only: false, .. })));
+        let probe = Cli::try_parse_from(["ggyc-cli", "probe-encoders", "--static-only", "--seconds", "5"]).unwrap();
+        assert!(matches!(probe.cmd, Some(Command::ProbeEncoders { static_only: true, seconds: 5 })));
+    }
 
     #[test]
     fn prompt_peer_is_data_even_if_it_looks_like_an_option() {

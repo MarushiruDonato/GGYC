@@ -7685,6 +7685,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "diag",
+ "memchr",
  "quinn",
  "serde",
  "stream-proto",

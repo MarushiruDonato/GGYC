@@ -952,6 +952,7 @@ async fn run_session(
     let mut latest_encode_ms: Option<f64> = None;
     let mut latest_decode_ms: Option<f64> = None;
     let mut latest_cap_to_dec_ms: Option<f64> = None;
+    let mut peak_cap_to_dec_ms: Option<f64> = None;
     let mut latest_present_ms: Option<f64> = None;
 
     let mut recent_bytes = 0usize;
@@ -1189,6 +1190,7 @@ async fn run_session(
                         clock_sync.elapsed_since_host_capture_ms(ds.capture_ts_us, decoded_client_us)
                     {
                         latest_cap_to_dec_ms = Some(c2d);
+                        peak_cap_to_dec_ms = Some(peak_cap_to_dec_ms.map_or(c2d, |prev| prev.max(c2d)));
                         lat.cap_to_dec.record(c2d);
                     }
                 }
@@ -1202,6 +1204,7 @@ async fn run_session(
                 }
 
                 if sink.take_keyframe_request() {
+                    diag::log!("client: decoder requested resync decoded={frames_decoded}");
                     reassembler.force_resync(now);
                 }
                 // 播放缓冲跟着线路抖动变了：补发等待和声音缓冲跟着变
@@ -1222,17 +1225,15 @@ async fn run_session(
                 kf_pacer.observe(reassembler.awaiting_keyframe_since(), recovery_decode);
                 // 已经有一个关键帧在路上（收到了一部分，正在补缺的分片）时不再要新的
                 if !reassembler.keyframe_in_progress(now) && kf_pacer.ready(now) {
-                    let mut req_kf = reassembler.take_keyframe_request();
+                    let resync = reassembler.take_keyframe_request();
                     let hold = video_hold(playout.delay(), audio_offset_ms);
-                    if kf_pacer.stalled(now, reassembler.awaiting_keyframe_since(), recovery_decode, hold) {
-                        req_kf = true;
-                    }
-                    if req_kf {
+                    let stalled = kf_pacer.stalled(now, reassembler.awaiting_keyframe_since(), recovery_decode, hold);
+                    if resync || stalled {
                         kf_pacer.on_sent(now);
                         request_watermark = reassembler.frame_watermark();
                         recovery_decode = None;
                         keyframe_requests_sent += 1;
-                        diag::log!("client: requesting keyframe kf_req={keyframe_requests_sent} decoded={frames_decoded}");
+                        diag::log!("client: requesting keyframe kf_req={keyframe_requests_sent} decoded={frames_decoded} resync={resync} stalled={stalled}");
                         let _ = write_control(&mut ctrl_tx, &ControlMessage::RequestKeyframe).await;
                     }
                 }
@@ -1485,9 +1486,10 @@ async fn run_session(
                     let mean = gap_samples.iter().sum::<f64>() / n;
                     let gap_sd = (gap_samples.iter().map(|g| (g - mean).powi(2)).sum::<f64>() / n).sqrt();
                     let uneven = gap_samples.iter().filter(|&&g| g > period_ms * 1.5).count();
+                    let gap_max = gap_samples.iter().copied().fold(0.0, f64::max);
                     gap_samples.clear();
                     diag::log!(
-                        "client: stats decode_fps={:.0} cap_to_dec_ms={} decode_ms={} host_cap_ms={} enc_ms={} rtt_ms={} rx_mbps={rx_mbps:.2} enc_kbps={} net_loss={}% final_loss={}% wasted_rtx={} kf_req={keyframe_requests_sent} stalls_100ms={freeze_over_100ms} self_stalls={} audio_rx={} audio_lost={} link_rtt_ms={:.1} link_lost={}/{} mode={} buffer_ms={} gap_sd_ms={:.1} uneven={}{}",
+                        "client: stats decode_fps={:.0} cap_to_dec_ms={} decode_ms={} host_cap_ms={} enc_ms={} rtt_ms={} rx_mbps={rx_mbps:.2} enc_kbps={} net_loss={}% final_loss={}% wasted_rtx={} kf_req={keyframe_requests_sent} stalls_100ms={freeze_over_100ms} self_stalls={} audio_rx={} audio_lost={} link_rtt_ms={:.1} link_lost={}/{} mode={} buffer_ms={} gap_sd_ms={:.1} uneven={} gap_max_ms={gap_max:.1} peak_cap_to_dec_ms={} video_lost={}/{} frames_dropped={}{}",
                         (frames_decoded - stat_frames) as f64 / secs,
                         ms(hud.capture_to_decode_ms),
                         ms(hud.decode_ms),
@@ -1508,6 +1510,10 @@ async fn run_session(
                         hud.playout_ms.map_or("-".to_string(), |v| format!("{v:.0}")),
                         gap_sd,
                         uneven,
+                        ms(peak_cap_to_dec_ms.take()),
+                        loss.packets_lost_raw,
+                        loss.packets_received + loss.packets_lost_raw,
+                        loss.frames_dropped,
                         limiter
                             .as_ref()
                             .map_or(String::new(), |l| format!(" sim_limit_kbps={} sim_dropped={}", l.kbps, l.dropped)),

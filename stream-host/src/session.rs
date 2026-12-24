@@ -975,6 +975,8 @@ pub async fn run_host_session_with(
     let mut tick_stats = tokio::time::interval(STATS_INTERVAL);
     // 每秒写一行日志用的计数
     let (mut stat_frames, mut stat_bytes, mut stat_keyframes, mut stat_kf_requests) = (0u64, 0u64, 0u64, 0u64);
+    let (mut min_cwnd, mut peak_quic_queue) = (u64::MAX, 0usize);
+    let mut nal_stats = crate::NalStats::default();
     let mut stat_at = Instant::now();
     diag::log!("host: session start peer={} host_encode={:?} client_decode={:?}", conn.remote_address(), host_caps.codecs, client_caps.codecs);
 
@@ -1402,7 +1404,13 @@ pub async fn run_host_session_with(
                 }
             } => {
                 match ev {
-                    Some(PipelineEvent::Frame(frame)) => {
+                    Some(PipelineEvent::Frame(mut frame)) => {
+                        // 在编号、切片与 FEC 之前去掉 CBR 填充。缓存、节奏和流量统计
+                        // 都只计入实际要发送的数据。纯填充不应消耗帧号或标记画面已恢复。
+                        nal_stats.strip_filler(active_profile.codec, &mut frame.data);
+                        if frame.data.is_empty() {
+                            continue;
+                        }
                         capture_confirmed = true;
                         dead_starts = 0;
                         frame_since_start = true;
@@ -1414,6 +1422,14 @@ pub async fn run_host_session_with(
                         }
                         frame_id = frame_id.wrapping_add(1).max(1);
                         timing_samples.push((frame.capture_us, frame.encode_us));
+
+                        // 秒末的窗口值会漏掉短暂收缩。每帧入队前取样，观察上批数据
+                        // 还剩多少在 Quinn 内部等待，和应用层节拍器的 backlog 分开记。
+                        if diag::enabled() {
+                            min_cwnd = min_cwnd.min(conn.stats().path.cwnd);
+                            let queued = stream_proto::quic::DATAGRAM_BUFFER_BYTES.saturating_sub(conn.datagram_send_buffer_space());
+                            peak_quic_queue = peak_quic_queue.max(queued);
+                        }
 
                         // 每帧都按连接当前允许的大小切：路径 MTU 变小后下一帧就跟着变小
                         if let Some(max_payload) = video_payload_size(conn.max_datagram_size()) {
@@ -1736,7 +1752,7 @@ pub async fn run_host_session_with(
                     let backlog = backlog_bytes();
                     let backlog_ms = backlog as f64 * 1000.0 / pace_rate.load(Ordering::Relaxed).max(1) as f64;
                     diag::log!(
-                        "host: stats send_fps={:.0} tx_mbps={:.2} enc_kbps={} ceiling_kbps={} link_est_kbps={} pace_mbps={:.1} backlog_ms={backlog_ms:.0} peak_pace_mbps={:.1} max_wait_ms={:.1} stale_drop={} too_large={} keyframes={stat_keyframes} kf_req={stat_kf_requests} rtx_total={} link_rtt_ms={:.1} cwnd={} link_lost={}/{} congestion={} streaming={streaming}",
+                        "host: stats send_fps={:.0} tx_mbps={:.2} enc_kbps={} ceiling_kbps={} link_est_kbps={} pace_mbps={:.1} backlog_ms={backlog_ms:.0} peak_pace_mbps={:.1} max_wait_ms={:.1} stale_drop={} too_large={} keyframes={stat_keyframes} kf_req={stat_kf_requests} rtx_total={} link_rtt_ms={:.1} cwnd={} link_lost={}/{} congestion={} streaming={streaming} encoder={} raw_mbps={:.2} filler_mbps={:.2} nal_bytes={nal_stats} cwnd_min={} quic_queue_peak_bytes={peak_quic_queue}",
                         stat_frames as f64 / secs,
                         stat_bytes as f64 * 8.0 / 1e6 / secs,
                         rate.current_kbps(),
@@ -1753,7 +1769,13 @@ pub async fn run_host_session_with(
                         path.lost_packets,
                         path.sent_packets,
                         path.congestion_events,
+                        running_encoder.as_deref().unwrap_or("-"),
+                        nal_stats.raw_bytes as f64 * 8.0 / 1e6 / secs,
+                        nal_stats.filler_bytes as f64 * 8.0 / 1e6 / secs,
+                        min_cwnd.min(path.cwnd),
                     );
+                    (min_cwnd, peak_quic_queue) = (u64::MAX, 0);
+                    nal_stats = crate::NalStats::default();
                     (stat_frames, stat_bytes, stat_keyframes, stat_kf_requests) = (0, 0, 0, 0);
                     stat_at = Instant::now();
                 }
@@ -2132,6 +2154,7 @@ mod tests {
         created: Arc<Mutex<Vec<(CaptureApi, i32, VideoProfile)>>>,
         layout_version: Arc<AtomicUsize>,
         emit_frames: Arc<AtomicBool>,
+        initial_frames: Vec<EncodedFrame>,
         keyframes: Arc<AtomicUsize>,
         /// 可选的编码器；第一个是自动选的
         encoder_list: Vec<stream_proto::EncoderOption>,
@@ -2240,6 +2263,9 @@ mod tests {
                         .await;
                 });
                 return Ok(pipeline(encoder_id));
+            }
+            for frame in &self.initial_frames {
+                tx.try_send(PipelineEvent::Frame(frame.clone())).unwrap();
             }
             if !self.emit_frames.load(Ordering::Relaxed) {
                 // A stalled producer keeps its output channel alive until teardown.
@@ -2827,6 +2853,49 @@ mod tests {
         c.conn.close(0u32.into(), b"bye");
         let summary = host_task.await.unwrap();
         assert!(summary.rebuild_count >= 3);
+    }
+
+    #[tokio::test]
+    async fn cbr_padding_uses_no_frame_number_shards_fec_or_retransmit_bandwidth() {
+        let picture = b"\0\0\0\x01\x65\x88\x80";
+        let filler = [&b"\0\0\x01\x0c"[..], &[0xff; 4096], &[0x80]].concat();
+        let frame = |data| EncodedFrame {
+            data: Bytes::from(data), is_keyframe: true, capture_ts_us: 0, capture_us: 0, encode_us: 0,
+        };
+        let factory = Arc::new(MockFactory {
+            initial_frames: vec![frame(filler.clone()), frame([&picture[..], &filler].concat())],
+            ..Default::default()
+        });
+        let (mut c, task) = start(factory, HostSessionConfig::default()).await;
+        write_control(&mut c.tx, &ControlMessage::StartStream {
+            profile: VideoProfile::default(), monitor_index: -1,
+        }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (mut got_shard, mut got_fec, mut got_retry) = (false, false, false);
+            while !(got_shard && got_fec && got_retry) {
+                match Datagram::decode_bytes(c.conn.read_datagram().await.unwrap()).unwrap() {
+                    Datagram::VideoShard(s) => {
+                        assert_eq!((s.frame_id, s.shard_count, s.seq), (1, 1, 1));
+                        assert_eq!(&s.payload[..], picture);
+                        if s.is_retransmit {
+                            got_retry = true;
+                        } else {
+                            got_shard = true;
+                            let nack = stream_proto::datagram::VideoNack { frame_id: 1, missing_shards: vec![0] };
+                            c.conn.send_datagram(nack.encode()).unwrap();
+                        }
+                    }
+                    Datagram::VideoFec(f) => {
+                        assert_eq!((f.frame_id, f.shard_count, f.seq), (1, 1, 2));
+                        assert_eq!(&f.payload[..], picture);
+                        got_fec = true;
+                    }
+                    _ => {}
+                }
+            }
+        }).await.unwrap();
+        c.conn.close(0u32.into(), b"bye");
+        assert_eq!(task.await.unwrap().frames_sent, 1);
     }
 
     #[tokio::test]

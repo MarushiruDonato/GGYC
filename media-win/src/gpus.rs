@@ -223,10 +223,21 @@ fn adapter_name(luid: Option<i64>, device: u32) -> String {
         .unwrap_or_else(|| format!("显卡 {}", device + 1))
 }
 
-/// 这台机器上所有能用的硬件编码器（每家接口 × 每块显卡）。第一次调用时枚举，之后用缓存。
+/// 可供会话选择的硬件编码器，第一次调用时枚举，之后用缓存。
 pub fn available_encoders() -> &'static [EncoderChoice] {
+    encoder_list(false)
+}
+
+/// 静止图诊断要逐一比较同一显卡上的不同编码接口，包括未在会话中列出的 MF。
+pub(crate) fn hardware_encoders() -> &'static [EncoderChoice] {
+    encoder_list(true)
+}
+
+fn encoder_list(include_alternate_mf: bool) -> &'static [EncoderChoice] {
     static ENCODERS: OnceLock<Vec<EncoderChoice>> = OnceLock::new();
-    ENCODERS.get_or_init(|| {
+    static DIAGNOSTIC: OnceLock<Vec<EncoderChoice>> = OnceLock::new();
+    let cache = if include_alternate_mf { &DIAGNOSTIC } else { &ENCODERS };
+    cache.get_or_init(|| {
         let has = |name: &str| gst::ElementFactory::find(name).is_some();
         let mut list: Vec<EncoderChoice> = Vec::new();
         for vendor in [EncoderVendor::Amf, EncoderVendor::Nvidia, EncoderVendor::Qsv, EncoderVendor::MediaFoundation] {
@@ -246,7 +257,7 @@ pub fn available_encoders() -> &'static [EncoderChoice] {
                 }
                 // 有自家接口（AMF / NVENC / QSV）的显卡不再列 Media Foundation：自家接口能调的多，
                 // 而且实测 9070 XT 上 AMF 和 Media Foundation 同时在时，Media Foundation 一帧都不出
-                if vendor == EncoderVendor::MediaFoundation
+                if !include_alternate_mf && vendor == EncoderVendor::MediaFoundation
                     && list.iter().any(|e| e.vendor != EncoderVendor::MediaFoundation && e.adapter == adapter)
                 {
                     continue;

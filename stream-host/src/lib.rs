@@ -5,12 +5,14 @@ use bytes::Bytes;
 use stream_proto::{CursorShape, InputEvent, MonitorInfo, VideoProfile};
 use tokio::sync::mpsc;
 
+mod annexb;
 pub mod clipboard;
 mod cursor;
 pub mod rate;
 pub mod session;
 mod video_recovery;
 
+pub use annexb::NalStats;
 pub use clipboard::{HostClipboardEvent, HostClipboardSession};
 pub use session::{HostSessionConfig, HostSessionSummary, OpenedControl, accept_control, run_host_session, run_host_session_with};
 
