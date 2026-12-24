@@ -30,7 +30,7 @@ use crate::{
 mod paired;
 mod slots;
 pub(crate) use paired::PairedHost;
-pub(crate) use slots::{SessionLease, SlotGuard, Slots};
+pub(crate) use slots::{MAX_CONTROLLERS, SessionLease, SlotGuard, Slots};
 #[cfg(target_os = "windows")]
 pub(crate) use slots::traffic;
 

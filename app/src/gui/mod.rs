@@ -7,6 +7,7 @@ mod prompt;
 pub use prompt::run_prompt_allow;
 mod pages;
 pub(crate) mod pixel;
+mod preset;
 
 use std::{
     borrow::Cow,
@@ -89,14 +90,14 @@ impl AssetSource for AppAssets {
         Ok(items)
     }
 }
-use stream_proto::{Codec, LatencyMode, Quality};
-
 use crate::{
     backend::{Backend, BackendSnapshot, DeviceOnline, HostStatus, StatusGroup, StatusTone},
     gui::pixel::{pixel_accent_bar, pixel_dot, pixel_gg_watermark, pixel_nav_indicator},
     platform::{TrayEvent, TrayHandle},
-    state::ConnectionPreset,
 };
+
+/// 窗口宽到这么多像素就用宽屏布局：左栏放宽，右侧铺满并分两列
+const WIDE_FROM: f32 = 1180.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavPage {
@@ -221,9 +222,6 @@ pub(crate) fn c_rose_soft() -> Hsla {
 pub(crate) fn c_violet() -> Hsla {
     rgb(0x7c3aed).into()
 }
-pub(crate) fn c_violet_soft() -> Hsla {
-    rgb(0xf3e8ff).into()
-}
 
 pub(crate) fn icon_el(name: IconName, sz: f32, color: Hsla) -> impl IntoElement {
     Icon::new(name).size(px(sz)).text_color(color)
@@ -282,6 +280,11 @@ pub struct GgycApp {
     pub(crate) update_status: crate::update::UpdateStatus,
     // 自动更新确认框
     pub(crate) confirm_update: bool,
+
+    // 窗口够宽，用宽屏布局（每次画界面时按窗口宽度定）
+    pub(crate) wide: bool,
+    // 刚点过的声音偏移滑块，用来播回弹动画
+    offset_nudge: Option<preset::Nudge>,
 
     // 系统托盘句柄（随主视图生命周期存活）
     _tray: TrayHandle,
@@ -568,6 +571,8 @@ impl GgycApp {
             update,
             update_status: crate::update::UpdateStatus::NotChecked,
             confirm_update: false,
+            wide: false,
+            offset_nudge: None,
             _tray: tray,
         }
     }
@@ -597,6 +602,25 @@ impl GgycApp {
         self.backend.cancel_pair_listen();
         self.backend.reset_pair_join();
         cx.notify();
+    }
+
+    /// 这台控制端正在本机上做什么。
+    pub(crate) fn controller_verb(&self, controller: &crate::backend::Controller) -> &'static str {
+        if controller.is_probe {
+            "正在测速"
+        } else if self.host_view_only() {
+            "正在观看"
+        } else {
+            "正在控制"
+        }
+    }
+
+    /// Mac 没有授权远程键鼠时，对方只能看。
+    pub(crate) fn host_view_only(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.snap.mac_input() != crate::backend::MacInputState::Ready;
+        #[cfg(not(target_os = "macos"))]
+        false
     }
 
     fn sorted_devices(&self) -> Vec<(peerlink::Device, DeviceOnline)> {
@@ -633,12 +657,18 @@ impl GgycApp {
             HostStatus::Off | HostStatus::Unavailable(_) => rgb(0xcbd5e1).into(),
             HostStatus::Error(_) => c_rose(),
         };
+        // 当前控制方：一台时写名字，多台时写台数
+        let controlling = match self.snap.host_status.sessions() {
+            [] => None,
+            [one] => Some((one.peer.clone(), self.controller_verb(one))),
+            [first, rest @ ..] => Some((format!("{} 台设备", rest.len() + 1), self.controller_verb(first))),
+        };
 
         let devices = self.sorted_devices();
         let sessions = &self.snap.active_sessions;
 
         div()
-            .w(px(228.0))
+            .w(px(if self.wide { 268.0 } else { 228.0 }))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -732,10 +762,9 @@ impl GgycApp {
                         cx.notify();
                     }))
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(div().flex().items_center().justify_between().gap(px(8.0)).child(
                         div()
                             .flex()
                             .items_center()
@@ -774,6 +803,17 @@ impl GgycApp {
                                         backend.set_host_enabled(v);
                                     }),
                             ),
+                        )
+                    }))
+                    .when_some(controlling, |el, (who, verb)| {
+                        el.child(
+                            div()
+                                .flex()
+                                .gap(px(4.0))
+                                .text_xs()
+                                .text_color(c_rose())
+                                .child(div().min_w_0().truncate().child(who))
+                                .child(div().flex_shrink_0().child(verb)),
                         )
                     }),
             )
@@ -946,7 +986,7 @@ impl GgycApp {
                                                 .px(px(7.0))
                                                 .py(px(2.0))
                                                 .bg(c_blue_soft())
-                                                .hover(|s| s.bg(c_blue_border()))
+                                                .hover(|s| s.bg(rgb(0xdbeafe)))
                                                 .text_xs()
                                                 .text_color(c_blue())
                                                 .child("返回会话")
@@ -1151,215 +1191,6 @@ impl GgycApp {
             )
             .on_click(on_click)
     }
-
-    /// 通用柔和浅色分段式连接预设块（无重框，白色活跃胶囊）。
-    pub(crate) fn render_preset_editor(
-        &self,
-        id_prefix: &'static str,
-        preset: ConnectionPreset,
-        on_change: Arc<dyn Fn(ConnectionPreset) + Send + Sync>,
-    ) -> impl IntoElement {
-        let p_res = preset.clone();
-        let cb_res = on_change.clone();
-        let res_items: [(bool, u16, &'static str); 5] = [
-            (true, preset.height, "跟随"),
-            (false, 720, "720p"),
-            (false, 1080, "1080p"),
-            (false, 1440, "2K"),
-            (false, 2160, "4K"),
-        ];
-
-        let p_fps = preset.clone();
-        let cb_fps = on_change.clone();
-        let p_q = preset.clone();
-        let cb_q = on_change.clone();
-        let p_c = preset.clone();
-        let cb_c = on_change.clone();
-        let p_a = preset.clone();
-        let cb_a = on_change.clone();
-        let p_l = preset.clone();
-        let cb_l = on_change.clone();
-        let p_ao = preset.clone();
-        let cb_ao = on_change.clone();
-
-        div()
-            .p(px(16.0))
-            .rounded(px(12.0))
-            .bg(c_block())
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            // 分辨率
-            .child(preset_row(
-                "分辨率",
-                seg_track().children(res_items.into_iter().enumerate().map(
-                    move |(i, (follow, h, label))| {
-                        let active = if follow {
-                            p_res.follow_host_resolution
-                        } else {
-                            !p_res.follow_host_resolution && p_res.height == h
-                        };
-                        let mut next = p_res.clone();
-                        next.follow_host_resolution = follow;
-                        next.height = h;
-                        let cb = cb_res.clone();
-                        seg_item(format!("{id_prefix}-res-{i}"), label, active, move || {
-                            cb(next.clone());
-                        })
-                    },
-                )),
-            ))
-            // 帧率
-            .child(preset_row(
-                "帧率",
-                seg_track().children(stream_proto::profile::SUPPORTED_FPS.into_iter().map(move |fps| {
-                    let active = p_fps.fps == fps;
-                    let mut next = p_fps.clone();
-                    next.fps = fps;
-                    let cb = cb_fps.clone();
-                    seg_item(
-                        format!("{id_prefix}-fps-{fps}"),
-                        format!("{fps}"),
-                        active,
-                        move || cb(next.clone()),
-                    )
-                })),
-            ))
-            // 画质
-            .child(preset_row(
-                "画质",
-                seg_track().children([Quality::Standard, Quality::High].into_iter().map(
-                    move |q| {
-                        let active = p_q.quality == q;
-                        let mut next = p_q.clone();
-                        next.quality = q;
-                        let cb = cb_q.clone();
-                        seg_item(
-                            format!("{id_prefix}-q-{}", q as u8),
-                            q.label(),
-                            active,
-                            move || cb(next.clone()),
-                        )
-                    },
-                )),
-            ))
-            // 编码
-            .child(preset_row(
-                "编码",
-                seg_track().children(
-                    [
-                        (None, "自动"),
-                        (Some(Codec::Hevc), "HEVC"),
-                        (Some(Codec::H264), "H.264"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .map(move |(i, (codec, label))| {
-                        let active = p_c.codec == codec;
-                        let mut next = p_c.clone();
-                        next.codec = codec;
-                        let cb = cb_c.clone();
-                        seg_item(format!("{id_prefix}-codec-{i}"), label, active, move || {
-                            cb(next.clone());
-                        })
-                    }),
-                ),
-            ))
-            // 延迟模式：用延迟换画面匀
-            .child(preset_row(
-                "延迟",
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(seg_track().children(LatencyMode::ALL.into_iter().map(move |mode| {
-                        let active = p_l.latency_mode == mode;
-                        let mut next = p_l.clone();
-                        next.latency_mode = mode;
-                        let cb = cb_l.clone();
-                        seg_item(
-                            format!("{id_prefix}-lat-{}", mode.key()),
-                            mode.label(),
-                            active,
-                            move || cb(next.clone()),
-                        )
-                    })))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c_ink_muted())
-                            .child(match preset.latency_mode {
-                                LatencyMode::LowLatency => "收齐就显示，局域网、打游戏用",
-                                LatencyMode::Balanced => "多攒 20–50 ms，吸收一般的网络抖动",
-                                LatencyMode::Smooth => "多攒 50–150 ms，抖动大的公网、看视频用",
-                            }),
-                    ),
-            ))
-            // 声音
-            .child(preset_row(
-                "声音",
-                Switch::new(SharedString::from(format!("{id_prefix}-audio")))
-                    .checked(p_a.audio)
-                    .color(c_blue())
-                    .on_click(move |checked, _, _| {
-                        let mut next = p_a.clone();
-                        next.audio = *checked;
-                        cb_a(next);
-                    }),
-            ))
-            // 声音偏移：声音和画面对不上时手动校准
-            .child(preset_row(
-                "声音偏移",
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(seg_track().children(
-                        [
-                            ("early", "提前 5", -stream_client::AUDIO_OFFSET_STEP_MS),
-                            ("reset", "归零", 0),
-                            ("late", "延后 5", stream_client::AUDIO_OFFSET_STEP_MS),
-                        ]
-                        .into_iter()
-                        .map(move |(key, label, step)| {
-                            let mut next = p_ao.clone();
-                            next.audio_offset_ms = if step == 0 {
-                                0
-                            } else {
-                                stream_client::clamp_audio_offset(p_ao.audio_offset_ms + step)
-                            };
-                            let cb = cb_ao.clone();
-                            seg_item(format!("{id_prefix}-aoff-{key}"), label, false, move || cb(next.clone()))
-                        }),
-                    ))
-                    .child(div().text_sm().child(match preset.audio_offset_ms {
-                        0 => "0 ms".to_string(),
-                        ms if ms > 0 => format!("声音晚 {ms} ms"),
-                        ms => format!("声音早 {} ms", -ms),
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c_ink_muted())
-                            .child("声音比画面慢就点“提前”；提前是靠把画面推迟实现的"),
-                    ),
-            ))
-    }
-}
-
-fn preset_row(label: &'static str, control: impl IntoElement) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(14.0))
-        .child(
-            div()
-                .w(px(52.0))
-                .text_xs()
-                .text_color(c_ink_muted())
-                .child(label),
-        )
-        .child(control)
 }
 
 pub(crate) fn seg_track() -> Div {
@@ -1378,15 +1209,38 @@ pub(crate) fn seg_item(
     active: bool,
     on_click: impl Fn() + 'static,
 ) -> impl IntoElement {
+    seg_item_pad(id, label, active, 12.0, on_click)
+}
+
+/// 同 `seg_item`，左右内边距自己定：选项多的一行收紧一点才放得下。
+pub(crate) fn seg_item_pad(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    active: bool,
+    pad: f32,
+    on_click: impl Fn() + 'static,
+) -> impl IntoElement {
+    seg_face(id, label, active, pad).on_click(move |_, _, _| on_click())
+}
+
+/// 分段控件里一格的样子，点击由调用的地方接。
+pub(crate) fn seg_face(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    active: bool,
+    pad: f32,
+) -> Stateful<Div> {
     let id: SharedString = id.into();
     let label: SharedString = label.into();
     div()
         .id(id)
-        .px(px(12.0))
+        .px(px(pad))
         .py(px(4.0))
         .rounded(px(7.0))
         .cursor_pointer()
+        .whitespace_nowrap()
         .text_xs()
+        .when(active, |el| el.shadow_xs())
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
@@ -1398,9 +1252,8 @@ pub(crate) fn seg_item(
             gpui_kit::transparent_black()
         })
         .text_color(if active { c_ink() } else { c_ink_sub() })
-        .hover(|s| if active { s } else { s.bg(rgba(0xffffff77)) })
+        .hover(|s| if active { s } else { s.bg(rgba(0xffffff77)).text_color(c_ink()) })
         .child(label)
-        .on_click(move |_, _, _| on_click())
 }
 
 impl Render for GgycApp {
@@ -1412,6 +1265,8 @@ impl Render for GgycApp {
             .or_else(|| self.snap.banner_message.clone());
 
         let is_maximized = window.is_maximized();
+        self.wide = window.viewport_size().width >= px(WIDE_FROM);
+        let (pad_x, pad_top, pad_bottom) = if self.wide { (36.0, 12.0, 32.0) } else { (28.0, 4.0, 16.0) };
         let right_content: AnyElement = match &self.nav {
             NavPage::LocalHost => self.render_local_host_page(cx).into_any_element(),
             NavPage::Device(id) => self.render_device_page(id.clone(), cx).into_any_element(),
@@ -1439,14 +1294,16 @@ impl Render for GgycApp {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    // 右下角极浅像素 GG 矩阵水印
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(18.0))
-                            .right(px(26.0))
-                            .child(pixel_gg_watermark()),
-                    )
+                    // 右下角极浅像素 GG 矩阵水印。常规窗口的设备页被预设卡占满，不画，免得从卡片下沿露出一条
+                    .when(self.wide || !matches!(self.nav, NavPage::Device(_)), |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom(px(18.0))
+                                .right(px(26.0))
+                                .child(pixel_gg_watermark()),
+                        )
+                    })
                     // 自绘无边框顶部拖拽区与 Windows 窗口控制按钮（最小化 / 最大化 / 关闭）
                     .child(render_window_titlebar_strip(is_maximized))
                     .child(
@@ -1454,9 +1311,9 @@ impl Render for GgycApp {
                             .id("main-right-scroll")
                             .flex_1()
                             .overflow_y_scroll()
-                            .px(px(34.0))
-                            .pt(px(4.0))
-                            .pb(px(28.0))
+                            .px(px(pad_x))
+                            .pt(px(pad_top))
+                            .pb(px(pad_bottom))
                             .child(right_content),
                     )
                     // 底部轻盈悬浮 Toast（左侧带青紫像素点缀条）

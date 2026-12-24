@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gpui_kit::{
     assets::IconName,
-    component::{input::Input, switch::Switch},
+    component::{Icon, input::Input, switch::Switch},
     prelude::FluentBuilder as _,
     *,
 };
@@ -16,16 +16,19 @@ use crate::{
         GgycApp, NavPage, PairTab, SettingsTab, c_amber, c_amber_soft, c_amber_text, c_block,
         c_block_hover, c_blue, c_blue_border, c_blue_hover, c_blue_soft, c_card, c_green,
         c_green_soft, c_green_text, c_hairline, c_ice_block, c_ink, c_ink_muted, c_ink_sub, c_rose,
-        c_rose_hover, c_rose_soft, c_seg_track, c_violet, c_violet_soft, icon_el, status_colors,
+        c_rose_hover, c_rose_soft, c_seg_track, icon_el, status_colors,
         pixel::{
             pixel_accent_bar, pixel_corner_ornament, pixel_dot, pixel_monitor_badge,
             pixel_p2p_bridge, pixel_signal_bars,
         },
-        platform_icon, seg_item, seg_track,
+        platform_icon, preset::PresetScope, seg_face, seg_item, seg_track,
     },
     platform,
     state::TempCodeRotation,
 };
+
+/// 局域网、临时连接、设置这几页最宽到这里，输入框和文字拉太长不好读
+const FORM_WIDTH: f32 = 920.0;
 
 pub(super) fn tonal_block() -> Div {
     div().p(px(16.0)).rounded(px(12.0)).bg(c_block())
@@ -62,14 +65,6 @@ pub(crate) fn download_progress(done: u64, total: u64) -> String {
         format!("{}%（{:.1} / {:.1} MB）", (done * 100 / total).min(100), mb(done), mb(total))
     } else {
         format!("{:.1} MB", mb(done))
-    }
-}
-
-fn route_dot_color(route: RouteKind) -> Hsla {
-    match route {
-        RouteKind::Lan => c_green(),
-        RouteKind::WanDirect => c_blue(),
-        RouteKind::Ipv6 => c_violet(),
     }
 }
 
@@ -181,13 +176,14 @@ pub(super) fn danger_btn(
 fn icon_square_btn(
     id: impl Into<SharedString>,
     icon: IconName,
+    wide: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let id: SharedString = id.into();
     div()
         .id(id)
-        .size(px(32.0))
-        .rounded(px(8.0))
+        .size(px(if wide { 36.0 } else { 32.0 }))
+        .rounded(px(if wide { 10.0 } else { 9.0 }))
         .bg(c_block())
         .hover(|s| s.bg(c_block_hover()))
         .cursor_pointer()
@@ -198,6 +194,106 @@ fn icon_square_btn(
         .on_click(on_click)
 }
 
+/// 操作条左侧的大按钮：主按钮是蓝底带箭头，另一种是白底描边。
+fn cta_btn(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    primary: bool,
+    wide: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let fg: Hsla = if primary { rgb(0xffffff).into() } else { c_ink() };
+    let pad = match (primary, wide) {
+        (true, true) => 24.0,
+        (true, false) => 20.0,
+        (false, true) => 16.0,
+        (false, false) => 14.0,
+    };
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(if wide { 44.0 } else { 40.0 }))
+        .px(px(pad))
+        .rounded(px(if wide { 11.0 } else { 10.0 }))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .whitespace_nowrap()
+        .text_sm()
+        .text_color(fg)
+        .map(|el| {
+            if primary {
+                el.bg(c_blue())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .shadow(vec![
+                        BoxShadow::new(px(0.0), px(4.0), rgba(0x2563eb8c).into())
+                            .blur_radius(px(14.0))
+                            .spread_radius(px(-6.0)),
+                    ])
+                    .hover(|s| s.bg(c_blue_hover()))
+            } else {
+                el.bg(c_card())
+                    .font_weight(FontWeight::MEDIUM)
+                    .border_1()
+                    .border_color(c_hairline())
+                    .hover(|s| s.bg(rgb(0xf8fafc)))
+            }
+        })
+        .child(icon_el(icon, 15.0, fg))
+        .child(label)
+        .when(primary, |el| el.child(icon_el(IconName::ArrowRight, 14.0, fg)))
+        .on_click(on_click)
+}
+
+/// 操作条右侧的无边框文字按钮。
+fn tool_btn(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    wide: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(if wide { 40.0 } else { 36.0 }))
+        .px(px(if wide { 14.0 } else { 12.0 }))
+        .rounded(px(9.0))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .whitespace_nowrap()
+        .text_sm()
+        .text_color(c_ink_sub())
+        .hover(|s| s.bg(c_card()).text_color(c_ink()))
+        .child(Icon::new(icon).size(px(15.0)))
+        .child(label)
+        .on_click(on_click)
+}
+
+/// 标题下面那行信息之间的竖线。
+fn meta_divider() -> Div {
+    div().w(px(1.0)).h(px(13.0)).flex_shrink_0().bg(c_hairline())
+}
+
+/// 标题旁的状态徽章。
+fn status_badge(bg: Hsla, fg: Hsla, dot: Option<Hsla>, label: impl Into<SharedString>) -> Div {
+    div()
+        .flex_shrink_0()
+        .px(px(9.0))
+        .py(px(3.0))
+        .rounded_full()
+        .bg(bg)
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .children(dot.map(|c| pixel_dot(6.0, c)))
+        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(fg).child(label.into()))
+}
+
 fn short_device_id(id: &str) -> String {
     if id.len() > 16 {
         format!("{}...{}", &id[..4], &id[id.len() - 4..])
@@ -206,7 +302,61 @@ fn short_device_id(id: &str) -> String {
     }
 }
 
+/// 本机页宽屏时并排的两张卡。
+fn host_card() -> Div {
+    div().flex_1().min_w_0().p(px(18.0)).rounded(px(16.0)).bg(c_block()).flex().flex_col().gap(px(10.0))
+}
+
 impl GgycApp {
+    /// 各页共用的骨架：上下排开，宽屏时块与块之间更松。
+    fn page(&self) -> Div {
+        div().flex().flex_col().gap(px(if self.wide { 24.0 } else { 12.0 }))
+    }
+
+    /// 页顶的大标题。
+    fn page_title(&self, text: impl Into<SharedString>) -> Div {
+        div()
+            .min_w_0()
+            .truncate()
+            .text_size(px(if self.wide { 26.0 } else { 22.0 }))
+            .line_height(relative(1.4))
+            .font_weight(FontWeight::BOLD)
+            .text_color(c_ink())
+            .child(text.into())
+    }
+
+    /// 页顶：标题、像素条和一行说明，右边放这一页的按钮，下面一条横贯的分隔线。
+    fn page_header(&self, title: impl IntoElement, meta: impl IntoElement, side: Option<AnyElement>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.0))
+            .pb(px(if self.wide { 20.0 } else { 12.0 }))
+            .border_b_1()
+            .border_color(c_hairline())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(if self.wide { 8.0 } else { 6.0 }))
+                    .child(title)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .text_xs()
+                            .text_color(c_ink_muted())
+                            .child(div().flex_shrink_0().child(pixel_accent_bar()))
+                            .child(div().flex_1().min_w_0().child(meta)),
+                    ),
+            )
+            .children(side.map(|side| div().flex_shrink_0().child(side)))
+    }
+
     // ─── 1. 本机被控页（glass_02_host） ──────────────────────────────────────
 
     #[cfg(target_os = "macos")]
@@ -264,14 +414,8 @@ impl GgycApp {
     pub(crate) fn render_local_host_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = &self.snap.ui_state.settings;
         let allow_host = settings.allow_host;
-        let selected_mon = settings.host_monitor;
-        let device_id = self.snap.local_device_id.clone();
-        let short_id = short_device_id(&device_id);
         let backend_sw = self.backend.clone();
-        #[cfg(target_os = "macos")]
-        let view_only = self.snap.mac_input() != crate::backend::MacInputState::Ready;
-        #[cfg(not(target_os = "macos"))]
-        let view_only = false;
+        let view_only = self.host_view_only();
         #[cfg(target_os = "macos")]
         let mac_permissions = Some(self.mac_host_permissions());
         #[cfg(not(target_os = "macos"))]
@@ -368,99 +512,37 @@ impl GgycApp {
         );
         let show_temp = self.show_temp_code;
 
-        let monitors = self.snap.monitors.clone();
-        let (enc_name, enc_ok) = if cfg!(target_os = "macos") {
-            (self.snap.encoder_label.as_str(), self.snap.encoder_label == "VideoToolbox")
-        } else {
-            short_encoder_name(&self.snap.encoder_label)
-        };
-
-        div()
+        let running = matches!(self.snap.host_status, HostStatus::Listening { .. } | HostStatus::Controlled { .. });
+        let title = div()
             .flex()
-            .flex_col()
-            .gap(px(18.0))
-            .max_w(px(740.0))
-            // 顶部标题行
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(c_ink())
-                                    .child(self.snap.local_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(3.0))
-                                    .rounded_full()
-                                    .bg(badge_bg)
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(badge_fg)
-                                    .child(badge_label),
-                            ),
-                    )
-                    .child(soft_btn(
-                        "local-add-device",
-                        Some(IconName::Plus),
-                        "配对",
-                        cx.listener(|this, _, _, cx| {
-                            this.open_pair_modal(PairTab::ShowCode, cx);
-                        }),
-                    )),
-            )
-            // 允许远程控制总开关柔和块（带像素角标点缀）
-            .child(
-                tonal_block()
-                    .relative()
-                    .px(px(18.0))
-                    .py(px(16.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(pixel_corner_ornament())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c_ink())
-                                    .child(if cfg!(target_os = "macos") { "允许共享这台 Mac 的屏幕" } else { "允许远程控制" }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c_ink_muted())
-                                    .child(status_line),
-                            ),
-                    )
-                    .when(cfg!(any(target_os = "windows", target_os = "macos")), |el| {
-                        el.child(
-                            Switch::new("local-host-master-switch")
-                                .checked(allow_host)
-                                .color(c_blue())
-                                .on_click(move |checked, _, _| {
-                                    let v = *checked;
-                                    backend_sw.set_host_enabled(v);
-                                }),
-                        )
-                    }),
-            )
+            .items_center()
+            .gap(px(12.0))
+            .child(self.page_title(self.snap.local_name.clone()))
+            .child(status_badge(badge_bg, badge_fg, running.then_some(badge_fg), badge_label));
+        let side = div()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .when(cfg!(any(target_os = "windows", target_os = "macos")), |el| {
+                el.child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(c_ink_sub()).child(
+                    if cfg!(target_os = "macos") { "允许共享这台 Mac 的屏幕" } else { "允许远程控制" },
+                ))
+                .child(
+                    Switch::new("local-host-master-switch")
+                        .checked(allow_host)
+                        .color(c_blue())
+                        .on_click(move |checked, _, _| backend_sw.set_host_enabled(*checked)),
+                )
+            })
+            .child(soft_btn(
+                "local-add-device",
+                Some(IconName::Plus),
+                "配对",
+                cx.listener(|this, _, _, cx| this.open_pair_modal(PairTab::ShowCode, cx)),
+            ));
+
+        self.page()
+            .child(self.page_header(title, status_line, Some(side.into_any_element())))
             .children(mac_permissions)
             // 临时连接码
             .when_some(temp_code, |el, code| {
@@ -476,6 +558,7 @@ impl GgycApp {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(6.0))
@@ -504,12 +587,14 @@ impl GgycApp {
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(icon_square_btn(
                                     "temp-code-eye",
                                     if show_temp { IconName::EyeOff } else { IconName::Eye },
+                                    self.wide,
                                     cx.listener(|this, _, _, cx| {
                                         this.show_temp_code = !this.show_temp_code;
                                         cx.notify();
@@ -518,6 +603,7 @@ impl GgycApp {
                                 .child(icon_square_btn(
                                     "temp-code-copy",
                                     IconName::Copy,
+                                    self.wide,
                                     cx.listener(move |this, _, _, cx| {
                                         this.copy_text(&code, "临时连接码", cx);
                                     }),
@@ -525,6 +611,7 @@ impl GgycApp {
                                 .child(icon_square_btn(
                                     "temp-code-rotate",
                                     IconName::RefreshCw,
+                                    self.wide,
                                     cx.listener(|this, _, _, cx| {
                                         this.backend.rotate_temp_code();
                                         this.show_toast("已换新的临时连接码，旧码立即失效");
@@ -566,7 +653,7 @@ impl GgycApp {
                                         .child(format!(
                                             "{} {} · {}",
                                             c.peer,
-                                            if c.is_probe { "正在测速" } else if view_only { "正在观看" } else { "正在控制" },
+                                            self.controller_verb(&c),
                                             elapsed_label(crate::state::now_unix_secs().saturating_sub(c.since_unix))
                                         )),
                                 ),
@@ -588,256 +675,166 @@ impl GgycApp {
                         .children(all),
                 )
             })
-            // 采集屏幕（极简扁平编号瓷砖）
-            .when(cfg!(any(target_os = "windows", target_os = "macos")), |el| el.child(
+            .map(|el| {
+                let monitors = cfg!(any(target_os = "windows", target_os = "macos")).then(|| self.render_monitors(cx));
+                let status = self.render_host_status(cx);
+                if self.wide {
+                    el.child(div().flex().gap(px(16.0)).children(monitors).child(status))
+                } else {
+                    el.children(monitors).child(status)
+                }
+            })
+    }
+
+    /// 默认显示器：宽屏是一张卡里逐行列出，常规窗口是横排的编号瓷砖。
+    fn render_monitors(&self, cx: &mut Context<Self>) -> Div {
+        let wide = self.wide;
+        let selected = self.snap.ui_state.settings.host_monitor;
+        let refresh = div()
+            .id("refresh-monitors")
+            .px(px(8.0))
+            .py(px(2.0))
+            .rounded(px(7.0))
+            .hover(|s| s.bg(c_block_hover()))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(icon_el(IconName::RefreshCw, 12.0, c_ink_muted()))
+            .child(div().text_xs().text_color(c_ink_sub()).child("刷新"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.backend.refresh_monitors();
+                this.show_toast("已刷新显示器列表");
+                cx.notify();
+            }));
+        let head = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c_ink()).child("默认显示器"))
+            .child(refresh);
+
+        let auto = (-1, "AUTO".to_string(), "自动主屏", None);
+        let options = std::iter::once(auto).chain(self.snap.monitors.iter().map(|m| {
+            let role = if m.is_primary { "主屏" } else { "副屏" };
+            (m.index as i32, (m.index + 1).to_string(), role, Some(format!("{} × {}", m.width, m.height)))
+        }));
+        let items = options.map(|(idx, badge, name, size)| {
+            let active = selected == idx;
+            let b = self.backend.clone();
+            let idle = if wide { c_card() } else { c_block() };
+            let name = div().text_sm().font_weight(FontWeight::MEDIUM).text_color(c_ink()).child(name);
+            let size = size.map(|size| div().text_xs().text_color(c_ink_muted()).child(size));
+            div()
+                .id(SharedString::from(format!("host-mon-{idx}")))
+                .relative()
+                .px(px(14.0))
+                .rounded(px(12.0))
+                .bg(if active { c_blue_soft() } else { idle })
+                .border_1()
+                .border_color(if active { c_blue_border() } else { gpui_kit::transparent_black() })
+                .hover(|s| if active { s } else { s.bg(c_block_hover()) })
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .on_click(move |_, _, _| b.update_settings(|s| s.host_monitor = idx))
+                .when(active, |el| el.child(pixel_corner_ornament()))
+                .child(pixel_monitor_badge(badge, active))
+                .map(|el| {
+                    if wide {
+                        el.py(px(9.0)).gap(px(14.0)).child(name).children(size)
+                    } else {
+                        el.flex_1().min_w(px(140.0)).py(px(14.0)).flex_col().justify_center().gap(px(6.0)).child(name).children(size)
+                    }
+                })
+        });
+        if wide {
+            host_card().child(head).children(items)
+        } else {
+            div().flex().flex_col().gap(px(10.0)).child(head).child(div().flex().flex_wrap().gap(px(10.0)).children(items))
+        }
+    }
+
+    /// 运行状态：硬件编码、运行权限、当前控制方、设备 ID。
+    fn render_host_status(&self, cx: &mut Context<Self>) -> Div {
+        let wide = self.wide;
+        let (encoder, encoder_ok) = if cfg!(target_os = "macos") {
+            (self.snap.encoder_label.as_str(), self.snap.encoder_label == "VideoToolbox")
+        } else {
+            short_encoder_name(&self.snap.encoder_label)
+        };
+        let state = |ok: bool| Some(if ok { c_green() } else { c_amber() });
+        let mut rows = vec![("硬件编码", state(encoder_ok), encoder.to_string())];
+        if cfg!(target_os = "windows") {
+            let elevated = self.snap.is_elevated;
+            rows.push(("运行权限", state(elevated), if elevated { "管理员权限" } else { "常规权限" }.to_string()));
+        }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let now = self.snap.host_status.sessions().len();
+            let dot = (now > 0).then(c_rose);
+            rows.push(("当前控制方", dot, format!("{now} / {} 台", crate::host::MAX_CONTROLLERS)));
+        }
+        let device_id = self.snap.local_device_id.clone();
+        rows.push(("设备 ID", None, short_device_id(&device_id)));
+
+        let last = rows.len() - 1;
+        let items = rows.into_iter().enumerate().map(|(i, (label, dot, value))| {
+            let id = device_id.clone();
+            let copy = (i == last).then(|| {
                 div()
+                    .id("copy-local-id")
+                    .flex_shrink_0()
+                    .p(px(4.0))
+                    .my(px(-4.0))
+                    .rounded(px(6.0))
+                    .hover(|s| s.bg(c_block_hover()))
+                    .cursor_pointer()
+                    .child(icon_el(IconName::Copy, 13.0, c_ink_muted()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.copy_text(&id, "本机设备 ID", cx)))
+            });
+            let value = div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .children(dot.map(|c| pixel_dot(6.0, c)))
+                .child(
+                    div().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).text_color(c_ink()).child(value),
+                )
+                .children(copy);
+            let label = div().flex_shrink_0().text_xs().text_color(c_ink_muted()).child(label);
+            if wide {
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(c_card())
+                    .child(label)
+                    .child(value)
+            } else {
+                tonal_block()
+                    .flex_1()
+                    .min_w(px(150.0))
+                    .p(px(14.0))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c_ink())
-                                    .child("采集屏幕"),
-                            )
-                            .child(
-                                div()
-                                    .id("refresh-monitors")
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(7.0))
-                                    .hover(|s| s.bg(c_block()))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .child(icon_el(IconName::RefreshCw, 12.0, c_ink_muted()))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(c_ink_sub())
-                                            .child("刷新"),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.backend.refresh_monitors();
-                                        this.show_toast("已刷新显示器列表");
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(10.0))
-                            // 自动主屏瓷砖
-                            .child({
-                                let active = selected_mon < 0;
-                                let b = self.backend.clone();
-                                div()
-                                    .id("host-mon-auto")
-                                    .relative()
-                                    .flex_1()
-                                    .min_w(px(140.0))
-                                    .py(px(16.0))
-                                    .px(px(14.0))
-                                    .rounded(px(12.0))
-                                    .bg(if active { c_blue_soft() } else { c_block() })
-                                    .border_1()
-                                    .border_color(if active {
-                                        c_blue_border()
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .hover(|s| if active { s } else { s.bg(c_block_hover()) })
-                                    .cursor_pointer()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(px(8.0))
-                                    .on_click(move |_, _, _| {
-                                        b.update_settings(|s| s.host_monitor = -1);
-                                    })
-                                    .when(active, |el| el.child(pixel_corner_ornament()))
-                                    .child(pixel_monitor_badge("AUTO", active))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(c_ink())
-                                            .child("自动主屏"),
-                                    )
-                            })
-                            // 各物理显示器瓷砖
-                            .children(monitors.into_iter().map(|m| {
-                                let idx = m.index as i32;
-                                let active = selected_mon == idx;
-                                let b = self.backend.clone();
-                                let num_str = format!("{}", m.index + 1);
-                                let role_str = if m.is_primary { "主屏" } else { "副屏" };
-                                let res_str = format!("{} × {}", m.width, m.height);
-
-                                div()
-                                    .id(SharedString::from(format!("host-mon-{idx}")))
-                                    .relative()
-                                    .flex_1()
-                                    .min_w(px(140.0))
-                                    .py(px(16.0))
-                                    .px(px(14.0))
-                                    .rounded(px(12.0))
-                                    .bg(if active { c_blue_soft() } else { c_block() })
-                                    .border_1()
-                                    .border_color(if active {
-                                        c_blue_border()
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .hover(|s| if active { s } else { s.bg(c_block_hover()) })
-                                    .cursor_pointer()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(px(6.0))
-                                    .on_click(move |_, _, _| {
-                                        b.update_settings(|s| s.host_monitor = idx);
-                                    })
-                                    .when(active, |el| el.child(pixel_corner_ornament()))
-                                    .child(pixel_monitor_badge(num_str, active))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(c_ink())
-                                            .child(role_str),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(c_ink_muted())
-                                            .child(res_str),
-                                    )
-                            })),
-                    ),
-            ))
-            // 底部三列极简状态块：设备 ID / 硬件编码 / 运行权限
-            .child(
-                div()
-                    .flex()
-                    .gap(px(10.0))
-                    .child(
-                        tonal_block()
-                            .flex_1()
-                            .p(px(14.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c_ink_muted())
-                                    .child("设备 ID"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(c_ink())
-                                            .truncate()
-                                            .child(short_id),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("copy-local-id")
-                                            .p(px(4.0))
-                                            .rounded(px(6.0))
-                                            .hover(|s| s.bg(c_block_hover()))
-                                            .cursor_pointer()
-                                            .child(icon_el(IconName::Copy, 13.0, c_ink_muted()))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.copy_text(&device_id, "本机设备 ID", cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        tonal_block()
-                            .flex_1()
-                            .p(px(14.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c_ink_muted())
-                                    .child("硬件编码"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.0))
-                                    .child(pixel_dot(6.0, if enc_ok { c_green() } else { c_amber() }))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(c_ink())
-                                            .truncate()
-                                            .child(enc_name.to_owned()),
-                                    ),
-                            ),
-                    )
-                    .when(cfg!(target_os = "windows"), |el| {
-                        let (dot, txt) = if self.snap.is_elevated {
-                            (c_green(), "管理员权限")
-                        } else {
-                            (c_amber(), "常规权限")
-                        };
-                        el.child(
-                            tonal_block()
-                                .flex_1()
-                                .p(px(14.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(c_ink_muted())
-                                        .child("运行权限"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(7.0))
-                                        .child(pixel_dot(6.0, dot))
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(c_ink())
-                                                .child(txt),
-                                        ),
-                                ),
-                        )
-                    }),
-            )
+                    .gap(px(6.0))
+                    .child(label)
+                    .child(value)
+            }
+        });
+        if wide {
+            let head = div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c_ink()).child("运行状态");
+            host_card().child(head).children(items)
+        } else {
+            div().flex().flex_wrap().gap(px(10.0)).children(items)
+        }
     }
 
     // ─── 2. 已配对设备详情页（glass_01_devices） ─────────────────────────────
@@ -914,172 +911,145 @@ impl GgycApp {
         let id_for_copy = device_id.clone();
         let backend_preset = self.backend.clone();
 
-        let route_summary = match (meta.last_route, meta.last_rtt_ms) {
-            (Some(r), Some(ms)) => format!("{} · {:.1} ms", r.label(), ms),
+        // 从没连过时只写一次“尚未连接”
+        let route = match (meta.last_route, meta.last_rtt_ms) {
+            (Some(r), Some(ms)) => format!("{} · {ms:.1} ms", r.label()),
             (Some(r), None) => r.label().to_string(),
             _ => "尚未连接".to_string(),
         };
-        let punch_summary = match (meta.last_route, meta.last_punch_rounds) {
-            (Some(RouteKind::Lan), _) => "直连 · 无需打洞".to_string(),
-            (_, Some(n)) => format!("第 {n} 轮打通"),
-            _ => "尚未连接".to_string(),
+        let punch = match (meta.last_route, meta.last_punch_rounds) {
+            (Some(RouteKind::Lan), _) => Some("无需打洞".to_string()),
+            (Some(_), Some(n)) => Some(format!("第 {n} 轮打通")),
+            _ => None,
         };
-
-        div()
+        let wide = self.wide;
+        // 竖线跟着后面那一项走，窗口太窄放不下时整项一起收起，不折成两行
+        let item = |first: bool| {
+            div().flex().items_center().gap(px(10.0)).when(!first, |el| el.child(meta_divider()))
+        };
+        let meta_line = div()
+            .h(px(20.0))
+            .overflow_hidden()
             .flex()
-            .flex_col()
-            .gap(px(18.0))
-            .max_w(px(740.0))
-            // 顶部标题与精简操作图标
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(10.0))
+            .line_height(px(20.0))
+            .whitespace_nowrap()
+            .when_some(device.platform, |el, platform| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_color(c_ink_sub())
+                        .child(icon_el(platform_icon(Some(platform)), 13.0, c_ink_muted()))
+                        .child(platform.label()),
+                )
+            })
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(if is_renaming {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .flex_1()
-                            .child(div().w(px(240.0)).child(Input::new(&self.rename_input)))
-                            .child(primary_btn(
-                                "save-rename",
-                                None,
-                                "保存",
-                                cx.listener(move |this, _, _, cx| {
-                                    let new_name =
-                                        this.rename_input.read(cx).value().to_string();
-                                    match this
-                                        .backend
-                                        .rename_device(dev_for_rename.clone(), &new_name)
-                                    {
-                                        Ok(saved) => {
-                                            this.renaming_device = None;
-                                            this.show_toast(format!("已改名为：{saved}"));
-                                        }
-                                        Err(err) => {
-                                            this.show_toast(format!("改名失败：{err:#}"));
-                                        }
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(soft_btn(
-                                "cancel-rename",
-                                None,
-                                "取消",
-                                cx.listener(|this, _, _, cx| {
-                                    this.renaming_device = None;
-                                    cx.notify();
-                                }),
-                            ))
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(c_ink())
-                                    .child(device.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .px(px(9.0))
-                                    .py(px(3.0))
-                                    .rounded_full()
-                                    .bg(on_bg)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .child(pixel_dot(6.0, on_dot))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(on_fg)
-                                            .child(on_label),
-                                    ),
-                            )
-                            .when_some(device.platform, |el, platform| {
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .child(icon_el(platform_icon(Some(platform)), 13.0, c_ink_muted()))
-                                        .child(div().text_xs().text_color(c_ink_sub()).child(platform.label())),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .w(px(1.0))
-                                    .h(px(14.0))
-                                    .bg(c_hairline()),
-                            )
-                            .child(
-                                div()
-                                    .id("copy-peer-id")
-                                    .px(px(6.0))
-                                    .py(px(3.0))
-                                    .rounded(px(6.0))
-                                    .hover(|s| s.bg(c_block()))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(c_ink_muted())
-                                            .child(short_id),
-                                    )
-                                    .child(icon_el(IconName::Copy, 12.0, c_ink_muted()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.copy_text(&id_for_copy, "设备 ID", cx);
-                                    })),
-                            )
-                            .into_any_element()
-                    })
-                    .when(!is_renaming, |el| {
-                        let name_init = device.name.clone();
-                        let id_init = device_id.clone();
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(icon_square_btn(
-                                    "start-rename",
-                                    IconName::Pencil,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.renaming_device = Some(id_init.clone());
-                                        this.device_more_open = false;
-                                        this.rename_input.update(cx, |s, cx| {
-                                            s.set_value(name_init.clone(), window, cx);
-                                        });
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(icon_square_btn(
-                                    "device-more-btn",
-                                    IconName::Ellipsis,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.device_more_open = !this.device_more_open;
-                                        if !this.device_more_open {
-                                            this.confirm_unpair = None;
-                                        }
-                                        cx.notify();
-                                    }),
-                                )),
-                        )
-                    }),
+                item(device.platform.is_none()).child(
+                    div()
+                        .id("copy-peer-id")
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .hover(|s| s.text_color(c_ink()))
+                        .child(short_id)
+                        .child(Icon::new(IconName::Copy).size(px(12.0)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.copy_text(&id_for_copy, "设备 ID", cx))),
+                ),
             )
+            .when(!device.controller_only(), |el| {
+                let known = meta.last_route.is_some();
+                el.child(
+                    item(false).child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_color(if known { c_ink() } else { c_ink_muted() })
+                            .when(known, |el| el.child(pixel_signal_bars(meta.last_rtt_ms)))
+                            .child(route),
+                    ),
+                )
+                .children(punch.map(|punch| item(false).child(punch)))
+            });
+        let title = if is_renaming {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().w(px(240.0)).child(Input::new(&self.rename_input)))
+                .child(primary_btn(
+                    "save-rename",
+                    None,
+                    "保存",
+                    cx.listener(move |this, _, _, cx| {
+                        let new_name = this.rename_input.read(cx).value().to_string();
+                        match this.backend.rename_device(dev_for_rename.clone(), &new_name) {
+                            Ok(saved) => {
+                                this.renaming_device = None;
+                                this.show_toast(format!("已改名为：{saved}"));
+                            }
+                            Err(err) => this.show_toast(format!("改名失败：{err:#}")),
+                        }
+                        cx.notify();
+                    }),
+                ))
+                .child(soft_btn(
+                    "cancel-rename",
+                    None,
+                    "取消",
+                    cx.listener(|this, _, _, cx| {
+                        this.renaming_device = None;
+                        cx.notify();
+                    }),
+                ))
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(self.page_title(device.name.clone()))
+                .child(status_badge(on_bg, on_fg, Some(on_dot), on_label))
+        };
+        let side = (!is_renaming).then(|| {
+            let name_init = device.name.clone();
+            let id_init = device_id.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon_square_btn(
+                    "start-rename",
+                    IconName::Pencil,
+                    wide,
+                    cx.listener(move |this, _, window, cx| {
+                        this.renaming_device = Some(id_init.clone());
+                        this.device_more_open = false;
+                        this.rename_input.update(cx, |s, cx| s.set_value(name_init.clone(), window, cx));
+                        cx.notify();
+                    }),
+                ))
+                .child(icon_square_btn(
+                    "device-more-btn",
+                    IconName::Ellipsis,
+                    wide,
+                    cx.listener(|this, _, _, cx| {
+                        this.device_more_open = !this.device_more_open;
+                        if !this.device_more_open {
+                            this.confirm_unpair = None;
+                        }
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element()
+        });
+
+        self.page()
+            .child(self.page_header(title, meta_line, side))
             .when_some(status_note, |el, note| {
                 el.child(div().text_xs().text_color(c_ink_muted()).child(note))
             })
@@ -1196,152 +1166,71 @@ impl GgycApp {
             })
             .when(!device.controller_only(), |el| {
                 el
-                // 主操作按钮：远程控制 / 仅观看
+                // 操作条：左边进会话，右边是工具
                 .child(
                     div()
+                        .p(px(if wide { 10.0 } else { 8.0 }))
+                        .rounded(px(if wide { 16.0 } else { 14.0 }))
+                        .bg(c_block())
                         .flex()
                         .items_center()
-                        .gap(px(10.0))
-                        .when(session.is_none(), |el| {
-                            el.child(primary_btn(
-                                "btn-remote-control",
-                                Some(IconName::MousePointer),
-                                "远程控制",
-                                cx.listener(move |this, _, _, cx| {
-                                    this.backend.connect_device(dev_for_ctrl.clone(), true);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(soft_btn(
-                                "btn-view-only",
-                                Some(IconName::Eye),
-                                "仅观看",
-                                cx.listener(move |this, _, _, cx| {
-                                    this.backend.connect_device(dev_for_view.clone(), false);
-                                    cx.notify();
-                                }),
-                            ))
-                        })
-                        .when_some(session, |el, session| {
-                            el.child(primary_btn(
-                                "btn-show-session",
-                                Some(IconName::Monitor),
-                                "返回会话",
-                                move |_, _, _| session.activate(),
-                            ))
-                        })
-                        .children(self.render_files_button(&device, cx))
-                        .child(soft_btn(
-                            "btn-link-test",
-                            Some(IconName::Activity),
-                            "网络测试",
-                            cx.listener(move |this, _, _, cx| {
-                                this.backend.start_link_test(dev_for_test.clone());
-                                cx.notify();
-                            }),
-                        )),
-                )
-                // 双列柔和无框遥测块：上次线路 / 连接方式
-                .child(
-                    div()
-                        .flex()
+                        .justify_between()
                         .gap(px(12.0))
+                        .child(div().flex().items_center().gap(px(10.0)).map(|el| match session {
+                            Some(session) => el.child(cta_btn(
+                                "btn-show-session",
+                                IconName::Monitor,
+                                "返回会话",
+                                true,
+                                wide,
+                                move |_, _, _| session.activate(),
+                            )),
+                            None => el
+                                .child(cta_btn(
+                                    "btn-remote-control",
+                                    IconName::MousePointer,
+                                    "远程控制",
+                                    true,
+                                    wide,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.backend.connect_device(dev_for_ctrl.clone(), true);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(cta_btn(
+                                    "btn-view-only",
+                                    IconName::Eye,
+                                    "仅观看",
+                                    false,
+                                    wide,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.backend.connect_device(dev_for_view.clone(), false);
+                                        cx.notify();
+                                    }),
+                                )),
+                        }))
                         .child(
-                            tonal_block()
-                                .flex_1()
-                                .p(px(14.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(pixel_dot(
-                                                    6.0,
-                                                    meta.last_route
-                                                        .map_or(rgb(0xcbd5e1).into(), route_dot_color),
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(c_ink_muted())
-                                                        .child("上次线路"),
-                                                ),
-                                        )
-                                        .child(pixel_signal_bars(meta.last_rtt_ms)),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(c_ink())
-                                        .child(route_summary),
+                            div().flex().items_center().gap(px(4.0)).children(self.render_files_button(&device, cx)).child(
+                                tool_btn(
+                                    "btn-link-test",
+                                    IconName::Activity,
+                                    "网络测试",
+                                    wide,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.backend.start_link_test(dev_for_test.clone());
+                                        cx.notify();
+                                    }),
                                 ),
-                        )
-                        .child(
-                            tonal_block()
-                                .flex_1()
-                                .p(px(14.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(icon_el(IconName::Link2, 13.0, c_ink_muted()))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(c_ink_muted())
-                                                        .child("连接方式"),
-                                                ),
-                                        )
-                                        .child(pixel_p2p_bridge(matches!(online, DeviceOnline::Available | DeviceOnline::Connected))),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(c_ink())
-                                        .child(punch_summary),
-                                ),
+                            ),
                         ),
                 )
-                // 预设（直接平铺展示，无需二级点击）
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c_ink())
-                                .child("预设"),
-                        )
-                        .child(self.render_preset_editor(
-                            "dev-preset",
-                            preset,
-                            Arc::new(move |next| {
-                                backend_preset.set_device_preset(&id_for_preset, next);
-                            }),
-                        )),
-                )
+                .child(self.render_preset_editor(
+                    "dev-preset",
+                    preset,
+                    PresetScope::Device,
+                    Arc::new(move |next| backend_preset.set_device_preset(&id_for_preset, next)),
+                    cx,
+                ))
             })
             .into_any_element()
     }
@@ -1478,60 +1367,30 @@ impl GgycApp {
                 .into_any_element()
         };
 
-        div()
+        let rescan = div()
+            .id("lan-rescan")
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .hover(|s| s.bg(c_block()))
+            .cursor_pointer()
             .flex()
-            .flex_col()
-            .gap(px(18.0))
-            .max_w(px(740.0))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(c_ink())
-                                    .child("局域网"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c_ink_muted())
-                                    .child("自动列出同一网络里开着“允许远程控制”的电脑，不用填地址。"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("lan-rescan")
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .hover(|s| s.bg(c_block()))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(icon_el(IconName::RefreshCw, 13.0, c_ink_muted()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c_ink_sub())
-                                    .child(if scanning { "查找中…" } else { "重新查找" }),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.backend.scan_lan();
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .items_center()
+            .gap(px(6.0))
+            .child(icon_el(IconName::RefreshCw, 13.0, c_ink_muted()))
+            .child(div().text_xs().text_color(c_ink_sub()).child(if scanning { "查找中…" } else { "重新查找" }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.backend.scan_lan();
+                cx.notify();
+            }));
+
+        self.page()
+            .max_w(px(FORM_WIDTH))
+            .child(self.page_header(
+                self.page_title("局域网"),
+                "自动列出同一网络里开着“允许远程控制”的电脑，不用填地址。",
+                Some(rescan.into_any_element()),
+            ))
             .child(list)
             // 找不到时的退路：手动填地址（广播被路由器拦掉、或者不在同一网段时用）
             .child(
@@ -1582,27 +1441,13 @@ impl GgycApp {
                         )
                     }),
             )
-            // 预设块
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c_ink())
-                            .child("预设"),
-                    )
-                    .child(self.render_preset_editor(
-                        "lan-preset",
-                        preset,
-                        Arc::new(move |next| {
-                            backend_p.update_settings(|s| s.default_preset = next);
-                        }),
-                    )),
-            )
+            .child(self.render_preset_editor(
+                "lan-preset",
+                preset,
+                PresetScope::Default,
+                Arc::new(move |next| backend_p.update_settings(|s| s.default_preset = next)),
+                cx,
+            ))
     }
 
     // ─── 临时连接页：用对方给的临时连接码连一次，不配对 ─────────────────────
@@ -1613,30 +1458,13 @@ impl GgycApp {
         let p_ctrl = preset.clone();
         let p_view = preset.clone();
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(18.0))
-            .max_w(px(740.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c_ink())
-                            .child("临时连接"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c_ink_muted())
-                            .child("不用配对，连一次就断。请对方在本机页上把“临时连接码”告诉你，连上前对方要点一次“允许”。两边都不会保存对方。"),
-                    ),
-            )
+        self.page()
+            .max_w(px(FORM_WIDTH))
+            .child(self.page_header(
+                self.page_title("临时连接"),
+                "不用配对，连一次就断。请对方在本机页上把“临时连接码”告诉你，连上前对方要点一次“允许”。两边都不会保存对方。",
+                None,
+            ))
             .child(
                 div()
                     .flex()
@@ -1664,26 +1492,13 @@ impl GgycApp {
                         }),
                     )),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c_ink())
-                            .child("预设"),
-                    )
-                    .child(self.render_preset_editor(
-                        "temp-preset",
-                        preset,
-                        Arc::new(move |next| {
-                            backend_p.update_settings(|s| s.default_preset = next);
-                        }),
-                    )),
-            )
+            .child(self.render_preset_editor(
+                "temp-preset",
+                preset,
+                PresetScope::Default,
+                Arc::new(move |next| backend_p.update_settings(|s| s.default_preset = next)),
+                cx,
+            ))
     }
 
     // ─── 4. 网络诊断页（glass_03_doctor） ───────────────────────────────────
@@ -1698,49 +1513,34 @@ impl GgycApp {
         let local_id = self.snap.local_device_id.clone();
         let short_local = short_device_id(&local_id);
 
-        div()
+        let side = div()
             .flex()
-            .flex_col()
-            .gap(px(18.0))
-            .max_w(px(740.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c_ink())
-                            .child("网络诊断"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .when_some(copy_payload, |el, text| {
-                                el.child(soft_btn(
-                                    "copy-doctor",
-                                    Some(IconName::Copy),
-                                    "复制",
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.copy_text(&text, "诊断报告", cx);
-                                    }),
-                                ))
-                            })
-                            .child(primary_btn(
-                                "run-doctor-btn",
-                                Some(IconName::RefreshCw),
-                                if running { "检测中…" } else { "重新检测" },
-                                cx.listener(|this, _, _, cx| {
-                                    this.backend.run_doctor();
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            )
+            .items_center()
+            .gap(px(8.0))
+            .when_some(copy_payload, |el, text| {
+                el.child(soft_btn(
+                    "copy-doctor",
+                    Some(IconName::Copy),
+                    "复制",
+                    cx.listener(move |this, _, _, cx| this.copy_text(&text, "诊断报告", cx)),
+                ))
+            })
+            .child(primary_btn(
+                "run-doctor-btn",
+                Some(IconName::RefreshCw),
+                if running { "检测中…" } else { "重新检测" },
+                cx.listener(|this, _, _, cx| {
+                    this.backend.run_doctor();
+                    cx.notify();
+                }),
+            ));
+
+        self.page()
+            .child(self.page_header(
+                self.page_title("网络诊断"),
+                "看看这台电脑的网络能不能和别的电脑直接连上。",
+                Some(side.into_any_element()),
+            ))
             .child(match &self.snap.doctor {
                 DoctorStatus::Idle => tonal_block()
                     .text_sm()
@@ -1770,9 +1570,7 @@ impl GgycApp {
                             .join(", ")
                     };
                     let has_v6 = rep.ipv6.is_some();
-                    let v6_ip = rep
-                        .ipv6
-                        .map_or("未分配".to_string(), |a| a.ip().to_string());
+                    let v6_ip = rep.ipv6.map(|a| a.ip().to_string());
 
                     let (nat_ip, nat_ports, nat_kind, verdict_bg, verdict_fg, verdict_title, verdict_sub) =
                         match &rep.nat {
@@ -1829,6 +1627,31 @@ impl GgycApp {
                             }
                         };
 
+                    let value = |text: String| {
+                        div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(c_ink()).child(text)
+                    };
+                    let (signal_dot, signal) =
+                        if rep.signaling_online { (c_green(), "已连接") } else { (c_rose(), "未连接") };
+                    let signal =
+                        div().flex().items_center().gap(px(7.0)).child(pixel_dot(6.0, signal_dot)).child(value(signal.into()));
+                    let mut tiles = vec![
+                        diag_tile(IconName::Server, "信令服务", signal, None),
+                        diag_tile(IconName::Share2, "NAT 类型", value(nat_kind), Some(nat_ports)),
+                        diag_tile(IconName::Globe, "IPv4", value(nat_ip), Some(format!("局域网 {lan_str}"))),
+                        diag_tile(
+                            IconName::Waypoints,
+                            "IPv6",
+                            value(if has_v6 { "可用" } else { "未分配" }.into()),
+                            v6_ip,
+                        ),
+                    ];
+                    // 宽屏一行四个，常规窗口两行各两个
+                    let second = if self.wide { Vec::new() } else { tiles.split_off(2) };
+                    let rows = [tiles, second]
+                        .into_iter()
+                        .filter(|row| !row.is_empty())
+                        .map(|row| div().flex().gap(px(12.0)).children(row));
+
                     div()
                         .flex()
                         .flex_col()
@@ -1866,94 +1689,7 @@ impl GgycApp {
                                         ),
                                 ),
                         )
-                        // 2×2 无框柔和遥测块
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(12.0))
-                                .child(diag_tile(
-                                    IconName::Server,
-                                    "信令服务",
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(7.0))
-                                        .child(div().size(px(6.5)).rounded_full().bg(
-                                            if rep.signaling_online {
-                                                c_green()
-                                            } else {
-                                                c_rose()
-                                            },
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_base()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(c_ink())
-                                                .child(if rep.signaling_online {
-                                                    "已连接"
-                                                } else {
-                                                    "未连接"
-                                                }),
-                                        ),
-                                    None,
-                                ))
-                                .child(diag_tile(
-                                    IconName::Share2,
-                                    "NAT 类型",
-                                    div()
-                                        .text_base()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(c_ink())
-                                        .child(nat_kind),
-                                    Some(nat_ports),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(12.0))
-                                .child(diag_tile(
-                                    IconName::Globe,
-                                    "IPv4",
-                                    div()
-                                        .text_base()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(c_ink())
-                                        .child(nat_ip),
-                                    Some(format!("局域网 {lan_str}")),
-                                ))
-                                .child(diag_tile(
-                                    IconName::Waypoints,
-                                    "IPv6",
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(c_ink())
-                                                .truncate()
-                                                .child(v6_ip),
-                                        )
-                                        .when(has_v6, |el| {
-                                            el.child(
-                                                div()
-                                                    .px(px(7.0))
-                                                    .py(px(2.0))
-                                                    .rounded_full()
-                                                    .bg(c_violet_soft())
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(c_violet())
-                                                    .child("可用"),
-                                            )
-                                        }),
-                                    None,
-                                )),
-                        )
+                        .children(rows)
                         .into_any_element()
                 }
             })
@@ -2002,7 +1738,7 @@ impl GgycApp {
     pub(crate) fn render_settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs: [(SettingsTab, &'static str); 5] = [
             (SettingsTab::General, "常规"),
-            (SettingsTab::Media, "画面"),
+            (SettingsTab::Media, "画面和声音"),
             (SettingsTab::Keyboard, "键盘"),
             (SettingsTab::Security, "安全"),
             (SettingsTab::About, "关于"),
@@ -2010,60 +1746,27 @@ impl GgycApp {
 
         let tab_body: AnyElement = match self.settings_tab {
             SettingsTab::General => self.render_settings_general().into_any_element(),
-            SettingsTab::Media => self.render_settings_media().into_any_element(),
+            SettingsTab::Media => self.render_settings_media(cx).into_any_element(),
             SettingsTab::Keyboard => self.render_settings_keyboard().into_any_element(),
             SettingsTab::Security => self.render_settings_security(cx).into_any_element(),
             SettingsTab::About => self.render_settings_about(cx).into_any_element(),
         };
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(18.0))
-            .max_w(px(740.0))
-            // 标题 + 右对齐四分段胶囊页签
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c_ink())
-                            .child("设置"),
-                    )
-                    .child(
-                        seg_track().children(tabs.into_iter().map(|(tab, label)| {
-                            let active = self.settings_tab == tab;
-                            div()
-                                .id(SharedString::from(format!("set-tab-{tab:?}")))
-                                .px(px(14.0))
-                                .py(px(5.0))
-                                .rounded(px(7.0))
-                                .cursor_pointer()
-                                .bg(if active {
-                                    c_card()
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
-                                .text_xs()
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if active { c_ink() } else { c_ink_sub() })
-                                .hover(|s| if active { s } else { s.bg(rgba(0xffffff77)) })
-                                .child(label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings_tab = tab;
-                                    cx.notify();
-                                }))
-                        })),
-                    ),
-            )
+        let tab_bar = seg_track().children(tabs.into_iter().map(|(tab, label)| {
+            let active = self.settings_tab == tab;
+            seg_face(format!("set-tab-{tab:?}"), label, active, 14.0).on_click(cx.listener(move |this, _, _, cx| {
+                this.settings_tab = tab;
+                cx.notify();
+            }))
+        }));
+
+        self.page()
+            .max_w(px(FORM_WIDTH))
+            .child(self.page_header(
+                self.page_title("设置"),
+                "按需要调整 GG远程",
+                Some(tab_bar.into_any_element()),
+            ))
             .child(tab_body)
     }
 
@@ -2257,10 +1960,11 @@ impl GgycApp {
         if device.files {
             let id = device.id.to_string();
             return Some(
-                soft_btn(
+                tool_btn(
                     "btn-file-transfer",
-                    Some(IconName::ArrowRightLeft),
+                    IconName::ArrowRightLeft,
                     "文件传输",
+                    self.wide,
                     cx.listener(move |this, _, window, cx| {
                         let display = window.display(cx).map(|d| d.id());
                         if let Err(err) = super::files::open(this.backend.clone(), &id, display, cx) {
@@ -2479,9 +2183,7 @@ impl GgycApp {
                         move |v| b3.update_settings(|st| st.minimize_to_tray = v),
                     )),
             ))
-            // 分组 2：会话快捷键速览（平铺键帽）
-            .child(render_shortcuts_block(s.shortcut_prefix))
-            // 分组 3：诊断日志目录
+            // 分组 2：诊断日志目录
             .child(
                 tonal_block()
                     .px(px(16.0))
@@ -2530,7 +2232,7 @@ impl GgycApp {
             )
     }
 
-    fn render_settings_media(&self) -> impl IntoElement {
+    fn render_settings_media(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = &self.snap.ui_state.settings;
         let b1 = self.backend.clone();
         let b4 = self.backend.clone();
@@ -2539,26 +2241,13 @@ impl GgycApp {
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c_ink_muted())
-                            .child("新连接默认预设"),
-                    )
-                    .child(self.render_preset_editor(
-                        "default-preset",
-                        s.default_preset.clone(),
-                        Arc::new(move |next| {
-                            b1.update_settings(|st| st.default_preset = next);
-                        }),
-                    )),
-            )
+            .child(self.render_preset_editor(
+                "default-preset",
+                s.default_preset.clone(),
+                PresetScope::Default,
+                Arc::new(move |next| b1.update_settings(|st| st.default_preset = next)),
+                cx,
+            ))
             .child(
                 tonal_block()
                     .p(px(0.0))
@@ -3154,9 +2843,10 @@ fn diag_tile(
     label: &'static str,
     value: impl IntoElement,
     sub: Option<String>,
-) -> impl IntoElement {
+) -> Div {
     tonal_block()
         .flex_1()
+        .min_w_0()
         .p(px(16.0))
         .flex()
         .flex_col()
