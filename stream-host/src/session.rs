@@ -101,7 +101,7 @@ fn pace_rate_limited(bitrate_kbps: u32, rate: &RateController, input_bytes_per_s
         }
         _ => pace_rate_for(bitrate_kbps),
     };
-    let capped = match rate.pace_cap_kbps() {
+    let capped = match rate.pacing_kbps() {
         Some(cap) => base.min(u64::from(cap) * 1000 / 8),
         None => base,
     };
