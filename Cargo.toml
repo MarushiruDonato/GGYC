@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "diag",
     "peerlink",
+    "file-transfer",
     "stream-proto",
     "stream-host",
     "stream-client",

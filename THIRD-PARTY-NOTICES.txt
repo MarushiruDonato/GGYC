@@ -96,7 +96,7 @@ GG远程使用了下列第三方开源软件。这些软件的版权归各自的
    许可全文：[10]
 
 ==============================================================================
-第二部分　编译进程序的 Rust 开源库（共 631 个）
+第二部分　编译进程序的 Rust 开源库（共 630 个）
 ==============================================================================
 
 accesskit 0.25.2　许可：MIT OR Apache-2.0　https://github.com/AccessKit/accesskit
@@ -1269,8 +1269,6 @@ windows-numerics 0.2.0　许可：MIT OR Apache-2.0　https://github.com/microso
     许可全文：[329]、[330]
 windows-numerics 0.3.1　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[329]、[330]
-windows-registry 0.4.0　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
-    许可全文：[329]、[330]
 windows-registry 0.6.1　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[329]、[330]
 windows-result 0.1.2　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
@@ -1278,8 +1276,6 @@ windows-result 0.1.2　许可：MIT OR Apache-2.0　https://github.com/microsoft
 windows-result 0.3.4　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[329]、[330]
 windows-result 0.4.1　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
-    许可全文：[329]、[330]
-windows-strings 0.3.1　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[329]、[330]
 windows-strings 0.4.2　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[329]、[330]
@@ -1291,15 +1287,11 @@ windows-sys 0.61.2　许可：MIT OR Apache-2.0　https://github.com/microsoft/w
     许可全文：[329]、[330]
 windows-targets 0.52.6　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[329]、[330]
-windows-targets 0.53.5　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
-    许可全文：[329]、[330]
 windows-threading 0.1.0　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[329]、[330]
 windows-threading 0.2.1　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[329]、[330]
 windows_x86_64_msvc 0.52.6　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
-    许可全文：[329]、[330]
-windows_x86_64_msvc 0.53.1　许可：MIT OR Apache-2.0　https://github.com/microsoft/windows-rs
     许可全文：[329]、[330]
 winnow 0.7.15　许可：MIT　https://github.com/winnow-rs/winnow
     许可全文：[13]
@@ -1355,14 +1347,20 @@ zlib-rs 0.6.9　许可：Zlib　https://github.com/trifectatechfoundation/zlib-r
     许可全文：[343]
 zmij 1.0.23　许可：MIT　https://github.com/dtolnay/zmij
     许可全文：[13]
+zstd 0.14.6　许可：BSD-3-Clause　https://github.com/gyscos/zstd-rs
+    许可全文：[344]
+zstd-safe 8.5.0　许可：BSD-3-Clause　https://github.com/gyscos/zstd-rs
+    许可全文：[344]
+zstd-sys 2.2.1+zstd.1.6.0　许可：BSD-3-Clause AND BSD-2-Clause　https://github.com/gyscos/zstd-rs
+    许可全文：[344]、[345]、[346]
 zune-core 0.5.4　许可：MIT OR Apache-2.0 OR Zlib　https://github.com/etemesi254/zune-image
-    许可全文：[14]、[344]、[345]
+    许可全文：[14]、[347]、[348]
 zune-inflate 0.2.54　许可：MIT OR Apache-2.0 OR Zlib
     （源码包未附许可文件；许可全文见 https://spdx.org/licenses/ 中的 MIT OR Apache-2.0 OR Zlib）
 zune-jpeg 0.5.15　许可：MIT OR Apache-2.0 OR Zlib　https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg
-    许可全文：[14]、[344]、[345]
+    许可全文：[14]、[347]、[348]
 
-按许可统计：MIT OR Apache-2.0 306 个；MIT 122 个；Apache-2.0 OR MIT 61 个；Apache-2.0 23 个；MIT/Apache-2.0 22 个；Unicode-3.0 22 个；Unlicense OR MIT 12 个；BSD-3-Clause 11 个；BSD-2-Clause 5 个；MIT OR Apache-2.0 OR Zlib 5 个；Zlib OR Apache-2.0 OR MIT 3 个；Zlib 3 个；Apache-2.0 OR ISC OR MIT 3 个；CC0-1.0 OR MIT-0 OR Apache-2.0 2 个；0BSD 2 个；Apache-2.0/MIT 2 个；MIT OR Zlib OR Apache-2.0 2 个；BSD-3-Clause OR Apache-2.0 2 个；BSD-3-Clause OR MIT OR Apache-2.0 2 个；ISC 2 个；Unlicense/MIT 2 个；BSD-2-Clause OR Apache-2.0 OR MIT 2 个；0BSD OR MIT OR Apache-2.0 1 个；CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception 1 个；(Apache-2.0 OR MIT) AND BSD-3-Clause 1 个；Apache-2.0 / MIT 1 个；MIT / Apache-2.0 1 个；CC0-1.0 OR Apache-2.0 1 个；CC0-1.0 1 个；MPL-2.0 1 个；Apache-2.0 AND ISC 1 个；Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT 1 个；Apache-2.0 OR BSL-1.0 1 个；Apache-2.0 WITH LLVM-exception 1 个；(MIT OR Apache-2.0) AND Unicode-3.0 1 个；CDLA-Permissive-2.0 1 个；BSL-1.0 1 个
+按许可统计：MIT OR Apache-2.0 302 个；MIT 122 个；Apache-2.0 OR MIT 61 个；Apache-2.0 23 个；MIT/Apache-2.0 22 个；Unicode-3.0 22 个；BSD-3-Clause 13 个；Unlicense OR MIT 12 个；BSD-2-Clause 5 个；MIT OR Apache-2.0 OR Zlib 5 个；Zlib OR Apache-2.0 OR MIT 3 个；Zlib 3 个；Apache-2.0 OR ISC OR MIT 3 个；CC0-1.0 OR MIT-0 OR Apache-2.0 2 个；0BSD 2 个；Apache-2.0/MIT 2 个；MIT OR Zlib OR Apache-2.0 2 个；BSD-3-Clause OR Apache-2.0 2 个；BSD-3-Clause OR MIT OR Apache-2.0 2 个；ISC 2 个；Unlicense/MIT 2 个；BSD-2-Clause OR Apache-2.0 OR MIT 2 个；0BSD OR MIT OR Apache-2.0 1 个；CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception 1 个；(Apache-2.0 OR MIT) AND BSD-3-Clause 1 个；Apache-2.0 / MIT 1 个；MIT / Apache-2.0 1 个；CC0-1.0 OR Apache-2.0 1 个；CC0-1.0 1 个；MPL-2.0 1 个；Apache-2.0 AND ISC 1 个；Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT 1 个；Apache-2.0 OR BSL-1.0 1 个；Apache-2.0 WITH LLVM-exception 1 个；(MIT OR Apache-2.0) AND Unicode-3.0 1 个；CDLA-Permissive-2.0 1 个；BSL-1.0 1 个；BSD-3-Clause AND BSD-2-Clause 1 个
 
 ==============================================================================
 第三部分　许可证全文
@@ -19959,7 +19957,108 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 ------------------------------------------------------------------------------
-[344] Rust 库 zune-core 的许可文件
+[344] Rust 库 zstd 的许可文件
+------------------------------------------------------------------------------
+BSD 3-Clause License
+
+Copyright (c) 2026, Alexandre Bury
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------------
+[345] Rust 库 zstd-sys 的许可文件
+------------------------------------------------------------------------------
+The decoders for legacy formats, in zstd/lib/legacy/, include code under the
+2-clause BSD license:
+
+BSD 2-Clause License
+
+Copyright (C) 2013-2016, Yann Collet.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------------
+[346] Rust 库 zstd-sys 的许可文件
+------------------------------------------------------------------------------
+The auto-generated bindings are under the 3-clause BSD license:
+
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------------
+[347] Rust 库 zune-core 的许可文件
 ------------------------------------------------------------------------------
 MIT License
 
@@ -19984,7 +20083,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[345] Rust 库 zune-core 的许可文件
+[348] Rust 库 zune-core 的许可文件
 ------------------------------------------------------------------------------
 zlib License
 

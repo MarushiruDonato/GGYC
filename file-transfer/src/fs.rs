@@ -1,0 +1,980 @@
+//! 本机文件操作。全部是阻塞调用，由调用方放到阻塞线程里。
+//!
+//! 对方给的名字和路径只在这里变成真正的路径：绝对路径必须在盘符或网络共享下，相对路径的每一段
+//! 都要是普通文件名，不能跳出目标目录，也不能是设备名或备用数据流。
+
+use std::{
+    collections::HashSet,
+    fs::{File, Metadata, OpenOptions},
+    io::{self, Read, Seek, SeekFrom},
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicI32, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[cfg(windows)]
+use std::time::Instant;
+
+use crate::proto::{Code, DirAccess, Entry, Failure, FileInfo, Outcome, Place, Places, Policy, Reply, Target, VERSION};
+
+#[cfg(windows)]
+mod access;
+#[cfg(windows)]
+use access::{check_local, ordinary, reading};
+
+#[cfg(not(windows))]
+fn ordinary<T>(work: impl FnOnce() -> T) -> io::Result<T> {
+    Ok(work())
+}
+
+#[cfg(not(windows))]
+fn check_local(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn reading<T>(_: &Path, work: impl FnOnce() -> T) -> T {
+    work()
+}
+
+pub const READ_ONLY: &str = "需要管理员权限，只能复制，不能修改";
+
+fn denied(path: &Path) -> Failure {
+    Failure::new(Code::Denied, format!("{READ_ONLY}（{}）", path.display()))
+}
+
+/// 文件名、目标目录等所有会改变磁盘的操作走这里。拒绝修改和源文件无法读取分开提示。
+fn modify<T>(path: &Path, work: impl FnOnce() -> Reply<T>) -> Reply<T> {
+    ordinary(|| {
+        require_local(path)?;
+        work()
+    }).map_err(|_| denied(path))?
+}
+
+/// 没有普通登录会话的电脑不能改网络位置，见 `access::check_local`。
+fn require_local(path: &Path) -> Reply<()> {
+    check_local(path).map_err(|e| match e.kind() {
+        io::ErrorKind::Unsupported => {
+            Failure::new(Code::Denied, format!("这台电脑关闭了 UAC，不能修改网络位置（{}）", path.display()))
+        }
+        _ => write_failure(&e, path),
+    })
+}
+
+pub(crate) fn write_failure(err: &io::Error, path: &Path) -> Failure {
+    if err.kind() == io::ErrorKind::PermissionDenied { denied(path) } else { failure(err, path) }
+}
+
+/// 未完成部分的文件名：`.ggyc-<标识>.part`。和用户自己的文件不会重名，列目录时不显示。
+const PART_PREFIX: &str = ".ggyc-";
+const PART_SUFFIX: &str = ".part";
+
+pub fn failure(err: &io::Error, path: &Path) -> Failure {
+    let name = path.display();
+    // Windows：32/33 被占用，39/112 磁盘满
+    let (code, what) = match (err.kind(), err.raw_os_error()) {
+        (_, Some(32 | 33)) if cfg!(windows) => (Code::Busy, "正被其他程序占用"),
+        (io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded, _) => (Code::DiskFull, "所在磁盘空间不足"),
+        (_, Some(39 | 112)) if cfg!(windows) => (Code::DiskFull, "所在磁盘空间不足"),
+        (io::ErrorKind::NotFound | io::ErrorKind::NotADirectory, _) => (Code::NotFound, "不存在"),
+        (io::ErrorKind::PermissionDenied, _) => (Code::Denied, "没有访问权限"),
+        _ => return Failure::new(Code::Other, format!("{name}：{err}")),
+    };
+    Failure::new(code, format!("{name} {what}"))
+}
+
+fn mtime(meta: &Metadata) -> i64 {
+    match meta.modified().map(|t| t.duration_since(UNIX_EPOCH)) {
+        Ok(Ok(d)) => d.as_millis() as i64,
+        Ok(Err(before)) => -(before.duration().as_millis() as i64),
+        Err(_) => 0,
+    }
+}
+
+pub fn info(meta: &Metadata) -> FileInfo {
+    FileInfo { size: meta.len(), mtime: mtime(meta) }
+}
+
+/// 同一个文件：大小相同，修改时间相差不到 2 秒（FAT 的精度）。
+fn same_file(a: FileInfo, b: FileInfo) -> bool {
+    a.size == b.size && (a.mtime - b.mtime).abs() < 2000
+}
+
+/// 对方给的绝对路径。只接受盘符和网络共享，不接受设备路径。
+pub fn abs_path(raw: &str) -> Reply<PathBuf> {
+    let bad = || Failure::invalid(raw);
+    if raw.contains('\0') || !Path::new(raw).is_absolute() {
+        return Err(bad());
+    }
+    let path = std::path::absolute(raw).map_err(|_| bad())?;
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        let Some(Component::Prefix(prefix)) = path.components().next() else { return Err(bad()) };
+        if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::UNC(..)) {
+            return Err(bad());
+        }
+        // 盘符后面再出现冒号就是备用数据流
+        if path.components().skip(1).any(|c| c.as_os_str().to_string_lossy().contains(':')) {
+            return Err(bad());
+        }
+    }
+    if path.components().any(|c| c == Component::ParentDir) {
+        return Err(bad());
+    }
+    Ok(path)
+}
+
+/// 一段普通的文件名。按 Windows 的规则检查，别的系统上也不放过。
+pub fn check_name(name: &str) -> Reply<()> {
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(&stem[3..], "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³");
+    let bad = name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.chars().any(|c| c < ' ' || r#"<>:"/\|?*"#.contains(c))
+        || device;
+    if bad { Err(Failure::invalid(name)) } else { Ok(()) }
+}
+
+pub fn join_rel(dir: &Path, rel: &str) -> Reply<PathBuf> {
+    let mut out = dir.to_path_buf();
+    for part in rel.split('/') {
+        check_name(part)?;
+        out.push(part);
+    }
+    Ok(out)
+}
+
+pub fn is_part(name: &str) -> bool {
+    name.starts_with(PART_PREFIX) && name.ends_with(PART_SUFFIX)
+}
+
+fn part_path(folder: &Path, id: &str) -> Reply<PathBuf> {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(Failure::invalid(id));
+    }
+    Ok(folder.join(format!("{PART_PREFIX}{id}{PART_SUFFIX}")))
+}
+
+pub fn places() -> Places {
+    let mut places = Vec::new();
+    let mut add = |label: &str, path: Option<PathBuf>| {
+        if let Some(path) = path.filter(|p| reading(p, || p.is_dir())) {
+            places.push(Place { label: label.into(), path: path.to_string_lossy().into_owned(), access: None });
+        }
+    };
+    add("桌面", dirs::desktop_dir());
+    add("下载", dirs::download_dir());
+    add("文档", dirs::document_dir());
+    add("图片", dirs::picture_dir());
+    add("视频", dirs::video_dir());
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives},
+            System::WindowsProgramming::DRIVE_FIXED,
+        };
+        // 映射的网络盘只在用户平时的登录会话里有，管理员进程自己看不到
+        let mapped = ordinary(|| (0..26u8).filter(|i| access::drive_exists(b'A' + i)).fold(0, |all, i| all | 1 << i));
+        let drives = unsafe { GetLogicalDrives() } | mapped.unwrap_or_default();
+        for i in (0..26u8).filter(|i| drives & (1 << i) != 0) {
+            let letter = (b'A' + i) as char;
+            let path = format!("{letter}:\\");
+            let root = Path::new(&path);
+            // “此电脑”可直接右键粘贴。只探测固定盘，不打开空光驱或断开的网络盘。
+            let access = (unsafe { GetDriveTypeW(win::wide(root).as_ptr()) } == DRIVE_FIXED)
+                .then(|| ordinary(|| access::directory(root)).unwrap_or_default());
+            places.push(Place { label: format!("{letter}: 盘"), path, access });
+        }
+    }
+    #[cfg(not(windows))]
+    places.push(Place { label: "/".into(), path: "/".into(), access: None });
+    let home = places.first().map(|p| p.path.clone()).unwrap_or_default();
+    Places { version: VERSION, user: user(), home, places }
+}
+
+pub fn user() -> String {
+    let var = |k: &str| std::env::var(k).unwrap_or_default();
+    if cfg!(windows) { format!("{}\\{}", var("USERDOMAIN"), var("USERNAME")) } else { var("USER") }
+}
+
+/// 返回（不显示，淡显）。和资源管理器打开“显示隐藏的项目”时一样：
+/// 同时带隐藏和系统属性的是受保护的系统文件，不显示；只带隐藏属性的淡显。
+#[cfg(windows)]
+fn visibility(meta: &Metadata, _: &str) -> (bool, bool) {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+    let has = |flag| meta.file_attributes() & flag != 0;
+    let (hidden, system) = (has(FILE_ATTRIBUTE_HIDDEN), has(FILE_ATTRIBUTE_SYSTEM));
+    (hidden && system, hidden && !system)
+}
+
+#[cfg(not(windows))]
+fn visibility(_: &Metadata, name: &str) -> (bool, bool) {
+    (false, name.starts_with('.'))
+}
+
+fn entry(item: &std::fs::DirEntry, name: String) -> Option<Entry> {
+    let own = item.metadata().ok()?;
+    // 链接按它指向的东西显示，指向不存在的就按链接本身
+    let meta = if own.is_symlink() { std::fs::metadata(item.path()).unwrap_or_else(|_| own.clone()) } else { own.clone() };
+    let (hidden, dimmed) = visibility(&own, &name);
+    let info = info(&meta);
+    let dir = meta.is_dir();
+    Some(Entry { name, dir, size: if dir { 0 } else { info.size }, mtime: info.mtime, hidden, dimmed, access: None })
+}
+
+pub fn list(path: &Path) -> Reply<Vec<Entry>> {
+    reading(path, || list_here(path))
+}
+
+fn list_here(path: &Path) -> Reply<Vec<Entry>> {
+    let items = std::fs::read_dir(path).map_err(|e| failure(&e, path))?;
+    Ok(items
+        .flatten()
+        .filter_map(|item| {
+            let name = item.file_name().into_string().ok()?;
+            if is_part(&name) { None } else { entry(&item, name) }
+        })
+        .collect())
+}
+
+/// 探测子文件夹权限最多花这么久。网络共享或有上万个子文件夹时不能让列目录跟着变慢。
+#[cfg(windows)]
+const PROBE_TIME: Duration = Duration::from_millis(500);
+
+/// 先用进程的读取权限列出全部项目，再用普通用户身份探测当前目录和各子目录。
+/// 每个目录单独判断，不沿用上级的结果。不能取得普通令牌时仍可浏览和复制出来。
+/// 来不及探测的子目录不带权限，能不能改到操作时再由系统决定。
+pub fn listing(path: &Path) -> Reply<Tree> {
+    let entries = list(path)?;
+    #[cfg(windows)]
+    let mut entries = entries;
+    #[cfg(windows)]
+    let access = ordinary(|| {
+        let began = Instant::now();
+        for item in entries.iter_mut().filter(|e| e.dir) {
+            if began.elapsed() > PROBE_TIME {
+                break;
+            }
+            item.access = Some(access::directory(&path.join(&item.name)));
+        }
+        access::directory(path)
+    }).unwrap_or_else(|_| {
+        for item in entries.iter_mut().filter(|e| e.dir) {
+            item.access = Some(DirAccess::default());
+        }
+        DirAccess::default()
+    });
+    #[cfg(not(windows))]
+    let access = DirAccess::WRITABLE;
+    Ok(Tree { entries, access: Some(access), ..Tree::default() })
+}
+
+/// 展开结果：条目（目录在它的内容前面），以及读不了的子目录。
+#[derive(Debug, Default)]
+pub struct Tree {
+    pub entries: Vec<Entry>,
+    pub unreadable: Vec<String>,
+    /// 浏览目录时返回，展开传输任务时省略。
+    pub access: Option<DirAccess>,
+}
+
+/// 展开一个文件或文件夹。单个文件只有一项，相对路径为空。
+/// 会跟随指向目录的链接，但跳过指回上层的，不会无限递归。
+pub fn walk(root: &Path, cancel: &AtomicBool) -> Reply<Tree> {
+    reading(root, || walk_here(root, cancel))
+}
+
+fn walk_here(root: &Path, cancel: &AtomicBool) -> Reply<Tree> {
+    let meta = std::fs::metadata(root).map_err(|e| failure(&e, root))?;
+    let mut tree = Tree::default();
+    if !meta.is_dir() {
+        let info = info(&meta);
+        tree.entries.push(Entry {
+            name: String::new(),
+            dir: false,
+            size: info.size,
+            mtime: info.mtime,
+            hidden: false,
+            dimmed: false,
+            access: None,
+        });
+        return Ok(tree);
+    }
+    fn visit(dir: &Path, prefix: &str, above: &mut HashSet<PathBuf>, tree: &mut Tree, cancel: &AtomicBool) -> io::Result<()> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let real = std::fs::canonicalize(dir)?;
+        if !above.insert(real.clone()) {
+            return Ok(());
+        }
+        let items = std::fs::read_dir(dir).map(|items| items.flatten().collect::<Vec<_>>());
+        for item in items.iter().flatten() {
+            let Ok(name) = item.file_name().into_string() else {
+                tree.unreadable.push(format!("{prefix}{}", item.file_name().to_string_lossy()));
+                continue;
+            };
+            if is_part(&name) {
+                continue;
+            }
+            let rel = format!("{prefix}{name}");
+            let Some(e) = entry(item, rel.clone()) else {
+                tree.unreadable.push(rel);
+                continue;
+            };
+            let is_dir = e.dir;
+            tree.entries.push(e);
+            if is_dir && visit(&item.path(), &format!("{rel}/"), above, tree, cancel).is_err() {
+                tree.unreadable.push(rel);
+            }
+        }
+        above.remove(&real);
+        items.map(|_| ())
+    }
+    visit(root, "", &mut HashSet::new(), &mut tree, cancel).map_err(|e| failure(&e, root))?;
+    Ok(tree)
+}
+
+pub fn mkdir(parent: &Path, name: &str) -> Reply<PathBuf> {
+    check_name(name)?;
+    let path = parent.join(name);
+    modify(parent, || match std::fs::create_dir(&path) {
+        Ok(()) => Ok(path),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(Failure::new(Code::Exists, format!("“{name}”已经存在"))),
+        Err(e) => Err(write_failure(&e, &path)),
+    })
+}
+
+/// 目录里的一项，`name` 必须是普通文件名。
+fn child(dir: &Path, name: &str) -> Reply<PathBuf> {
+    check_name(name)?;
+    Ok(dir.join(name))
+}
+
+/// 改名和删除不碰系统和用户的主目录，也不碰包着它们的文件夹。
+fn check_expendable(path: &Path) -> Reply<()> {
+    let vars = ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"];
+    let mut kept = vars.iter().filter_map(std::env::var_os).map(PathBuf::from).chain(dirs::home_dir());
+    let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let target = low(path);
+    if kept.any(|k| low(&k).starts_with(&target)) {
+        return Err(Failure::new(Code::Denied, format!("{} 是系统需要的文件夹，不能改名或删除", path.display())));
+    }
+    Ok(())
+}
+
+fn check_editable(path: &Path) -> Reply<Metadata> {
+    check_expendable(path)?;
+    require_local(path)?;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| write_failure(&e, path))?;
+    // 即便某个子项单独授予了 DELETE，也不能从只读目录里删掉它。
+    #[cfg(windows)]
+    {
+        if let Some(parent) = path.parent() && access::directory(parent).read_only() {
+            return Err(denied(parent));
+        }
+        if meta.is_dir() && access::directory(path).read_only() {
+            return Err(denied(path));
+        }
+    }
+    Ok(meta)
+}
+
+/// Windows 有时允许靠父目录的 DELETE_CHILD 或文件自己的 DELETE 删除只读目录里的内容。
+/// 先检查整棵树，避免删到一半才发现只读子目录。只遍历真正的目录，不跟随链接和联接点。
+#[cfg(windows)]
+fn check_remove_tree(path: &Path, meta: &Metadata) -> Reply<()> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let descend = |meta: &Metadata| meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0;
+    if !descend(meta) {
+        return Ok(());
+    }
+    let mut todo = vec![path.to_owned()];
+    while let Some(dir) = todo.pop() {
+        for item in std::fs::read_dir(&dir).map_err(|e| write_failure(&e, &dir))? {
+            let item = item.map_err(|e| write_failure(&e, &dir))?;
+            if descend(&item.metadata().map_err(|e| write_failure(&e, &item.path()))?) {
+                let child = item.path();
+                if access::directory(&child).read_only() {
+                    return Err(denied(&child));
+                }
+                todo.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 改名。只改大小写也可以；新名字已经有别的文件时报错，不会覆盖。
+pub fn rename(dir: &Path, name: &str, to: &str) -> Reply<()> {
+    let (from, target) = (child(dir, name)?, child(dir, to)?);
+    if is_part(to) {
+        return Err(Failure::invalid(to));
+    }
+    modify(dir, || rename_as_user(&from, &target, name, to))
+}
+
+fn rename_as_user(from: &Path, target: &Path, _name: &str, to: &str) -> Reply<()> {
+    check_editable(from)?;
+    #[cfg(windows)]
+    let renamed = move_file(from, target, false);
+    #[cfg(not(windows))]
+    let renamed = if std::fs::symlink_metadata(target).is_ok() && _name.to_lowercase() != to.to_lowercase() {
+        Err(io::ErrorKind::AlreadyExists.into())
+    } else {
+        std::fs::rename(from, target)
+    };
+    renamed.map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => Failure::new(Code::Exists, format!("已存在同名项目：{to}")),
+        _ => write_failure(&e, from),
+    })
+}
+
+/// 永久删除，不进回收站。
+pub fn remove(dir: &Path, names: &[String]) -> Outcome {
+    ordinary(|| {
+        let mut out = Outcome::default();
+        for name in names {
+            out.add(child(dir, name).and_then(|path| remove_as_user(&path)));
+        }
+        out
+    }).unwrap_or_else(|_| Outcome { done: 0, failed: names.len(), reason: Some(denied(dir)) })
+}
+
+/// 删一个文件或整个文件夹。链接只删它自己，不碰它指向的内容。
+fn remove_as_user(path: &Path) -> Reply<()> {
+    let meta = check_editable(path)?;
+    #[cfg(windows)]
+    check_remove_tree(path, &meta)?;
+    remove_one(path, &meta).map_err(|e| write_failure(&e, path))
+}
+
+fn remove_one(path: &Path, meta: &Metadata) -> io::Result<()> {
+    if meta.is_dir() {
+        return std::fs::remove_dir_all(path);
+    }
+    #[cfg(windows)]
+    if std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type()) {
+        return std::fs::remove_dir(path);
+    }
+    match std::fs::remove_file(path) {
+        #[cfg(windows)]
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && meta.permissions().readonly() => {
+            unhide(path);
+            std::fs::remove_file(path)
+        }
+        done => done,
+    }
+}
+
+/// 把 `dir` 里的这些项复制到 `to`。`cancel` 变成非零时停下，删掉正在复制的那一项。
+pub fn copy(dir: &Path, names: &[String], to: &Path, cancel: &AtomicI32) -> Reply<Outcome> {
+    if !reading(to, || std::fs::metadata(to)).map_err(|e| failure(&e, to))?.is_dir() {
+        return Err(Failure::new(Code::NotFound, format!("{} 不是文件夹", to.display())));
+    }
+    let mut out = Outcome::default();
+    for name in names {
+        if cancel.load(Ordering::Relaxed) != 0 {
+            break;
+        }
+        out.add(child(dir, name).and_then(|from| copy_one(&from, name, to, cancel)));
+    }
+    Ok(out)
+}
+
+fn copy_one(from: &Path, name: &str, to: &Path, cancel: &AtomicI32) -> Reply<()> {
+    // 先列完再动手：复制到自己里面时不会没完没了
+    let tree = walk(from, &AtomicBool::new(false))?;
+    let total: u64 = tree.entries.iter().map(|e| e.size).sum();
+    if reading(to, || free_space(to)).is_some_and(|free| free < total) {
+        return Err(Failure::new(Code::DiskFull, format!("{} 所在磁盘空间不足", to.display())));
+    }
+    let single = matches!(tree.entries.as_slice(), [only] if only.name.is_empty());
+    let mut made = None;
+    for candidate in copy_names(name, !single) {
+        let target = to.join(&candidate);
+        let result = copy_entry(from, &target, !single, cancel);
+        match result {
+            Ok(()) => {
+                made = Some(target);
+                break;
+            }
+            // 要写的文件和已有的文件夹同名时，系统报的是没有权限
+            Err(e) if e.code == Code::Exists || single && reading(to, || target.is_dir()) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let made = made.ok_or_else(|| Failure::new(Code::Other, format!("“{name}”的副本太多")))?;
+    if single {
+        return Ok(());
+    }
+
+    let mut missed = tree.unreadable.len();
+    let mut reason = None;
+    for e in &tree.entries {
+        // 名字来自本机的目录，不必再检查
+        let rel: PathBuf = e.name.split('/').collect();
+        let (source, target) = (from.join(&rel), made.join(&rel));
+        let result = if cancel.load(Ordering::Relaxed) != 0 {
+            Err(Failure::new(Code::Other, "已取消复制"))
+        } else {
+            copy_entry(&source, &target, e.dir, cancel)
+        };
+        let Err(failed) = result else { continue };
+        if cancel.load(Ordering::Relaxed) != 0 || failed.code == Code::DiskFull {
+            // 刚建的文件夹，里面只有复制来的东西
+            let _ = ordinary(|| remove_as_user(&made));
+            return Err(failed);
+        }
+        missed += 1;
+        reason.get_or_insert(failed);
+    }
+    match missed {
+        0 => Ok(()),
+        _ => {
+            let why = reason.map_or_else(|| "没有访问权限".to_owned(), |f| f.message);
+            Err(Failure::new(Code::Other, format!("“{name}”里有 {missed} 项没能复制：{why}")))
+        }
+    }
+}
+
+/// `名字.ext`、`名字 - 副本.ext`、`名字 - 副本 (2).ext`……文件夹没有扩展名。
+fn copy_names(name: &str, dir: bool) -> impl Iterator<Item = String> + '_ {
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 && !dir => name.split_at(dot),
+        _ => (name, ""),
+    };
+    let numbered = (2..10_000).map(move |n| format!("{stem} - 副本 ({n}){ext}"));
+    [name.to_owned(), format!("{stem} - 副本{ext}")].into_iter().chain(numbered)
+}
+
+/// 普通用户读得了源文件时交给系统复制，属性、下载标记等都会带上。
+/// 只有管理员读得了时要分开打开源和目标：CopyFileExW 会用同一个令牌打开两边。
+fn copy_entry(from: &Path, to: &Path, dir: bool, cancel: &AtomicI32) -> Reply<()> {
+    let source = if dir { None } else { Some(reading(from, || File::open(from)).map_err(|e| failure(&e, from))?) };
+    modify(to, || {
+        let copied = match source {
+            #[cfg(windows)]
+            Some(_) if File::open(from).is_ok() => copy_native(from, to, cancel),
+            Some(source) => copy_file(source, to, cancel),
+            None => std::fs::create_dir(to),
+        };
+        copied.map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => Failure::new(Code::Exists, "目标已存在"),
+            _ => write_failure(&e, to),
+        })
+    })
+}
+
+/// 打开要发送的文件。
+pub(crate) fn open_source(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // 别的程序还能改名、删除和写入。内容变没变最后再核对
+        options.share_mode(7);
+    }
+    reading(path, || options.open(path))
+}
+
+/// 目标已经存在时报错。中途停下时系统会删掉半截文件。
+#[cfg(windows)]
+fn copy_native(from: &Path, to: &Path, cancel: &AtomicI32) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{COPY_FILE_FAIL_IF_EXISTS, CopyFileExW};
+    let done = unsafe {
+        CopyFileExW(
+            win::wide(from).as_ptr(), win::wide(to).as_ptr(), None, std::ptr::null(), cancel.as_ptr(), COPY_FILE_FAIL_IF_EXISTS,
+        )
+    };
+    if done == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// 目标已经存在时报错。中途停下不留半截文件。
+fn copy_file(mut source: File, to: &Path, cancel: &AtomicI32) -> io::Result<()> {
+    use std::io::Write;
+    let mut target = OpenOptions::new().write(true).create_new(true).open(to)?;
+    let mut buf = vec![0u8; 1 << 20];
+    let copied = loop {
+        if cancel.load(Ordering::Relaxed) != 0 {
+            break Err(io::ErrorKind::Interrupted.into());
+        }
+        match source.read(&mut buf).and_then(|n| target.write_all(&buf[..n]).map(|()| n)) {
+            Ok(0) => break Ok(()),
+            Ok(_) => {}
+            Err(e) => break Err(e),
+        }
+    };
+    if copied.is_err() {
+        drop(target);
+        let _ = std::fs::remove_file(to);
+        return copied;
+    }
+    let meta = source.metadata()?;
+    let _ = target.set_modified(meta.modified()?);
+    #[cfg(not(windows))]
+    target.set_permissions(meta.permissions())?;
+    Ok(())
+}
+
+/// 在后台线程复制，丢掉返回的 future 就停下。线程清理完才放开 `held`，调用方可以靠它等到真正停下。
+pub async fn copy_until_dropped(dir: String, names: Vec<String>, to: String, held: impl Send + 'static) -> Reply<Outcome> {
+    struct Stop(Arc<AtomicI32>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(1, Ordering::Relaxed);
+        }
+    }
+    let cancel = Arc::new(AtomicI32::new(0));
+    let _stop = Stop(cancel.clone());
+    crate::server::blocking(move || {
+        let _held = held;
+        copy(&abs_path(&dir)?, &names, &abs_path(&to)?, &cancel)
+    })
+    .await
+}
+
+pub fn make_dirs(dir: &Path, rels: &[String]) -> Reply<()> {
+    modify(dir, || {
+        for rel in rels {
+            let path = join_rel(dir, rel)?;
+            require_local(&path)?;
+            std::fs::create_dir_all(&path).map_err(|e| write_failure(&e, &path))?;
+        }
+        Ok(())
+    })
+}
+
+pub fn discard(dir: &Path, parts: &[(String, String)]) -> Reply<()> {
+    modify(dir, || discard_as_user(dir, parts))
+}
+
+fn discard_as_user(dir: &Path, parts: &[(String, String)]) -> Reply<()> {
+    for (rel, part) in parts {
+        let target = join_rel(dir, rel)?;
+        let folder = target.parent().ok_or_else(|| Failure::invalid(rel))?;
+        let part = part_path(folder, part)?;
+        #[cfg(windows)]
+        if access::directory(folder).read_only() {
+            if part.try_exists().is_ok_and(|exists| !exists) {
+                continue;
+            }
+            return Err(denied(folder));
+        }
+        // 刚取消的传输可能还没松手
+        for attempt in 0..20 {
+            match std::fs::remove_file(&part) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) if e.raw_os_error() == Some(32) && attempt < 19 => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) => return Err(write_failure(&e, &part)),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 打开着的未完成部分，以及已有内容的哈希状态。
+pub struct Partial {
+    pub file: File,
+    pub have: u64,
+    pub hasher: blake3::Hasher,
+    path: PathBuf,
+    folder: PathBuf,
+    name: String,
+}
+
+pub enum Ready {
+    /// 上次其实已经传完，这是保存的名字
+    Done(String),
+    Receive(Partial),
+}
+
+/// 开始收一个文件之前：处理同名，检查磁盘空间，接上上次的部分。
+pub fn prepare(target: &Target, offer: FileInfo, cancel: &AtomicBool) -> Reply<Ready> {
+    let dir = abs_path(&target.dir)?;
+    modify(&dir, || prepare_as_user(&dir, target, offer, cancel))
+}
+
+fn prepare_as_user(dir: &Path, target: &Target, offer: FileInfo, cancel: &AtomicBool) -> Reply<Ready> {
+    let path = join_rel(dir, &target.rel)?;
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return Err(Failure::invalid(&target.rel));
+    };
+    require_local(folder)?;
+    std::fs::create_dir_all(folder).map_err(|e| write_failure(&e, folder))?;
+    #[cfg(windows)]
+    if !access::directory(folder).files {
+        return Err(denied(folder));
+    }
+
+    let part = part_path(folder, &target.part)?;
+    // 传完时未完成部分会改成正式名字。它还在就是没传完，大小和时间都相同的只是用户原来的文件
+    if target.resumed && !part.exists() {
+        let mut done = None;
+        for candidate in names(name) {
+            match std::fs::metadata(folder.join(&candidate)) {
+                // 保留两者时，编号最大的才是刚传的
+                Ok(meta) if meta.is_file() && same_file(info(&meta), offer) => done = Some(candidate),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            if target.policy == Policy::Overwrite {
+                break;
+            }
+        }
+        if let Some(name) = done {
+            return Ok(Ready::Done(name));
+        }
+    }
+    if target.policy != Policy::KeepBoth
+        && let Ok(meta) = std::fs::metadata(&path)
+    {
+        if meta.is_dir() {
+            return Err(Failure::new(Code::Other, format!("目标位置已有同名文件夹“{name}”")));
+        }
+        if target.policy == Policy::Ask {
+            return Err(exists(name, &meta));
+        }
+        // 系统不让覆盖，别等全部传完才报错
+        #[cfg(windows)]
+        if meta.permissions().readonly() {
+            return Err(Failure::new(Code::Other, format!("目标位置的“{name}”设成了只读，不能覆盖")));
+        }
+    }
+
+    let mut file = open_part(&part)?;
+    let mut have = file.metadata().map_err(|e| failure(&e, &part))?.len();
+    if have > offer.size {
+        file.set_len(0).map_err(|e| write_failure(&e, &part))?;
+        have = 0;
+    }
+    if free_space(folder).is_some_and(|free| free < offer.size - have) {
+        if have == 0 {
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+        }
+        return Err(Failure::new(Code::DiskFull, format!("{} 所在磁盘空间不足", folder.display())));
+    }
+    let hasher = hash_prefix(&mut file, have, cancel).map_err(|e| failure(&e, &part))?;
+    Ok(Ready::Receive(Partial { file, have, hasher, path: part, folder: folder.to_path_buf(), name: name.to_owned() }))
+}
+
+fn exists(name: &str, meta: &Metadata) -> Failure {
+    Failure { existing: Some(info(meta)), ..Failure::new(Code::Exists, format!("目标位置已有同名文件“{name}”")) }
+}
+
+fn open_part(path: &Path) -> Reply<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // 同时只允许一个写入者。没传完时对用户隐藏
+        options.share_mode(1).attributes(2);
+    }
+    // 连接断开后马上续传时，旧的一路可能还没退出
+    let mut tries = 0;
+    loop {
+        match options.open(path) {
+            Ok(file) => return Ok(file),
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(write_failure(&e, path)),
+        }
+    }
+}
+
+/// 对前 `len` 字节做哈希，文件位置停在 `len`。`cancel` 置位时提前报错返回。
+pub fn hash_prefix(file: &mut File, len: u64, cancel: &AtomicBool) -> io::Result<blake3::Hasher> {
+    let mut hasher = blake3::Hasher::new();
+    file.seek(SeekFrom::Start(0))?;
+    let mut left = len;
+    let mut buf = vec![0u8; if len == 0 { 0 } else { 1 << 20 }];
+    while left > 0 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let want = left.min(buf.len() as u64) as usize;
+        let n = file.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        hasher.update(&buf[..n]);
+        left -= n as u64;
+    }
+    Ok(hasher)
+}
+
+impl Partial {
+    /// 丢掉已有内容，从头收。
+    pub fn restart(&mut self) -> Reply<()> {
+        self.have = 0;
+        self.hasher.reset();
+        self.file.set_len(0).and_then(|()| self.file.seek(SeekFrom::Start(0))).map(|_| ()).map_err(|e| write_failure(&e, &self.path))
+    }
+
+    /// 内容写完、校验过之后放到最终位置，返回保存的名字。
+    pub fn publish(self, offer: FileInfo, policy: Policy) -> Reply<String> {
+        let folder = self.folder.clone();
+        modify(&folder, || self.publish_as_user(offer, policy))
+    }
+
+    fn publish_as_user(self, offer: FileInfo, policy: Policy) -> Reply<String> {
+        let Self { file, path: part, folder, name, .. } = self;
+        #[cfg(windows)]
+        if !access::directory(&folder).files {
+            return Err(denied(&folder));
+        }
+        // 时间设不上不影响内容
+        let _ = file.set_modified(time(offer.mtime));
+        drop(file);
+        unhide(&part);
+        if policy == Policy::Overwrite {
+            let target = folder.join(&name);
+            return move_file(&part, &target, true).map(|()| name).map_err(|e| write_failure(&e, &target));
+        }
+        for candidate in names(&name) {
+            let target = folder.join(&candidate);
+            match move_file(&part, &target, false) {
+                Ok(()) => return Ok(candidate),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    // 传输期间冒出来的同名文件。内容已经收完，用户选好后不用重传
+                    if policy == Policy::Ask && let Ok(meta) = std::fs::metadata(&target) {
+                        return Err(exists(&name, &meta));
+                    }
+                }
+                Err(e) => return Err(write_failure(&e, &target)),
+            }
+        }
+        Err(Failure::new(Code::Other, format!("“{name}”的同名文件太多")))
+    }
+
+    pub fn remove(self) {
+        let path = self.path.clone();
+        drop(self);
+        let _ = ordinary(|| {
+            if check_editable(&path).is_ok() {
+                let _ = std::fs::remove_file(path);
+            }
+        });
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn time(ms: i64) -> SystemTime {
+    let d = Duration::from_millis(ms.unsigned_abs());
+    let t = if ms >= 0 { UNIX_EPOCH.checked_add(d) } else { UNIX_EPOCH.checked_sub(d) };
+    t.unwrap_or(UNIX_EPOCH)
+}
+
+/// `名字.ext`、`名字 (1).ext`、`名字 (2).ext`……
+fn names(name: &str) -> impl Iterator<Item = String> + '_ {
+    let path = Path::new(name);
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    std::iter::once(name.to_owned()).chain((1..10_000).map(move |n| format!("{stem} ({n}){ext}")))
+}
+
+#[cfg(windows)]
+mod win {
+    use std::{ffi::OsString, os::windows::ffi::OsStrExt, path::Path};
+
+    /// 标准库会给过长的路径加 `\\?\`，直接调系统接口时要自己加。
+    pub fn wide(path: &Path) -> Vec<u16> {
+        let text = path.as_os_str();
+        let long = if text.len() < 240 || text.to_string_lossy().starts_with(r"\\?\") {
+            text.to_owned()
+        } else if let Some(share) = text.to_string_lossy().strip_prefix(r"\\") {
+            OsString::from(format!(r"\\?\UNC\{share}"))
+        } else {
+            let mut long = OsString::from(r"\\?\");
+            long.push(text);
+            long
+        };
+        long.encode_wide().chain(Some(0)).collect()
+    }
+}
+
+#[cfg(windows)]
+fn move_file(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+    let flags = if replace { MOVEFILE_REPLACE_EXISTING } else { 0 };
+    // 杀毒软件会在文件刚关闭时短暂占用
+    for attempt in 0.. {
+        if unsafe { MoveFileExW(win::wide(from).as_ptr(), win::wide(to).as_ptr(), flags) } != 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if attempt >= 20 || err.raw_os_error() != Some(32) {
+            return Err(err);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn move_file(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
+    if replace {
+        return std::fs::rename(from, to);
+    }
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)
+}
+
+#[cfg(windows)]
+fn unhide(path: &Path) {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, SetFileAttributesW};
+    unsafe { SetFileAttributesW(win::wide(path).as_ptr(), FILE_ATTRIBUTE_NORMAL) };
+}
+
+#[cfg(not(windows))]
+fn unhide(_: &Path) {}
+
+#[cfg(windows)]
+fn free_space(dir: &Path) -> Option<u64> {
+    let mut free = 0u64;
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            win::wide(dir).as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+fn free_space(_: &Path) -> Option<u64> {
+    None
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_the_system_needs_are_kept() {
+        let refused = |p: &str| check_expendable(Path::new(p)).is_err();
+        let windows = std::env::var("SystemRoot").unwrap();
+        let home = dirs::home_dir().unwrap();
+        assert!(refused(&windows) && refused(&windows.to_uppercase()));
+        assert!(refused(home.to_str().unwrap()) && refused(home.parent().unwrap().to_str().unwrap()));
+        assert!(!refused(home.join("Desktop").join("x").to_str().unwrap()));
+        assert!(!refused(&format!("{windows}.old")));
+    }
+}
