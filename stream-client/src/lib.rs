@@ -91,7 +91,7 @@ pub enum UiAction {
     /// 切换“跟随对方屏幕”分辨率模式。
     SetFollowHostResolution(bool),
     SetMonitor(i32),
-    /// 用户打开 / 关闭了"控制远程电脑"。控制时光标由本地绘制，不控制时画进视频。
+    /// 用户打开 / 关闭了"控制远程电脑"。仅观看时优先在本地按主机下发的位置绘制光标。
     SetControl(bool),
     /// 打开 / 关闭系统声音传输。
     SetAudio(bool),
@@ -192,6 +192,15 @@ pub struct HudRow {
     pub value: String,
 }
 
+/// 仅观看时，光标热点在当前显示器内的位置及其显示器尺寸，单位为物理像素。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteCursorPosition {
+    pub x: u32,
+    pub y: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+}
+
 /// 控制端视频解码与展示后端接口。
 pub trait VideoSink: Send {
     /// 每次心跳检查播放状态，即使暂时没有收到视频帧也会调用。
@@ -244,6 +253,14 @@ pub trait VideoSink: Send {
 
     /// 收到一个音频帧（Opus，48 kHz 立体声，10 ms）。`seq` 连续递增，跳号说明中间丢了包。
     fn push_audio(&mut self, _seq: u32, _payload: &[u8]) {}
+
+    /// 仅当能在视频上独立显示远端光标时才启用。其余平台沿用画面内光标。
+    fn supports_cursor_position(&self) -> bool {
+        false
+    }
+
+    /// None 表示光标已离开当前显示器或暂时不应显示。
+    fn set_remote_cursor_position(&mut self, _position: Option<RemoteCursorPosition>) {}
 
     /// 主机光标的形状变了。`source_width_px` 是被串流的显示器的像素宽度，
     /// 后端据此把光标缩放到和画面一致的大小。

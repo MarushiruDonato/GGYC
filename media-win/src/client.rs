@@ -87,6 +87,7 @@ const WM_APP_HOTKEY: u32 = WM_APP + 5;
 /// 后台绘制线程合成好了工具条 / 状态角标的新一帧，交给窗口线程贴上去（`UpdateLayeredWindow`）。
 const WM_APP_PRESENT: u32 = WM_APP + 6;
 const WM_APP_ACTIVATE: u32 = WM_APP + 7;
+const WM_APP_CURSOR_POSITION: u32 = WM_APP + 8;
 const HOTKEY_CONTROL: usize = 1;
 const HOTKEY_FULLSCREEN: usize = 2;
 const HOTKEY_QUIT: usize = 3;
@@ -348,6 +349,10 @@ struct Shared {
     hcursor: AtomicUsize,
     system_cursor: AtomicUsize,
     cursor_visible: AtomicBool,
+    /// 仅观看时的远端光标，独立于本机鼠标和视频解码器。
+    view_cursor_hwnd: AtomicUsize,
+    view_cursor_position: Mutex<Option<stream_client::RemoteCursorPosition>>,
+    view_cursor_frame: Mutex<Option<view_cursor::Frame>>,
     title: Mutex<String>,
     keyboard: Mutex<KeyboardState>,
     shortcut_prefix: AtomicU8,
@@ -614,6 +619,7 @@ impl Shared {
     fn set_control(&self, on: bool) {
         diag::log!("win-client: control {}", if on { "on" } else { "off" });
         self.control.store(on, Ordering::Relaxed);
+        *self.view_cursor_position.lock() = None;
         if !on {
             self.keyboard.lock().on_control_disabled();
             self.send(InputEvent::ReleaseAll);
@@ -782,6 +788,7 @@ impl Shared {
     }
 
     fn sync_overlays(&self) {
+        self.sync_view_cursor();
         // 浮层是独立的弹出窗口，不应在主窗口尚未显示时弹出来。
         if unsafe { IsWindowVisible(self.hwnd()) } == 0 {
             return;
@@ -1049,6 +1056,7 @@ impl Shared {
 }
 
 mod overlay_worker;
+mod view_cursor;
 use overlay_worker::{OverlayWorker, RenderJob};
 
 fn overlay_scale(shared: &Shared) -> f32 {
@@ -1099,13 +1107,15 @@ fn refresh_cursor(shared: &Shared) {
     }
 }
 
-fn make_cursor(shape: &CursorShape, scale: f64) -> usize {
-    if !shape.is_valid() {
-        return 0;
-    }
+fn cursor_size(shape: &CursorShape, scale: f64) -> (usize, usize) {
+    let limit = usize::from(stream_proto::cursor::MAX_CURSOR_SIZE);
+    let scaled = |side: u16| ((f64::from(side) * scale).round() as usize).clamp(1, limit);
+    (scaled(shape.width), scaled(shape.height))
+}
+
+/// 本机鼠标和观看浮层共用同一套按透明度加权的双线性缩放。
+fn cursor_bitmap(shape: &CursorShape, dw: usize, dh: usize) -> Vec<u8> {
     let (sw, sh) = (usize::from(shape.width), usize::from(shape.height));
-    let dw = ((sw as f64 * scale).round() as usize).clamp(1, 256);
-    let dh = ((sh as f64 * scale).round() as usize).clamp(1, 256);
     let mut bgra = vec![0u8; dw * dh * 4];
     let sample = |x: usize, y: usize| -> [f64; 4] {
         let i = (y.min(sh - 1) * sw + x.min(sw - 1)) * 4;
@@ -1140,6 +1150,15 @@ fn make_cursor(shape: &CursorShape, scale: f64) -> usize {
             bgra[o + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
+    bgra
+}
+
+fn make_cursor(shape: &CursorShape, scale: f64) -> usize {
+    if !shape.is_valid() {
+        return 0;
+    }
+    let (dw, dh) = cursor_size(shape, scale);
+    let bgra = cursor_bitmap(shape, dw, dh);
     unsafe {
         let mut bmi: BITMAPINFO = std::mem::zeroed();
         bmi.bmiHeader = BITMAPINFOHEADER {
@@ -1558,7 +1577,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let tb = shared.toolbar_hwnd.swap(0, Ordering::Relaxed) as HWND;
             let st = shared.stats_hwnd.swap(0, Ordering::Relaxed) as HWND;
             let hd = shared.handle_hwnd.swap(0, Ordering::Relaxed) as HWND;
+            let cursor = shared.view_cursor_hwnd.swap(0, Ordering::Relaxed) as HWND;
             unsafe {
+                if !cursor.is_null() {
+                    DestroyWindow(cursor);
+                }
                 if !hd.is_null() {
                     DestroyWindow(hd);
                 }
@@ -1574,6 +1597,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_DESTROY => {
             shared.hwnd.store(0, Ordering::Relaxed);
+            shared.view_cursor_hwnd.store(0, Ordering::Relaxed);
+            *shared.view_cursor_frame.lock() = None;
             let old = shared.hcursor.swap(0, Ordering::Relaxed);
             unsafe {
                 if old != 0 {
@@ -1728,6 +1753,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_APP_CURSOR => {
             shared.rebuild_cursor();
+            *shared.view_cursor_frame.lock() = None;
+            shared.sync_view_cursor();
+            return 0;
+        }
+        WM_APP_CURSOR_POSITION => {
+            shared.sync_view_cursor();
             return 0;
         }
         WM_APP_TITLE => {
@@ -2091,6 +2122,7 @@ fn ui_thread(
         let tb_cls = wide("GgycToolbarOverlay");
         let st_cls = wide("GgycStatsOverlay");
         let hd_cls = wide("GgycToolbarHandle");
+        let cursor_cls = wide("GgycViewCursor");
 
         #[allow(clippy::manual_dangling_ptr)] // 这里是 MAKEINTRESOURCE(1)：资源 ID 1，不是悬垂指针，不能换成 dangling()
         let big_icon = LoadImageW(
@@ -2135,6 +2167,7 @@ fn ui_thread(
                 (&tb_cls, toolbar_proc as _),
                 (&hd_cls, handle_proc as _),
                 (&st_cls, stats_proc as _),
+                (&cursor_cls, DefWindowProcW as _),
             ] {
                 RegisterClassW(&WNDCLASSW {
                     lpfnWndProc: Some(proc),
@@ -2208,6 +2241,20 @@ fn ui_thread(
             null(),
         );
         shared.video_host.store(video_host as usize, Ordering::Relaxed);
+
+        // 放在工具条和状态角标下面，不抢焦点、不参与鼠标命中测试。
+        let cursor_hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            cursor_cls.as_ptr(),
+            null(),
+            WS_POPUP | WS_DISABLED,
+            0, 0, 1, 1,
+            hwnd,
+            null_mut(),
+            hinstance,
+            null(),
+        );
+        shared.view_cursor_hwnd.store(cursor_hwnd as usize, Ordering::Relaxed);
 
         let tb_hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
@@ -2355,6 +2402,9 @@ impl WinSessionHandle {
             hcursor: AtomicUsize::new(0),
             system_cursor: AtomicUsize::new(0),
             cursor_visible: AtomicBool::new(true),
+            view_cursor_hwnd: AtomicUsize::new(0),
+            view_cursor_position: Mutex::new(None),
+            view_cursor_frame: Mutex::new(None),
             title: Mutex::new(title.clone()),
             keyboard: Mutex::new(KeyboardState::default()),
             shortcut_prefix: AtomicU8::new(ShortcutPrefix::default().to_u8()),
@@ -3073,6 +3123,15 @@ impl VideoSink for WinVideoSink {
         }
     }
 
+    fn supports_cursor_position(&self) -> bool {
+        self.shared.view_cursor_hwnd.load(Ordering::Relaxed) != 0
+    }
+
+    fn set_remote_cursor_position(&mut self, position: Option<stream_client::RemoteCursorPosition>) {
+        *self.shared.view_cursor_position.lock() = position;
+        unsafe { PostMessageW(self.shared.hwnd(), WM_APP_CURSOR_POSITION, 0, 0) };
+    }
+
     fn set_remote_cursor(&mut self, shape: &CursorShape, source_width_px: u32) {
         if !shape.is_valid() {
             return;
@@ -3083,6 +3142,7 @@ impl VideoSink for WinVideoSink {
 
     fn set_remote_cursor_visible(&mut self, visible: bool) {
         self.shared.cursor_visible.store(visible, Ordering::Relaxed);
+        unsafe { PostMessageW(self.shared.hwnd(), WM_APP_CURSOR_POSITION, 0, 0) };
         refresh_cursor(&self.shared);
     }
 
@@ -3091,6 +3151,11 @@ impl VideoSink for WinVideoSink {
             return Ok(());
         }
         self.finished = true;
+        // 窗口会跨会话复用，旧连接的光标不能留到重连后（新主机可能只支持内嵌）。
+        *self.shared.view_cursor_position.lock() = None;
+        *self.shared.cursor_src.lock() = None;
+        self.shared.cursor_visible.store(true, Ordering::Relaxed);
+        unsafe { PostMessageW(self.shared.hwnd(), WM_APP_CURSOR, 0, 0) };
         self.audio = None;
         self.clipboard_session = None;
         if let Some(ctrl) = self.shared.clipboard_ctrl.lock().take() {

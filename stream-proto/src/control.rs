@@ -84,9 +84,19 @@ pub enum ControlMessage {
     SetAudio {
         enabled: bool,
     },
-    /// 控制端 → 主机：光标画进视频（true，默认），还是由主机单独下发形状、控制端本地绘制（false）。
+    /// 旧端兼容：仅观看时光标画进视频（true），控制时由控制端本地绘制（false）。
     SetCursorMode {
         embedded: bool,
+    },
+    /// 双方都有 `cursor_position` 时替代 `SetCursorMode`。只切换控制状态，不改采集器。
+    SetControl {
+        enabled: bool,
+    },
+    /// 仅观看时，主机下发光标热点在当前显示器内的物理像素位置。
+    /// 光标离开该屏或位置不可用时为 None。显示器序号沿用 StartStream / SetMonitor，-1 表示主屏。
+    CursorPosition {
+        monitor_index: i32,
+        position: Option<(u32, u32)>,
     },
     /// 主机 → 控制端：光标形状变了（不预乘 RGBA，base64 编码）。只在非内嵌模式下发送。
     CursorShape {
@@ -228,6 +238,23 @@ mod tests {
         capabilities.unicode_input = true;
         let current = serde_json::to_value(&capabilities).unwrap();
         assert!(serde_json::from_value::<Capabilities>(current).unwrap().unicode_input);
+    }
+
+    #[test]
+    fn cursor_position_is_opt_in_in_both_directions() {
+        let mut caps = Capabilities::default();
+        let old = serde_json::to_value(&caps).unwrap();
+        assert!(old.get("cursor_position").is_none());
+        assert!(!serde_json::from_value::<Capabilities>(old).unwrap().cursor_position);
+        caps.cursor_position = true;
+        assert!(serde_json::from_value::<Capabilities>(serde_json::to_value(caps).unwrap()).unwrap().cursor_position);
+        for msg in [
+            ControlMessage::SetControl { enabled: false },
+            ControlMessage::CursorPosition { monitor_index: -1, position: Some((2559, 1439)) },
+            ControlMessage::CursorPosition { monitor_index: 1, position: None },
+        ] {
+            assert_eq!(serde_json::from_slice::<ControlMessage>(&serde_json::to_vec(&msg).unwrap()).unwrap(), msg);
+        }
     }
 
     /// 旧版控制端的 `Hello` 没有控制链：照样能解析（不做回环检测）；带控制链的能原样往返。

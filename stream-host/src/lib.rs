@@ -6,6 +6,7 @@ use stream_proto::{CursorShape, InputEvent, MonitorInfo, VideoProfile};
 use tokio::sync::mpsc;
 
 pub mod clipboard;
+mod cursor;
 pub mod rate;
 pub mod session;
 mod video_recovery;
@@ -76,6 +77,9 @@ impl Default for CaptureConfig {
         }
     }
 }
+
+/// 虚拟桌面上的光标热点（物理像素）。位置只保留最新值，不挤占形状 / 显隐的可靠队列。
+pub type CursorPositionSender = tokio::sync::watch::Sender<Option<(i32, i32)>>;
 
 /// 主机光标的变化：形状变了，或被应用隐藏 / 重新显示。
 #[derive(Debug, Clone)]
@@ -202,9 +206,19 @@ pub trait VideoPipelineFactory: Send + Sync {
         None
     }
 
-    /// 开始监视光标：立刻发送当前形状与显隐，之后只在变化时发送。丢弃返回值即停止。
+    /// 能否提供光标位置。支持时，显示布局指纹须按显示器序号排列，主屏在首位。
+    fn supports_cursor_position(&self) -> bool {
+        false
+    }
+
+    /// 开始监视光标：立刻发送当前形状与显隐，之后只在变化时发送。
+    /// 如果双方支持位置同步，另通过 `position` 提供当前光标热点的虚拟桌面坐标。丢弃返回值即停止。
     /// 返回 None 表示这个后端不支持单独下发光标（控制端只能看画进视频里的光标）。
-    fn watch_cursor(&self, _tx: mpsc::Sender<CursorUpdate>) -> Option<Box<dyn Send>> {
+    fn watch_cursor(
+        &self,
+        _tx: mpsc::Sender<CursorUpdate>,
+        _position: Option<CursorPositionSender>,
+    ) -> Option<Box<dyn Send>> {
         None
     }
 

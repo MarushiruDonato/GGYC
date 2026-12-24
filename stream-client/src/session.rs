@@ -19,7 +19,7 @@ use stream_proto::{
 };
 use tokio::sync::{Notify, mpsc};
 
-use crate::{HudSnapshot, RouteKind, UiAction, VideoSink, playout::PlayoutClock};
+use crate::{HudSnapshot, RemoteCursorPosition, RouteKind, UiAction, VideoSink, playout::PlayoutClock};
 
 /// 心跳与对时探测共用这个节拍（需求：两者都是每 500ms 一次）
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
@@ -139,12 +139,7 @@ pub struct ClientSessionSummary {
 
 /// 根据主机当前显示器的物理像素高度，挑出不超过它的最高支持档位（避免把小屏幕放大后再传）。
 pub fn follow_host_height(monitors: &[MonitorInfo], active_monitor: i32) -> u16 {
-    let target = monitors
-        .iter()
-        .find(|m| i64::from(m.index) == i64::from(active_monitor))
-        .or_else(|| monitors.iter().find(|m| m.is_primary))
-        .or_else(|| monitors.first())
-        .map_or(1080, |m| m.height);
+    let target = source_monitor(monitors, active_monitor).map_or(1080, |m| m.height);
     if target >= 2160 {
         2160
     } else if target >= 1440 {
@@ -156,14 +151,31 @@ pub fn follow_host_height(monitors: &[MonitorInfo], active_monitor: i32) -> u16 
     }
 }
 
-/// 被串流的显示器的像素宽度（序号 -1 表示主屏）；用于把远端光标缩放到和画面一致。
-fn source_width_px(monitors: &[MonitorInfo], active_monitor: i32) -> u32 {
+/// 被串流的显示器，序号 -1 表示主屏。
+fn source_monitor(monitors: &[MonitorInfo], active_monitor: i32) -> Option<&MonitorInfo> {
     monitors
         .iter()
         .find(|m| i64::from(m.index) == i64::from(active_monitor))
         .or_else(|| monitors.iter().find(|m| m.is_primary))
         .or_else(|| monitors.first())
-        .map_or(0, |m| m.width)
+}
+
+/// 与主机 resolve_monitor 一致，失效的序号会回退到 -1。否则主机发来的主屏
+/// 光标位置会被误当成切屏前的旧消息。
+fn requested_monitor(monitors: &[MonitorInfo], index: i32) -> i32 {
+    if monitors.iter().any(|m| i64::from(m.index) == i64::from(index)) { index } else { -1 }
+}
+
+fn source_width_px(monitors: &[MonitorInfo], active_monitor: i32) -> u32 {
+    source_monitor(monitors, active_monitor).map_or(0, |m| m.width)
+}
+
+fn control_message(enabled: bool, cursor_position: bool) -> ControlMessage {
+    if cursor_position {
+        ControlMessage::SetControl { enabled }
+    } else {
+        ControlMessage::SetCursorMode { embedded: !enabled }
+    }
 }
 
 fn codec_list(codecs: &[Codec]) -> String {
@@ -687,6 +699,7 @@ async fn run_session(
     let client_caps = Capabilities {
         codecs: sink.supported_codecs(),
         clipboard: opts.allow_clipboard && sink.supports_clipboard(),
+        cursor_position: sink.supports_cursor_position(),
         platform: std::env::consts::OS.into(),
         ..opts.capabilities.clone()
     };
@@ -749,7 +762,7 @@ async fn run_session(
         active_profile.fps = fps;
     }
     if opts.desired_monitor != -1 {
-        active_monitor = opts.desired_monitor;
+        active_monitor = requested_monitor(&monitors, opts.desired_monitor);
     }
     let mut follow_host = opts.follow_host_resolution;
     if follow_host {
@@ -801,11 +814,9 @@ async fn run_session(
         diag::log!("client: audio offset {audio_offset_ms:+} ms");
     }
     sink.set_audio_offset(audio_offset_ms);
-    // 光标模式也在开流前告诉主机：界面在绑定窗口时就排了一个 SetControl，以前开流后才发，
-    // 第一条管线先把光标画进视频、几十毫秒后再关掉。2026-12-11 GUOSHUCHENG（3060 Laptop，
-    // 系统服务身份 + DXGI 采集）上每次连接的第一条管线都在画光标时 GPU 挂起
-    // （NV_ENC_ERR_INVALID_DEVICE / DXGI_ERROR_DEVICE_HUNG），等驱动恢复黑屏约 3.5 秒；
-    // 之后重建的管线一开始就不画光标，从没出过事。其余排好的动作开流后照常处理。
+    // 在开流前就告知主机初始控制状态。旧版依靠它避免第一条管线先画光标再关掉。
+    // GUOSHUCHENG 的两次 DXGI / NVENC 设备挂起与切回内嵌光标时间吻合，具体触发点未确认。
+    // 双方支持位置同步时，从建管线开始就不画光标，切到仅观看也不改变采集器属性。
     early_actions.extend(std::iter::from_fn(|| sink.poll_ui_action()));
     if early_actions.contains(&UiAction::Quit) {
         let _ = ctrl_tx.finish();
@@ -818,9 +829,12 @@ async fn run_session(
         UiAction::SetControl(on) => Some(*on),
         _ => None,
     });
-    if let Some(on) = initial_control {
-        write_control(&mut ctrl_tx, &ControlMessage::SetCursorMode { embedded: !on }).await?;
+    let cursor_position = client_caps.cursor_position && host_caps.cursor_position;
+    let mut control_enabled = initial_control.unwrap_or(false);
+    if initial_control.is_some() || cursor_position {
+        write_control(&mut ctrl_tx, &control_message(control_enabled, cursor_position)).await?;
     }
+    diag::log!("client: independent cursor position={cursor_position}");
     early_actions.retain(|a| !matches!(a, UiAction::SetControl(_)));
     let (clipboard_ctrl, _clipboard_task) = if client_caps.clipboard
         && host_caps.clipboard
@@ -829,7 +843,7 @@ async fn run_session(
         let (ctrl, task) = crate::clipboard::spawn_client_clipboard(
             conn.clone(),
             clip_session,
-            initial_control.unwrap_or(false),
+            control_enabled,
         );
         (Some(ctrl), Some(task))
     } else {
@@ -1021,6 +1035,9 @@ async fn run_session(
                     Some(Ok(ControlMessage::HostState { monitors, active_monitor: am, .. })) => {
                         monitors_list = monitors;
                         active_monitor = am;
+                        if cursor_position {
+                            sink.set_remote_cursor_position(None);
+                        }
                         if follow_host {
                             let height = follow_host_height(&monitors_list, active_monitor);
                             if height != active_profile.height {
@@ -1045,6 +1062,16 @@ async fn run_session(
                     }
                     Some(Ok(ControlMessage::CursorVisible { visible })) => {
                         sink.set_remote_cursor_visible(visible);
+                    }
+                    Some(Ok(ControlMessage::CursorPosition { monitor_index, position }))
+                        if cursor_position && !control_enabled && monitor_index == active_monitor => {
+                        let point = position.and_then(|(x, y)| {
+                            let m = source_monitor(&monitors_list, active_monitor)?;
+                            (x < m.width && y < m.height).then_some(RemoteCursorPosition {
+                                x, y, source_width: m.width, source_height: m.height,
+                            })
+                        });
+                        sink.set_remote_cursor_position(point);
                     }
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break,
@@ -1267,8 +1294,12 @@ async fn run_session(
                             }
                         }
                         UiAction::SetMonitor(monitor_index) => {
+                            let monitor_index = requested_monitor(&monitors_list, monitor_index);
                             if monitor_index != active_monitor {
                                 active_monitor = monitor_index;
+                                if cursor_position {
+                                    sink.set_remote_cursor_position(None);
+                                }
                                 let _ = write_control(&mut ctrl_tx, &ControlMessage::SetMonitor { monitor_index }).await;
                                 if follow_host {
                                     let target_h = follow_host_height(&monitors_list, active_monitor);
@@ -1288,8 +1319,11 @@ async fn run_session(
                             }
                         }
                         UiAction::SetControl(on) => {
-                            // 控制时本地绘制光标（没有视频延迟），仅观看时让主机把光标画进视频
-                            let _ = write_control(&mut ctrl_tx, &ControlMessage::SetCursorMode { embedded: !on }).await;
+                            control_enabled = on;
+                            if cursor_position {
+                                sink.set_remote_cursor_position(None);
+                            }
+                            let _ = write_control(&mut ctrl_tx, &control_message(on, cursor_position)).await;
                             if let Some(ctrl) = clipboard_ctrl.as_ref() {
                                 ctrl.set_control(on);
                             }

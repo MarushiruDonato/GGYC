@@ -97,11 +97,16 @@ impl VideoPipelineFactory for WinPipelineFactory {
         }
     }
 
+    fn supports_cursor_position(&self) -> bool {
+        true
+    }
+
     fn watch_cursor(
         &self,
         tx: tokio::sync::mpsc::Sender<stream_host::CursorUpdate>,
+        position: Option<stream_host::CursorPositionSender>,
     ) -> Option<Box<dyn Send>> {
-        Some(Box::new(crate::cursor::watch_cursor(tx)))
+        Some(Box::new(crate::cursor::watch_cursor(tx, position)?))
     }
 
     fn create_clipboard_session(&self) -> Option<Box<dyn stream_host::HostClipboardSession>> {

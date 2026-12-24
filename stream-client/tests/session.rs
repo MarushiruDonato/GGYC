@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 use anyhow::Result;
-use stream_client::{ClientOptions, DecodeSample, UiAction, VideoSink, run_client_session};
+use stream_client::{ClientOptions, DecodeSample, RemoteCursorPosition, UiAction, VideoSink, run_client_session};
 use stream_proto::{
     Capabilities, Codec, CompletedFrame, ControlMessage, LanServer, MonitorInfo, Quality, VideoProfile,
     connect_lan, packetize_frame, read_control, write_control,
@@ -33,6 +33,9 @@ impl VideoSink for Sink {
     }
 
     fn supported_codecs(&self) -> Vec<Codec> { vec![Codec::H264, Codec::Hevc] }
+
+    // The host in these tests lacks position support. It must only see the legacy cursor message.
+    fn supports_cursor_position(&self) -> bool { true }
 
     fn push_encoded(&mut self, frame: &CompletedFrame) -> Result<()> {
         assert_eq!(frame.codec, Codec::Hevc);
@@ -137,6 +140,99 @@ async fn session_preserves_negotiation_and_counts_a_sample_delivered_only_on_fin
         assert_eq!(result.frames_delivered, 1);
         assert_eq!(result.frames_decoded, 1);
         assert_eq!(result.decode_ms_median, Some(3.25));
+        conn.closed().await;
+    };
+    tokio::time::timeout(Duration::from_secs(6), async { tokio::join!(server, client) }).await.unwrap();
+}
+
+#[tokio::test]
+async fn negotiated_cursor_only_displays_current_monitor_positions_while_watching() {
+    struct CursorSink {
+        actions: VecDeque<UiAction>,
+        next: VecDeque<UiAction>,
+        positions: Vec<Option<RemoteCursorPosition>>,
+    }
+
+    impl VideoSink for CursorSink {
+        fn supports_cursor_position(&self) -> bool { true }
+        fn poll_ui_action(&mut self) -> Option<UiAction> { self.actions.pop_front() }
+        fn push_encoded(&mut self, _: &CompletedFrame) -> Result<()> { unreachable!() }
+        fn drain_decode_samples(&mut self) -> Vec<DecodeSample> { Vec::new() }
+        fn set_remote_cursor_position(&mut self, point: Option<RemoteCursorPosition>) {
+            self.positions.push(point);
+        }
+        fn set_remote_cursor_visible(&mut self, _: bool) {
+            // The server uses visibility messages as barriers after each batch of positions.
+            self.actions.push_back(self.next.pop_front().unwrap());
+        }
+        fn finish(&mut self) -> Result<()> {
+            assert!(self.next.is_empty());
+            assert_eq!(self.positions, vec![
+                Some(RemoteCursorPosition { x: 100, y: 50, source_width: 1920, source_height: 1080 }),
+                None, // outside the first screen
+                None, // control on
+                None, // control off
+                None, // monitor switch
+                Some(RemoteCursorPosition { x: 500, y: 2000, source_width: 1440, source_height: 2560 }),
+                None, // pointer left that screen
+            ]);
+            Ok(())
+        }
+    }
+
+    let host = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let server = async {
+        let conn = host.accept().await.unwrap().await.unwrap();
+        let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
+        let ControlMessage::Hello { capabilities, .. } = read_control(&mut rx).await.unwrap() else { panic!() };
+        assert!(capabilities.cursor_position);
+        let mut reply = state(1080);
+        if let ControlMessage::HostState { monitors, capabilities, .. } = &mut reply {
+            capabilities.cursor_position = true;
+            monitors.push(MonitorInfo { index: 1, name: "Portrait".into(), width: 1440, height: 2560, is_primary: false });
+        }
+        write_control(&mut tx, &reply).await.unwrap();
+        let point = |monitor_index, position| ControlMessage::CursorPosition { monitor_index, position };
+        let mut step = 0;
+        loop {
+            let messages = match read_control(&mut rx).await.unwrap() {
+                ControlMessage::SetCursorMode { .. } => panic!("must not ask the capture pipeline to draw a cursor"),
+                ControlMessage::SetControl { enabled: false } if step == 0 => vec![],
+                ControlMessage::StartStream { monitor_index: -1, .. } if step == 1 => vec![
+                    point(-1, Some((100, 50))),
+                    point(-1, Some((1920, 0))),
+                ],
+                ControlMessage::SetControl { enabled: true } if step == 2 => vec![point(-1, Some((22, 36)))],
+                ControlMessage::SetControl { enabled: false } if step == 3 => vec![point(1, Some((1, 1)))],
+                ControlMessage::SetMonitor { monitor_index: 1 } if step == 4 => vec![
+                    point(-1, Some((12, 34))), // stale position from the previous screen
+                    point(1, Some((500, 2000))),
+                    point(1, None),
+                ],
+                ControlMessage::StopStream if step == 5 => break,
+                ControlMessage::Heartbeat { .. } | ControlMessage::RequestKeyframe => continue,
+                msg => panic!("unexpected message at step {step}: {msg:?}"),
+            };
+            for msg in messages {
+                write_control(&mut tx, &msg).await.unwrap();
+            }
+            if step > 0 {
+                write_control(&mut tx, &ControlMessage::CursorVisible { visible: true }).await.unwrap();
+            }
+            step += 1;
+        }
+    };
+    let client = async {
+        let (_ep, conn) = connect_lan(host.local_addr()).await.unwrap();
+        let sink = CursorSink {
+            actions: VecDeque::from([UiAction::SetControl(false)]),
+            next: VecDeque::from([UiAction::SetControl(true), UiAction::SetControl(false), UiAction::SetMonitor(1), UiAction::Quit]),
+            positions: Vec::new(),
+        };
+        // Saved screen no longer connected. The host falls back to -1 (primary).
+        let opts = ClientOptions { desired_monitor: 7, ..Default::default() };
+        let result = run_client_session(conn.clone(), Box::new(sink), opts).await.unwrap();
+        assert!(result.user_closed);
         conn.closed().await;
     };
     tokio::time::timeout(Duration::from_secs(6), async { tokio::join!(server, client) }).await.unwrap();

@@ -1,7 +1,7 @@
-//! 读取 Windows 当前光标的形状，并监视形状与显隐变化。
+//! 读取 Windows 当前光标的形状，并监视形状、位置与显隐变化。
 //!
 //! 控制端在本地绘制光标时，主机不再把光标画进视频，而是把形状单独发过去；
-//! 这样光标跟着控制端自己的鼠标走，没有视频那一段延迟。
+//! 控制时跟着控制端自己的鼠标走，观看时使用主机发送的远端位置。
 
 use std::{
     mem::size_of,
@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use stream_host::CursorUpdate;
+use stream_host::{CursorPositionSender, CursorUpdate};
 use stream_proto::{CursorShape, SystemCursor};
 use tokio::sync::mpsc;
 use windows_sys::Win32::{
@@ -34,6 +34,8 @@ use windows_sys::Win32::{
 const CURSOR_SHOWING: u32 = 0x1;
 /// 轮询间隔：光标形状变化（比如移到输入框上变成 I 形）最多晚这么久发出去
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
+/// 仅观看时每秒最多下发约 60 次位置，停下即不再发送。
+const POSITION_INTERVAL: Duration = Duration::from_millis(16);
 
 /// 把一张位图读成自上而下的 32 位 BGRA 像素。
 fn read_bitmap(hbm: HBITMAP) -> Option<(usize, usize, Vec<u8>)> {
@@ -394,8 +396,11 @@ impl Drop for CursorWatcher {
     }
 }
 
-/// 启动光标监视线程：立刻发送当前的形状与显隐，之后只在变化时发送。
-pub fn watch_cursor(tx: mpsc::Sender<CursorUpdate>) -> CursorWatcher {
+/// 启动光标监视线程：立刻发送当前状态，之后只在变化时发送。
+pub fn watch_cursor(
+    tx: mpsc::Sender<CursorUpdate>,
+    position: Option<CursorPositionSender>,
+) -> Option<CursorWatcher> {
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
     let spawned = std::thread::Builder::new()
@@ -406,14 +411,27 @@ pub fn watch_cursor(tx: mpsc::Sender<CursorUpdate>) -> CursorWatcher {
             let mut last_handle: usize = 0;
             let mut last_scale: u16 = 0;
             let mut last_showing: Option<bool> = None;
+            let mut next_position = std::time::Instant::now();
             while !thread_stop.load(Ordering::Relaxed) {
                 // 跟到当前输入桌面，锁屏、UAC 确认框时也读得到那边的光标（只有 SYSTEM 身份切得过去）
                 crate::desktop::follow_input_desktop(false);
                 let mut ci: CURSORINFO = unsafe { std::mem::zeroed() };
                 ci.cbSize = size_of::<CURSORINFO>() as u32;
-                // 切到安全桌面（UAC、锁屏）时会失败，等它恢复即可
-                if unsafe { GetCursorInfo(&mut ci) } != 0 {
-                    let showing = ci.flags & CURSOR_SHOWING != 0;
+                // 切到安全桌面时可能暂时读不到光标，先隐藏，避免停在上一桌面的位置。
+                let available = unsafe { GetCursorInfo(&mut ci) } != 0;
+                let showing = available && ci.flags & CURSOR_SHOWING != 0;
+                if let Some(position) = &position
+                    && std::time::Instant::now() >= next_position
+                {
+                    next_position = std::time::Instant::now() + POSITION_INTERVAL;
+                    let point = showing.then_some((ci.ptScreenPos.x, ci.ptScreenPos.y));
+                    position.send_if_modified(|old| {
+                        let changed = *old != point;
+                        *old = point;
+                        changed
+                    });
+                }
+                if available {
                     let handle = ci.hCursor as usize;
                     // 光标移到缩放比例不同的显示器上时，句柄不变但显示大小变了，也要重发
                     if sampled.elapsed() >= Duration::from_secs(2) {
@@ -448,9 +466,10 @@ pub fn watch_cursor(tx: mpsc::Sender<CursorUpdate>) -> CursorWatcher {
             }
         });
     if let Err(err) = spawned {
-        eprintln!("host: 启动光标监视线程失败: {err}");
+        diag::warn!("host: 启动光标监视线程失败: {err}");
+        return None;
     }
-    CursorWatcher { stop }
+    Some(CursorWatcher { stop })
 }
 
 #[cfg(test)]

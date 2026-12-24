@@ -192,13 +192,35 @@ pub struct Composed {
 unsafe impl Send for Composed {}
 
 impl Composed {
+    /// 将光标的不预乘 BGRA 转成分层窗口使用的预乘位图。只在形状或缩放改变时创建。
+    pub fn cursor(width: i32, height: i32, bgra: &[u8]) -> Option<Self> {
+        let max = i32::from(stream_proto::cursor::MAX_CURSOR_SIZE);
+        if !(1..=max).contains(&width) || !(1..=max).contains(&height)
+            || bgra.len() != (width * height * 4) as usize
+        {
+            return None;
+        }
+        let mut dib = unsafe { Dib::new(null_mut(), width, height) }?;
+        for (src, dst) in bgra.as_chunks::<4>().0.iter().zip(dib.pixels().as_chunks_mut::<4>().0) {
+            for c in 0..3 {
+                dst[c] = ((u16::from(src[c]) * u16::from(src[3]) + 127) / 255) as u8;
+            }
+            dst[3] = src[3];
+        }
+        Some(Self { dib })
+    }
+
     /// 贴到分层窗口上。`opacity` 是整个窗口再乘的不透明度（动画用，255 为不变）。在窗口所属线程上调用。
     pub fn apply(&self, hwnd: HWND, opacity: u8) {
-        if hwnd.is_null() {
-            return;
-        }
         let size = SIZE { cx: self.dib.w, cy: self.dib.h };
-        let origin = POINT { x: 0, y: 0 };
+        self.apply_area(hwnd, opacity, None, POINT { x: 0, y: 0 }, size);
+    }
+
+    /// 光标靠近画面边沿时只贴出落在画面内的部分；位置和裁剪同时生效。
+    pub fn apply_area(&self, hwnd: HWND, opacity: u8, dest: Option<POINT>, origin: POINT, size: SIZE) -> bool {
+        if hwnd.is_null() {
+            return false;
+        }
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
@@ -207,8 +229,10 @@ impl Composed {
         };
         unsafe {
             let screen = GetDC(null_mut());
-            UpdateLayeredWindow(hwnd, screen, null(), &size, self.dib.dc, &origin, 0, &blend, ULW_ALPHA);
+            let at = dest.as_ref().map_or(null(), std::ptr::from_ref);
+            let ok = UpdateLayeredWindow(hwnd, screen, at, &size, self.dib.dc, &origin, 0, &blend, ULW_ALPHA);
             ReleaseDC(null_mut(), screen);
+            ok != 0
         }
     }
 }
@@ -406,7 +430,51 @@ pub fn set_opacity(hwnd: HWND, opacity: u8) {
 
 #[cfg(test)]
 mod tests {
-    use super::rounded_coverage;
+    use super::{Composed, rounded_coverage};
+
+    #[test]
+    fn cursor_bitmap_is_premultiplied_in_the_offscreen_dib() {
+        let pixels = [30, 80, 255, 128, 255, 20, 50, 0, 15, 25, 35, 255];
+        let mut image = Composed::cursor(3, 1, &pixels).unwrap();
+        assert_eq!(image.dib.pixels(), [15, 40, 128, 128, 0, 0, 0, 0, 15, 25, 35, 255]);
+        assert!(Composed::cursor(3, 2, &pixels).is_none());
+        assert!(Composed::cursor(0, 0, &[]).is_none());
+    }
+
+    /// 使用副屏上的隐藏窗口验证真实的 UpdateLayeredWindow 裁剪，不显示窗口或接收输入。
+    #[test]
+    fn cursor_layer_crops_without_showing_or_activating_the_window() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::{
+            Foundation::{POINT, RECT, SIZE},
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowRect, IsWindowVisible,
+                WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+            },
+        };
+
+        let Some((left, top, _, _)) = crate::displays::monitor_rects().get(1).copied() else {
+            return;
+        };
+        let dest = POINT { x: left + 32, y: top + 32 };
+        let image = Composed::cursor(32, 32, &[255; 32 * 32 * 4]).unwrap();
+        let mut rect: RECT = unsafe { std::mem::zeroed() };
+        let (applied, positioned, hidden) = unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                windows_sys::core::w!("STATIC"), null(), WS_POPUP | WS_DISABLED,
+                dest.x, dest.y, 1, 1, null_mut(), null_mut(), null_mut(), null(),
+            );
+            assert!(!hwnd.is_null());
+            let applied = image.apply_area(hwnd, 255, Some(dest), POINT { x: 7, y: 8 }, SIZE { cx: 25, cy: 24 });
+            let positioned = GetWindowRect(hwnd, &mut rect) != 0;
+            let hidden = IsWindowVisible(hwnd) == 0 && GetForegroundWindow() != hwnd;
+            DestroyWindow(hwnd);
+            (applied, positioned, hidden)
+        };
+        assert!(applied && positioned && hidden);
+        assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (dest.x, dest.y, dest.x + 25, dest.y + 24));
+    }
 
     #[test]
     fn coverage_is_full_inside_and_fades_at_corners() {

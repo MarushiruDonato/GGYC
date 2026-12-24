@@ -228,6 +228,9 @@ pub struct Capabilities {
     /// 主机支持接收输入法提交的 Unicode 字符。旧主机只认识 HID，收到新事件会关闭输入流。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unicode_input: bool,
+    /// 双方都支持时，控制和仅观看都在客户端绘制光标。仅观看时主机另外发送光标位置。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cursor_position: bool,
     /// 支持双向按需剪贴板同步（独立 QUIC 双向流 `0x02`/`0x03`）。旧版默认 false。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clipboard: bool,
@@ -298,6 +301,7 @@ impl Default for Capabilities {
             encoders: Vec::new(),
             latency_modes: false,
             unicode_input: false,
+            cursor_position: false,
             platform: String::new(),
             controller_only: false,
             clipboard: false,

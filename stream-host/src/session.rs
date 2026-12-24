@@ -461,7 +461,7 @@ pub struct HostSessionSummary {
     pub heartbeat_pauses: u64,
     /// 收到并注入的键鼠事件数
     pub input_events: u64,
-    /// 单独下发给控制端的光标形状 / 显隐更新数
+    /// 单独下发给控制端的光标形状、位置与显隐更新数
     pub cursor_updates_sent: u64,
     /// 发出的音频帧数（每帧 10 ms）
     pub audio_packets_sent: u64,
@@ -702,6 +702,7 @@ pub async fn run_host_session_with(
         encoders: factory.encoders(),
         latency_modes: true,
         unicode_input: injector.as_ref().is_some_and(|i| i.supports_unicode_input()),
+        cursor_position: config.source == CaptureSource::Desktop && factory.supports_cursor_position(),
         clipboard: clipboard_session.is_some(),
         platform: std::env::consts::OS.into(),
         controller_only: false,
@@ -903,7 +904,10 @@ pub async fn run_host_session_with(
         None
     };
 
-    let mut cursor_requested = false;
+    // 双方都支持位置同步时，开流前就禁用采集器的光标合成，切换控制也不再碰 DXGI。
+    let cursor_position = client_caps.cursor_position && host_caps.cursor_position;
+    let mut positions = crate::cursor::CursorPositions::default();
+    let mut cursor_requested = cursor_position;
     let mut cursor_embedded = true;
     let mut cursor_watch = None;
     let mut cursor_rx = mpsc::channel::<CursorUpdate>(1).1;
@@ -1001,8 +1005,12 @@ pub async fn run_host_session_with(
         if streaming && cursor_requested && cursor_watch.is_none() {
             let (tx, rx) = mpsc::channel(8);
             cursor_rx = rx;
-            cursor_watch = factory.watch_cursor(tx);
-            if cursor_watch.is_none() { cursor_requested = false; }
+            let position = cursor_position.then(|| positions.start());
+            cursor_watch = factory.watch_cursor(tx, position);
+            if cursor_watch.is_none() {
+                cursor_requested = false;
+                diag::warn!("host: cursor watcher unavailable, using embedded cursor");
+            }
         } else if !streaming || !cursor_requested {
             cursor_rx.close();
             cursor_watch = None;
@@ -1206,6 +1214,7 @@ pub async fn run_host_session_with(
                         heavy_loss.store(false, Ordering::Relaxed);
                         update_pace(rate.current_kbps(), &rate, 0.0, latency_mode, 0);
                         active_monitor = resolve_monitor(factory.as_ref(), monitor_index);
+                        positions.refresh();
                         streaming = true;
                         paused_by_timeout = false;
                         slot.stop();
@@ -1308,6 +1317,7 @@ pub async fn run_host_session_with(
                         let monitor_index = resolve_monitor(factory.as_ref(), monitor_index);
                         if monitor_index != active_monitor {
                             active_monitor = monitor_index;
+                            positions.refresh();
                             // 新的屏可能接在另一块显卡上（双显卡笔记本的自带屏常在核显上），上一块屏上 WGC
                             // 能用不代表这块也能：重新允许“WGC 起不来就换 DXGI”。以前出过画面就不再回退，
                             // 系统服务里切到核显那块屏会一直重试、画面停在上一块屏（2026-12-11 GUOSHUCHENG）
@@ -1324,9 +1334,16 @@ pub async fn run_host_session_with(
                     Some(ControlMessage::SetAudio { enabled }) => {
                         audio_requested = enabled;
                     }
-                    Some(ControlMessage::SetCursorMode { embedded }) => {
+                    Some(ControlMessage::SetCursorMode { embedded }) if !cursor_position => {
                         cursor_requested = !embedded;
                         control_active.store(!embedded, Ordering::Release);
+                    }
+                    Some(ControlMessage::SetControl { enabled }) if cursor_position => {
+                        control_active.store(enabled, Ordering::Release);
+                        if !enabled {
+                            positions.refresh();
+                        }
+                        diag::log!("host: control={enabled} client_cursor=true");
                     }
                     Some(ControlMessage::RequestKeyframe) => {
                         stat_kf_requests += 1;
@@ -1657,6 +1674,7 @@ pub async fn run_host_session_with(
                     if changed {
                         // 显示器插拔后原序号可能失效；同时把最新列表推给控制端刷新菜单
                         active_monitor = resolve_monitor(factory.as_ref(), active_monitor);
+                        positions.refresh();
                         let _ = write_control(
                             &mut ctrl_tx,
                             &ControlMessage::HostState {
@@ -1689,6 +1707,14 @@ pub async fn run_host_session_with(
                         summary.audio_packets_sent += 1;
                     }
                 }
+            }
+
+            Some(msg) = positions.next(active_monitor, last_layout.as_deref().unwrap_or_default()),
+                if cursor_position && streaming && cursor_watch.is_some() && !control_active.load(Ordering::Acquire) => {
+                if write_control(&mut ctrl_tx, &msg).await.is_err() {
+                    break;
+                }
+                summary.cursor_updates_sent += 1;
             }
 
             Some(update) = cursor_rx.recv(), if streaming && cursor_watch.is_some() => {
@@ -2097,6 +2123,7 @@ mod tests {
         cursor_embedded: Arc<Mutex<Vec<bool>>>,
         created_cursor_embedded: Arc<Mutex<Vec<bool>>>,
         cursor_watchers: Arc<AtomicUsize>,
+        cursor_position: Mutex<Option<crate::CursorPositionSender>>,
         audio_generation: AtomicU64,
         audio_starts: AtomicUsize,
         audio_relays: Arc<Mutex<Vec<bool>>>,
@@ -2150,7 +2177,10 @@ mod tests {
         }
 
         fn display_layout_fingerprint(&self) -> Vec<(isize, i32, i32, i32, i32)> {
-            vec![(self.layout_version.load(Ordering::Relaxed) as isize, 0, 0, 1920, 1080)]
+            vec![
+                (self.layout_version.load(Ordering::Relaxed) as isize, 0, 0, 1920, 1080),
+                (2, -2560, -360, 0, 1080),
+            ]
         }
 
         fn encoders(&self) -> Vec<stream_proto::EncoderOption> {
@@ -2273,7 +2303,15 @@ mod tests {
             Some(Box::new(Guard(stop)))
         }
 
-        fn watch_cursor(&self, tx: mpsc::Sender<CursorUpdate>) -> Option<Box<dyn Send>> {
+        fn supports_cursor_position(&self) -> bool {
+            true
+        }
+
+        fn watch_cursor(
+            &self,
+            tx: mpsc::Sender<CursorUpdate>,
+            position: Option<crate::CursorPositionSender>,
+        ) -> Option<Box<dyn Send>> {
             struct Guard(Arc<AtomicUsize>);
             impl Drop for Guard {
                 fn drop(&mut self) {
@@ -2292,6 +2330,10 @@ mod tests {
             };
             let _ = tx.try_send(CursorUpdate::Shape(shape));
             let _ = tx.try_send(CursorUpdate::Visible(true));
+            if let Some(tx) = &position {
+                tx.send_replace(Some((123, 456)));
+            }
+            *self.cursor_position.lock().unwrap() = position;
             Some(Box::new(Guard(self.cursor_watchers.clone())))
         }
     }
@@ -2915,6 +2957,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn negotiated_cursor_toggles_keep_dxgi_running_and_report_stationary_position() {
+        async fn next(rx: &mut quinn::RecvStream) -> ControlMessage {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let msg = read_control(rx).await.unwrap();
+                    if !matches!(msg, ControlMessage::HostStats { .. }) {
+                        return msg;
+                    }
+                }
+            }).await.expect("光标消息或心跳回复超时")
+        }
+
+        let factory = Arc::new(MockFactory::default());
+        factory.emit_frames.store(true, Ordering::Relaxed);
+        let caps = Capabilities { cursor_position: true, ..Default::default() };
+        let config = HostSessionConfig { capture_api: CaptureApi::Dxgi, ..Default::default() };
+        let (mut c, task, host_caps) = start_with(factory.clone(), config, caps).await;
+        assert!(host_caps.cursor_position);
+        let control = |enabled| ControlMessage::SetControl { enabled };
+        let position = |monitor_index, position| ControlMessage::CursorPosition { monitor_index, position };
+        let start = ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 };
+        // 直接以仅观看进入，也必须从第一帧就禁用采集器的光标合成。
+        write_control(&mut c.tx, &control(false)).await.unwrap();
+        write_control(&mut c.tx, &start).await.unwrap();
+        let initial = [next(&mut c.rx).await, next(&mut c.rx).await, next(&mut c.rx).await];
+        assert!(initial.iter().any(|msg| matches!(msg, ControlMessage::CursorShape { .. })));
+        assert!(initial.contains(&ControlMessage::CursorVisible { visible: true }));
+        assert!(initial.contains(&position(-1, Some((123, 456)))));
+        let movement = factory.cursor_position.lock().unwrap().clone().unwrap();
+        let mut last_frame = None;
+        for seq in 1..=12u64 {
+            write_control(&mut c.tx, &control(true)).await.unwrap();
+            write_control(&mut c.tx, &ControlMessage::Heartbeat { seq }).await.unwrap();
+            assert_eq!(next(&mut c.rx).await, ControlMessage::HeartbeatAck { seq, video_recovering: false });
+            // 控制中不回显位置。奇数轮移动光标，偶数轮保持原位，切回观看都要下发一次。
+            let x = seq.div_ceil(2) as u32;
+            if seq % 2 == 1 {
+                movement.send_replace(Some((x as i32, 500)));
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let dg = c.conn.read_datagram().await.unwrap();
+                    if let Ok(Datagram::VideoShard(shard)) = Datagram::decode(&dg)
+                        && last_frame.is_none_or(|prev| shard.frame_id > prev)
+                    {
+                        last_frame = Some(shard.frame_id);
+                        break;
+                    }
+                }
+            }).await.expect("开关控制后没有新画面");
+            write_control(&mut c.tx, &ControlMessage::Heartbeat { seq }).await.unwrap();
+            assert_eq!(next(&mut c.rx).await, ControlMessage::HeartbeatAck { seq, video_recovering: false });
+            write_control(&mut c.tx, &control(false)).await.unwrap();
+            assert_eq!(next(&mut c.rx).await, position(-1, Some((x, 500))));
+        }
+        assert!(factory.cursor_embedded.lock().unwrap().is_empty());
+        assert_eq!(*factory.created_cursor_embedded.lock().unwrap(), vec![false]);
+        assert_eq!(factory.cursor_watchers.load(Ordering::Relaxed), 1);
+
+        write_control(&mut c.tx, &ControlMessage::SetMonitor { monitor_index: 1 }).await.unwrap();
+        assert_eq!(next(&mut c.rx).await, position(1, None));
+        movement.send_replace(Some((-100, 10)));
+        assert_eq!(next(&mut c.rx).await, position(1, Some((2460, 370))));
+        assert_eq!(*factory.created_cursor_embedded.lock().unwrap(), vec![false, false]);
+        c.conn.close(0u32.into(), b"bye");
+        let summary = task.await.unwrap();
+        assert_eq!(summary.rebuild_count, 1, "只允许切屏重建");
+        assert_eq!(factory.cursor_watchers.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
     async fn cursor_mode_switches_capture_and_sends_shape() {
         async fn next_cursor_msgs(rx: &mut quinn::RecvStream, want: usize) -> Vec<ControlMessage> {
             let mut out = Vec::new();
@@ -2940,7 +3053,7 @@ mod tests {
             factory.created_cursor_embedded.clone(),
             factory.cursor_watchers.clone(),
         );
-        let (mut c, _host) = start(factory, HostSessionConfig::default()).await;
+        let (mut c, _host) = start(factory.clone(), HostSessionConfig::default()).await;
         write_control(
             &mut c.tx,
             &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 },
@@ -2965,6 +3078,7 @@ mod tests {
         .unwrap();
         assert_eq!((shape.width, shape.height, shape.hot_x, shape.scale_percent), (2, 1, 1, 175));
         assert_eq!(msgs[1], ControlMessage::CursorVisible { visible: true });
+        assert!(factory.cursor_position.lock().unwrap().is_none(), "旧版控制端不能收到位置消息");
         assert_eq!(*calls.lock().unwrap(), vec![false]);
         assert_eq!(watchers.load(Ordering::Relaxed), 1);
 
