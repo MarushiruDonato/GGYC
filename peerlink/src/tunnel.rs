@@ -43,6 +43,11 @@ const SIGNAL_TIMEOUT: Duration = Duration::from_secs(20);
 /// 实测单轮成功率只有三成左右，但能通的时候不到一秒就通，所以靠多试几轮把成功率堆上去。
 const MAX_ROUNDS: u32 = 25;
 const ROUNDS_BUDGET: Duration = Duration::from_secs(90);
+/// 靠扫描端口打洞的网络最多打这么多轮：每轮约 10 秒、几千个包，一轮的成功率已经很高，
+/// 多试的意义不大，还会给路由器添负担。
+const MAX_SCAN_ROUNDS: u32 = 3;
+/// 有一轮 IPv6 没连上之后，接下来这么多轮不再试 IPv6，免得每轮都先白等。
+const V6_SKIP_ROUNDS: u32 = 4;
 const CLOSE_NOT_PAIRED: &[u8] = b"not paired";
 const CLOSE_FAILED_PREFIX: &str = "failed: ";
 
@@ -106,6 +111,7 @@ impl SavedHints {
             ips: self.ips.clone(),
             last_port: self.last_port.filter(|_| fresh),
             min_port: self.min_port.filter(|_| fresh),
+            skip_v6: false,
         }
     }
 
@@ -221,6 +227,7 @@ fn observe(connected: Option<SocketAddrV4>, report: Option<&PunchReport>) -> Opt
     let mut ports = None;
     if let Some(side) = report.and_then(|r| r.peer.as_ref()) {
         seen.push(side.public_ip);
+        seen.extend(&side.other_ips);
         // 对方是对称型时端口线索才有意义：映射固定的一方没有"起点"可言，开门方也用不上
         ports = Some(PortsSeen {
             symmetric: side.nat != punch::NatKind::Fixed,
@@ -321,10 +328,11 @@ async fn answer_rounds(
     hints: impl Fn() -> punch::PeerHints,
     remember: impl Fn(&Result<(Tunnel, PunchReport)>),
 ) -> std::result::Result<(Tunnel, PunchReport), String> {
-    let mut rounds = 0u32;
+    let (mut rounds, mut scans) = (0u32, 0u32);
     let mut last_err: Option<anyhow::Error> = None;
     let began = std::time::Instant::now();
-    while rounds < MAX_ROUNDS && began.elapsed() < ROUNDS_BUDGET {
+    // 旧版的发起方不知道要少试几轮，这里替它停下
+    while rounds < MAX_ROUNDS && scans < MAX_SCAN_ROUNDS && began.elapsed() < ROUNDS_BUDGET {
         let wait = SIGNAL_TIMEOUT.min(ROUNDS_BUDGET.saturating_sub(began.elapsed()));
         let Ok(Ok((mut tx, mut rx))) = tokio::time::timeout(wait, conn.accept_bi()).await else { break };
         rounds += 1;
@@ -337,6 +345,7 @@ async fn answer_rounds(
             Ok(done) => return Ok(done),
             Err(err) => {
                 diag::log!("tunnel: punch round={rounds} failed: {err:#}");
+                scans += u32::from(err.downcast_ref::<PunchReport>().is_some_and(|r| r.scan));
                 last_err = Some(err);
             }
         }
@@ -459,6 +468,40 @@ async fn connect_device(
     Ok((device, tunnel, report))
 }
 
+/// 主动一方逐轮打洞的计数。
+struct Rounds {
+    round: u32,
+    scans: u32,
+    max: u32,
+    v6_failed_at: Option<u32>,
+}
+
+impl Rounds {
+    fn new() -> Self {
+        Self { round: 0, scans: 0, max: MAX_ROUNDS, v6_failed_at: None }
+    }
+
+    fn next(&mut self) {
+        self.round += 1;
+    }
+
+    fn skip_v6(&self) -> bool {
+        self.v6_failed_at.is_some_and(|failed| self.round - failed <= V6_SKIP_ROUNDS)
+    }
+
+    /// 记下本轮的结果。
+    fn note(&mut self, scan: bool, v6_failed: bool) {
+        if v6_failed {
+            self.v6_failed_at = Some(self.round);
+        }
+        if scan {
+            self.scans += 1;
+            // 很晚才第一次扫描时，算出来的会超过总轮数
+            self.max = (self.round + MAX_SCAN_ROUNDS - self.scans).min(MAX_ROUNDS);
+        }
+    }
+}
+
 /// 主动的一方：在信令连接上一轮一轮地开流打洞，能重试的失败换端口再试。
 async fn initiate_rounds(
     conn: &Connection,
@@ -469,12 +512,14 @@ async fn initiate_rounds(
     remember: impl Fn(&Result<(Tunnel, PunchReport)>),
 ) -> Result<(Tunnel, PunchReport)> {
     let began = std::time::Instant::now();
-    let mut round = 0u32;
+    let mut rounds = Rounds::new();
     let established = loop {
-        round += 1;
-        sink(Event::PunchRound { round, max: MAX_ROUNDS });
+        rounds.next();
+        let round = rounds.round;
+        sink(Event::PunchRound { round, max: rounds.max });
         diag::log!("tunnel: punch round={round}");
-        let hints = hints();
+        let mut hints = hints();
+        hints.skip_v6 = rounds.skip_v6();
         let attempt = tokio::time::timeout(ROUNDS_BUDGET.saturating_sub(began.elapsed()), async {
             // A busy/unpaired host closes the signaling connection immediately.
             // Don't wait for address discovery or tear down a successful direct
@@ -499,17 +544,18 @@ async fn initiate_rounds(
         diag::log!("tunnel: punch round={round} failed: {err:#}");
         // 只有"地址都交换好了、包没打通"这种情况值得换端口重试；
         // 探测不到公网地址、两边都是对称型之类的结果重试也不会变。
-        let retryable = err
-            .downcast_ref::<PunchReport>()
-            .is_some_and(|r| r.i_open.is_some() && matches!(r.stage, "punch" | "IPv6 direct"));
+        let report = err.downcast_ref::<PunchReport>();
+        let retryable = report.is_some_and(|r| r.i_open.is_some() && matches!(r.stage, "punch" | "IPv6 direct"));
+        rounds.note(report.is_some_and(|r| r.scan), report.is_some_and(|r| r.v6_failed));
+        let max = rounds.max;
         if !retryable
-            || round >= MAX_ROUNDS
+            || round >= max
             || began.elapsed() >= ROUNDS_BUDGET
             || conn.close_reason().is_some()
         {
             break Err(err.context(format!("连续试了 {round} 轮（{} 秒）都没有打通", began.elapsed().as_secs())));
         }
-        sink(Event::Retrying { error: format!("第 {round} 轮没有打通，换端口再试（最多 {MAX_ROUNDS} 轮）") });
+        sink(Event::Retrying { error: format!("第 {round} 轮没有打通，换端口再试（最多 {max} 轮）") });
     };
     match established {
         Ok(done) => {
@@ -750,13 +796,22 @@ mod tests {
 
     fn report(nat: punch::NatKind, ports: Vec<u16>) -> PunchReport {
         PunchReport {
-            peer: Some(punch::PunchSide { public_ip: PEER_IP, ports, nat, local: Vec::new() }),
+            peer: Some(punch::PunchSide { public_ip: PEER_IP, other_ips: Vec::new(), ports, nat, local: Vec::new() }),
             ..Default::default()
         }
     }
 
     fn symmetric(ports: Vec<u16>, connected: Option<u16>) -> PortsSeen {
         PortsSeen { symmetric: true, ports, connected }
+    }
+
+    #[test]
+    fn every_exit_the_peer_reports_is_remembered() {
+        let other = Ipv4Addr::new(198, 51, 100, 9);
+        let mut multi = report(punch::NatKind::Fixed, vec![50_000, 50_000]);
+        multi.peer.as_mut().unwrap().other_ips = vec![other];
+        let (seen, _) = observe(None, Some(&multi)).unwrap();
+        assert_eq!(seen, vec![PEER_IP, other]);
     }
 
     #[test]
@@ -853,6 +908,49 @@ mod tests {
         assert_eq!(ports.connected, None);
     }
 }
+#[cfg(test)]
+mod rounds_tests {
+    use super::*;
+
+    /// 按 `scan(轮次)` 给出的结果一直打到轮数用完，返回一共打了几轮。
+    fn run(scan: impl Fn(u32) -> bool) -> u32 {
+        let mut rounds = Rounds::new();
+        loop {
+            rounds.next();
+            rounds.note(scan(rounds.round), false);
+            assert!(rounds.max <= MAX_ROUNDS, "第 {} 轮后 max={}", rounds.round, rounds.max);
+            if rounds.round >= rounds.max {
+                return rounds.round;
+            }
+        }
+    }
+
+    #[test]
+    fn scanning_limits_the_number_of_rounds() {
+        assert_eq!(run(|_| false), MAX_ROUNDS);
+        assert_eq!(run(|_| true), MAX_SCAN_ROUNDS);
+        // 中间夹一轮没扫描的，扫描的轮数仍然补足
+        assert_eq!(run(|round| round != 2), MAX_SCAN_ROUNDS + 1);
+        // 快到上限才第一次扫描，也不能超过总轮数
+        assert_eq!(run(|round| round >= 24), MAX_ROUNDS);
+    }
+
+    #[test]
+    fn a_failed_ipv6_round_skips_the_next_few() {
+        let mut rounds = Rounds::new();
+        rounds.next();
+        assert!(!rounds.skip_v6());
+        rounds.note(false, true);
+        for _ in 0..V6_SKIP_ROUNDS {
+            rounds.next();
+            assert!(rounds.skip_v6(), "第 {} 轮", rounds.round);
+            rounds.note(false, false);
+        }
+        rounds.next();
+        assert!(!rounds.skip_v6(), "第 {} 轮", rounds.round);
+    }
+}
+
 #[cfg(test)]
 mod attempt_tests {
     use super::*;

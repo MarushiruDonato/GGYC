@@ -2321,6 +2321,7 @@ impl Backend {
                     if matches!(remote, ConnectTarget::Device { .. }) {
                         handle_c.set_connecting(ConnectStep::Contacting, None, "正在检查局域网直连…".to_string());
                     }
+                    let max_rounds = std::sync::atomic::AtomicU32::new(0);
                     let sink: Sink = Arc::new(move |ev| match ev {
                         Event::Connecting { device } => {
                             handle_c.set_connecting(
@@ -2345,6 +2346,7 @@ impl Backend {
                         }
                         Event::PunchRound { round, max } => {
                             rounds_c.store(round, Ordering::Relaxed);
+                            max_rounds.store(max, Ordering::Relaxed);
                             handle_c.set_connecting(
                                 ConnectStep::Punching,
                                 Some((round, max)),
@@ -2355,7 +2357,7 @@ impl Backend {
                             let r = rounds_c.load(Ordering::Relaxed);
                             handle_c.set_connecting(
                                 ConnectStep::Punching,
-                                Some((r, 25)),
+                                Some((r, max_rounds.load(Ordering::Relaxed))),
                                 error,
                             );
                         }

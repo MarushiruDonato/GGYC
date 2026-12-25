@@ -37,7 +37,7 @@ pub(super) fn doctor(report: Report) -> Value {
                     "对方映射固定时可尝试端口预测，双方都有公网 IPv6 时优先用 IPv6。"
                 }
                 NatKind::SymmetricRandom => {
-                    "端口随机分配。移动网络下建议双方使用公网 IPv6，或切换到 Wi-Fi 后重测。"
+                    "端口随机分配。对方映射固定时可以直连，要多等几秒；对方也是对称型时，双方都要有公网 IPv6。"
                 }
             },
         ),

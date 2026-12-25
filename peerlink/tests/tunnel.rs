@@ -104,9 +104,9 @@ async fn paired_devices_get_a_direct_tunnel_and_strangers_are_rejected() {
         assert!(r.stun_ms.is_some() && r.signal_ms.is_some() && r.connect_ms.is_some());
         assert!(r.to_string().contains("punch succeeded"), "{r}");
     }
-    // 同一台机器：必然走局域网地址，一方开门、一方拨号
-    assert!(report.try_lan);
-    assert_ne!(report.i_open, host_report.i_open);
+    // 同一台机器：必然走局域网地址
+    assert!(report.try_lan && host_report.try_lan);
+    assert!(client_tunnel.peer_addr().is_ipv4(), "{}", client_tunnel.peer_addr());
 
     // ---- 隧道上数据报和流都能用，且两个方向都能开流 ----
     client_tunnel.conn.send_datagram(bytes_of(b"ping")).unwrap();

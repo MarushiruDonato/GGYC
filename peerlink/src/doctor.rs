@@ -52,15 +52,15 @@ impl fmt::Display for Report {
                 let (label, verdict) = match kind {
                     punch::NatKind::Fixed => (
                         "映射固定",
-                        "本机网络适合打洞。只要对方不是端口随机分配的对称型 NAT，就应该能直连。",
+                        "本机网络适合打洞，一般都能直连。对方是端口随机的对称型 NAT 时要多等几秒。",
                     ),
                     punch::NatKind::SymmetricPredictable => (
                         "对称型，端口有规律",
-                        "对方映射固定时可以靠端口预测直连；对方也是对称型时这一版无法直连。",
+                        "对方映射固定时可以靠端口预测直连；对方也是对称型时，双方都有 IPv6 才能直连。",
                     ),
                     punch::NatKind::SymmetricRandom => (
                         "对称型，端口随机分配",
-                        "端口无法预测，这一版无法直连。可以换网络，或在路由器上做端口转发。",
+                        "对方映射固定时可以直连，要多等几秒；对方也是对称型时，双方都有 IPv6 才能直连。",
                     ),
                 };
                 writeln!(f, "NAT 类型       {label}")?;

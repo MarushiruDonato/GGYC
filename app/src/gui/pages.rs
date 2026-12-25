@@ -1597,7 +1597,7 @@ impl GgycApp {
                                         if has_v6 {
                                             "映射固定型 NAT · 公网 IPv6 可用"
                                         } else {
-                                            "映射固定型 NAT · 对端非随机对称时可直连"
+                                            "映射固定型 NAT · 一般都能直连"
                                         },
                                     ),
                                     peerlink::punch::NatKind::SymmetricPredictable => (
@@ -1609,10 +1609,10 @@ impl GgycApp {
                                     ),
                                     peerlink::punch::NatKind::SymmetricRandom => (
                                         "对称型（端口随机）",
-                                        c_rose_soft(),
-                                        c_rose(),
-                                        "公网打洞受限",
-                                        "端口随机分配，建议优先使用 IPv6 或局域网直连",
+                                        c_amber_soft(),
+                                        c_amber_text(),
+                                        "打洞要多等几秒",
+                                        "对端为映射固定 NAT 时可直连",
                                     ),
                                 };
                                 (
