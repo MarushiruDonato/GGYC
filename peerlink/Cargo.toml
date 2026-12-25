@@ -17,6 +17,7 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2 = "0.6"
+stream-proto = { path = "../stream-proto" }
 tokio.workspace = true
 tokio-util.workspace = true
 

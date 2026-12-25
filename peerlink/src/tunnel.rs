@@ -25,6 +25,7 @@ use crate::{
     store::{Device, Store},
 };
 
+mod lan;
 mod listener;
 pub use listener::{
     ALPN_PRESENCE, ALPN_PRESENCE_FEATURES, ALPN_PRESENCE_INFO, Availability, Listener, PeerInfo, ProbeResult, StreamRequest, probe_device, probe_presence,
@@ -97,6 +98,9 @@ struct SavedHints {
     /// 端口线索最近一次被观测确认的时间（Unix 秒）。旧版本写的文件没有这一项，端口线索按已过期处理。
     #[serde(default)]
     ports_at: Option<u64>,
+    /// 局域网直连用的地址，见 [`lan`]。
+    #[serde(default)]
+    lan: Option<lan::SavedLan>,
 }
 
 impl SavedHints {
@@ -394,6 +398,16 @@ pub async fn connect_prefer_lan(
     signaling: impl Future<Output = Result<Endpoint>>,
     transport: Arc<quinn::TransportConfig>, sink: &Sink,
 ) -> Result<Tunnel> {
+    Ok(prefer_lan(store, id, my_name, candidate, signaling, ALPN_STREAM, transport, sink).await?.0)
+}
+
+/// 同 [`connect_prefer_lan`]，另外带回打洞诊断信息；局域网直连时没有打洞，是 None。
+pub async fn connect_prefer_lan_report(
+    store: &Store, id: iroh::EndpointId, my_name: &str,
+    candidate: impl Future<Output = Result<(quinn::Endpoint, quinn::Connection)>>,
+    signaling: impl Future<Output = Result<Endpoint>>,
+    transport: Arc<quinn::TransportConfig>, sink: &Sink,
+) -> Result<(Tunnel, Option<PunchReport>)> {
     prefer_lan(store, id, my_name, candidate, signaling, ALPN_STREAM, transport, sink).await
 }
 
@@ -404,7 +418,7 @@ pub async fn connect_files(
     signaling: impl Future<Output = Result<Endpoint>>,
     transport: Arc<quinn::TransportConfig>, sink: &Sink,
 ) -> Result<Tunnel> {
-    prefer_lan(store, id, my_name, candidate, signaling, ALPN_FILES, transport, sink).await
+    Ok(prefer_lan(store, id, my_name, candidate, signaling, ALPN_FILES, transport, sink).await?.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -414,22 +428,20 @@ async fn prefer_lan(
     signaling: impl Future<Output = Result<Endpoint>>,
     alpn: &'static [u8],
     transport: Arc<quinn::TransportConfig>, sink: &Sink,
-) -> Result<Tunnel> {
+) -> Result<(Tunnel, Option<PunchReport>)> {
     let paired = store.paired_host(id)?;
-    let direct = async {
-        let (endpoint, conn) = candidate.await?;
-        crate::lan_auth::prove_expect(&conn, &store.secret_key()?, my_name, Some(id)).await?;
-        anyhow::Ok(Tunnel { endpoint, conn })
-    };
+    let direct = lan::direct(store, &paired, my_name, candidate, alpn == ALPN_FILES);
     let direct = tokio::time::timeout(Duration::from_millis(800), direct).await;
     check_pairing(store, &paired)?;
     if let Ok(Ok(tunnel)) = direct {
         diag::log!("tunnel: paired LAN host authenticated at {}", tunnel.peer_addr());
-        return Ok(tunnel);
+        lan::remember(store, &paired, tunnel.peer_addr());
+        return Ok((tunnel, None));
     }
     let endpoint = signaling.await?;
     check_pairing(store, &paired)?;
-    Ok(connect_device(&endpoint, store, paired, alpn, transport, sink).await?.1)
+    let (_, tunnel, report) = connect_device(&endpoint, store, paired, alpn, transport, sink).await?;
+    Ok((tunnel, Some(report)))
 }
 
 async fn connect_device(
@@ -464,6 +476,7 @@ async fn connect_device(
     )
     .await?;
     check_pairing(store, &device)?;
+    lan::remember_punched(store, &device, tunnel.peer_addr());
     sink(Event::Connected { device: device.name.clone(), addr: tunnel.peer_addr() });
     Ok((device, tunnel, report))
 }
@@ -860,6 +873,7 @@ mod tests {
             min_port: Some(1024),
             last_port: Some(1030),
             ports_at: Some(NOW),
+            ..Default::default()
         };
         let fresh = entry.to_hints(NOW + 60);
         assert_eq!((fresh.min_port, fresh.last_port), (Some(1024), Some(1030)));

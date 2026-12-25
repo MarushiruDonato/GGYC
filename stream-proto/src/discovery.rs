@@ -18,6 +18,10 @@ use tokio::net::UdpSocket;
 
 /// 主机等发现请求的 UDP 端口（紧挨着默认串流端口 50680）。
 pub const DISCOVERY_PORT: u16 = 50681;
+/// 主机默认的串流端口。
+pub const DEFAULT_HOST_PORT: u16 = 50680;
+/// 找指定设备时，它一直没回答的话最多等这么久。
+const TARGET_WAIT: Duration = Duration::from_millis(300);
 
 const QUERY: &[u8] = b"GGYC-DISCOVER/1";
 const REPLY_PREFIX: &[u8] = b"GGYC-HERE/1\n";
@@ -78,15 +82,65 @@ pub async fn connect_files_candidate(id: &str, hint: Option<LanHint>) -> Result<
     crate::quic::connect_files_lan(candidate(id, hint).await?).await
 }
 
+/// 直接连一个记下的地址（`files` 表示传文件用）。调用方必须再核对对方身份。
+pub async fn connect_address(addr: SocketAddr, files: bool) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    if files {
+        crate::quic::connect_files_lan(addr).await
+    } else {
+        crate::quic::connect_paired_lan(addr).await
+    }
+}
+
 async fn candidate(id: &str, hint: Option<LanHint>) -> Result<SocketAddr> {
     let candidate = match hint.filter(|hint| hint.seen.elapsed() < Duration::from_secs(30)) {
         Some(hint) => hint,
         None => {
-            let hosts = discover(Duration::from_millis(80)).await?;
-            LanHint::find(&hosts, id, Instant::now()).context("局域网中未发现此设备")?
+            let socket = query_socket().await?;
+            let targets: Vec<SocketAddr> = broadcast_targets().0.into_iter()
+                .map(|ip| SocketAddr::V4(SocketAddrV4::new(ip, DISCOVERY_PORT)))
+                .collect();
+            find_target(&socket, &targets, id).await.context("局域网中未发现此设备")?
         }
     };
     Ok(candidate.addr)
+}
+
+/// 只找一台设备：最多发三遍，一收到它的回答就返回。
+async fn find_target(socket: &UdpSocket, targets: &[SocketAddr], id: &str) -> Option<LanHint> {
+    let deadline = tokio::time::Instant::now() + TARGET_WAIT;
+    let mut resend = tokio::time::interval(Duration::from_millis(60));
+    let mut sent = 0;
+    let mut buf = [0u8; 2048];
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return None,
+            _ = resend.tick(), if sent < 3 => {
+                sent += 1;
+                for target in targets {
+                    let _ = socket.send_to(QUERY, target).await;
+                }
+            }
+            received = socket.recv_from(&mut buf) => {
+                let Ok((n, from)) = received else { continue };
+                let Some(announce) = parse_reply(&buf[..n]) else { continue };
+                let host = FoundHost {
+                    name: String::new(),
+                    addrs: vec![SocketAddr::new(from.ip(), announce.port)],
+                    device_id: announce.device_id,
+                    platform: String::new(),
+                };
+                if let Some(hint) = LanHint::find(std::slice::from_ref(&host), id, Instant::now()) {
+                    return Some(hint);
+                }
+            }
+        }
+    }
+}
+
+async fn query_socket() -> Result<UdpSocket> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.context("无法创建发现用的套接字")?;
+    socket.set_broadcast(true)?;
+    Ok(socket)
 }
 
 /// 主机端：在 [`DISCOVERY_PORT`] 上回答发现请求，直到任务被取消。
@@ -128,8 +182,7 @@ fn is_local_reply(id: &str, ip: IpAddr, local_ids: &[String], local_ips: &[Ipv4A
 }
 
 async fn discover_inner(wait: Duration, local_ids: Option<&[String]>) -> Result<Vec<FoundHost>> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.context("无法创建发现用的套接字")?;
-    socket.set_broadcast(true)?;
+    let socket = query_socket().await?;
     let (targets, local_ips) = broadcast_targets();
     // 发两遍，防一次丢包
     for _ in 0..2 {
@@ -238,6 +291,43 @@ mod tests {
         assert!(LanHint::find(&hosts, "desk", now).is_none());
         assert!(LanHint::find(&hosts, "exact", now).is_none());
         assert!(LanHint::find(&hosts, "exact-id", now - Duration::from_secs(31)).is_none());
+    }
+
+    #[tokio::test]
+    async fn target_reply_returns_at_once_and_silence_is_asked_three_times() {
+        let asker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let host = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let targets = [host.local_addr().unwrap()];
+        let reply = |id: &str| {
+            let mut reply = REPLY_PREFIX.to_vec();
+            reply.extend(serde_json::to_vec(&Announce { name: "pc".into(), device_id: id.into(), port: 50999, platform: String::new() }).unwrap());
+            reply
+        };
+
+        let answer = async {
+            let mut buf = [0u8; 64];
+            let (_, from) = host.recv_from(&mut buf).await.unwrap();
+            // 别的设备先回答也不算
+            host.send_to(&reply("other"), from).await.unwrap();
+            host.send_to(&reply("wanted"), from).await.unwrap();
+        };
+        let began = Instant::now();
+        let (_, found) = tokio::join!(answer, find_target(&asker, &targets, "wanted"));
+        assert_eq!(found.unwrap().addr, "127.0.0.1:50999".parse().unwrap());
+        assert!(began.elapsed() < TARGET_WAIT / 2, "{:?}", began.elapsed());
+
+        let asker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let host = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let targets = [host.local_addr().unwrap()];
+        let began = Instant::now();
+        assert!(find_target(&asker, &targets, "wanted").await.is_none());
+        assert!(began.elapsed() >= TARGET_WAIT - Duration::from_millis(20));
+        let mut buf = [0u8; 64];
+        let mut queries = 0;
+        while tokio::time::timeout(Duration::from_millis(50), host.recv_from(&mut buf)).await.is_ok() {
+            queries += 1;
+        }
+        assert_eq!(queries, 3);
     }
 
     #[test]

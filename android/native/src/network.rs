@@ -213,18 +213,21 @@ impl Network {
         &self,
         device: &str,
         sink: &Sink,
-    ) -> Result<(Tunnel, peerlink::punch::PunchReport)> {
+        name: &str,
+    ) -> Result<(Tunnel, Option<peerlink::punch::PunchReport>)> {
         let id = parse_id(device)?;
         self.controllable(id)?;
-        let (_, tunnel, report) = tunnel::connect_by_id(
-            self.endpoint().await?,
+        let hint = self.lan_hints.lock().get(device).copied();
+        tunnel::connect_prefer_lan_report(
             &self.store,
             id,
+            name,
+            discovery::connect_candidate(device, hint),
+            async { Ok(self.endpoint().await?.clone()) },
             stream_transport_config(),
             sink,
         )
-        .await?;
-        Ok((tunnel, report))
+        .await
     }
 
     async fn connect(
@@ -386,10 +389,10 @@ impl Network {
             )),
             Task::Probe { name, device } => {
                 self.presence.lock().forget(parse_id(&device)?);
-                let (tunnel, punch) = self.paired(&device, &events.sink(rounds.clone())).await?;
+                let (tunnel, punch) = self.paired(&device, &events.sink(rounds.clone()), &name).await?;
                 events.send(report::route(
                     tunnel.peer_addr(),
-                    &punch,
+                    punch.as_ref(),
                     rounds.load(Ordering::Relaxed),
                 ));
                 let results = probe::run_client(&tunnel.conn, &self.chain(&name)?, false, &|p| {

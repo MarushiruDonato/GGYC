@@ -8,7 +8,7 @@ mod backend;
 mod files;
 mod gui;
 /// GUI、CLI 和服务共用的默认局域网串流端口。
-const DEFAULT_HOST_PORT: u16 = 50680;
+const DEFAULT_HOST_PORT: u16 = stream_proto::discovery::DEFAULT_HOST_PORT;
 
 #[cfg(target_os = "windows")]
 mod agent;
@@ -463,7 +463,7 @@ fn run_peer_command(cmd: Command) -> Result<()> {
 enum Target {
     /// 局域网 IP 直连：双向核对身份，但事先不知道对方该是谁，只提示对方是不是已配对设备；调试和测延迟时用
     Addr(SocketAddr),
-    /// 已配对设备的名字：经信令找到对方并打洞直连
+    /// 已配对设备的名字：局域网能连就直接连，否则经信令找到对方并打洞直连
     Device(String),
 }
 
@@ -480,7 +480,7 @@ struct Link {
     /// `conn` 所在的端点
     endpoint: quinn::Endpoint,
     paired: bool,
-    /// 打洞打通时才有
+    /// 打洞打通时才有（局域网直连没有信令端点）
     p2p: Option<(peerlink::punch::Tunnel, peerlink::tunnel::Endpoint)>,
 }
 
@@ -511,29 +511,41 @@ impl Link {
             }
             Target::Device(name) => {
                 let store = Store::open()?;
-                if let Ok(device) = store.find(name)
-                    && device.controller_only()
-                {
+                let device = store.find(name)?;
+                if device.controller_only() {
                     bail!("{}", backend::controller_only_note(&device));
                 }
-                let endpoint = peerlink::tunnel::bind_client(&store).await?;
-                let connected = peerlink::tunnel::connect(
-                    &endpoint,
+                // 局域网直连时不会创建信令端点
+                let mut signal = None;
+                let connected = peerlink::tunnel::connect_prefer_lan_report(
                     &store,
-                    name,
+                    device.id,
+                    &peerlink::host_name(),
+                    stream_proto::discovery::connect_candidate(&device.id.to_string(), None),
+                    async {
+                        let endpoint = peerlink::tunnel::bind_client(&store).await?;
+                        signal = Some(endpoint.clone());
+                        Ok(endpoint)
+                    },
                     stream_transport_config(),
                     &cli_sink(),
                 )
                 .await;
                 match connected {
-                    Ok((_device, tunnel, report)) => {
-                        diag::warn!("tunnel: {report}");
+                    Ok((tunnel, report)) => {
+                        match report {
+                            Some(report) => diag::warn!("tunnel: {report}"),
+                            None => diag::warn!("tunnel: LAN direct to {}, no punching", tunnel.peer_addr()),
+                        }
                         Ok(Self {
-                            conn: tunnel.conn.clone(), endpoint: tunnel.endpoint.clone(), paired: true, p2p: Some((tunnel, endpoint)),
+                            conn: tunnel.conn.clone(), endpoint: tunnel.endpoint.clone(), paired: true,
+                            p2p: signal.map(|signal| (tunnel, signal)),
                         })
                     }
                     Err(err) => {
-                        endpoint.close().await;
+                        if let Some(endpoint) = signal {
+                            endpoint.close().await;
+                        }
                         Err(err)
                     }
                 }

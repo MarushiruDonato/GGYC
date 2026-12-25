@@ -118,7 +118,8 @@ pub struct LinkTestRoute {
     pub peer_addr: SocketAddr,
     /// 第几轮打通
     pub punch_rounds: u32,
-    pub punch: peerlink::punch::PunchReport,
+    /// 局域网直连没有打洞，是 None
+    pub punch: Option<peerlink::punch::PunchReport>,
 }
 
 /// 一次网络测试。只在内存里，关掉报表就丢掉，不保存，也不用于任何功能。
@@ -1163,7 +1164,7 @@ impl Backend {
     ) -> std::result::Result<LinkTestOutcome, stream_proto::LoopDetected> {
         use stream_proto::probe::ProbePhase;
 
-        // 1. 建立直连通道：和正式连接同一条路（信令找人 → 多轮打洞），同样的 QUIC 传输参数
+        // 1. 建立直连通道：和正式连接同一条路（局域网直连 → 信令找人 → 多轮打洞），同样的 QUIC 传输参数
         let rounds = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let sink: Sink = {
             let this = self.clone();
@@ -1182,14 +1183,18 @@ impl Backend {
                 this.update_link_test(generation, |t| t.stage = stage);
             })
         };
-        let connect = async {
-            let endpoint = signal_endpoint(&self.signal, &self.store).await?;
-            peerlink::tunnel::connect_by_id(&endpoint, &self.store, device.id, stream_transport_config(), &sink).await
-        };
+        let id_str = device.id.to_string();
+        let hint = self.snap.lock().lan_hint(&id_str);
+        let name = peerlink::host_name();
+        let connect = peerlink::tunnel::connect_prefer_lan_report(
+            &self.store, device.id, &name,
+            stream_proto::discovery::connect_candidate(&id_str, hint),
+            signal_endpoint(&self.signal, &self.store), stream_transport_config(), &sink,
+        );
         let (tunnel, punch) = tokio::select! {
             _ = cancel.cancelled() => return Ok(LinkTestOutcome::Cancelled),
             res = connect => match res {
-                Ok((_, tunnel, punch)) => (tunnel, punch),
+                Ok(connected) => connected,
                 Err(err) => return Ok(LinkTestOutcome::Failed(format!("{err:#}"))),
             },
         };
@@ -1197,7 +1202,7 @@ impl Backend {
         let route = LinkTestRoute {
             route: stream_client::RouteKind::from_ip(peer_addr.ip()),
             peer_addr,
-            punch_rounds: rounds.load(Ordering::Relaxed).max(1),
+            punch_rounds: if punch.is_some() { rounds.load(Ordering::Relaxed).max(1) } else { 0 },
             punch,
         };
         self.update_link_test(generation, |t| {

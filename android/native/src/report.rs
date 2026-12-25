@@ -63,7 +63,11 @@ fn side(s: &PunchSide) -> String {
     format!("{} · {} {:?}", nat(s.nat), s.public_ip, s.ports)
 }
 
-pub(super) fn route(addr: SocketAddr, report: &PunchReport, rounds: u32) -> Value {
+/// `report` 为 None 表示局域网直连，没有打洞。
+pub(super) fn route(addr: SocketAddr, report: Option<&PunchReport>, rounds: u32) -> Value {
+    let Some(report) = report else {
+        return json!({"kind":"route","route":RouteKind::from_ip(addr.ip()).label(),"addr":addr.to_string(),"direct":true});
+    };
     json!({"kind":"route","route":RouteKind::from_ip(addr.ip()).label(),"addr":addr.to_string(),"rounds":rounds,
         "local":report.mine.as_ref().map(side),"remote":report.peer.as_ref().map(side),
         "local6":report.v6_mine,"remote6":report.v6_peer,"stun":report.stun_ms,"signal":report.signal_ms,"connect":report.connect_ms})

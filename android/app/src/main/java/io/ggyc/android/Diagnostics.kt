@@ -164,12 +164,16 @@ internal fun NetworkTest(vm: MainModel, state: ProbeState) {
                     Block {
                         Label("线路与 NAT", bold = true)
                         PairLine(r.text("route"), r.text("addr"))
-                        PairLine("打洞轮次", r.optInt("rounds").toString())
-                        PairLine("探测 / 信令 / 直连", listOf("stun","signal","connect").joinToString(" / ") { r.text(it, "—") } + " ms")
-                        PairLine("本机", r.text("local", "未测出"))
-                        PairLine("对方", r.text("remote", "未测出"))
-                        PairLine("本机 IPv6", r.text("local6", "—"))
-                        PairLine("对方 IPv6", r.text("remote6", "—"))
+                        if (r.optBoolean("direct")) {
+                            PairLine("打洞", "局域网直连，没有打洞")
+                        } else {
+                            PairLine("打洞轮次", r.optInt("rounds").toString())
+                            PairLine("探测 / 信令 / 直连", listOf("stun","signal","connect").joinToString(" / ") { r.text(it, "—") } + " ms")
+                            PairLine("本机", r.text("local", "未测出"))
+                            PairLine("对方", r.text("remote", "未测出"))
+                            PairLine("本机 IPv6", r.text("local6", "—"))
+                            PairLine("对方 IPv6", r.text("remote6", "—"))
+                        }
                     }
                 }
                 Label("结果仅供参考，关闭即清除，不会修改连接预设。", 12, palette.muted, lines = 2)

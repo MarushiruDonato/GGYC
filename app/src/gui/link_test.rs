@@ -330,40 +330,45 @@ fn render_route_section(route: Option<&LinkTestRoute>) -> impl IntoElement {
             .child(NOT_MEASURED)
             .into_any_element(),
         Some(r) => {
-            let p = &r.punch;
-            let ms = |v: Option<u64>| v.map(|v| format!("{v} ms"));
-            let timing = [("探测公网地址", ms(p.stun_ms)), ("交换候选", ms(p.signal_ms)), ("打洞", ms(p.connect_ms))]
-                .into_iter()
-                .filter_map(|(k, v)| v.map(|v| format!("{k} {v}")))
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let v6 = |a: &Option<std::net::SocketAddrV6>| if a.is_some() { "有" } else { "无" };
-            tonal_block()
+            let block = tonal_block()
                 .p(px(12.0))
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .child(kv_row("线路", format!("{} · 对方地址 {}", r.route.label(), r.peer_addr)))
-                .child(kv_row(
-                    "打洞",
-                    if timing.is_empty() {
-                        format!("第 {} 轮打通", r.punch_rounds)
-                    } else {
-                        format!("第 {} 轮打通 · {timing}", r.punch_rounds)
-                    },
-                ))
-                .child(kv_row("本机 NAT", side_label(p.mine.as_ref())))
-                .child(kv_row("对方 NAT", side_label(p.peer.as_ref())))
-                .child(kv_row(
-                    "IPv6",
-                    format!(
-                        "本机{} · 对方{}{}",
-                        v6(&p.v6_mine),
-                        v6(&p.v6_peer),
-                        p.v6_result.as_deref().map(|s| format!(" · {s}")).unwrap_or_default()
-                    ),
-                ))
-                .into_any_element()
+                .child(kv_row("线路", format!("{} · 对方地址 {}", r.route.label(), r.peer_addr)));
+            match &r.punch {
+                None => block.child(kv_row("打洞", "局域网直连，没有打洞".into())),
+                Some(p) => {
+                    let ms = |v: Option<u64>| v.map(|v| format!("{v} ms"));
+                    let timing = [("探测公网地址", ms(p.stun_ms)), ("交换候选", ms(p.signal_ms)), ("打洞", ms(p.connect_ms))]
+                        .into_iter()
+                        .filter_map(|(k, v)| v.map(|v| format!("{k} {v}")))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    let v6 = |a: &Option<std::net::SocketAddrV6>| if a.is_some() { "有" } else { "无" };
+                    block
+                        .child(kv_row(
+                            "打洞",
+                            if timing.is_empty() {
+                                format!("第 {} 轮打通", r.punch_rounds)
+                            } else {
+                                format!("第 {} 轮打通 · {timing}", r.punch_rounds)
+                            },
+                        ))
+                        .child(kv_row("本机 NAT", side_label(p.mine.as_ref())))
+                        .child(kv_row("对方 NAT", side_label(p.peer.as_ref())))
+                        .child(kv_row(
+                            "IPv6",
+                            format!(
+                                "本机{} · 对方{}{}",
+                                v6(&p.v6_mine),
+                                v6(&p.v6_peer),
+                                p.v6_result.as_deref().map(|s| format!(" · {s}")).unwrap_or_default()
+                            ),
+                        ))
+                }
+            }
+            .into_any_element()
         }
     };
     section("线路与 NAT", Some("和远程控制走同一条直连通道"), body)
