@@ -23,8 +23,8 @@ use anyhow::{Context, Result, bail};
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app as gst_app;
 use gstreamer_video::prelude::*;
-use stream_client::{DecodeSample, HudSnapshot, UiAction, VideoSink};
-use stream_proto::{VideoProfile, 
+use stream_client::{DecodeSample, HudSnapshot, ProfileChange, UiAction, VideoSink};
+use stream_proto::{
     Codec, CompletedFrame, CursorShape, InputEvent, MouseButton, input::hid_to_win_scancode,
 };
 use windows_sys::Win32::{
@@ -332,7 +332,7 @@ struct Shared {
     /// [`ANIM_TIMER`] 开着没有
     anim_timer: AtomicBool,
     /// 线路带不动时的降档建议：(建议的档位, 按钮上的名字, 显示到什么时候)
-    suggest: Mutex<Option<(VideoProfile, String, Instant)>>,
+    suggest: Mutex<Option<(ProfileChange, String, Instant)>>,
     /// 这之前不再提示降档
     suggest_quiet_until: Mutex<Option<Instant>>,
     /// 上一次 HUD 里主机是否说线路带不动（只在变成“带不动”的那一下提示）
@@ -781,11 +781,16 @@ impl Shared {
             }
             *quiet = Some(now + SUGGEST_QUIET);
         }
-        let Some((profile, label)) = lower_profile(hud.active_profile) else {
+        let Some((lower, label)) = lower_profile(hud.active_profile) else {
             return;
         };
+        let change = if lower.height != hud.active_profile.height {
+            ProfileChange::height(lower.height)
+        } else {
+            ProfileChange::fps(lower.fps)
+        };
         diag::log!("win-client: link cannot carry {}, suggesting {label}", hud.active_profile.display_label());
-        *self.suggest.lock() = Some((profile, label, now + SUGGEST_SHOW));
+        *self.suggest.lock() = Some((change, label, now + SUGGEST_SHOW));
         // 工具条的显隐由窗口线程的定时器根据 peek_until 决定
         *self.peek_until.lock() = Some(now + SUGGEST_SHOW);
     }
@@ -1292,9 +1297,9 @@ unsafe extern "system" fn toolbar_proc(
                     }
                     ToolbarItemKind::LowerResolution => {
                         let picked = shared.suggest.lock().take();
-                        if let Some((profile, label, _)) = picked {
+                        if let Some((change, label, _)) = picked {
                             diag::log!("win-client: lowering to {label} as suggested");
-                            shared.push_action(UiAction::SetProfile(profile));
+                            shared.push_action(UiAction::ChangeProfile(change));
                         }
                         *shared.peek_until.lock() = None;
                         shared.render_toolbar();

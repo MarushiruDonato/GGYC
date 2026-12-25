@@ -100,11 +100,12 @@ internal data class Preset(
     }
 
     // 菜单展示主机实际采用的档位，未修改的字段保留用户希望的值。
-    fun applyEdits(shown: Preset, edited: Preset) = copy(
-        height = if (edited.height != shown.height || (shown.follow && !edited.follow)) edited.height else height,
+    // picked：用户点的是分辨率。临时降档时，点的可能正好是展示的那一档，也要记下来。
+    fun applyEdits(shown: Preset, edited: Preset, picked: Boolean = false) = copy(
+        height = if (edited.height != shown.height || (!edited.follow && (picked || shown.follow))) edited.height else height,
         fps = if (edited.fps != shown.fps) edited.fps else fps,
         high = if (edited.high != shown.high) edited.high else high,
-        follow = if (edited.follow != shown.follow) edited.follow else follow,
+        follow = if (picked || edited.follow != shown.follow) edited.follow else follow,
         codec = if (edited.codec != shown.codec) edited.codec else codec,
         latency = edited.latency, audio = edited.audio, offset = edited.offset, hud = edited.hud,
     )

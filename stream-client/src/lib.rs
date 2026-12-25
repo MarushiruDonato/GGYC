@@ -12,6 +12,7 @@ pub use session::{input_channel, LocalInputReceiver, LocalInputSender};
 
 pub mod audio;
 pub mod clipboard;
+mod fallback;
 #[cfg(any(test, feature = "software-hud"))]
 pub mod hud;
 pub mod playout;
@@ -83,9 +84,37 @@ pub struct PresentSample {
     pub presented_ns: u64,
 }
 
+/// 用户在菜单里选的画面档位，没选的项为 `None`。
+///
+/// 分辨率要和别的分开：线路太窄时会临时降分辨率，只改帧率或画质不影响之后升回去；
+/// 用户自己选了分辨率就以它为准，哪怕正好是临时降到的那一档。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProfileChange {
+    pub height: Option<u16>,
+    pub fps: Option<u8>,
+    pub quality: Option<stream_proto::Quality>,
+}
+
+impl ProfileChange {
+    pub fn height(height: u16) -> Self {
+        Self { height: Some(height), ..Self::default() }
+    }
+
+    pub fn fps(fps: u8) -> Self {
+        Self { fps: Some(fps), ..Self::default() }
+    }
+
+    pub fn quality(quality: stream_proto::Quality) -> Self {
+        Self { quality: Some(quality), ..Self::default() }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
+    /// 换成整个档位，分辨率和现在不同才当成用户选的。不知道用户点了哪一项时用（Mac 菜单）。
     SetProfile(VideoProfile),
+    /// 改分辨率、帧率、画质里用户点的那几项。
+    ChangeProfile(ProfileChange),
     /// 切换视频编码格式（立即生效）。
     SetCodec(Codec),
     /// 切换“跟随对方屏幕”分辨率模式。

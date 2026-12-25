@@ -53,6 +53,17 @@ class ModelsTest {
         assertEquals(1440, requested.applyEdits(shown, shown.copy(follow = false)).height)
     }
 
+    @Test fun pickingTheTemporarilyLoweredResolutionIsRemembered() {
+        val requested = Preset(height = 2160)
+        val shown = requested.negotiated(obj("profile" to obj("height" to 1440)))
+        assertEquals(1440, requested.applyEdits(shown, shown, picked = true).height)
+        assertEquals(2160, requested.applyEdits(shown, shown.copy(height = 2160), picked = true).height)
+        // 改别的项不算选了分辨率
+        assertEquals(Preset(height = 2160, fps = 90), requested.applyEdits(shown, shown.copy(fps = 90)))
+        // 点“跟随”不改记着的固定高度
+        assertEquals(Preset(height = 2160, follow = true), requested.applyEdits(shown, shown.copy(follow = true), picked = true))
+    }
+
     @Test fun lowerBandwidthDropsResolutionBeforeFramesAndStopsFollowing() {
         var p = Preset(2160, 90, follow = true, high = true)
         for (target in listOf(1440, 1080, 720)) {

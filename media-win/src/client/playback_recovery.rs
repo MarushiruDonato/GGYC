@@ -156,6 +156,7 @@ mod tests {
     async fn gpu_error_recovers_in_the_same_window() {
         use super::super::*;
         use stream_host::{CaptureConfig, CaptureSource, PipelineEvent, VideoPipelineFactory};
+        use stream_proto::VideoProfile;
 
         let _serial = multi_session_tests::WINDOW_TESTS.lock().await;
         crate::init_gstreamer(&crate::test_plugin_dir()).unwrap();

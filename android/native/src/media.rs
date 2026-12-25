@@ -17,7 +17,8 @@ use parking_lot::{Condvar, Mutex};
 use serde::Deserialize;
 use serde_json::json;
 use stream_client::{
-    DecodeSample, HudSnapshot, LocalInputReceiver, LocalInputSender, UiAction, VideoSink,
+    DecodeSample, HudSnapshot, LocalInputReceiver, LocalInputSender, ProfileChange, UiAction,
+    VideoSink,
     input_channel,
 };
 use stream_proto::{Codec, CompletedFrame, CursorShape, InputEvent};
@@ -32,7 +33,12 @@ pub(crate) enum Action {
     Preparing { epoch: i64 },
     Displayed { epoch: i64 },
     Keyframe,
-    Preset { preset: Preset },
+    Preset {
+        preset: Preset,
+        /// 用户点的是分辨率。选的和原来记着的相同也要发：实际可能正临时降了档
+        #[serde(default)]
+        picked: bool,
+    },
     Monitor { index: i32 },
 }
 
@@ -266,19 +272,21 @@ impl Media {
                 self.actions.lock().push_back(UiAction::SetMonitor(index));
                 self.reset(None, None);
             }
-            Action::Preset { preset: p } => {
-                let profile = p.profile()?;
+            Action::Preset { preset: p, picked } => {
+                p.profile()?;
                 let mut previous = self.preset.lock();
                 let mut actions = self.actions.lock();
-                // 切换声音、延迟等选项时保留协商出的帧率、编码和跟随状态。
-                let changed_profile = previous.height != p.height
-                    || previous.fps != p.fps
-                    || previous.quality != p.quality
-                    || (previous.follow && !p.follow);
-                if changed_profile {
-                    actions.push_back(UiAction::SetProfile(profile));
+                // 只发用户改了的项。跟随时不发高度，否则会先跳回原来的固定分辨率。
+                let picked_height = !p.follow && (picked || previous.follow || previous.height != p.height);
+                let change = ProfileChange {
+                    height: picked_height.then_some(p.height),
+                    fps: (previous.fps != p.fps).then_some(p.fps),
+                    quality: (previous.quality != p.quality).then_some(p.quality),
+                };
+                if change != ProfileChange::default() {
+                    actions.push_back(UiAction::ChangeProfile(change));
                 }
-                if previous.follow != p.follow || (p.follow && changed_profile) {
+                if previous.follow != p.follow || (picked && p.follow) {
                     actions.push_back(UiAction::SetFollowHostResolution(p.follow));
                 }
                 if p.codec != previous.codec
@@ -388,16 +396,7 @@ impl VideoSink for AndroidSink {
         self.media.receiver.lock().take()
     }
     fn poll_ui_action(&mut self) -> Option<UiAction> {
-        let mut action = self.media.actions.lock().pop_front()?;
-        if let UiAction::SetProfile(profile) = &mut action {
-            // 跟随时切换帧率或画质不应先跳回原来的固定分辨率。
-            if self.media.preset.lock().follow {
-                profile.height = self.height;
-            } else {
-                self.height = profile.height;
-            }
-        }
-        Some(action)
+        self.media.actions.lock().pop_front()
     }
     fn take_keyframe_request(&mut self) -> bool {
         self.media.keyframe.swap(false, Ordering::AcqRel)
@@ -603,24 +602,46 @@ mod tests {
     fn mute_does_not_renegotiate_video_and_follow_uses_actual_height() -> Result<()> {
         let (media, mut sink) = sink();
         let mut preset = *media.preset.lock();
-        sink.height = 1440;
         sink.push_audio(0, b"sample");
         preset.audio = false;
-        media.action(Action::Preset { preset })?;
+        media.action(Action::Preset { preset, picked: false })?;
         assert_eq!(sink.poll_ui_action(), Some(UiAction::SetAudio(false)));
         assert_eq!(sink.poll_ui_action(), None);
         sink.push_audio(1, b"late sample");
         assert!(media.take(true, Duration::ZERO).is_none());
         preset.fps = 90;
-        media.action(Action::Preset { preset })?;
-        let Some(UiAction::SetProfile(profile)) = sink.poll_ui_action() else {
-            panic!("missing profile update")
+        media.action(Action::Preset { preset, picked: false })?;
+        assert_eq!(sink.poll_ui_action(), Some(UiAction::ChangeProfile(ProfileChange::fps(90))));
+        assert_eq!(sink.poll_ui_action(), None, "跟随时不能改掉实际的高度");
+        // 关掉跟随就是选了固定的高度，和原来记着的相同也要发
+        preset.follow = false;
+        media.action(Action::Preset { preset, picked: false })?;
+        assert_eq!(sink.poll_ui_action(), Some(UiAction::ChangeProfile(ProfileChange::height(1080))));
+        assert_eq!(sink.poll_ui_action(), Some(UiAction::SetFollowHostResolution(false)));
+        assert_eq!(sink.poll_ui_action(), None);
+        Ok(())
+    }
+
+    /// 实际可能正临时降了档，所以点了分辨率就要发，和记着的一样也不能省。
+    #[test]
+    fn picking_a_resolution_is_sent_even_when_it_matches_the_stored_one() -> Result<()> {
+        let (media, mut sink) = sink();
+        let action = |follow: bool, picked: &str| -> Action {
+            serde_json::from_str(&format!(
+                r#"{{"kind":"preset","preset":{{"height":1080,"fps":60,"quality":"standard","follow":{follow},"latency":"low_latency","audio":true,"offset":0}}{picked}}}"#
+            )).unwrap()
         };
-        assert_eq!((profile.height, profile.fps), (1440, 90));
-        assert_eq!(
-            sink.poll_ui_action(),
-            Some(UiAction::SetFollowHostResolution(true))
-        );
+        media.action(action(false, ""))?;
+        while sink.poll_ui_action().is_some() {}
+        media.action(action(false, ""))?;
+        assert_eq!(sink.poll_ui_action(), None);
+        media.action(action(false, r#","picked":true"#))?;
+        assert_eq!(sink.poll_ui_action(), Some(UiAction::ChangeProfile(ProfileChange::height(1080))));
+        assert_eq!(sink.poll_ui_action(), None);
+        media.action(action(true, ""))?;
+        assert_eq!(sink.poll_ui_action(), Some(UiAction::SetFollowHostResolution(true)));
+        media.action(action(true, r#","picked":true"#))?;
+        assert_eq!(sink.poll_ui_action(), Some(UiAction::SetFollowHostResolution(true)));
         assert_eq!(sink.poll_ui_action(), None);
         Ok(())
     }

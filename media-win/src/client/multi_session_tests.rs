@@ -1,4 +1,5 @@
 use super::*;
+use stream_proto::VideoProfile;
 
 /// 开真实窗口的测试要先拿这把锁，逐个执行：它们共用全局的键盘钩子和系统焦点，
 /// 并行跑可能互相触发 WM_KILLFOCUS，清掉对方的按键状态。

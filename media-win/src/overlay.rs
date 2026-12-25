@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use stream_client::{HudSnapshot, RouteKind, UiAction};
+use stream_client::{HudSnapshot, ProfileChange, RouteKind, UiAction};
 use stream_proto::{Codec, InputEvent, LatencyMode, Quality, VideoProfile};
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT, RECT},
@@ -1521,17 +1521,17 @@ pub fn show_quality_menu(
     }
     let action = match cmd {
         ID_FOLLOW => Some(UiAction::SetFollowHostResolution(true)),
-        ID_H_720 => Some(UiAction::SetProfile(VideoProfile { height: 720, ..profile })),
-        ID_H_1080 => Some(UiAction::SetProfile(VideoProfile { height: 1080, ..profile })),
-        ID_H_1440 => Some(UiAction::SetProfile(VideoProfile { height: 1440, ..profile })),
-        ID_H_2160 => Some(UiAction::SetProfile(VideoProfile { height: 2160, ..profile })),
-        ID_FPS_30 => Some(UiAction::SetProfile(VideoProfile { fps: 30, ..profile })),
-        ID_FPS_60 => Some(UiAction::SetProfile(VideoProfile { fps: 60, ..profile })),
-        ID_FPS_90 => Some(UiAction::SetProfile(VideoProfile { fps: 90, ..profile })),
-        ID_FPS_120 => Some(UiAction::SetProfile(VideoProfile { fps: 120, ..profile })),
-        ID_FPS_144 => Some(UiAction::SetProfile(VideoProfile { fps: 144, ..profile })),
-        ID_Q_STD => Some(UiAction::SetProfile(VideoProfile { quality: Quality::Standard, ..profile })),
-        ID_Q_HIGH => Some(UiAction::SetProfile(VideoProfile { quality: Quality::High, ..profile })),
+        ID_H_720 => Some(UiAction::ChangeProfile(ProfileChange::height(720))),
+        ID_H_1080 => Some(UiAction::ChangeProfile(ProfileChange::height(1080))),
+        ID_H_1440 => Some(UiAction::ChangeProfile(ProfileChange::height(1440))),
+        ID_H_2160 => Some(UiAction::ChangeProfile(ProfileChange::height(2160))),
+        ID_FPS_30 => Some(UiAction::ChangeProfile(ProfileChange::fps(30))),
+        ID_FPS_60 => Some(UiAction::ChangeProfile(ProfileChange::fps(60))),
+        ID_FPS_90 => Some(UiAction::ChangeProfile(ProfileChange::fps(90))),
+        ID_FPS_120 => Some(UiAction::ChangeProfile(ProfileChange::fps(120))),
+        ID_FPS_144 => Some(UiAction::ChangeProfile(ProfileChange::fps(144))),
+        ID_Q_STD => Some(UiAction::ChangeProfile(ProfileChange::quality(Quality::Standard))),
+        ID_Q_HIGH => Some(UiAction::ChangeProfile(ProfileChange::quality(Quality::High))),
         ID_C_H264 => Some(UiAction::SetCodec(Codec::H264)),
         ID_C_HEVC => Some(UiAction::SetCodec(Codec::Hevc)),
         ID_AUDIO_EARLIER => Some(UiAction::SetAudioOffset(audio_offset - stream_client::AUDIO_OFFSET_STEP_MS)),

@@ -20,7 +20,7 @@ use stream_proto::{
 };
 use tokio::sync::{Notify, mpsc};
 
-use crate::{HudSnapshot, RemoteCursorPosition, RouteKind, UiAction, VideoSink, playout::PlayoutClock};
+use crate::{HudSnapshot, ProfileChange, RemoteCursorPosition, RouteKind, UiAction, VideoSink, fallback::ResolutionFallback, playout::PlayoutClock};
 
 /// 心跳与对时探测共用这个节拍（需求：两者都是每 500ms 一次）
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
@@ -135,6 +135,20 @@ pub struct ClientSessionSummary {
     pub user_closed: bool,
     /// 会话是否由主机那边主动结束（被控端点了断开等）。这种情况控制端不应自动重连。
     pub host_ended: bool,
+}
+
+/// 画面要重新开始（换了屏幕、帧率、编码等）：之前失败的关键帧和停住的时间都不算数，
+/// 否则刚换完又会自动降一档。临时降过档的，以后仍会升回用户要的分辨率，只是重新等。
+fn forget_failures(fallback: &mut ResolutionFallback, reassembler: &mut FrameReassembler, frozen_from: &mut Instant) {
+    fallback.picture_restarted();
+    reassembler.forget_failed_keyframes();
+    *frozen_from = Instant::now();
+}
+
+/// 用户自己选了分辨率：连临时降档也一起作废，以现在选的为准。
+fn restart_fallback(fallback: &mut ResolutionFallback, reassembler: &mut FrameReassembler, frozen_from: &mut Instant) {
+    fallback.reset();
+    forget_failures(fallback, reassembler, frozen_from);
 }
 
 /// 根据主机当前显示器的物理像素高度，挑出不超过它的最高支持档位（避免把小屏幕放大后再传）。
@@ -1003,6 +1017,9 @@ async fn run_session(
 
     let mut keyframe_requests_sent = 0u64;
     let mut kf_pacer = KeyframePacer::new();
+    let mut fallback = ResolutionFallback::new();
+    // 画面停了多久最早从这里算起：开始会话，或上一次重新开始画面
+    let mut frozen_from = session_start;
     let mut loop_watch = LoopWatch::new();
     let mut end_reason = "connection closed";
     // 上一次心跳时收到的视频字节数
@@ -1068,6 +1085,15 @@ async fn run_session(
                         }
                         jitter_base_ms = if active_profile.height >= 2160 { opts.jitter_ms.max(45) } else { opts.jitter_ms };
                         reassembler.set_jitter_timeout(jitter_timeout(jitter_base_ms, &playout));
+                        let healthy = reassembler.awaiting_keyframe_since().is_none();
+                        if profile_barrier.is_none()
+                            && let Some(profile) = fallback.on_stats(bitrate_kbps, limited, healthy, active_profile, Instant::now())
+                        {
+                            diag::log!("client: link has room again, raising to {}p", profile.height);
+                            active_profile = profile;
+                            profile_barrier = Some(hb_seq);
+                            let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile }).await;
+                        }
                     }
                     Some(Ok(ControlMessage::HeartbeatAck { seq, video_recovering })) => {
                         host_recovering = video_recovering;
@@ -1084,11 +1110,14 @@ async fn run_session(
                         }
                         if follow_host {
                             let height = follow_host_height(&monitors_list, active_monitor);
+                            restart_fallback(&mut fallback, &mut reassembler, &mut frozen_from);
                             if height != active_profile.height {
                                 active_profile.height = height;
                                 profile_barrier = Some(hb_seq);
                                 write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile: active_profile }).await?;
                             }
+                        } else {
+                            forget_failures(&mut fallback, &mut reassembler, &mut frozen_from);
                         }
                         if let Some(shape) = &remote_cursor {
                             sink.set_remote_cursor(shape, source_width_px(&monitors_list, active_monitor));
@@ -1283,7 +1312,21 @@ async fn run_session(
                         if send_reports && let Some(msg) = report.take(&mut reassembler, now) {
                             let _ = write_control(&mut ctrl_tx, &msg).await;
                         }
-                        let _ = write_control(&mut ctrl_tx, &ControlMessage::RequestKeyframe).await;
+                        // 一帧都没解出来过时，从开始等画面算起
+                        let frozen = now.saturating_duration_since(last_decoded_at.map_or(frozen_from, |t| t.max(frozen_from)));
+                        let lowered = fallback.keyframe_failed(
+                            reassembler.failed_keyframes(), frozen, encoder_kbps, active_profile, now,
+                        );
+                        if let Some(profile) = lowered {
+                            diag::log!("client: keyframes keep failing on this link, lowering to {}p", profile.height);
+                            reassembler.forget_failed_keyframes();
+                            active_profile = profile;
+                            profile_barrier = Some(hb_seq);
+                            // 换分辨率自带一张关键帧
+                            let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile }).await;
+                        } else {
+                            let _ = write_control(&mut ctrl_tx, &ControlMessage::RequestKeyframe).await;
+                        }
                     }
                 }
 
@@ -1302,22 +1345,46 @@ async fn run_session(
                 // 轮询控制端界面动作
                 while let Some(action) = early_actions.pop_front().or_else(|| sink.poll_ui_action()) {
                     match action {
-                        UiAction::SetProfile(mut profile) => {
-                            // 菜单是前一次 HUD 的快照。只有 SetCodec 才允许切编码。
-                            profile.codec = active_profile.codec;
-                            if profile.height != active_profile.height {
-                                follow_host = false;
+                        UiAction::SetProfile(_) | UiAction::ChangeProfile(_) => {
+                            // 菜单是前一次 HUD 的快照：只改用户点的那一项。只有 SetCodec 才允许切编码。
+                            let change = match action {
+                                UiAction::ChangeProfile(change) => change,
+                                UiAction::SetProfile(p) => ProfileChange {
+                                    height: (p.height != active_profile.height).then_some(p.height),
+                                    fps: Some(p.fps),
+                                    quality: Some(p.quality),
+                                },
+                                _ => unreachable!(),
+                            };
+                            let profile = VideoProfile {
+                                height: change.height.unwrap_or(active_profile.height),
+                                fps: stream_proto::fps_within(change.fps.unwrap_or(active_profile.fps), host_max_fps),
+                                quality: change.quality.unwrap_or(active_profile.quality),
+                                codec: active_profile.codec,
+                            };
+                            if !profile.is_valid() {
+                                continue;
                             }
-                            profile.fps = stream_proto::fps_within(profile.fps, host_max_fps);
-                            if profile != active_profile && profile.is_valid() {
+                            // 选的正好是临时降到的那一档也算：之后不再自动升回去
+                            let picked_height = change.height.is_some();
+                            if picked_height {
+                                follow_host = false;
+                                restart_fallback(&mut fallback, &mut reassembler, &mut frozen_from);
+                            }
+                            let changed = profile != active_profile;
+                            if changed {
+                                forget_failures(&mut fallback, &mut reassembler, &mut frozen_from);
                                 active_profile = profile;
                                 profile_barrier = Some(hb_seq);
                                 let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile }).await;
-                                notify_user_settings(&opts, follow_host, active_profile, audio_offset_ms);
+                            }
+                            if changed || picked_height {
+                                notify_user_settings(&opts, follow_host, fallback.wanted(active_profile), audio_offset_ms);
                             }
                         }
                         UiAction::SetCodec(codec) => {
                             if available_codecs.contains(&codec) && active_profile.codec != codec {
+                                forget_failures(&mut fallback, &mut reassembler, &mut frozen_from);
                                 active_profile.codec = codec;
                                 profile_barrier = Some(hb_seq);
                                 let _ = write_control(
@@ -1329,8 +1396,9 @@ async fn run_session(
                         }
                         UiAction::SetFollowHostResolution(enable) => {
                             follow_host = enable;
-                            notify_user_settings(&opts, follow_host, active_profile, audio_offset_ms);
+                            notify_user_settings(&opts, follow_host, fallback.wanted(active_profile), audio_offset_ms);
                             if follow_host {
+                                restart_fallback(&mut fallback, &mut reassembler, &mut frozen_from);
                                 let target_h = follow_host_height(&monitors_list, active_monitor);
                                 if active_profile.height != target_h {
                                     active_profile.height = target_h;
@@ -1347,6 +1415,11 @@ async fn run_session(
                             let monitor_index = requested_monitor(&monitors_list, monitor_index);
                             if monitor_index != active_monitor {
                                 active_monitor = monitor_index;
+                                if follow_host {
+                                    restart_fallback(&mut fallback, &mut reassembler, &mut frozen_from);
+                                } else {
+                                    forget_failures(&mut fallback, &mut reassembler, &mut frozen_from);
+                                }
                                 if cursor_position {
                                     sink.set_remote_cursor_position(None);
                                 }
@@ -1386,6 +1459,10 @@ async fn run_session(
                         UiAction::SetLatencyMode(mode) => {
                             if mode != playout.mode() {
                                 diag::log!("client: latency mode {}", mode.key());
+                                // 只有进出流畅模式时主机才重建编码器，其他切换画面照旧
+                                if host_caps.latency_modes && (mode == LatencyMode::Smooth || playout.mode() == LatencyMode::Smooth) {
+                                    forget_failures(&mut fallback, &mut reassembler, &mut frozen_from);
+                                }
                                 playout.set_mode(mode);
                                 applied_playout_ms = playout.delay().map_or(0.0, |d| d.as_secs_f64() * 1000.0);
                                 reassembler.set_jitter_timeout(jitter_timeout(jitter_base_ms, &playout));
@@ -1401,12 +1478,13 @@ async fn run_session(
                                 diag::log!("client: audio offset {ms:+} ms");
                                 audio_offset_ms = ms;
                                 sink.set_audio_offset(ms);
-                                notify_user_settings(&opts, follow_host, active_profile, audio_offset_ms);
+                                notify_user_settings(&opts, follow_host, fallback.wanted(active_profile), audio_offset_ms);
                             }
                         }
                         UiAction::SetEncoder(id) => {
                             if !host_caps.encoders.is_empty() && id != chosen_encoder {
                                 diag::log!("client: asking host for encoder {}", id.as_deref().unwrap_or("auto"));
+                                forget_failures(&mut fallback, &mut reassembler, &mut frozen_from);
                                 chosen_encoder = id.clone();
                                 // 等主机报告新管线用的是哪个
                                 host_encoder = None;
@@ -1634,7 +1712,7 @@ async fn run_session(
         input_counts,
         (audio_loss.received, audio_loss.lost),
         route_kind,
-        active_profile.display_label(),
+        fallback.wanted(active_profile).display_label(),
         user_closed,
     );
     // 主机带着“主动结束”的理由关掉连接：告诉上层别自动重连

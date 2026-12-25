@@ -141,9 +141,10 @@ internal fun SessionOverlay(
                         Tool(Glyph.Close, "收起画质", compact = true) { open(Panel.None) }
                     }
                     val offered = s.hud?.optJSONArray("codecs").strings()
-                    PresetPanel(active, Codec.entries.filter { it.wire != null && (offered.isEmpty() || it.wire in offered) }) {
-                        vm.change(s.preset.applyEdits(active, it))
-                    }
+                    PresetPanel(
+                        active, Codec.entries.filter { it.wire != null && (offered.isEmpty() || it.wire in offered) },
+                        pickResolution = { vm.change(s.preset.applyEdits(active, it, picked = true), picked = true) },
+                    ) { vm.change(s.preset.applyEdits(active, it)) }
                     Label("画面缩放", 12, palette.sub)
                     Segments(ScaleMode.entries, input.view.mode, title = { it.title }) {
                         input.view = input.view.resetZoom(it)

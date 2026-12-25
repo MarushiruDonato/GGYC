@@ -372,11 +372,12 @@ internal class SessionController(private val app: GgycApp) {
         Bridge.action(s.id, "monitor", "index" to index)
     }
 
-    fun change(preset: Preset) {
+    /** picked：用户点的是分辨率，和记着的一样也要告诉原生端，因为实际可能正临时降了档。 */
+    fun change(preset: Preset, picked: Boolean = false) {
         val s = state ?: return
         state = s.copy(preset = preset)
-        if (preset.copy(hud = s.preset.hud) != s.preset) {
-            Bridge.action(s.id, "preset", "preset" to preset.toJson())
+        if (picked || preset.copy(hud = s.preset.hud) != s.preset) {
+            Bridge.action(s.id, "preset", "preset" to preset.toJson(), "picked" to picked)
         }
         if (s.preset.audio != preset.audio) {
             if (preset.audio) startAudio() else audioToken++

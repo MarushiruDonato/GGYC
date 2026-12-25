@@ -231,12 +231,13 @@ internal fun DeviceDetail(vm: MainModel, d: Device, wide: Boolean) {
 internal fun PresetPanel(
     preset: Preset,
     codecs: List<Codec> = Codec.entries,
+    pickResolution: ((Preset) -> Unit)? = null,
     change: (Preset) -> Unit,
 ) {
     val p = preset
     Label("分辨率", 12, palette.sub)
     Segments(listOf(0) + Preset.heights, if (p.follow) 0 else p.height, title = { if (it == 0) "跟随" else it.resolution() }) {
-        change(p.copy(height = it.takeIf { h -> h != 0 } ?: p.height, follow = it == 0))
+        (pickResolution ?: change)(p.copy(height = it.takeIf { h -> h != 0 } ?: p.height, follow = it == 0))
     }
     Label("帧率", 12, palette.sub)
     Segments(Preset.rates, p.fps) { change(p.copy(fps = it)) }
