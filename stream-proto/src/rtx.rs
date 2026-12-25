@@ -29,10 +29,25 @@ pub const KEYFRAME_PATIENCE: Duration = Duration::from_millis(1500);
 /// 而不是看它开始了多久：公网实测画面剧烈变化时一包没丢，却因为大帧 45 毫秒内发不完被当成丢帧，
 /// 反复要关键帧，造成卡顿。
 const MAX_INCOMPLETE_AGE: Duration = Duration::from_millis(400);
+/// 一帧看样子补不回来时，先请求关键帧，但不马上扔掉它和后面的帧，最多再留这么久：
+/// 补发常常只是晚到一两个往返，补齐了就能接着放，不用等一张大关键帧。
+const KEEP_AFTER_REPORT: Duration = Duration::from_millis(1500);
+/// 留着的帧里已经收齐的不超过这么多。补齐后它们会一起送去解码，再多就会让解码器积压
+/// （Windows 上积压 24 帧、超过 400 ms 会重建播放）。
+const MAX_KEPT_COMPLETE: usize = 30;
+/// 关键帧这么久没有新分片（往返时间长时按比例放宽），就不再等它，可以要下一张。
+const KEYFRAME_DEAD_AFTER: Duration = Duration::from_millis(200);
+/// 一个包都没收到的帧，最多同时替这么多帧请求补发。缺得更多就是断流，直接要关键帧。
+const MAX_LOST_FRAMES: usize = 32;
+/// 不知道这样的帧有几片，先要前这么多片；主机忽略超出范围的序号。
+const LOST_FRAME_PROBE: u16 = 16;
+/// 补发间隔和补发等待跟着往返时间走，最多这么长。
+const MAX_REPAIR_WAIT: Duration = Duration::from_millis(250);
 /// 单帧分片数上限（4K 高清 IDR 约 1500 片，按最小 256 B 分片也够用）。超过的包直接丢弃。
 pub const MAX_SHARDS_PER_FRAME: usize = 8192;
-/// 同时在重组中的帧数上限，超出时丢弃最旧的帧。
-const MAX_PENDING_FRAMES: usize = 216 + 1;
+/// 同时在重组中的帧数上限，超出时丢弃最旧的帧。等一张关键帧补齐时，后面的帧都留着，
+/// 所以一次最多会交付这么多帧，接收方的队列要装得下。
+pub const MAX_PENDING_FRAMES: usize = 216 + 1;
 /// 所有重组中的帧加起来最多预留这么多个槽位（数据分片 + FEC），超出时丢弃最旧的帧。
 ///
 /// 每个槽位约百来字节，64K 个约 10 MB。正常情况：4K IDR 约 1500 片，P 帧几十到几百片，
@@ -454,6 +469,13 @@ impl PendingFrame {
     }
 }
 
+/// 一个包都没收到的帧的补发进度。
+struct LostFrame {
+    noticed: Instant,
+    last_nack: Option<Instant>,
+    nack_count: u8,
+}
+
 /// 控制端接收重组器：支持 0 RTT FEC 恢复、NACK 按需重传与超时丢弃/关键帧请求。
 ///
 /// 解码依赖保护：一旦有帧丢失（超时、整帧丢失、缓存溢出），在下一个关键帧到达前，
@@ -471,8 +493,15 @@ pub struct FrameReassembler {
     repair_wait: Duration,
     need_keyframe: bool,
     awaiting_keyframe_since: Option<Instant>,
+    /// 队头这一帧多半补不回来了，已经请求关键帧，但还留着它（见 [`KEEP_AFTER_REPORT`]）
+    reported: Option<(u32, Instant)>,
+    lost_frames: BTreeMap<u32, LostFrame>,
 
     // 网络统计（以连续发送序号 seq 衡量原始丢包）
+    /// 收到过包的最新一张关键帧
+    newest_keyframe: Option<u32>,
+    /// 见 [`Self::failed_keyframes`]
+    failed_keyframes: u32,
     max_seq_seen: Option<u32>,
     packets_received: u64,
     packets_lost_raw: u64,
@@ -515,6 +544,10 @@ impl FrameReassembler {
             repair_wait: Duration::ZERO,
             need_keyframe: false,
             awaiting_keyframe_since: Some(Instant::now()),
+            reported: None,
+            lost_frames: BTreeMap::new(),
+            newest_keyframe: None,
+            failed_keyframes: 0,
             max_seq_seen: None,
             packets_received: 0,
             packets_lost_raw: 0,
@@ -533,7 +566,7 @@ impl FrameReassembler {
 
     /// 正在等关键帧时返回开始等待的时刻（用于控制端判断是否需要重发关键帧请求）。
     pub fn awaiting_keyframe_since(&self) -> Option<Instant> {
-        self.awaiting_keyframe_since
+        self.awaiting_keyframe_since.or(self.reported.map(|(_, at)| at))
     }
 
     /// 外部（例如解码端丢帧）要求重新同步：之后的非关键帧不再交付，并请求关键帧。
@@ -544,7 +577,64 @@ impl FrameReassembler {
     fn mark_damaged(&mut self, now: Instant) {
         self.need_keyframe = true;
         if self.awaiting_keyframe_since.is_none() {
-            self.awaiting_keyframe_since = Some(now);
+            // 已经请求过一次的话，从那时算起
+            self.awaiting_keyframe_since = Some(self.reported.map_or(now, |(_, at)| at));
+        }
+        self.reported = None;
+    }
+
+    /// 队头这一帧现在能不能先留着：参考帧还完好，留的时间和帧数也没超限。
+    fn can_keep(&self, head_id: u32, now: Instant) -> bool {
+        if self.awaiting_keyframe_since.is_some() || self.jitter_timeout.is_zero()
+            || self.reported.is_some_and(|(_, at)| now.saturating_duration_since(at) >= KEEP_AFTER_REPORT)
+        {
+            return false;
+        }
+        // 前面整帧丢了太多，或者后面已经收齐了很多
+        let lost = self.last_delivered_frame.map_or(0, |last| head_id.wrapping_sub(last).wrapping_sub(1));
+        lost as usize <= MAX_LOST_FRAMES
+            && self.pending.values().filter(|f| f.is_complete()).take(MAX_KEPT_COMPLETE + 1).count() <= MAX_KEPT_COMPLETE
+    }
+
+    /// 多久没有新包才请求关键帧：给补发两个来回。往返很长时不等满，早点要，反正放弃可以反悔。
+    fn report_after(&self) -> Duration {
+        self.repair_wait + self.repair_wait.min(Duration::from_millis(100))
+    }
+
+    /// 请求关键帧，但先留着队头。同一帧只请求一次，之后没恢复由调用方按间隔重发。
+    fn report_stuck(&mut self, head_id: u32, now: Instant) {
+        if self.reported.is_none_or(|(id, _)| id != head_id) {
+            self.reported = Some((head_id, now));
+            self.need_keyframe = true;
+        }
+    }
+
+    /// 有的帧一个包都没到（小帧的数据包和冗余包常常一起丢）：不知道它有几片，直接要开头几片。
+    fn nack_lost_frames(&mut self, now: Instant, nacks: &mut Vec<VideoNack>) {
+        let missing = match (self.last_delivered_frame, self.pending.keys().next_back()) {
+            (Some(last), Some(&newest)) if self.awaiting_keyframe_since.is_none() && newest > last => {
+                (newest - last) as usize - self.pending.range(last + 1..).count()
+            }
+            _ => 0,
+        };
+        if missing == 0 || missing > MAX_LOST_FRAMES {
+            self.lost_frames.clear();
+            return;
+        }
+        let (last, newest) = (self.last_delivered_frame.unwrap_or(0), self.pending.keys().next_back().copied().unwrap_or(0));
+        let pending = &self.pending;
+        self.lost_frames.retain(|id, _| *id > last && !pending.contains_key(id));
+        for id in (last + 1..newest).filter(|id| !pending.contains_key(id)) {
+            let lost = self.lost_frames.entry(id).or_insert(LostFrame { noticed: now, last_nack: None, nack_count: 0 });
+            if lost.nack_count >= MAX_SHARD_RETRIES
+                || now.saturating_duration_since(lost.noticed) < REORDER_WAIT
+                || lost.last_nack.is_some_and(|t| now.saturating_duration_since(t) < self.nack_cooldown)
+            {
+                continue;
+            }
+            lost.last_nack = Some(now);
+            lost.nack_count += 1;
+            nacks.push(VideoNack { frame_id: id, missing_shards: (0..LOST_FRAME_PROBE).collect() });
         }
     }
 
@@ -602,13 +692,14 @@ impl FrameReassembler {
     }
 
     pub fn set_rtt(&mut self, rtt: Duration) {
-        self.nack_cooldown = rtt.max(Duration::from_millis(6)).min(Duration::from_millis(40));
+        // 间隔短于一个往返，同一片就会重复请求
+        self.nack_cooldown = rtt.clamp(Duration::from_millis(6), MAX_REPAIR_WAIT);
         // 低延迟模式收到更新帧时通常只等 15 ms，公网补发还来不及往返。
         // 给一次往返留出调度和排队余量，RTT 尖峰不能无限拉长等待。
         self.repair_wait = if rtt <= Duration::from_millis(8) {
             Duration::ZERO
         } else {
-            rtt.saturating_add(Duration::from_millis(12)).min(Duration::from_millis(68))
+            rtt.saturating_add(Duration::from_millis(12)).min(MAX_REPAIR_WAIT)
         };
     }
 
@@ -729,6 +820,7 @@ impl FrameReassembler {
         if !shard.is_retransmit { self.record_primary_seq(shard.seq, now); }
         if !accepted { return (Vec::new(), Vec::new()); }
         let is_new = !self.pending.contains_key(&shard.frame_id);
+        let (shard_frame, shard_key) = (shard.frame_id, shard.is_keyframe);
         let frame = self.pending.entry(shard.frame_id).or_insert_with(|| {
             PendingFrame::new(
                 shard.frame_id,
@@ -741,7 +833,6 @@ impl FrameReassembler {
                 now,
             )
         });
-
 
         if frame.slots[shard_idx].shard.is_some() {
             if shard.is_retransmit {
@@ -762,6 +853,7 @@ impl FrameReassembler {
             self.packets_recovered_fec += rec as u64;
         }
         if is_new {
+            self.note_new_frame(shard_frame, shard_key);
             self.enforce_pending_cap(now);
         }
 
@@ -795,6 +887,7 @@ impl FrameReassembler {
         self.record_primary_seq(fec.seq, now);
         if !accepted { return (Vec::new(), Vec::new()); }
         let is_new = !self.pending.contains_key(&fec.frame_id);
+        let (fec_frame, fec_key) = (fec.frame_id, fec.is_keyframe);
         let frame = self.pending.entry(fec.frame_id).or_insert_with(|| {
             PendingFrame::new(
                 fec.frame_id,
@@ -808,7 +901,6 @@ impl FrameReassembler {
             )
         });
 
-
         if frame.fecs.get(group_idx).is_some_and(Option::is_none) {
             let group_end = ((group_idx + 1) * frame.fec_group_size).min(frame.shard_count);
             frame.highest_fec_group_end = frame.highest_fec_group_end.max(group_end);
@@ -818,10 +910,19 @@ impl FrameReassembler {
             self.packets_recovered_fec += rec as u64;
         }
         if is_new {
+            self.note_new_frame(fec_frame, fec_key);
             self.enforce_pending_cap(now);
         }
 
         self.tick(now)
+    }
+
+    fn note_new_frame(&mut self, id: u32, key: bool) {
+        // 同一张关键帧只数一次，被清掉后又收到它的包也不重复
+        if key && self.newest_keyframe.is_none_or(|last| (id.wrapping_sub(last) as i32) > 0) {
+            self.newest_keyframe = Some(id);
+            self.failed_keyframes += 1;
+        }
     }
 
     /// 推进状态机：返回可立即解码的完整帧与待发送的 NACK。
@@ -875,6 +976,13 @@ impl FrameReassembler {
                     // 缺失的帧可能只是乱序晚到，再等一会儿
                     break;
                 }
+                if gap && !head.is_keyframe && self.can_keep(head_id, now) {
+                    // 整帧没到：已经在请求补发，给它两个来回
+                    if !in_stall_grace && head_age >= self.jitter_timeout / 2 + self.report_after() {
+                        self.report_stuck(head_id, now);
+                    }
+                    break;
+                }
                 let frame = self.pending.remove(&head_id).unwrap();
                 if gap
                     && !frame.is_keyframe
@@ -885,7 +993,13 @@ impl FrameReassembler {
                 }
                 self.last_delivered_frame = Some(head_id);
                 if frame.is_keyframe {
+                    self.failed_keyframes = 0;
                     self.awaiting_keyframe_since = None;
+                    self.need_keyframe = false;
+                    self.reported = None;
+                }
+                if self.awaiting_keyframe_since.is_none() && self.reported.take().is_some() {
+                    // 补齐了：还没发出去的关键帧请求也不用发了
                     self.need_keyframe = false;
                 }
                 if self.awaiting_keyframe_since.is_some() {
@@ -918,6 +1032,12 @@ impl FrameReassembler {
                     || (idle >= self.incomplete_timeout(has_newer_complete, head.shard_count - head.received_shards)
                         && !self.retry_in_flight(head, idle, now))
             };
+            if give_up && !patient && self.can_keep(head_id, now) {
+                if idle >= self.report_after() {
+                    self.report_stuck(head_id, now);
+                }
+                break;
+            }
             if give_up {
                 let dropped = self.pending.remove(&head_id).unwrap();
                 let missing = dropped.shard_count.saturating_sub(dropped.received_shards) as u64;
@@ -954,6 +1074,7 @@ impl FrameReassembler {
             nacks.extend(frame.collect_nacks(now, self.nack_cooldown, force_since));
         }
 
+        self.nack_lost_frames(now, &mut nacks);
         self.prune_window(now);
         (delivered, nacks)
     }
@@ -974,7 +1095,21 @@ impl FrameReassembler {
     pub fn keyframe_in_progress(&self, now: Instant) -> bool {
         self.pending.values().any(|f| {
             f.is_keyframe && !f.is_complete() && now.saturating_duration_since(f.first_seen) < KEYFRAME_PATIENCE
+                // 很久没有新分片：多半补不回来了，允许再要一张。这张仍然留着，万一补齐了照样用
+                && now.saturating_duration_since(self.idle_since(f)) < KEYFRAME_DEAD_AFTER.max(self.repair_wait * 3)
         })
+    }
+
+    /// 上次收齐关键帧之后，有几张关键帧只收到一部分（不同的关键帧才算，等太久已经放弃的也算）。
+    /// 一片都没收到的不算：那是断网。正在接收的那张也在内，所以要在
+    /// [`Self::keyframe_in_progress`] 为假时才能当成失败的张数。
+    pub fn failed_keyframes(&self) -> u32 {
+        self.failed_keyframes
+    }
+
+    /// 换了分辨率，之前失败的不算数了。
+    pub fn forget_failed_keyframes(&mut self) {
+        self.failed_keyframes = 0;
     }
 
     /// 取出并清除"需要关键帧"标记。冷却由调用方负责：调用方在冷却期内不要调用，
@@ -1180,7 +1315,13 @@ mod tests {
                 assert!(!rx.take_keyframe_request());
                 rx.tick(now + ms(110));
                 assert!(rx.take_keyframe_request());
-                assert_eq!(rx.stats(now + ms(110)).frames_dropped, 1);
+                assert!(rx.awaiting_keyframe_since().is_some());
+                assert_eq!(rx.stats(now + ms(110)).frames_dropped, 0);
+                // 已经要了关键帧，补发却晚到了：照样接着放
+                let repair = cache.handle_nack(&second[0]).remove(0);
+                let (frames, _) = rx.push_shard(repair, now + ms(130));
+                assert_eq!(frames.iter().map(|f| f.frame_id).collect::<Vec<_>>(), [2, 3]);
+                assert!(rx.awaiting_keyframe_since().is_none());
             }
         }
     }
@@ -1201,11 +1342,19 @@ mod tests {
         assert_eq!(rx.incomplete_timeout(false, 100), ms(30));
         let (s, _) = packetize_frame(2, 0, Codec::H264, false, &[2; 3000], 1000, &mut seq).unwrap();
         rx.push_shard(s[0].clone(), now);
-        for i in 1..=9 {
+        // 往返 350 ms：补发不可能在 90 ms 内回来，这时要关键帧只会白发一张
+        for i in 1..=34 {
+            rx.tick(now + ms(10 * i));
+            assert!(!rx.take_keyframe_request());
+        }
+        rx.tick(now + ms(350));
+        assert!(rx.take_keyframe_request());
+        // 要了关键帧也先留着，到时限才真正丢掉
+        assert_eq!(rx.stats(now + ms(350)).frames_dropped, 0);
+        for i in 36..=185 {
             rx.tick(now + ms(10 * i));
         }
-        assert!(rx.take_keyframe_request());
-        assert_eq!(rx.stats(now + ms(90)).frames_dropped, 1);
+        assert_eq!(rx.stats(now + ms(1850)).frames_dropped, 1);
         assert_eq!(rx.incomplete_timeout(true, 1), ms(15));
         rx.set_jitter_timeout(Duration::ZERO);
         assert_eq!(rx.incomplete_timeout(false, 1), Duration::ZERO);
@@ -1258,11 +1407,11 @@ mod tests {
         for at in [80, 90] {
             r.tick(t0 + ms(at));
         }
-        assert_eq!(r.stats(t0 + ms(90)).frames_dropped, 0, "醒来后不足一个抖动窗口，不该放弃");
+        assert!(!r.take_keyframe_request(), "醒来后不足一个抖动窗口，不该放弃");
         for at in [100, 110] {
             r.tick(t0 + ms(at));
         }
-        assert_eq!(r.stats(t0 + ms(110)).frames_dropped, 1);
+        assert!(r.take_keyframe_request());
     }
 
     /// 帧尾几片连同最后一组 FEC 一起丢了、又没有更新的帧（事件驱动采集，画面静止）：
@@ -1473,7 +1622,14 @@ mod tests {
         for i in 1..=5 {
             r.tick(t0 + ms(10 * i));
         }
-        assert_eq!(r.stats(t0 + ms(50)).frames_dropped, 1);
+        assert!(r.take_keyframe_request());
+        assert!(r.awaiting_keyframe_since().is_some());
+        // 只请求一次；补不齐的话到时限才丢
+        for i in 6..=160 {
+            r.tick(t0 + ms(10 * i));
+            assert_eq!(r.take_keyframe_request(), i == 153, "{i}");
+        }
+        assert_eq!(r.stats(t0 + ms(1600)).frames_dropped, 1);
     }
 
     #[test]
@@ -1507,6 +1663,110 @@ mod tests {
     }
 
     #[test]
+    fn wholly_lost_frame_is_repaired_without_a_keyframe() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let mut r = FrameReassembler::new(ms(30));
+        r.set_rtt(ms(40));
+        let mut seq = 1u32;
+        start_with_keyframe(&mut r, &mut seq, t0);
+        let mut cache = FrameSendCache::default();
+        let (s, _) = packetize_frame(2, 0, Codec::H264, false, &[2; 1800], 1000, &mut seq).unwrap();
+        cache.insert(2, s, t0);
+        let (s, f) = packetize_frame(3, 0, Codec::H264, false, &[3; 900], 1000, &mut seq).unwrap();
+        assert!(deliver_all(&mut r, s, f, t0).is_empty());
+        let (_, nacks) = r.tick(t0 + ms(5));
+        assert_eq!(nacks.iter().map(|n| n.frame_id).collect::<Vec<_>>(), [2]);
+        // 一个往返之内不重复要
+        assert!(r.tick(t0 + ms(20)).1.is_empty());
+        let repairs = cache.handle_nack(&nacks[0]);
+        assert_eq!(repairs.len(), 2);
+        let mut got = Vec::new();
+        for s in repairs {
+            got.extend(r.push_shard(s, t0 + ms(45)).0);
+        }
+        assert_eq!(got.iter().map(|f| f.frame_id).collect::<Vec<_>>(), [2, 3]);
+        assert!(!r.take_keyframe_request());
+        assert_eq!(r.stats(t0 + ms(45)).frames_dropped, 0);
+    }
+
+    #[test]
+    fn kept_frames_are_bounded_so_the_decoder_is_not_flooded() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let mut r = FrameReassembler::new(ms(30));
+        r.set_rtt(ms(40));
+        let mut seq = 1u32;
+        start_with_keyframe(&mut r, &mut seq, t0);
+        let (s, _) = packetize_frame(2, 0, Codec::H264, false, &[2; 3000], 1000, &mut seq).unwrap();
+        r.push_shard(s[0].clone(), t0);
+        for id in 3..60u32 {
+            let at = t0 + ms(u64::from(id) * 16);
+            r.tick(at - ms(8));
+            let (s, f) = packetize_frame(id, 0, Codec::H264, false, &[3; 900], 1000, &mut seq).unwrap();
+            assert!(deliver_all(&mut r, s, f, at).is_empty());
+            assert!(r.pending.len() <= MAX_KEPT_COMPLETE + 2, "{id}: {}", r.pending.len());
+        }
+        // 超出后按老规矩处理：跳过这些帧，等关键帧
+        assert!(r.take_keyframe_request());
+        assert!(r.stats(t0 + ms(1000)).frames_skipped > 0);
+    }
+
+    #[test]
+    fn failed_keyframes_count_each_one_once_until_one_completes() {
+        let mut r = FrameReassembler::new(Duration::from_millis(30));
+        let t0 = Instant::now();
+        let mut seq = 1;
+        let mut key = |id| packetize_frame(id, 10, Codec::H264, true, &[7u8; 6400], 64, &mut seq).unwrap().0;
+        let first = key(1);
+        for (i, s) in first.iter().take(40).enumerate() {
+            r.push_shard(s.clone(), t0 + Duration::from_millis(i as u64));
+        }
+        // 只有一张，等多久、问多少次都是一张
+        for ms in (50..1400).step_by(10) {
+            r.tick(t0 + Duration::from_millis(ms));
+            assert_eq!(r.failed_keyframes(), 1);
+        }
+        // 等太久放弃了也仍然算，迟到的包不重复数
+        let mut now = t0 + KEYFRAME_PATIENCE;
+        for _ in 0..10 {
+            now += Duration::from_millis(10);
+            r.tick(now);
+        }
+        assert!(r.pending.is_empty());
+        r.push_shard(first[50].clone(), now);
+        assert_eq!(r.failed_keyframes(), 1);
+        r.push_shard(key(2)[0].clone(), now);
+        assert_eq!(r.failed_keyframes(), 2);
+        // 收齐一张就重新数
+        let done: Vec<_> = key(3).into_iter().flat_map(|s| r.push_shard(s, now).0).collect();
+        assert_eq!((done.len(), r.failed_keyframes()), (1, 0));
+    }
+
+    #[test]
+    fn stalled_keyframe_allows_another_request_but_can_still_complete() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let mut r = FrameReassembler::new(ms(30));
+        r.set_rtt(ms(20));
+        let mut seq = 1u32;
+        let (s, _) = packetize_frame(1, 0, Codec::H264, true, &[1; 5000], 1000, &mut seq).unwrap();
+        for x in &s[..3] {
+            r.push_shard(x.clone(), t0);
+        }
+        for i in 1..=30 {
+            r.tick(t0 + ms(10 * i));
+            assert_eq!(r.keyframe_in_progress(t0 + ms(10 * i)), i < 20, "{i}");
+        }
+        let mut got = Vec::new();
+        for x in &s[3..] {
+            got.extend(r.push_shard(x.clone(), t0 + ms(310)).0);
+        }
+        assert_eq!(got.len(), 1);
+        assert!(r.awaiting_keyframe_since().is_none());
+    }
+
+    #[test]
     fn whole_lost_frame_triggers_skip_and_keyframe_request() {
         let mut r = FrameReassembler::new(Duration::from_millis(30));
         let mut seq = 1u32;
@@ -1525,10 +1785,8 @@ mod tests {
         assert!(done.is_empty(), "frame depending on a lost frame must not be decoded");
         assert!(r.take_keyframe_request());
         assert!(r.awaiting_keyframe_since().is_some());
-        assert_eq!(r.stats(t0).frames_dropped, 1);
-        assert_eq!(r.stats(t0).frames_skipped, 1);
 
-        // 更多 P 帧仍被跳过，直到关键帧到达
+        // 更多 P 帧仍不交付，直到关键帧到达
         let (s4, f4) = packetize_frame(4, 0, Codec::H264, false, &[4u8; 900], 1000, &mut seq).unwrap();
         assert!(deliver_all(&mut r, s4, f4, t0).is_empty());
         let (s5, f5) = packetize_frame(5, 0, Codec::H264, true, &[5u8; 900], 1000, &mut seq).unwrap();

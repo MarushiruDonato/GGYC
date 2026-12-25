@@ -88,4 +88,4 @@ fn video_failure_reasons_are_specific_and_compatible() {
     assert_eq!(ack, ControlMessage::HeartbeatAck { seq: 5, video_recovering: false });
     assert!(!serde_json::to_string(&ack).unwrap().contains("video_recovering"));
 }
-pub use rtx::{CompletedFrame, FrameReassembler, FrameSendCache, LossStats};
+pub use rtx::{CompletedFrame, FrameReassembler, FrameSendCache, LossStats, MAX_PENDING_FRAMES};
