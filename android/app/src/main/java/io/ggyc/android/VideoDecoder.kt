@@ -140,8 +140,9 @@ internal class VideoDecoder(
                         Bridge.action(id, "keyframe")
                         continue
                     }
-                    val index = decoder.dequeueInputBuffer(6_000)
+                    val index = inputBuffer(decoder)
                     if (index < 0) {
+                        if (!active()) break
                         stalls.stalled()
                         Bridge.action(id, "keyframe")
                         continue
@@ -192,6 +193,16 @@ internal class VideoDecoder(
             }
         }
         error("无法解码 $mime，$reason。请尝试 H.264 或较低分辨率。")
+    }
+
+    /** 补发补齐时一次会来十几帧，输入缓冲要等前面的解完才空出来。边取输出边等，久等不到才算积压。 */
+    private fun inputBuffer(decoder: MediaCodec): Int {
+        val deadline = System.nanoTime() + 100_000_000L
+        while (true) {
+            val index = decoder.dequeueInputBuffer(6_000)
+            if (index >= 0 || !active() || System.nanoTime() >= deadline) return index
+            drain()
+        }
     }
 
     private var waitingForFrame = true

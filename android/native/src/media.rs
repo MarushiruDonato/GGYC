@@ -21,7 +21,7 @@ use stream_client::{
     VideoSink,
     input_channel,
 };
-use stream_proto::{Codec, CompletedFrame, CursorShape, InputEvent};
+use stream_proto::{Codec, CompletedFrame, CursorShape, InputEvent, MAX_PENDING_FRAMES};
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -320,7 +320,27 @@ pub(crate) struct AndroidSink {
     delay: Duration,
     next_audio: Option<u32>,
     recovering: bool,
+    backlog: Option<Backlog>,
 }
+
+/// 画面积压时的观察。
+struct Backlog {
+    /// 从什么时候起一直积压着
+    began: Instant,
+    /// 上一次明显变少（少掉四分之一）是什么时候，之后最多积了多少帧
+    since: Instant,
+    peak: usize,
+}
+
+/// 积压这么久都没有少掉四分之一就清空重来。补发补齐时会一次来一大批，
+/// 只要解码器在追就等它追完，不能一超过帧数就清空，那样刚补回来的又全丢了。
+const MAX_BEHIND: Duration = Duration::from_millis(400);
+/// 时多时少、却一直追不完，最多忍这么久，否则延迟就一直这么高。
+const MAX_CATCH_UP: Duration = Duration::from_secs(5);
+/// 积压多少帧算跟不上（不含有意缓冲的）。
+const BEHIND_FRAMES: usize = 8;
+/// 无论如何最多留多少帧（不含有意缓冲的），要装得下重组器一次补齐的全部帧。
+const MAX_QUEUED: usize = MAX_PENDING_FRAMES + BEHIND_FRAMES;
 
 impl AndroidSink {
     pub fn new(media: Arc<Media>, events: Arc<Events>, codecs: Vec<Codec>, preset: Preset) -> Self {
@@ -333,6 +353,7 @@ impl AndroidSink {
             delay: Duration::ZERO,
             next_audio: None,
             recovering: false,
+            backlog: None,
         }
     }
 
@@ -432,14 +453,29 @@ impl VideoSink for AndroidSink {
         }
         let mut queue = self.media.video.packets.lock();
         let now = Instant::now();
-        // 预留 144 fps 下最多 350 ms 有意缓冲，额外只允许 8 帧积压。
+        // 144 fps 下最多有 350 ms 是有意缓冲的，不算积压。
         let extra = Duration::from_millis((-self.offset).max(0) as u64);
         let due = due.unwrap_or(now) + extra;
-        let capacity =
-            8 + (due.saturating_duration_since(now).as_secs_f64() * 144.).ceil() as usize;
-        if queue.len() >= capacity.min(64)
+        let wait = due.saturating_duration_since(now);
+        let excess = queue.len().saturating_sub((wait.as_secs_f64() * 144.).ceil() as usize);
+        let stuck = if excess < BEHIND_FRAMES {
+            self.backlog = None;
+            false
+        } else {
+            let backlog = self.backlog.get_or_insert(Backlog { began: now, since: now, peak: 0 });
+            // 一变少就重新计时，不等到时间：否则紧接着又来一批时，会接着用上一批的时间
+            if excess * 4 <= backlog.peak * 3 {
+                (backlog.since, backlog.peak) = (now, 0);
+            }
+            // 加上马上要放进去的这一帧
+            backlog.peak = backlog.peak.max(excess + 1);
+            now.saturating_duration_since(backlog.since) >= MAX_BEHIND + wait
+                || now.saturating_duration_since(backlog.began) >= MAX_CATCH_UP + wait
+        };
+        if stuck || excess >= MAX_QUEUED
             || queue.iter().map(|p| p.data.len()).sum::<usize>() > 24 * 1024 * 1024
         {
+            self.backlog = None;
             queue.clear();
             input.invalidate();
             self.events
@@ -589,10 +625,13 @@ mod tests {
     fn video_backpressure_drops_dependencies_and_requests_a_keyframe() -> Result<()> {
         let (media, mut sink) = sink();
         media.action(Action::Surface { enabled: true })?;
+        sink.take_keyframe_request();
         sink.push_encoded(&frame(true))?;
-        for _ in 0..10 {
+        for _ in 1..MAX_QUEUED {
             sink.push_encoded(&frame(false))?;
         }
+        assert!(!sink.take_keyframe_request());
+        sink.push_encoded(&frame(false))?;
         assert!(media.take(false, Duration::ZERO).is_none());
         assert!(sink.take_keyframe_request());
         sink.push_encoded(&frame(true))?;
@@ -645,6 +684,156 @@ mod tests {
         media.action(action(true, r#","picked":true"#))?;
         assert_eq!(sink.poll_ui_action(), Some(UiAction::SetFollowHostResolution(true)));
         assert_eq!(sink.poll_ui_action(), None);
+        Ok(())
+    }
+
+    /// 关键帧缺一片，等了 0.9 秒才补上：后面攒的一百多帧一次交付，不能又全丢掉。
+    #[test]
+    fn everything_kept_behind_a_late_keyframe_reaches_the_decoder() -> Result<()> {
+        let (media, mut sink) = sink();
+        let _receiver = sink.take_input_events().unwrap();
+        media.action(Action::Surface { enabled: true })?;
+        assert!(sink.take_keyframe_request());
+        sink.offset = -200;
+        let start = Instant::now();
+        let mut reassembler = stream_proto::FrameReassembler::new(Duration::from_millis(30));
+        let mut seq = 1;
+        let mut packets = |id: u32, key, len: usize| {
+            stream_proto::packetize_frame(id, 1000, Codec::H264, key, &vec![7; len], 1000, &mut seq).unwrap().0
+        };
+        let mut key = packets(1, true, 4_500);
+        let late = key.remove(2);
+        for shard in key {
+            assert!(reassembler.push_shard(shard, start).0.is_empty());
+        }
+        let mut now = start;
+        for id in 2..=130 {
+            now += Duration::from_micros(6_944);
+            for shard in packets(id, false, 500) {
+                assert!(reassembler.push_shard(shard, now).0.is_empty());
+            }
+        }
+        let done = reassembler.push_shard(late, now).0;
+        assert_eq!(done.len(), 130);
+        for frame in &done {
+            sink.push_encoded(frame)?;
+        }
+        assert!(!sink.take_keyframe_request());
+        for id in 1..=130 {
+            assert_eq!(media.take(false, Duration::from_millis(400)).unwrap().meta[1], id);
+        }
+        Ok(())
+    }
+
+    /// 两批补齐的帧挨得很近：第一批解掉了四分之一，第二批就从头计时，不能接着用第一批的。
+    #[test]
+    fn a_second_burst_gets_its_own_time() -> Result<()> {
+        for (decoded, kept) in [(8, false), (9, true), (26, true)] {
+            let (media, mut sink) = sink();
+            let _receiver = sink.take_input_events().unwrap();
+            media.action(Action::Surface { enabled: true })?;
+            assert!(sink.take_keyframe_request());
+            let frame = |id| CompletedFrame { frame_id: id, ..frame(id == 1) };
+            for id in 1..=36 {
+                sink.push_encoded(&frame(id))?;
+            }
+            for _ in 0..decoded {
+                assert!(media.take(false, Duration::ZERO).is_some());
+            }
+            std::thread::sleep(MAX_BEHIND - Duration::from_millis(40));
+            for id in 37..=58 {
+                sink.push_encoded(&frame(id))?;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            sink.push_encoded(&frame(59))?;
+            assert_eq!(!sink.take_keyframe_request(), kept, "解掉 {decoded} 帧");
+            assert_eq!(media.video.packets.lock().len(), if kept { 59 - decoded } else { 0 });
+        }
+        Ok(())
+    }
+
+    /// 积压时多时少，每次都算“变少了”，但一直追不完：延迟不能就这么一直高着。
+    #[test]
+    fn a_backlog_that_never_clears_is_dropped_eventually() -> Result<()> {
+        let (media, mut sink) = sink();
+        let _receiver = sink.take_input_events().unwrap();
+        media.action(Action::Surface { enabled: true })?;
+        assert!(sink.take_keyframe_request());
+        let frame = |id| CompletedFrame { frame_id: id, ..frame(id == 1) };
+        let start = Instant::now();
+        let mut next = 1;
+        'full: loop {
+            assert!(start.elapsed() < MAX_CATCH_UP + Duration::from_secs(1), "一直没有清空");
+            while media.video.packets.lock().len() < 30 {
+                sink.push_encoded(&frame(next))?;
+                next += 1;
+                if sink.take_keyframe_request() {
+                    break 'full;
+                }
+            }
+            for _ in 0..18 {
+                media.take(false, Duration::ZERO);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(start.elapsed() >= MAX_CATCH_UP, "{:?} 太早", start.elapsed());
+        Ok(())
+    }
+
+    /// 一大批要解一阵子：在变少就继续等，不动了才清空。
+    #[test]
+    fn a_backlog_is_kept_while_the_decoder_is_catching_up() -> Result<()> {
+        let (media, mut sink) = sink();
+        let _receiver = sink.take_input_events().unwrap();
+        media.action(Action::Surface { enabled: true })?;
+        assert!(sink.take_keyframe_request());
+        let frame = |id| CompletedFrame { frame_id: id, ..frame(id == 1) };
+        for id in 1..=MAX_PENDING_FRAMES as u32 {
+            sink.push_encoded(&frame(id))?;
+        }
+        let mut next = MAX_PENDING_FRAMES as u32;
+        for _ in 0..2 {
+            for _ in 0..80 {
+                assert!(media.take(false, Duration::ZERO).is_some());
+            }
+            std::thread::sleep(MAX_BEHIND + Duration::from_millis(20));
+            next += 1;
+            sink.push_encoded(&frame(next))?;
+            assert!(!sink.take_keyframe_request());
+        }
+        std::thread::sleep(MAX_BEHIND + Duration::from_millis(20));
+        sink.push_encoded(&frame(next + 1))?;
+        assert!(sink.take_keyframe_request());
+        assert!(media.take(false, Duration::ZERO).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_burst_of_repaired_frames_is_kept_but_a_lasting_backlog_is_not() -> Result<()> {
+        let (media, mut sink) = sink();
+        let _receiver = sink.take_input_events().unwrap();
+        media.action(Action::Surface { enabled: true })?;
+        // 打开画面本来就会要一次关键帧
+        assert!(sink.take_keyframe_request());
+        let frame = |id| CompletedFrame { frame_id: id, ..frame(id == 1) };
+        for id in 1..=31 {
+            sink.push_encoded(&frame(id))?;
+        }
+        assert!(!sink.take_keyframe_request());
+        for id in 1..=31 {
+            assert_eq!(media.take(false, Duration::ZERO).unwrap().meta[1], id);
+        }
+        // 很久以后又来一批，不受上一批影响
+        std::thread::sleep(MAX_BEHIND + Duration::from_millis(50));
+        for id in 32..=50 {
+            sink.push_encoded(&frame(id))?;
+        }
+        assert!(!sink.take_keyframe_request());
+        // 一直没人取：到时间清空，要关键帧
+        std::thread::sleep(MAX_BEHIND + Duration::from_millis(50));
+        sink.push_encoded(&frame(51))?;
+        assert!(sink.take_keyframe_request());
+        assert!(media.take(false, Duration::ZERO).is_none());
         Ok(())
     }
 
