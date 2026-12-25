@@ -398,6 +398,9 @@ impl VideoSink for AndroidSink {
     fn poll_ui_action(&mut self) -> Option<UiAction> {
         self.media.actions.lock().pop_front()
     }
+    fn set_video_height(&mut self, height: u16) {
+        self.height = height;
+    }
     fn take_keyframe_request(&mut self) -> bool {
         self.media.keyframe.swap(false, Ordering::AcqRel)
     }
@@ -480,7 +483,6 @@ impl VideoSink for AndroidSink {
             .send(json!({"kind":"visible","visible":visible}));
     }
     fn update_hud(&mut self, h: &HudSnapshot) {
-        self.height = h.active_profile.height;
         self.events.send(json!({"kind":"hud","label":h.profile_label,"profile":h.active_profile,"follow":h.follow_host_resolution,
             "monitors":h.monitors,"monitor":h.active_monitor,"route":h.route_kind.label(),"codecs":h.available_codecs,
             "fps":h.fps,"rx":h.rx_mbps,"kbps":h.encoder_kbps,"limited":h.bandwidth_limited,"time":h.elapsed_secs,

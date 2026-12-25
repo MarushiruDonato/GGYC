@@ -652,6 +652,59 @@ async fn anything_that_restarts_the_picture_forgets_old_failures() {
     );
 }
 
+/// 自动降档后的第一批帧就要带着新的高度交给播放端，不能等 HUD 刷新。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_player_knows_the_new_height_before_the_first_frame() {
+    struct HeightSink {
+        inner: NarrowSink,
+        height: u16,
+        seen: Arc<Mutex<Vec<u16>>>,
+    }
+    impl VideoSink for HeightSink {
+        fn supported_codecs(&self) -> Vec<Codec> { self.inner.supported_codecs() }
+        fn set_video_height(&mut self, height: u16) { self.height = height; }
+        fn push_encoded(&mut self, _: &CompletedFrame) -> Result<()> { self.seen.lock().unwrap().push(self.height); Ok(()) }
+        fn drain_decode_samples(&mut self) -> Vec<DecodeSample> { Vec::new() }
+    }
+    let host = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let seen: Arc<Mutex<Vec<u16>>> = Default::default();
+    let server = async {
+        let conn = host.accept().await.unwrap().await.unwrap();
+        let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
+        assert!(matches!(read_control(&mut rx).await.unwrap(), ControlMessage::Hello { .. }));
+        write_control(&mut tx, &state(2160)).await.unwrap();
+        let (mut id, mut seq) = (0, 1);
+        while seen.lock().unwrap().is_empty() {
+            match read_control(&mut rx).await.unwrap() {
+                ControlMessage::StartStream { .. } | ControlMessage::RequestKeyframe => {
+                    id += 1;
+                    half_keyframe(&conn, id, &mut seq);
+                }
+                ControlMessage::SetProfile { .. } => {
+                    id += 1;
+                    let (shards, _) = packetize_frame(id, 10, Codec::Hevc, true, b"keyframe", 1000, &mut seq).unwrap();
+                    for s in shards { conn.send_datagram(s.encode().unwrap()).unwrap(); }
+                }
+                ControlMessage::Heartbeat { seq } => {
+                    write_control(&mut tx, &ControlMessage::HeartbeatAck { seq, video_recovering: false }).await.unwrap();
+                    let profile = VideoProfile { height: 2160, codec: Codec::Hevc, ..Default::default() };
+                    write_control(&mut tx, &stats(profile, 3_000)).await.unwrap();
+                }
+                _ => {}
+            }
+        }
+        conn.close(0u32.into(), b"done");
+    };
+    let client = async {
+        let (ep, conn) = connect_lan(host.local_addr()).await.unwrap();
+        let sink = HeightSink { inner: NarrowSink { decoded: None, actions: Default::default() }, height: 0, seen: seen.clone() };
+        let opts = ClientOptions { desired_profile: VideoProfile { height: 2160, ..Default::default() }, ..Default::default() };
+        let _ = run_client_session(&ep, conn, Box::new(sink), opts).await;
+    };
+    tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(server, client) }).await.unwrap();
+    assert_eq!(seen.lock().unwrap()[0], 1440);
+}
+
 /// 临时降档后，用户选的正好是降到的那一档：要记住，也不能再自动升回去。
 #[tokio::test(flavor = "multi_thread")]
 async fn picking_the_lowered_resolution_keeps_it() {

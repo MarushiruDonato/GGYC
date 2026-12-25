@@ -128,8 +128,10 @@ internal class VideoDecoder(
                             if (config.isNotEmpty() || type != meta[0]) extra = config
                             type = meta[0]
                             epoch = meta[4]
-                            height = meta[5].toInt()
-                            width = height * 16 / 9
+                            // 以码流里的尺寸为准：刚换档时会话说的可能对不上这一帧，主机的屏幕也不一定是 16:9
+                            val (w, h) = AnnexB.size(extra, type == 1L) ?: (meta[5].toInt() * 16 / 9 to meta[5].toInt())
+                            width = w
+                            height = h
                             codec = open().also { stalls.opened(it.name) }
                         }
                     }

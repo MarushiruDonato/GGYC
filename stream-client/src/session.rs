@@ -215,8 +215,12 @@ fn deliver(
     playout: &mut PlayoutClock,
     clock_sync: &ClockSync,
     clock: &MonotonicClock,
+    height: u16,
     frames: Vec<CompletedFrame>,
 ) -> Result<()> {
+    if !frames.is_empty() {
+        sink.set_video_height(height);
+    }
     for f in frames {
         let transit = clock_sync.elapsed_since_host_capture_ms(f.capture_ts_us, clock.now_us());
         let due = playout.schedule(Instant::now(), transit);
@@ -1195,7 +1199,7 @@ async fn run_session(
                         for nack in nacks {
                             let _ = conn.send_datagram(nack.encode());
                         }
-                        deliver(sink.as_mut(), &mut playout, &clock_sync, &clock, frames)?;
+                        deliver(sink.as_mut(), &mut playout, &clock_sync, &clock, active_profile.height, frames)?;
                     }
                     Datagram::VideoFec(fec) => {
                         if prng.should_drop(opts.simulated_loss) {
@@ -1209,7 +1213,7 @@ async fn run_session(
                         for nack in nacks {
                             let _ = conn.send_datagram(nack.encode());
                         }
-                        deliver(sink.as_mut(), &mut playout, &clock_sync, &clock, frames)?;
+                        deliver(sink.as_mut(), &mut playout, &clock_sync, &clock, active_profile.height, frames)?;
                     }
                     Datagram::Audio(pkt) => {
                         // 只统计向前的跳号；乱序晚到的包照样交给后端，由它决定播不播
@@ -1228,7 +1232,7 @@ async fn run_session(
                 for nack in nacks {
                     let _ = conn.send_datagram(nack.encode());
                 }
-                deliver(sink.as_mut(), &mut playout, &clock_sync, &clock, frames)?;
+                deliver(sink.as_mut(), &mut playout, &clock_sync, &clock, active_profile.height, frames)?;
 
                 // 拉取已完成解码的样本
                 let now = Instant::now();

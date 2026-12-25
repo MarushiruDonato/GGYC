@@ -244,6 +244,10 @@ pub trait VideoSink: Send {
 
     fn push_encoded(&mut self, frame: &CompletedFrame) -> Result<()>;
 
+    /// 接下来送的帧用的是哪一档分辨率。每次送帧前都会调用，不用等下一次 [`Self::update_hud`]。
+    /// 刚换档时旧档位的帧可能还在路上，所以码流里读得到尺寸时以码流为准。
+    fn set_video_height(&mut self, _height: u16) {}
+
     /// 同 [`Self::push_encoded`]，但要在 `due` 这个时刻才送去解码（均衡、流畅模式的播放缓冲，
     /// 见 [`playout`]）。`None` 是马上送。帧按调用顺序解码显示。
     /// 不支持准点送的后端用默认实现：马上送。
