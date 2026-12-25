@@ -7,8 +7,10 @@
 //!   各服务器看到的地址相同 → 映射固定；不同 → 对称型 NAT。
 //! - 映射固定的一方做“开门方”：先向对方可能使用的地址发包，在自己的 NAT 上开出口子。
 //!   对方是对称型时，目标是按其端口分配规律预测出的一段端口。
-//! - 另一方做“拨号方”：等开门方发完才发起 QUIC 连接。**顺序不能反**——拨号方的包
-//!   先到的话，开门方的路由器可能记下一条陌生来包记录，之后就对不上了。
+//! - 另一方做“拨号方”：先用低 TTL 的包打开自己这边的 NAT（包到不了开门方），听到开门方的包
+//!   才发起 QUIC 连接。**普通包不能先到**——先到的话，开门方的路由器可能记下一条陌生来包
+//!   记录，之后再往那个端口开门就没用了。
+//! - 拨号方是对称型时同时开好几个套接字，开门方猜中其中任何一个端口就能通。
 //!
 //! 认证：开门方是 QUIC 服务端，使用临时自签名证书，证书指纹经信令（已由设备密钥
 //! 端到端认证）告诉对方，拨号方只接受这个指纹。拨号方再出示信令里约定的一次性口令。
@@ -68,6 +70,12 @@ const MAX_FIRST_TIER: usize = 512;
 const MAX_HINT_REACH: u16 = 256;
 /// 第一轮发包最多花这么久，超时先通知对方，没发完的留给后面每轮的重发。
 const FIRST_ROUND_BUDGET: Duration = Duration::from_millis(1500);
+/// 最可能的端口：从最小观测端口往后这么多个（实网打通时最远见过 +70）。
+const LIKELY_AFTER: u16 = 96;
+/// 拨号方开自己 NAT 用的 TTL：够穿过家里的路由器和运营商 NAT，又到不了对方。
+const OPENING_TTL: u32 = 8;
+/// 拨号方是对称型 NAT 时同时开这么多个套接字。
+const DIAL_SOCKETS: usize = 16;
 /// 开门方等拨号方"可以开始了"通知的时限，超时照常开门。
 const READY_TIMEOUT: Duration = Duration::from_secs(4);
 /// 拨号方等"已开门"通知的时限：要盖住开门方等 Ready 的时限加第一轮发包的时限，再留些余量。
@@ -79,15 +87,17 @@ const V6_ACCEPT_TIMEOUT: Duration = Duration::from_secs(8);
 const V6_STUN_SERVERS: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
 /// 拨号方每隔这么久重新发起一次连接：QUIC 自己的重发间隔是 1、2、4 秒，太稀。
 const REDIAL_INTERVAL: Duration = Duration::from_millis(400);
-/// 拨号方发起 QUIC 之前先"敲门"并等开门方的包，最多等这么久。
+/// 拨号方发起 QUIC 之前先"敲门"并等开门方的包，收到"已开门"通知后最多再等这么久。
+/// 前 [`QUIET_PHASE`] 只发低 TTL 的包，之后改发普通包，照顾低 TTL 穿不过自己 NAT 的网络。
 ///
 /// 一轮打洞故意很短：实测能通的时候 0.3～0.6 秒就通了，不通的时候等再久也不通，
 /// 而换一对新套接字重来一轮又有相当的机会成功。所以每轮只等几秒，由上层连续多试几轮
 /// （见 `tunnel.rs`），而不是在一轮里死等。
-const KNOCK_PHASE: Duration = Duration::from_millis(1200);
+const KNOCK_PHASE: Duration = Duration::from_millis(1400);
+const QUIET_PHASE: Duration = Duration::from_millis(700);
 const KNOCK_INTERVAL: Duration = Duration::from_millis(100);
-/// 开门方等连接的总时限：要盖住拨号方的敲门阶段加连接阶段。
-const OPEN_TIMEOUT: Duration = Duration::from_millis(3000);
+/// 开门方等连接的总时限：要盖住第一轮发包、拨号方的敲门阶段和连接阶段。
+const OPEN_TIMEOUT: Duration = Duration::from_millis(4500);
 /// 拨号方敲门之后发起连接的时限。
 const PUNCH_TIMEOUT: Duration = Duration::from_millis(1200);
 /// 连接进来后，拨号方出示口令的时限。
@@ -259,7 +269,7 @@ impl fmt::Display for PunchReport {
             writeln!(f, "  IPv6      local {}, peer {}; {result}", show(&self.v6_mine), show(&self.v6_peer))?;
         }
         match (self.probes_heard, self.probe_port) {
-            (Some(0), _) => writeln!(f, "  knock     waited {} s, none received", KNOCK_PHASE.as_secs())?,
+            (Some(0), _) => writeln!(f, "  knock     waited {:.1} s after opened, none received", KNOCK_PHASE.as_secs_f32())?,
             (Some(n), Some(port)) => writeln!(f, "  knock     received {n}, peer hit local port {port}")?,
             (Some(n), None) => writeln!(f, "  knock     received {n}")?,
             (None, _) => {}
@@ -534,24 +544,35 @@ where
         if public_opener.is_some() {
             servers.push(SocketAddr::V4(SocketAddrV4::new(peer.ip, peer.ports[0])));
         }
-        // 顺序不能反：开门方先发包，本机收到"已开门"之后才向对方发第一个包。
-        // 本机的包先到的话，开门方那边的路由器可能记下一条陌生来包的记录，之后就对不上了。
-        // （试过让本机先敲门建好映射再让对方发包，公网实测没有改善，已撤回。）
-        // 对方做开门方而本机还在等 IPv6 时，它的"已开门"可能已经在 IPv6 阶段读到了：
-        // 这时对方已经不再读信令，不用再发 Ready，直接开始连接。
-        if !dialer_has_opened(early)? {
-            write_frame(tx, &Signal::Ready).await?;
-            let opened = tokio::time::timeout(OPENED_TIMEOUT, signal_reader.read())
-                .await
-                .ok()
-                .with_context(|| format!("{} 秒内没有等到对方开门", OPENED_TIMEOUT.as_secs()))??;
-            match opened {
-                Signal::Opened => {}
-                Signal::Ready => bail!("打洞协商出错：拨号方收到了映射通知"),
+        let mut sockets = vec![socket];
+        if public_opener.is_some() && !mine.fixed {
+            for _ in 1..DIAL_SOCKETS {
+                sockets.extend(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok());
             }
         }
-        diag::log!("punch: peer opened after {} ms", started.elapsed().as_millis());
-        dial(socket.into_std()?, servers, &peer.cert_fp, &token, transport, report).await
+        // 对方做开门方而本机还在等 IPv6 时，它的"已开门"可能已经在 IPv6 阶段读到了：
+        // 这时对方已经不再读信令，不用再发 Ready，直接开始连接。
+        let already_open = dialer_has_opened(early)?;
+        if !already_open {
+            write_frame(tx, &Signal::Ready).await?;
+        }
+        let opened = async {
+            if !already_open {
+                let signal = tokio::time::timeout(OPENED_TIMEOUT, signal_reader.read())
+                    .await
+                    .ok()
+                    .with_context(|| format!("{} 秒内没有等到对方开门", OPENED_TIMEOUT.as_secs()))??;
+                if matches!(signal, Signal::Ready) {
+                    bail!("打洞协商出错：拨号方收到了映射通知");
+                }
+            }
+            diag::log!("punch: peer opened after {} ms", started.elapsed().as_millis());
+            anyhow::Ok(())
+        };
+        let (socket, heard, port) = knock(sockets, &servers, opened).await?;
+        report.probes_heard = Some(heard);
+        report.probe_port = port;
+        dial(socket.into_std()?, servers, &peer.cert_fp, &token, transport).await
     };
     report.connect_ms = Some(started.elapsed().as_millis() as u64);
     match &result {
@@ -888,9 +909,10 @@ pub async fn probe() -> Result<(Ipv4Addr, Vec<u16>)> {
 /// 一上来就向几百上千个端口发包效果反而差（实测成功率三成，失败时两个方向都不通，疑似被当成扫描）。
 /// 所以先只发几十个，隔一秒没通再扩大（一轮总共只有几秒，后面两级基本只在最后一两秒起作用）：
 /// 1. 最小观测端口附近，以及上次打通的端口往后的一小段；
-/// 2. 对方出现过的其他公网 IP 上的同一段，和每个观测端口周围的一小段；
-/// 3. 最小观测端口往后更长的一段；
-/// 4. 整段预测范围。
+/// 2. 对方出现过的其他公网 IP 上的同一段，和第 1 级一样在通知对方之前发；
+/// 3. 每个观测端口周围的一小段；
+/// 4. 最小观测端口往后更长的一段；
+/// 5. 整段预测范围。
 fn public_tiers(peer: &Hello, hints: &PeerHints) -> Result<Vec<Tier>> {
     let on = |ip: Ipv4Addr, ports: &std::collections::BTreeSet<u16>| -> Vec<SocketAddr> {
         ports.iter().map(|port| SocketAddr::V4(SocketAddrV4::new(ip, *port))).collect()
@@ -917,15 +939,13 @@ fn public_tiers(peer: &Hello, hints: &PeerHints) -> Result<Vec<Tier>> {
     let mut wider = std::collections::BTreeSet::new();
     span(&mut wider, lo, 64, 256);
 
-    let mut second = on(peer.ip, &around);
-    for ip in &others {
-        second.extend(on(*ip, &likely));
-    }
+    let elsewhere = others.iter().flat_map(|ip| on(*ip, &likely)).collect();
     Ok(vec![
         Tier { after: Duration::ZERO, label: "likely ports", targets: on(peer.ip, &likely) },
-        Tier { after: Duration::from_millis(500), label: "other public IPs and near observed ports", targets: second },
+        Tier { after: Duration::ZERO, label: "other public IPs", targets: elsewhere },
+        Tier { after: Duration::from_millis(500), label: "near observed ports", targets: on(peer.ip, &around) },
         Tier { after: Duration::from_millis(1000), label: "wider range above min port", targets: on(peer.ip, &wider) },
-        Tier { after: Duration::from_millis(1500), label: "full predicted range", targets: full },
+        Tier { after: Duration::from_millis(2000), label: "full predicted range", targets: full },
     ])
 }
 
@@ -938,7 +958,7 @@ fn likely_ports(lo: u16, hints: &PeerHints) -> std::collections::BTreeSet<u16> {
         ports.extend(center.saturating_sub(before).max(1024)..=center.saturating_add(after));
     };
     let mut likely = std::collections::BTreeSet::new();
-    span(&mut likely, lo, 8, 64);
+    span(&mut likely, lo, 8, LIKELY_AFTER);
     if let Some(base) = hints.min_port.filter(|base| *base < lo) {
         // 从历史起点盖到这次的最小端口，但不超过 MAX_HINT_REACH：起点离得太远多半已经过时
         let from = base.saturating_sub(8).max(lo.saturating_sub(MAX_HINT_REACH)).max(1024);
@@ -1014,44 +1034,45 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
         );
     }
     let open_started = Instant::now();
-    // 第一轮有时限：发不完也先通知对方，剩下的由后面每轮重发补上，不让拨号方干等
-    let first_round = tokio::time::timeout(FIRST_ROUND_BUDGET, async {
-        for tier in tiers.iter().filter(|t| t.after.is_zero()) {
-            spray(&sprayer, &tier.targets).await;
-        }
-    })
-    .await;
-    if first_round.is_err() {
-        diag::log!("punch: first open round cut at {} ms", FIRST_ROUND_BUDGET.as_millis());
-    }
-    diag::log!("punch: first open round sent in {} ms, notifying peer", open_started.elapsed().as_millis());
-    write_frame(tx, &Signal::Opened).await?;
+    let (first_sent, mut first_round) = tokio::sync::oneshot::channel();
     // 守卫随本函数的 future 一起丢弃：上层取消打洞时发包任务也停下
     let keep_open = AbortOnDropHandle::new(tokio::spawn(async move {
+        // 第一轮有时限：发不完也先通知对方，剩下的由后面每轮重发补上，不让拨号方干等
+        let sent = tokio::time::timeout(FIRST_ROUND_BUDGET, async {
+            for tier in tiers.iter().filter(|t| t.after.is_zero()) {
+                spray(&sprayer, &tier.targets).await;
+            }
+        })
+        .await;
+        diag::log!(
+            "punch: first open round {} in {} ms, notifying peer",
+            if sent.is_ok() { "sent" } else { "cut" },
+            open_started.elapsed().as_millis()
+        );
+        let _ = first_sent.send(());
         let mut active = tiers.iter().filter(|t| t.after.is_zero()).count();
         let mut rounds = 1u32;
         loop {
-            tokio::time::sleep(TIER_INTERVAL).await;
             let elapsed = open_started.elapsed();
             let now_active = tiers.iter().filter(|t| t.after <= elapsed).count();
-            if now_active > active {
-                for tier in tiers.iter().filter(|t| t.after <= elapsed).skip(active) {
-                    diag::log!(
-                        "punch: not connected after {} ms, widening to \"{}\" targets={}",
-                        elapsed.as_millis(),
-                        tier.label,
-                        tier.targets.len()
-                    );
-                }
-                active = now_active;
+            for tier in &tiers[active..now_active] {
+                diag::log!(
+                    "punch: not connected after {} ms, widening to \"{}\" targets={}",
+                    elapsed.as_millis(),
+                    tier.label,
+                    tier.targets.len()
+                );
             }
-            for tier in tiers.iter().filter(|t| t.after <= elapsed) {
+            // 刚启用的先发，不排在重发的后面
+            for tier in tiers[active..now_active].iter().chain(&tiers[..active]) {
                 spray(&sprayer, &tier.targets).await;
             }
+            active = now_active;
             rounds += 1;
             if rounds.is_multiple_of(10) {
                 diag::log!("punch: still opening, round={rounds}");
             }
+            tokio::time::sleep(TIER_INTERVAL).await;
         }
     }));
 
@@ -1060,8 +1081,16 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
     let arrived = std::sync::atomic::AtomicU32::new(0);
     let accepted = tokio::time::timeout(OPEN_TIMEOUT, async {
         let mut candidates = tokio::task::JoinSet::new();
+        let mut notified = false;
         loop {
             tokio::select! {
+                _ = &mut first_round, if !notified => {
+                    notified = true;
+                    // 拨号方听到开门包就会直接连过来，这时它可能已经不读信令了，写不进去不算失败
+                    if let Err(err) = write_frame(tx, &Signal::Opened).await {
+                        diag::log!("punch: could not notify peer: {err:#}");
+                    }
+                }
                 incoming = endpoint.accept() => {
                     let incoming = incoming.context("通道已关闭")?;
                     arrived.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1091,8 +1120,8 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
         Ok(Ok(conn)) => Ok(Tunnel { conn, endpoint }),
         Ok(Err(err)) => Err(err),
         Err(_) => bail!(
-            "打洞失败：已向对方开门，但 {} 秒内没有连接成功",
-            OPEN_TIMEOUT.as_secs()
+            "打洞失败：已向对方开门，但 {:.1} 秒内没有连接成功",
+            OPEN_TIMEOUT.as_secs_f32()
         ),
     }
 }
@@ -1128,41 +1157,133 @@ async fn spray(socket: &std::net::UdpSocket, targets: &[SocketAddr]) {
     }
 }
 
-/// 拨号方在发起 QUIC 之前先"敲门"：向开门方的地址发小包（在自己的 NAT 上建立映射），
-/// 同时听开门方发来的包。听到了说明开门方已经打中本机的端口，路是通的，可以马上连接；
-/// 一直听不到也会在 [`KNOCK_PHASE`] 之后照常尝试连接。
+/// 低 TTL 的包在半路过期时，路由器会回一个 ICMP 通知。Windows 默认把它（和“端口不可达”）
+/// 变成套接字的接收错误，QUIC 收到就会停掉整个端点，所以关掉。其他系统默认不报。
+#[cfg(windows)]
+fn ignore_icmp_errors(socket: &UdpSocket) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, SIO_UDP_NETRESET, WSAIoctl};
+    let mut all = true;
+    for code in [SIO_UDP_CONNRESET, SIO_UDP_NETRESET] {
+        let (off, mut returned) = (0u32, 0u32);
+        // SAFETY: 套接字在调用期间有效；输入是 4 字节的布尔值，没有输出缓冲，也不用重叠 I/O
+        let failed = unsafe {
+            WSAIoctl(
+                socket.as_raw_socket() as usize,
+                code,
+                (&raw const off).cast(),
+                size_of::<u32>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if failed != 0 {
+            diag::log!("punch: cannot turn off ICMP errors: {}", std::io::Error::last_os_error());
+            all = false;
+        }
+    }
+    all
+}
+
+/// 任意一个套接字收到包就返回 (套接字序号, 结果)。
+async fn recv_any(sockets: &[UdpSocket], buf: &mut [u8]) -> (usize, std::io::Result<(usize, SocketAddr)>) {
+    std::future::poll_fn(|cx| {
+        for (index, socket) in sockets.iter().enumerate() {
+            let mut buf = tokio::io::ReadBuf::new(buf);
+            if let std::task::Poll::Ready(got) = socket.poll_recv_from(cx, &mut buf) {
+                return std::task::Poll::Ready((index, got.map(|from| (buf.filled().len(), from))));
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+/// 拨号方在发起 QUIC 之前先"敲门"：从每个套接字向开门方的地址发小包（在自己的 NAT 上建立映射），
+/// 同时听开门方发来的包。听到了说明开门方已经打中那个套接字的端口，路是通的，可以马上连接，
+/// 不用等 `opened`（开门方的"已开门"通知）；一直听不到，也会在通知之后再过 [`KNOCK_PHASE`]
+/// 照常尝试连接。
 ///
-/// 返回 (收到的开门包个数, 包里写的本机公网端口)。
-async fn knock(socket: &UdpSocket, servers: &[SocketAddr]) -> (u32, Option<u16>) {
-    let deadline = tokio::time::Instant::now() + KNOCK_PHASE;
+/// 通知之前和之后的 [`QUIET_PHASE`] 里只发低 TTL 的包：普通包先到的话，开门方的路由器会记下
+/// 一条陌生来包，之后它再往这个端口开门就没用了。
+///
+/// 返回 (用来连接的套接字, 收到的开门包个数, 包里写的本机公网端口)。
+async fn knock(
+    mut sockets: Vec<UdpSocket>,
+    servers: &[SocketAddr],
+    opened: impl Future<Output = Result<()>>,
+) -> Result<(UdpSocket, u32, Option<u16>)> {
+    let started = tokio::time::Instant::now();
+    let normal_ttl = sockets[0].ttl()?;
+    let set_ttl = |sockets: &[UdpSocket], ttl: u32| {
+        for socket in sockets {
+            if let Err(err) = socket.set_ttl(ttl) {
+                diag::log!("punch: cannot set TTL {ttl}: {err}");
+            }
+        }
+    };
+    #[cfg(windows)]
+    for socket in &sockets {
+        ignore_icmp_errors(socket);
+    }
+    set_ttl(&sockets, OPENING_TTL);
     let mut tick = tokio::time::interval(KNOCK_INTERVAL);
     let mut buf = [0u8; 64];
-    let (mut heard, mut port) = (0u32, None);
+    let (mut heard, mut port, mut winner) = (0u32, None, 0);
     let (mut strangers, mut errors) = (0u32, 0u32);
-    diag::log!("punch: knocking targets={servers:?}");
-    // 听到第一个之后再多听一小会儿，统计个数
-    let mut until = deadline;
+    diag::log!("punch: knocking sockets={} targets={servers:?}", sockets.len());
+    tokio::pin!(opened);
+    // 收到通知之前没有截止时间；`loud` 是改发普通包的时刻
+    let mut until: Option<tokio::time::Instant> = None;
+    let mut loud: Option<tokio::time::Instant> = None;
+    let mut notified = false;
     loop {
+        let wait = |at: Option<tokio::time::Instant>| async move {
+            match at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
-            _ = tokio::time::sleep_until(until) => break,
-            _ = tick.tick() => {
-                for server in servers {
-                    let _ = socket.send_to(&[0u8], server).await;
+            _ = wait(until) => break,
+            _ = wait(loud) => {
+                loud = None;
+                set_ttl(&sockets, normal_ttl);
+            }
+            result = &mut opened, if !notified => {
+                notified = true;
+                if heard == 0 {
+                    result?;
+                    let now = tokio::time::Instant::now();
+                    until = Some(now + KNOCK_PHASE);
+                    loud = Some(now + QUIET_PHASE);
                 }
             }
-            got = socket.recv_from(&mut buf) => match got {
+            _ = tick.tick() => {
+                for socket in &sockets {
+                    for server in servers {
+                        let _ = socket.send_to(&[0u8], server).await;
+                    }
+                }
+            }
+            (index, got) = recv_any(&sockets, &mut buf) => match got {
                 Ok((len, from)) if servers.contains(&from) => {
                     if heard < 5 {
                         diag::log!(
-                            "punch: open probe from {from} len={len} at {} ms after knock start",
-                            (KNOCK_PHASE.saturating_sub(deadline.saturating_duration_since(tokio::time::Instant::now()))).as_millis()
+                            "punch: open probe from {from} len={len} socket={index} at {} ms after knock start",
+                            started.elapsed().as_millis()
                         );
                     }
                     if heard == 0 {
-                        until = (tokio::time::Instant::now() + Duration::from_millis(150)).min(deadline);
+                        winner = index;
+                        // 听到第一个之后再多听一小会儿，统计个数
+                        until = Some(tokio::time::Instant::now() + Duration::from_millis(100));
                     }
                     heard += 1;
-                    if len >= 3 && buf[0] == 0 {
+                    if index == winner && len >= 3 && buf[0] == 0 {
                         port = Some(u16::from_be_bytes([buf[1], buf[2]]));
                     }
                 }
@@ -1172,7 +1293,6 @@ async fn knock(socket: &UdpSocket, servers: &[SocketAddr]) -> (u32, Option<u16>)
                         diag::log!("punch: knock got stray packet from {from} len={len}");
                     }
                 }
-                // Windows 上对方回"端口不可达"时这里会报错，不是致命问题
                 Err(err) => {
                     errors += 1;
                     if errors <= 3 {
@@ -1186,7 +1306,12 @@ async fn knock(socket: &UdpSocket, servers: &[SocketAddr]) -> (u32, Option<u16>)
     diag::log!(
         "punch: knock done heard={heard} probed_port={port:?} strays={strangers} recv_errors={errors}"
     );
-    (heard, port)
+    set_ttl(&sockets, normal_ttl);
+    let socket = sockets.swap_remove(winner);
+    if winner != 0 {
+        grow_receive_buffer(&socket);
+    }
+    Ok((socket, heard, port))
 }
 
 /// 拨号方：向开门方的地址发起 QUIC 连接，只接受指纹匹配的证书。
@@ -1197,14 +1322,7 @@ async fn dial(
     cert_fp: &str,
     token: &str,
     transport: Arc<quinn::TransportConfig>,
-    report: &mut PunchReport,
 ) -> Result<Tunnel> {
-    let socket = UdpSocket::from_std(socket)?;
-    let (heard, port) = knock(&socket, &servers).await;
-    report.probes_heard = Some(heard);
-    report.probe_port = port;
-    let socket = socket.into_std()?;
-
     let config = quic_client_config(Some(cert_fp), ALPN, transport)?;
     let mut endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
@@ -1475,7 +1593,8 @@ mod tests {
                 last_port: Some(last),
             };
             let tiers = public_tiers(&peer(false, vec![lo, lo.saturating_add(3)]), &hints).unwrap();
-            let first: usize = tiers.iter().filter(|t| t.after.is_zero()).map(|t| t.targets.len()).sum();
+            // 其他公网 IP 那一级排在后面，发不完由 FIRST_ROUND_BUDGET 截断
+            let first = tiers[0].targets.len();
             assert!(first <= MAX_FIRST_TIER, "lo={lo} base={base} last={last}: 第 0 级 {first} 个");
             // 第一轮按每 20 毫秒 8 个的节奏，能在时限内发完
             let spray_ms = first.div_ceil(8) as u64 * 20;
@@ -1614,6 +1733,58 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(stopped_at > 0);
         assert_eq!(ticks.load(Ordering::Relaxed), stopped_at);
+    }
+
+    /// 开门方只猜中其中一个套接字的端口：不等"已开门"通知，就该换用被猜中的那个。
+    #[tokio::test]
+    async fn knock_picks_the_socket_the_opener_hit() {
+        let opener = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let server = opener.local_addr().unwrap();
+        let mut sockets = Vec::new();
+        for _ in 0..4 {
+            sockets.push(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        }
+        let ttl = sockets[0].ttl().unwrap();
+        let hit = sockets[2].local_addr().unwrap();
+        let [high, low] = hit.port().to_be_bytes();
+        opener.send_to(&[0, high, low], hit).await.unwrap();
+        let servers = [server];
+        let knocking = knock(sockets, &servers, std::future::pending());
+        let (socket, heard, port) = tokio::time::timeout(Duration::from_secs(2), knocking).await.unwrap().unwrap();
+        assert_eq!(socket.local_addr().unwrap(), hit);
+        assert_eq!((heard, port), (1, Some(hit.port())));
+        assert_eq!(socket.ttl().unwrap(), ttl, "连接前要改回正常的 TTL");
+    }
+
+    /// 对方回 ICMP 错误（这里用本机没人监听的端口触发“端口不可达”）后，接收不能报错。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn icmp_errors_do_not_break_receiving() {
+        let closed = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+        for quiet in [false, true] {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            if quiet {
+                assert!(ignore_icmp_errors(&socket), "两个开关都要设置成功");
+            }
+            socket.send_to(&[0], closed).await.unwrap();
+            let mut buf = [0u8; 16];
+            let got = tokio::time::timeout(Duration::from_millis(300), socket.recv_from(&mut buf)).await;
+            assert_eq!(matches!(got, Ok(Err(_))), !quiet, "quiet={quiet}: {got:?}");
+        }
+    }
+
+    /// 一直听不到时，通知之后等满 [`KNOCK_PHASE`] 就用第一个套接字照常连接；协商出错则立即失败。
+    #[tokio::test]
+    async fn knock_gives_up_after_opened_or_on_error() {
+        let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let server = silent.local_addr().unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mine = socket.local_addr().unwrap();
+        let started = Instant::now();
+        let (socket, heard, _) = knock(vec![socket], &[server], async { Ok(()) }).await.unwrap();
+        assert_eq!((socket.local_addr().unwrap(), heard), (mine, 0));
+        assert!(started.elapsed() >= KNOCK_PHASE && started.elapsed() < KNOCK_PHASE * 2);
+        assert!(knock(vec![socket], &[server], async { bail!("断了") }).await.is_err());
     }
 
     /// 开门的 future 被上层取消（`select!` 的其他分支先完成、会话退出）后，不能再往外发包。
