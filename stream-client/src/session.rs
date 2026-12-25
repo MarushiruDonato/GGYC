@@ -480,6 +480,39 @@ fn report_rx_kbps(bytes: u64, window: Duration) -> Option<u32> {
     Some((bytes.saturating_mul(8) / ms).min(u64::from(u32::MAX)) as u32)
 }
 
+/// 接收报告的计数：从上次报告到现在收到、丢了多少。
+#[derive(Default)]
+struct ReportWindow {
+    /// 从收到第一个视频包算起：否则第一份报告把开流前的空等也算进去，
+    /// 收到的速率被摊薄（实测 30 Mbps 的线路第一份报告只有 4 Mbps），主机就降得太狠、爬得很慢
+    since: Option<Instant>,
+    bytes: u64,
+    base: (u64, u64),
+}
+
+impl ReportWindow {
+    fn on_video(&mut self, now: Instant, bytes: usize) {
+        self.since.get_or_insert(now);
+        self.bytes += bytes as u64;
+    }
+
+    /// 生成报告并开始下一个窗口。窗口太短（比如第一个视频包刚到）返回 None，计数留到下次一起报。
+    fn take(&mut self, reassembler: &mut FrameReassembler, now: Instant) -> Option<ControlMessage> {
+        let rx_kbps = report_rx_kbps(self.bytes, now.saturating_duration_since(self.since?))?;
+        let st = reassembler.stats(now);
+        let received = st.packets_received.saturating_sub(self.base.0);
+        // 迟到的包会把之前算的丢包扣回去，所以累计值可能变小
+        let lost = st.packets_lost_raw.saturating_sub(self.base.1);
+        *self = Self { since: Some(now), bytes: 0, base: (st.packets_received, st.packets_lost_raw) };
+        stream_proto::courtesy::note_video_loss(received, lost);
+        Some(ControlMessage::ReceiverReport {
+            received: received.min(u64::from(u32::MAX)) as u32,
+            lost: lost.min(u64::from(u32::MAX)) as u32,
+            rx_kbps,
+        })
+    }
+}
+
 /// 固定内存的分布统计（算分位数用），代替每帧往无界 `Vec<f64>` 里追加：
 /// 按微秒分桶，1024 µs 以下每微秒一桶，往上每个 2 倍区间分 512 桶（相对误差 < 0.2%），
 /// 最大约 71 分钟，更大的算进最后一桶。负数按 0 算。一个约 96 KB，用到时才分配。
@@ -882,11 +915,7 @@ async fn run_session(
     });
     // 接收报告：主机支持自动调码率时才发（旧版主机不认识这条消息，收到会断开）
     let send_reports = host_caps.rate_control;
-    let mut report_base = (0u64, 0u64);
-    let mut report_bytes = 0u64;
-    // 报告周期从收到第一个视频包算起：否则第一份报告把开流前的空等也算进去，
-    // 收到的速率被摊薄（实测 30 Mbps 的线路第一份报告只有 4 Mbps），主机就降得太狠、爬得很慢
-    let mut report_at: Option<Instant> = None;
+    let mut report = ReportWindow::default();
     let mut tick_report = tokio::time::interval(RECEIVER_REPORT_INTERVAL);
     let mut encoder_kbps: Option<u32> = None;
     // 主机实际在用的编码器，和控制端选的那个（None 为自动）
@@ -1074,8 +1103,7 @@ async fn run_session(
                             continue;
                         }
                         total_rx_bytes += pkt_len as u64;
-                        report_at.get_or_insert(now);
-                        report_bytes += pkt_len as u64;
+                        report.on_video(now, pkt_len);
                         recent_bytes += pkt_len;
                         bytes_window.push_back((now, pkt_len));
                         let (frames, nacks) = reassembler.push_shard(shard, now);
@@ -1089,8 +1117,7 @@ async fn run_session(
                             continue;
                         }
                         total_rx_bytes += pkt_len as u64;
-                        report_at.get_or_insert(now);
-                        report_bytes += pkt_len as u64;
+                        report.on_video(now, pkt_len);
                         recent_bytes += pkt_len;
                         bytes_window.push_back((now, pkt_len));
                         let (frames, nacks) = reassembler.push_fec(fec, now);
@@ -1194,6 +1221,10 @@ async fn run_session(
                         recovery_decode = None;
                         keyframe_requests_sent += 1;
                         diag::log!("client: requesting keyframe kf_req={keyframe_requests_sent} decoded={frames_decoded} resync={resync} stalled={stalled}");
+                        // 先报丢包再要关键帧：主机先把码率降下来，恢复帧才不会还按旧码率编得很大
+                        if send_reports && let Some(msg) = report.take(&mut reassembler, now) {
+                            let _ = write_control(&mut ctrl_tx, &msg).await;
+                        }
                         let _ = write_control(&mut ctrl_tx, &ControlMessage::RequestKeyframe).await;
                     }
                 }
@@ -1353,28 +1384,9 @@ async fn run_session(
             }
 
             _ = tick_report.tick(), if send_reports => {
-                let now = Instant::now();
-                let Some(since) = report_at else {
-                    continue;
-                };
-                // 窗口太短（比如第一个视频包刚到）就这次不报，包数和字节留到下次一起报
-                let Some(rx_kbps) = report_rx_kbps(report_bytes, now.saturating_duration_since(since)) else {
-                    continue;
-                };
-                let st = reassembler.stats(now);
-                let received = st.packets_received.saturating_sub(report_base.0);
-                // 迟到的包会把之前算的丢包扣回去，所以累计值可能变小
-                let lost = st.packets_lost_raw.saturating_sub(report_base.1);
-                report_base = (st.packets_received, st.packets_lost_raw);
-                stream_proto::courtesy::note_video_loss(received, lost);
-                report_bytes = 0;
-                report_at = Some(now);
-                let report = ControlMessage::ReceiverReport {
-                    received: received.min(u64::from(u32::MAX)) as u32,
-                    lost: lost.min(u64::from(u32::MAX)) as u32,
-                    rx_kbps,
-                };
-                let _ = write_control(&mut ctrl_tx, &report).await;
+                if let Some(msg) = report.take(&mut reassembler, Instant::now()) {
+                    let _ = write_control(&mut ctrl_tx, &msg).await;
+                }
             }
 
             _ = tick_500ms.tick() => {
