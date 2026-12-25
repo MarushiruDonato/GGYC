@@ -170,6 +170,7 @@ enum { PWP_EVENT_NONE = 0, PWP_EVENT_QUIT = 2 };
 // 键鼠事件回调（主线程调用）。kind: 1 = 移动 (x, y 归一化到 0..65535)，2 = 鼠标键 (键号, 按下)，
 // 3 = 滚轮 (dx, dy，单位 1/120 格)，4 = 按键 (macOS 虚拟键码, 按下)，5 = 全部抬起，6 = 特殊按键（USB HID）。
 typedef void (*GgycInputCallback)(void *ctx, int32_t kind, int32_t a, int32_t b);
+typedef void (*GgycFocusCallback)(void *ctx, int32_t focused);
 enum { GGYC_IN_MOVE = 1, GGYC_IN_BUTTON = 2, GGYC_IN_WHEEL = 3, GGYC_IN_KEY = 4, GGYC_IN_RELEASE_ALL = 5 };
 
 typedef struct {
@@ -340,6 +341,8 @@ typedef struct {
     _Atomic int fs_transition;  // 全屏切换动画进行中：渲染线程暂停上屏
     GgycInputCallback input_cb;
     void *input_ctx;
+    GgycFocusCallback focus_cb;
+    void *focus_ctx;
     uint32_t mod_state;  // 已上报为按下的修饰键（设备相关位）
     double wheel_acc_x, wheel_acc_y;
     NSMenu *previousMenu, *sessionMenu;
@@ -880,6 +883,15 @@ static void set_qos_interactive(void)
     pthread_mutex_unlock(&action_lock);
 }
 
+- (void)emitFocus:(int)focused
+{
+    pthread_mutex_lock(&action_lock);
+    if (focus_cb) {
+        focus_cb(focus_ctx, focused);
+    }
+    pthread_mutex_unlock(&action_lock);
+}
+
 - (void)releaseAllInput
 {
     mod_state = 0;
@@ -1004,11 +1016,13 @@ static void set_qos_interactive(void)
     // 窗口失去焦点后收不到按键抬起，先让主机把所有键都抬起来
     suppressed_chord_key = -1;
     [self releaseAllInput];
+    [self emitFocus:0];
     [window invalidateCursorRectsForView:view];
 }
 
 - (void)windowDidBecomeKey:(NSNotification *)note
 {
+    [self emitFocus:1];
     [window invalidateCursorRectsForView:view];
 }
 
@@ -2247,6 +2261,19 @@ PWP_EXPORT void pwp_set_input_callback(void *handle, GgycInputCallback cb, void 
     pthread_mutex_lock(&p->action_lock);
     p->input_cb = cb;
     p->input_ctx = ctx;
+    pthread_mutex_unlock(&p->action_lock);
+}
+
+// 注册窗口焦点回调（在主线程、持 action_lock 调用）。传 NULL 注销，返回后不会再有回调。
+PWP_EXPORT void pwp_set_focus_callback(void *handle, GgycFocusCallback cb, void *ctx)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p) {
+        return;
+    }
+    pthread_mutex_lock(&p->action_lock);
+    p->focus_cb = cb;
+    p->focus_ctx = ctx;
     pthread_mutex_unlock(&p->action_lock);
 }
 

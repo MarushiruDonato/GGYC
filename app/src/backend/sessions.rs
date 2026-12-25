@@ -133,7 +133,7 @@ impl ActiveSession {
     }
 
     pub(crate) fn revoke_clipboard(&self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Some(window) = self.window.get().and_then(std::sync::Weak::upgrade) {
             window.revoke_clipboard();
         }

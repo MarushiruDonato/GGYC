@@ -21,6 +21,7 @@ pub(super) struct Presenter {
     stats: OnceLock<Box<dyn Fn(StatsMode) + Send + Sync>>,
     moved: OnceLock<Box<dyn Fn(f32) + Send + Sync>>,
     file_transfer: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    extra_actions: Mutex<VecDeque<UiAction>>,
 }
 
 // 原生引用由 Arc 保管。FFI 入口通过锁、原子变量或主队列访问展示器。
@@ -84,6 +85,7 @@ impl MacSessionHandle {
             stats: OnceLock::new(),
             moved: OnceLock::new(),
             file_transfer: Mutex::new(None),
+            extra_actions: Mutex::new(VecDeque::new()),
         }));
         handle.0.update(json!({"audio": audio}));
         handle.set_stage(stage);
@@ -189,6 +191,9 @@ impl MacSessionHandle {
         *self.0.file_transfer.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.0.update(json!({"fileTransfer": false}));
     }
+    pub fn revoke_clipboard(&self) {
+        self.0.extra_actions.lock().unwrap_or_else(|e| e.into_inner()).push_back(UiAction::RevokeClipboard);
+    }
     pub fn closed_size(&self) -> Option<(u32, u32)> {
         let (mut w, mut h) = (0, 0);
         unsafe { pwp_window_size(self.0.raw, &mut w, &mut h) };
@@ -285,6 +290,9 @@ impl MacVideoSink {
                 PWP_EVENT_QUIT => return Some(UiAction::Quit),
                 _ => {}
             }
+        }
+        if let Some(action) = self.window.extra_actions.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
+            return Some(action);
         }
         if let Some(action) = self.queued_action.take() {
             return Some(action);

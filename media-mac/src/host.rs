@@ -367,6 +367,7 @@ pub struct MacPipelineFactory {
     input: Option<input::Input>,
     keep_awake: bool,
     audio: Option<audio::Audio>,
+    clipboard: bool,
 }
 
 impl MacPipelineFactory {
@@ -380,6 +381,7 @@ impl MacPipelineFactory {
             input,
             keep_awake,
             audio: None,
+            clipboard: true,
         }
     }
 
@@ -442,6 +444,11 @@ impl VideoPipelineFactory for MacPipelineFactory {
         position: Option<stream_host::CursorPositionSender>,
     ) -> Option<Box<dyn Send>> {
         cursor::watch_cursor(tx, position).map(|w| Box::new(w) as Box<dyn Send>)
+    }
+
+    fn create_clipboard_session(&self) -> Option<Box<dyn stream_host::HostClipboardSession>> {
+        self.clipboard
+            .then(|| Box::new(crate::clipboard::MacHostClipboardSession::new()) as Box<dyn stream_host::HostClipboardSession>)
     }
 
     fn supported_codecs(&self) -> Vec<Codec> {

@@ -1,6 +1,8 @@
 //! Mac 媒体后端：ScreenCaptureKit 采集、VideoToolbox 硬件编解码、Metal 显示与原生中文 HUD。
 
 #[cfg(target_os = "macos")]
+mod clipboard;
+#[cfg(target_os = "macos")]
 pub mod host;
 
 #[cfg(any(test, target_os = "macos"))]
@@ -126,6 +128,11 @@ mod macos_impl {
             cb: Option<unsafe extern "C" fn(*mut c_void, i32, i32, i32)>,
             ctx: *mut c_void,
         );
+        fn pwp_set_focus_callback(
+            handle: *mut c_void,
+            cb: Option<unsafe extern "C" fn(*mut c_void, i32)>,
+            ctx: *mut c_void,
+        );
         fn pwp_set_remote_cursor(
             handle: *mut c_void,
             rgba: *const u8,
@@ -156,6 +163,11 @@ mod macos_impl {
                 CStr::from_ptr(ptr).to_string_lossy().into_owned()
             }
         }
+    }
+
+    unsafe extern "C" fn focus_trampoline(ctx: *mut c_void, focused: i32) {
+        let handle = unsafe { &*(ctx as *const super::clipboard::MacClientClipboardHandle) };
+        handle.notify_focus(focused != 0);
     }
 
     /// 展示器在主线程上报键鼠事件（含义见 ggyc_mac_presenter.m 的 GgycInputCallback）。
@@ -269,6 +281,8 @@ mod macos_impl {
         /// 交给展示器回调用的发送端（`Box::into_raw`），Drop 时注销回调后释放
         input_tx: *mut stream_client::LocalInputSender,
         input_rx: Option<stream_client::LocalInputReceiver>,
+        focus_ctx: *mut super::clipboard::MacClientClipboardHandle,
+        clip_session: Option<Box<dyn stream_client::ClientClipboardSession>>,
         /// 收到第一个音频帧时才创建；创建或播放失败后不再重试（只是没有声音）
         audio: Option<AudioPlayback>,
         audio_failed: bool,
@@ -292,8 +306,11 @@ mod macos_impl {
 
             let (tx, rx) = stream_client::input_channel();
             let input_tx = Box::into_raw(Box::new(tx));
+            let (focus_handle, clip_session) = super::clipboard::MacClientClipboardSession::new_pair();
+            let focus_ctx = Box::into_raw(Box::new(focus_handle));
             unsafe {
                 pwp_set_input_callback(presenter, Some(input_trampoline), input_tx as *mut c_void);
+                pwp_set_focus_callback(presenter, Some(focus_trampoline), focus_ctx as *mut c_void);
             }
 
             Ok(Self {
@@ -301,6 +318,8 @@ mod macos_impl {
                 audio_failed: false,
                 input_tx,
                 input_rx: Some(rx),
+                focus_ctx,
+                clip_session: Some(clip_session),
                 h264,
                 hevc_supported,
                 active: Codec::H264,
@@ -582,6 +601,14 @@ mod macos_impl {
             self.input_rx.take()
         }
 
+        fn supports_clipboard(&self) -> bool {
+            true
+        }
+
+        fn take_clipboard_session(&mut self) -> Option<Box<dyn stream_client::ClientClipboardSession>> {
+            self.clip_session.take()
+        }
+
         fn push_audio(&mut self, seq: u32, payload: &[u8]) {
             if self.audio_failed || self.finished {
                 return;
@@ -683,12 +710,19 @@ mod macos_impl {
             let _ = self.finish();
             if !self.presenter.is_null() {
                 // 先注销回调（返回后保证没有回调在执行），再释放发送端
-                unsafe { pwp_set_input_callback(self.presenter, None, std::ptr::null_mut()) };
+                unsafe {
+                    pwp_set_input_callback(self.presenter, None, std::ptr::null_mut());
+                    pwp_set_focus_callback(self.presenter, None, std::ptr::null_mut());
+                }
                 self.presenter = std::ptr::null_mut();
             }
             if !self.input_tx.is_null() {
                 drop(unsafe { Box::from_raw(self.input_tx) });
                 self.input_tx = std::ptr::null_mut();
+            }
+            if !self.focus_ctx.is_null() {
+                drop(unsafe { Box::from_raw(self.focus_ctx) });
+                self.focus_ctx = std::ptr::null_mut();
             }
         }
     }

@@ -7,6 +7,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../native/mac-host/GGMacCapture.m");
     println!("cargo:rerun-if-changed=../native/mac-host/GGMacAudio.h");
     println!("cargo:rerun-if-changed=../native/mac-host/GGMacAudio.m");
+    println!("cargo:rerun-if-changed=../native/mac-host/GGMacClipboard.h");
+    println!("cargo:rerun-if-changed=../native/mac-host/GGMacClipboard.m");
     println!("cargo:rerun-if-changed=../native/mac-presenter/ggyc_mac_presenter.m");
     println!("cargo:rerun-if-changed=../native/mac-presenter/ggyc_video.h");
     println!("cargo:rerun-if-changed=../native/mac-presenter/GGSessionView.h");
@@ -27,6 +29,7 @@ fn build_media() {
         .includes(opus.include_paths)
         .file("../native/mac-host/GGMacCapture.m")
         .file("../native/mac-host/GGMacAudio.m")
+        .file("../native/mac-host/GGMacClipboard.m")
         .file("../native/mac-host/GGMacCursor.m")
         .file("../native/mac-host/GGMacInput.m")
         .file("../native/mac-presenter/ggyc_mac_presenter.m")
@@ -36,7 +39,7 @@ fn build_media() {
         .flag("-Wno-deprecated-declarations")
         .compile("ggyc_mac_presenter");
 
-    for fw in ["Cocoa", "CoreGraphics", "CoreMedia", "CoreVideo", "Metal", "QuartzCore", "ScreenCaptureKit", "VideoToolbox"] {
+    for fw in ["Cocoa", "CoreGraphics", "CoreMedia", "CoreVideo", "ImageIO", "Metal", "QuartzCore", "ScreenCaptureKit", "VideoToolbox"] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }
     println!("cargo:rustc-link-lib=objc");
