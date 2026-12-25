@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use stream_proto::{Codec, CompletedFrame, CursorShape, LatencyMode, MonitorInfo, VideoProfile};
+use stream_proto::{Codec, CompletedFrame, CursorShape, LatencyMode, MonitorInfo, VideoProfile, netsim::NetworkSim};
 pub use session::{input_channel, LocalInputReceiver, LocalInputSender};
 
 pub mod audio;
@@ -97,9 +97,10 @@ pub enum UiAction {
     SetAudio(bool),
     /// 设备已取消配对，本次会话停止剪贴板同步。
     RevokeClipboard,
-    /// 测试用：在本机模拟一条限速线路（kbps，None 为不限），超出的视频和声音包直接丢掉，
-    /// 用来看自动调码率的表现。
+    /// 测试用：只改模拟网络里的限速（kbps，None 为不限）。
     SetBandwidthLimit(Option<u32>),
+    /// 测试用：在本机模拟延迟、丢包和限速，马上生效，用来体验不同网络下的表现。
+    SetNetworkSim(NetworkSim),
     /// 测试用：让主机换一个视频编码器（[`HudSnapshot::host_encoders`] 里的 id，None 为自动）。
     SetEncoder(Option<String>),
     /// 换延迟模式（见 [`LatencyMode`]），立即生效。
@@ -167,8 +168,8 @@ pub struct HudSnapshot {
     pub follow_host_resolution: bool,
     /// 主机编码器当前的码率（自动调码率后的值）；主机还没报告时为 None
     pub encoder_kbps: Option<u32>,
-    /// 测试用的模拟限速（见 [`UiAction::SetBandwidthLimit`]）
-    pub bandwidth_limit_kbps: Option<u32>,
+    /// 测试用的模拟网络（见 [`UiAction::SetNetworkSim`]）
+    pub network_sim: NetworkSim,
     /// 主机上可以选的编码器；空表示主机不支持选（旧版主机）
     pub host_encoders: Vec<stream_proto::EncoderOption>,
     /// 控制端选的编码器（None 为自动）

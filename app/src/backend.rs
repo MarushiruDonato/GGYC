@@ -2012,7 +2012,7 @@ impl Backend {
                         ..Default::default()
                     };
 
-                    let res = run_client_session(link.tunnel.conn.clone(), Box::new(sink), opts).await;
+                    let res = run_client_session(&link.tunnel.endpoint, link.tunnel.conn.clone(), Box::new(sink), opts).await;
                     let remote_failure = res.as_ref().err()
                         .and_then(|e| e.downcast_ref::<stream_proto::VideoFailure>()).copied();
                     let paired = link.paired;

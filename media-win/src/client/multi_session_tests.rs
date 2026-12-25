@@ -94,7 +94,7 @@ fn monitor_hotkeys_respect_single_dual_missing_and_window_isolation() {
         elapsed_secs: 1,
         follow_host_resolution: false,
         encoder_kbps: None,
-        bandwidth_limit_kbps: None,
+        network_sim: Default::default(),
         host_encoders: Vec::new(),
         chosen_encoder: None,
         host_encoder: None,
@@ -178,7 +178,7 @@ fn start_stream(
             preferred_codec: Some(codec),
             ..Default::default()
         };
-        let summary = run_client_session(conn.clone(), Box::new(sink), opts).await.unwrap();
+        let summary = run_client_session(&ep, conn.clone(), Box::new(sink), opts).await.unwrap();
         conn.close(0u32.into(), b"done");
         ep.wait_idle().await;
         host.await.unwrap().unwrap();

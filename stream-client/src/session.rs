@@ -16,6 +16,7 @@ use stream_proto::{
     clock::MonotonicClock,
     control::{PROTOCOL_VERSION, read_control, write_control},
     input::{INPUT_EVENT_LEN, STREAM_TAG_INPUT},
+    netsim::{self, NetworkSim, SimHandle},
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -44,9 +45,8 @@ pub struct ClientOptions {
     pub audio: bool,
     /// 是否让分辨率跟随主机当前显示器的实际高度（不放大超过主机屏幕）
     pub follow_host_resolution: bool,
-    /// 测试用：在本机模拟一条这么快的限速线路（kbps），超出的视频和声音包直接丢掉。
-    /// 会话中也可以用 [`UiAction::SetBandwidthLimit`] 改。
-    pub bandwidth_limit_kbps: Option<u32>,
+    /// 测试用：在本机模拟延迟、丢包和限速。会话中也可以用 [`UiAction::SetNetworkSim`] 改。
+    pub network_sim: NetworkSim,
     /// 测试用：开流前让主机换成这个编码器（主机 `Capabilities::encoders` 里的 id）。
     /// 会话中也可以用 [`UiAction::SetEncoder`] 改。
     pub encoder: Option<String>,
@@ -80,7 +80,7 @@ impl Default for ClientOptions {
             show_present_row: false,
             audio: false,
             follow_host_resolution: false,
-            bandwidth_limit_kbps: None,
+            network_sim: NetworkSim::default(),
             encoder: None,
             latency_mode: LatencyMode::LowLatency,
             simulated_jitter_ms: 0,
@@ -619,43 +619,6 @@ const RECEIVER_REPORT_INTERVAL: Duration = Duration::from_millis(500);
 /// 发出切换编码器请求后，这么久之内收到的主机统计不用来更新菜单（可能是切换前发的）。
 const ENCODER_SWITCH_SETTLE: Duration = Duration::from_secs(3);
 
-/// 测试用的模拟限速线路：令牌桶，桶里的字节不够就把包丢掉（和运营商的限速一样，不排队、只丢包）。
-struct BandwidthLimiter {
-    kbps: u32,
-    bytes_per_sec: f64,
-    burst: f64,
-    tokens: f64,
-    last: Instant,
-    dropped: u64,
-}
-
-impl BandwidthLimiter {
-    fn new(kbps: u32) -> Self {
-        let bytes_per_sec = f64::from(kbps.max(100)) * 1000.0 / 8.0;
-        // 桶深约 20 ms 的量，至少 16 KB
-        let burst = (bytes_per_sec * 0.02).max(16.0 * 1024.0);
-        Self { kbps, bytes_per_sec, burst, tokens: burst, last: Instant::now(), dropped: 0 }
-    }
-
-    fn admit(&mut self, len: usize, now: Instant) -> bool {
-        let dt = now.saturating_duration_since(self.last).as_secs_f64();
-        self.last = now;
-        self.tokens = (self.tokens + dt * self.bytes_per_sec).min(self.burst);
-        if self.tokens >= len as f64 {
-            self.tokens -= len as f64;
-            true
-        } else {
-            self.dropped += 1;
-            false
-        }
-    }
-}
-
-/// 过一遍模拟限速；没开限速时总是放行。
-fn limiter_admits(limiter: &mut Option<BandwidthLimiter>, len: usize, now: Instant) -> bool {
-    limiter.as_mut().is_none_or(|l| l.admit(len, now))
-}
-
 struct SplitMix64(u64);
 
 impl SplitMix64 {
@@ -673,12 +636,14 @@ impl SplitMix64 {
     }
 }
 
+/// `endpoint` 是 `conn` 所在的端点，模拟网络时用它认准是哪条线路。
 pub async fn run_client_session(
+    endpoint: &quinn::Endpoint,
     conn: quinn::Connection,
     sink: Box<dyn VideoSink>,
     opts: ClientOptions,
 ) -> Result<ClientSessionSummary> {
-    let result = run_session(conn.clone(), sink, opts).await;
+    let result = run_session(endpoint, conn.clone(), sink, opts).await;
     // 远端关闭可能先唤醒数据报读、控制流读或写。三条路径都要保留明确的恢复原因。
     if !result.as_ref().is_ok_and(|s| s.user_closed)
         && let Some(quinn::ConnectionError::ApplicationClosed(close)) = conn.close_reason()
@@ -691,6 +656,7 @@ pub async fn run_client_session(
 }
 
 async fn run_session(
+    endpoint: &quinn::Endpoint,
     conn: quinn::Connection,
     mut sink: Box<dyn VideoSink>,
     opts: ClientOptions,
@@ -909,14 +875,11 @@ async fn run_session(
     // 每秒日志里的显示间隔（毫秒）：看画面匀不匀
     let mut gap_samples: Vec<f64> = Vec::new();
     let mut prng = SplitMix64(0x2026_1204_cafe_babe);
-    let mut limiter = opts.bandwidth_limit_kbps.map(BandwidthLimiter::new);
+    let mut network_sim = SimHandle::new(endpoint, conn.remote_address(), opts.network_sim);
     let mut jitter_sim = (opts.simulated_jitter_ms > 0).then(|| {
         diag::log!("client: simulated network jitter 0..{} ms", opts.simulated_jitter_ms);
         spawn_jitter_sim(conn.clone(), opts.simulated_jitter_ms)
     });
-    if let Some(l) = &limiter {
-        diag::log!("client: simulated bandwidth limit {} kbps", l.kbps);
-    }
     // 接收报告：主机支持自动调码率时才发（旧版主机不认识这条消息，收到会断开）
     let send_reports = host_caps.rate_control;
     let mut report_base = (0u64, 0u64);
@@ -1107,7 +1070,7 @@ async fn run_session(
                         }
                     }
                     Datagram::VideoShard(shard) => {
-                        if prng.should_drop(opts.simulated_loss) || !limiter_admits(&mut limiter, pkt_len, now) {
+                        if prng.should_drop(opts.simulated_loss) {
                             continue;
                         }
                         total_rx_bytes += pkt_len as u64;
@@ -1122,7 +1085,7 @@ async fn run_session(
                         deliver(sink.as_mut(), &mut playout, &clock_sync, &clock, frames)?;
                     }
                     Datagram::VideoFec(fec) => {
-                        if prng.should_drop(opts.simulated_loss) || !limiter_admits(&mut limiter, pkt_len, now) {
+                        if prng.should_drop(opts.simulated_loss) {
                             continue;
                         }
                         total_rx_bytes += pkt_len as u64;
@@ -1137,9 +1100,6 @@ async fn run_session(
                         deliver(sink.as_mut(), &mut playout, &clock_sync, &clock, frames)?;
                     }
                     Datagram::Audio(pkt) => {
-                        if !limiter_admits(&mut limiter, pkt_len, now) {
-                            continue;
-                        }
                         // 只统计向前的跳号；乱序晚到的包照样交给后端，由它决定播不播
                         audio_loss.on_packet(pkt.seq);
                         sink.push_audio(pkt.seq, &pkt.payload);
@@ -1365,9 +1325,12 @@ async fn run_session(
                                 let _ = write_control(&mut ctrl_tx, &ControlMessage::SetEncoder { id }).await;
                             }
                         }
-                        UiAction::SetBandwidthLimit(kbps) => {
-                            diag::log!("client: simulated bandwidth limit {}", kbps.map_or("off".to_string(), |k| format!("{k} kbps")));
-                            limiter = kbps.map(BandwidthLimiter::new);
+                        UiAction::SetBandwidthLimit(limit_kbps) => {
+                            network_sim.set(NetworkSim { limit_kbps, ..network_sim.current() });
+                        }
+                        UiAction::SetNetworkSim(sim) => {
+                            diag::log!("client: simulated network {sim:?}");
+                            network_sim.set(sim);
                         }
                         UiAction::SetAudio(enabled) => {
                             if audio_enabled != enabled {
@@ -1415,6 +1378,7 @@ async fn run_session(
             }
 
             _ = tick_500ms.tick() => {
+                network_sim.follow(conn.remote_address());
                 sink.check_video_health(host_recovering)?;
                 let _ = write_control(&mut ctrl_tx, &ControlMessage::Heartbeat { seq: hb_seq }).await;
                 hb_seq += 1;
@@ -1467,7 +1431,7 @@ async fn run_session(
                     elapsed_secs: session_start.elapsed().as_secs(),
                     follow_host_resolution: follow_host,
                     encoder_kbps,
-                    bandwidth_limit_kbps: limiter.as_ref().map(|l| l.kbps),
+                    network_sim: network_sim.current(),
                     host_encoders: host_caps.encoders.clone(),
                     chosen_encoder: chosen_encoder.clone(),
                     host_encoder: host_encoder.clone(),
@@ -1515,9 +1479,13 @@ async fn run_session(
                         loss.packets_lost_raw,
                         loss.packets_received + loss.packets_lost_raw,
                         loss.frames_dropped,
-                        limiter
-                            .as_ref()
-                            .map_or(String::new(), |l| format!(" sim_limit_kbps={} sim_dropped={}", l.kbps, l.dropped)),
+                        if network_sim.current().is_off() {
+                            String::new()
+                        } else {
+                            let sim = network_sim.current();
+                            format!(" sim_delay_ms={} sim_loss={} sim_limit_kbps={} sim_dropped={}",
+                                sim.delay_ms, netsim::loss_label(sim.loss_permille), sim.limit_kbps.unwrap_or(0), network_sim.dropped())
+                        },
                     );
                     stat_frames = frames_decoded;
                     stat_at = Instant::now();
@@ -2015,8 +1983,8 @@ mod review_regressions {
             cancel.send(()).unwrap();
             conn.closed().await;
         });
-        let (_endpoint, conn) = stream_proto::connect_lan(addr).await.unwrap();
-        let session = run_client_session(conn.clone(), Box::new(Waiting(event)), ClientOptions::default());
+        let (endpoint, conn) = stream_proto::connect_lan(addr).await.unwrap();
+        let session = run_client_session(&endpoint, conn.clone(), Box::new(Waiting(event)), ClientOptions::default());
         let summary = tokio::time::timeout(Duration::from_secs(2), session).await.unwrap().unwrap();
         assert!(summary.user_closed);
         conn.close(0u32.into(), b"done");
@@ -2078,15 +2046,11 @@ mod review_regressions {
             conn.close(0u32.into(), b"done");
             requested
         });
-        let (_ep, conn) = stream_proto::connect_lan(addr).await.unwrap();
-        let client = tokio::spawn(run_client_session(
-            conn,
-            Box::new(Sink),
-            ClientOptions {
-                follow_host_resolution: true,
-                ..Default::default()
-            },
-        ));
+        let (ep, conn) = stream_proto::connect_lan(addr).await.unwrap();
+        let client = tokio::spawn(async move {
+            let opts = ClientOptions { follow_host_resolution: true, ..Default::default() };
+            run_client_session(&ep, conn, Box::new(Sink), opts).await
+        });
         let actual = tokio::time::timeout(Duration::from_secs(5), host)
             .await
             .unwrap()

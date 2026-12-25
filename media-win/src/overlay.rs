@@ -1158,16 +1158,18 @@ pub fn paint_stats_badge(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>, mode: St
         // 均衡、流畅模式下总延迟里含着播放缓冲，标在名字后面
         let latency_key = hud.playout_ms.map_or("Latency".to_string(), |b| format!("Latency (buffer {b:.0})"));
         kv(2, &latency_key, &format!("{} ms", ms(hud.capture_to_decode_ms)));
-        kv(3, "RTT", &format!("{} ms", ms(hud.rtt_ms)));
+        // 开着模拟网络时在受影响的那几项后面标出来，免得忘了关
+        let sim = hud.network_sim;
+        kv(3, if sim.delay_ms > 0 { "RTT (sim)" } else { "RTT" }, &format!("{} ms", ms(hud.rtt_ms)));
         kv(4, "Cap/Enc/Dec", &format!("{}/{}/{}", ms(hud.capture_ms), ms(hud.encode_ms), ms(hud.decode_ms)));
         // 收到的速率 / 主机编码器当前的码率（自动调码率后的值）；开了模拟限速时标在名字后面
         let enc = hud.encoder_kbps.map_or("—".to_string(), |k| format!("{:.1}", f64::from(k) / 1000.0));
-        let key = hud
-            .bandwidth_limit_kbps
+        let key = sim
+            .limit_kbps
             .map_or("Bitrate".to_string(), |k| format!("Bitrate (limit {})", f64::from(k) / 1000.0));
         kv(5, &key, &format!("{:.1} / {enc} Mbps", hud.rx_mbps));
         // 斜杠后面是补发之后仍然丢掉的
-        kv(6, "Loss", &format!("{} / {}", pct(hud.net_loss_pct), pct(hud.final_loss_pct)));
+        kv(6, if sim.loss_permille > 0 { "Loss (sim)" } else { "Loss" }, &format!("{} / {}", pct(hud.net_loss_pct), pct(hud.final_loss_pct)));
 
         // 8. 往返延迟走势：一条细线，不画坐标和标题
         let (g_left, g_right) = (pad, w - pad);
@@ -1222,7 +1224,9 @@ fn paint_stats_compact(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>) {
                     720 | 1080 | 1440 | 2160 => hud.active_profile.resolution_label().to_string(),
                     other => format!("{other}p"),
                 };
-                let head = format!("{res} {:.0}fps {}", hud.fps, hud.active_profile.codec.label());
+                // 开着模拟网络时编码的位置改成 SIM，免得忘了关
+                let tail = if hud.network_sim.is_off() { hud.active_profile.codec.label() } else { "SIM" };
+                let head = format!("{res} {:.0}fps {tail}", hud.fps);
                 draw_text_in(hdc, &head, RECT { left: pad + 12, top: 0, right: w - pad, bottom: h }, white, DT_LEFT | one_line);
                 let latency = hud.capture_to_decode_ms.map_or("—".to_string(), |m| format!("{m:.0} ms"));
                 let net = hud.net_loss_pct.unwrap_or(0.0);
@@ -1329,7 +1333,12 @@ pub fn show_quality_menu(
     let audio_offset = hud.map_or(0, |h| h.audio_offset_ms);
     let latency = hud.map_or(LatencyMode::LowLatency, |h| h.latency_mode);
     const ID_LIMIT_BASE: usize = 600;
-    let limit = hud.and_then(|h| h.bandwidth_limit_kbps);
+    const ID_LIMIT_QUEUE: usize = 620;
+    const ID_SIM_BASE: usize = 630;
+    const ID_DELAY_BASE: usize = 640;
+    const ID_LOSS_BASE: usize = 650;
+    let sim = hud.map_or_else(Default::default, |h| h.network_sim);
+    let limit = sim.limit_kbps;
     let limit_idx = BANDWIDTH_LIMITS.iter().position(|&(k, _)| k == limit).unwrap_or(0);
     // 主机的编码器：700 是自动，701.. 是列表里的第几个
     const ID_ENC_AUTO: usize = 700;
@@ -1405,10 +1414,33 @@ pub fn show_quality_menu(
                 let flags = MF_STRING | if i == limit_idx { MF_CHECKED } else { MF_UNCHECKED };
                 AppendMenuW(sub, flags, ID_LIMIT_BASE + i, wide(label).as_ptr());
             }
+            AppendMenuW(sub, MF_SEPARATOR, 0, null());
+            let flags = MF_STRING | if sim.limit_queues { MF_CHECKED } else { MF_UNCHECKED };
+            AppendMenuW(sub, flags, ID_LIMIT_QUEUE, wide("超出时先排队，不直接丢包").as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let title = if limit_idx == 0 { "限制带宽（测试）".to_string() } else {
                 format!("限制带宽（测试）：{}", BANDWIDTH_LIMITS[limit_idx].1)
             };
+            AppendMenuW(menu, MF_STRING | MF_POPUP, sub as usize, wide(&title).as_ptr());
+        }
+
+        // 测试用：在本机模拟延迟和丢包，键鼠和声音也一起受影响
+        let (sub, delays, losses) = (CreatePopupMenu(), CreatePopupMenu(), CreatePopupMenu());
+        if !sub.is_null() && !delays.is_null() && !losses.is_null() {
+            let flags = |checked: bool| MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+            for (i, (label, _)) in NetworkSim::PRESETS.iter().enumerate() {
+                AppendMenuW(sub, flags(sim.preset() == Some(i)), ID_SIM_BASE + i, wide(label).as_ptr());
+            }
+            for (i, ms) in NetworkSim::DELAYS_MS.iter().enumerate() {
+                AppendMenuW(delays, flags(sim.delay_ms == *ms), ID_DELAY_BASE + i, wide(&format!("{ms} ms")).as_ptr());
+            }
+            for (i, loss) in NetworkSim::LOSSES_PERMILLE.iter().enumerate() {
+                AppendMenuW(losses, flags(sim.loss_permille == *loss), ID_LOSS_BASE + i, wide(&netsim::loss_label(*loss)).as_ptr());
+            }
+            AppendMenuW(sub, MF_SEPARATOR, 0, null());
+            AppendMenuW(sub, MF_STRING | MF_POPUP, delays as usize, wide("增加延迟").as_ptr());
+            AppendMenuW(sub, MF_STRING | MF_POPUP, losses as usize, wide("丢包率").as_ptr());
+            let title = sim.link_label().map_or("模拟网络（测试）".to_string(), |l| format!("模拟网络（测试）：{l}"));
             AppendMenuW(menu, MF_STRING | MF_POPUP, sub as usize, wide(&title).as_ptr());
         }
 
@@ -1509,7 +1541,17 @@ pub fn show_quality_menu(
             Some(UiAction::SetLatencyMode(LatencyMode::ALL[id - ID_LAT_BASE]))
         }
         id if (ID_LIMIT_BASE..ID_LIMIT_BASE + BANDWIDTH_LIMITS.len()).contains(&id) => {
-            Some(UiAction::SetBandwidthLimit(BANDWIDTH_LIMITS[id - ID_LIMIT_BASE].0))
+            Some(UiAction::SetNetworkSim(NetworkSim { limit_kbps: BANDWIDTH_LIMITS[id - ID_LIMIT_BASE].0, ..sim }))
+        }
+        ID_LIMIT_QUEUE => Some(UiAction::SetNetworkSim(NetworkSim { limit_queues: !sim.limit_queues, ..sim })),
+        id if (ID_SIM_BASE..ID_SIM_BASE + NetworkSim::PRESETS.len()).contains(&id) => {
+            Some(UiAction::SetNetworkSim(sim.with_preset(id - ID_SIM_BASE)))
+        }
+        id if (ID_DELAY_BASE..ID_DELAY_BASE + NetworkSim::DELAYS_MS.len()).contains(&id) => {
+            Some(UiAction::SetNetworkSim(sim.with_delay(NetworkSim::DELAYS_MS[id - ID_DELAY_BASE])))
+        }
+        id if (ID_LOSS_BASE..ID_LOSS_BASE + NetworkSim::LOSSES_PERMILLE.len()).contains(&id) => {
+            Some(UiAction::SetNetworkSim(sim.with_loss(NetworkSim::LOSSES_PERMILLE[id - ID_LOSS_BASE])))
         }
         _ => None,
     };
@@ -1527,6 +1569,7 @@ fn latency_menu_label(mode: LatencyMode) -> &'static str {
 
 /// “限制带宽（测试）”子菜单的选项：(kbps, 显示文字)，第一项是不限。
 use stream_client::window::BANDWIDTH_LIMITS;
+use stream_proto::netsim::{self, NetworkSim};
 
 /// 弹出“特殊按键”原生菜单，返回要依次发送给主机的输入事件。
 pub fn show_special_keys_menu(owner: HWND, screen_pt: POINT) -> Vec<InputEvent> {
@@ -1962,7 +2005,7 @@ mod gdi_tests {
             elapsed_secs: 1,
             follow_host_resolution: false,
             encoder_kbps: None,
-            bandwidth_limit_kbps: None,
+            network_sim: Default::default(),
             host_encoders: Vec::new(),
             chosen_encoder: None,
             host_encoder: None,

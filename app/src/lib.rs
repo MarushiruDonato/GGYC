@@ -296,6 +296,12 @@ enum Command {
         /// 会话窗口的“画质”菜单里也能调
         #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
         audio_offset_ms: i32,
+        /// 测试用：在本机模拟更远的线路，往返延迟平均增加这么多毫秒，会自然起伏。会话窗口的“画质”菜单里也能改
+        #[arg(long, default_value_t = 0)]
+        sim_delay_ms: u32,
+        /// 测试用：在本机模拟丢包，平均丢百分之几，会成串出现、时好时坏。会话窗口的“画质”菜单里也能改
+        #[arg(long, default_value_t = 0.0)]
+        sim_loss_pct: f64,
         /// 测试用：在本机模拟网络抖动，每个收到的包随机多等 0 到这么多毫秒（不乱序）
         #[arg(long, default_value_t = 0)]
         sim_jitter_ms: u32,
@@ -471,8 +477,10 @@ fn parse_target(raw: &str) -> Target {
 /// 一条到主机的连接，以及维持它所需的端点。
 struct Link {
     conn: quinn::Connection,
+    /// `conn` 所在的端点
+    endpoint: quinn::Endpoint,
     paired: bool,
-    lan: Option<quinn::Endpoint>,
+    /// 打洞打通时才有
     p2p: Option<(peerlink::punch::Tunnel, peerlink::tunnel::Endpoint)>,
 }
 
@@ -499,7 +507,7 @@ impl Link {
                         false
                     }
                 };
-                Ok(Self { conn, paired, lan: Some(ep), p2p: None })
+                Ok(Self { conn, endpoint: ep, paired, p2p: None })
             }
             Target::Device(name) => {
                 let store = Store::open()?;
@@ -520,7 +528,9 @@ impl Link {
                 match connected {
                     Ok((_device, tunnel, report)) => {
                         diag::warn!("tunnel: {report}");
-                        Ok(Self { conn: tunnel.conn.clone(), paired: true, lan: None, p2p: Some((tunnel, endpoint)) })
+                        Ok(Self {
+                            conn: tunnel.conn.clone(), endpoint: tunnel.endpoint.clone(), paired: true, p2p: Some((tunnel, endpoint)),
+                        })
                     }
                     Err(err) => {
                         endpoint.close().await;
@@ -533,12 +543,11 @@ impl Link {
 
     async fn close(self) {
         self.conn.close(0u32.into(), b"done");
-        if let Some(ep) = self.lan {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ep.wait_idle()).await;
-        }
         if let Some((tunnel, endpoint)) = self.p2p {
             tunnel.close().await;
             endpoint.close().await;
+        } else {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.endpoint.wait_idle()).await;
         }
     }
 }
@@ -554,6 +563,19 @@ fn parse_target_addr(raw: &str, default_port: u16) -> Result<SocketAddr> {
     with_port
         .parse::<SocketAddr>()
         .with_context(|| format!("无效地址 {raw}（示例: 192.168.1.10 或 192.168.1.10:50680）"))
+}
+
+/// 命令行里的模拟网络参数。
+fn network_sim(limit_mbps: Option<f64>, delay_ms: u32, loss_pct: f64) -> Result<stream_proto::netsim::NetworkSim> {
+    if delay_ms > 2000 || !(0.0..=30.0).contains(&loss_pct) {
+        bail!("--sim-delay-ms 不能超过 2000，--sim-loss-pct 必须在 0..=30 之间");
+    }
+    Ok(stream_proto::netsim::NetworkSim {
+        delay_ms,
+        loss_permille: (loss_pct * 10.0).round() as u32,
+        limit_kbps: limit_mbps.map(|m| (m * 1000.0).max(100.0) as u32),
+        ..Default::default()
+    })
 }
 
 fn build_profile(height: u16, fps: u8, quality: QualityArg) -> Result<VideoProfile> {
@@ -1019,6 +1041,8 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             encoder,
             latency_mode,
             audio_offset_ms,
+            sim_delay_ms,
+            sim_loss_pct,
             sim_jitter_ms,
             frames,
             json,
@@ -1027,7 +1051,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
             if !(0.0..=0.2).contains(&loss) {
                 bail!("--loss 必须在 0.0..=0.2 之间");
             }
-            let bandwidth_limit_kbps = bandwidth_limit_mbps.map(|m| (m * 1000.0).max(100.0) as u32);
+            let network_sim = network_sim(bandwidth_limit_mbps, sim_delay_ms, sim_loss_pct)?;
             let target = parse_target(&target);
             let profile = build_profile(height, fps, quality)?;
             let sink: Box<dyn VideoSink> = if no_display {
@@ -1048,7 +1072,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                 // 所以没指定编码时在 Windows 上优先用 HEVC；主机不支持时协商会退回 H.264。
                 preferred_codec: Option::<Codec>::from(codec).or(Some(Codec::Hevc)),
                 audio: !no_display && !no_audio,
-                bandwidth_limit_kbps,
+                network_sim,
                 encoder,
                 latency_mode: latency_mode.into(),
                 audio_offset_ms,
@@ -1059,7 +1083,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
                 let link = Link::open(&target).await?;
                 let mut opts = opts;
                 opts.allow_clipboard = link.paired;
-                let res = run_client_session(link.conn.clone(), sink, opts).await;
+                let res = run_client_session(&link.endpoint, link.conn.clone(), sink, opts).await;
                 link.close().await;
                 res
             })?;
@@ -1161,7 +1185,7 @@ fn run_windows_command(cmd: Command) -> Result<()> {
 
                 let decoder = Box::new(WinVideoDecoder::new()?);
                 let (ep, conn) = connect_lan(addr).await?;
-                let summary = run_client_session(conn.clone(), decoder, opts).await?;
+                let summary = run_client_session(&ep, conn.clone(), decoder, opts).await?;
                 conn.close(0u32.into(), b"bench-done");
                 ep.wait_idle().await;
                 let _ = host_handle.await;
@@ -1205,6 +1229,8 @@ fn run_macos_command(cmd: Command) -> Result<()> {
             encoder,
             latency_mode,
             audio_offset_ms,
+            sim_delay_ms,
+            sim_loss_pct,
             sim_jitter_ms,
             frames,
             json,
@@ -1213,7 +1239,7 @@ fn run_macos_command(cmd: Command) -> Result<()> {
             if !(0.0..=0.2).contains(&loss) {
                 bail!("--loss 必须在 0.0..=0.2 之间");
             }
-            let bandwidth_limit_kbps = bandwidth_limit_mbps.map(|m| (m * 1000.0).max(100.0) as u32);
+            let network_sim = network_sim(bandwidth_limit_mbps, sim_delay_ms, sim_loss_pct)?;
             let target = parse_target(&target);
             let profile = build_profile(height, fps, quality)?;
             let opts = ClientOptions {
@@ -1225,7 +1251,7 @@ fn run_macos_command(cmd: Command) -> Result<()> {
                 preferred_codec: codec.into(),
                 show_present_row: !no_display,
                 audio: !no_display && !no_audio,
-                bandwidth_limit_kbps,
+                network_sim,
                 encoder,
                 latency_mode: latency_mode.into(),
                 audio_offset_ms,
@@ -1243,7 +1269,7 @@ fn run_macos_command(cmd: Command) -> Result<()> {
                 };
                 rt.block_on(async move {
                     let link = Link::open(&target).await?;
-                    let res = run_client_session(link.conn.clone(), sink, opts).await;
+                    let res = run_client_session(&link.endpoint, link.conn.clone(), sink, opts).await;
                     link.close().await;
                     res
                 })

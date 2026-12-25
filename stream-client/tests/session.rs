@@ -126,7 +126,7 @@ async fn session_preserves_negotiation_and_counts_a_sample_delivered_only_on_fin
         assert_eq!((starts, cursors, changes), (1, 1, 2));
     };
     let client = async {
-        let (_ep, conn) = connect_lan(host.local_addr()).await.unwrap();
+        let (ep, conn) = connect_lan(host.local_addr()).await.unwrap();
         let sink = Sink {
             actions: VecDeque::from([
                 UiAction::SetControl(false), UiAction::SetControl(true),
@@ -135,7 +135,7 @@ async fn session_preserves_negotiation_and_counts_a_sample_delivered_only_on_fin
             ..Sink::default()
         };
         let opts = ClientOptions { preferred_codec: Some(Codec::Hevc), follow_host_resolution: true, ..Default::default() };
-        let result = run_client_session(conn.clone(), Box::new(sink), opts).await.unwrap();
+        let result = run_client_session(&ep, conn.clone(), Box::new(sink), opts).await.unwrap();
         assert!(result.user_closed);
         assert_eq!(result.frames_delivered, 1);
         assert_eq!(result.frames_decoded, 1);
@@ -223,7 +223,7 @@ async fn negotiated_cursor_only_displays_current_monitor_positions_while_watchin
         }
     };
     let client = async {
-        let (_ep, conn) = connect_lan(host.local_addr()).await.unwrap();
+        let (ep, conn) = connect_lan(host.local_addr()).await.unwrap();
         let sink = CursorSink {
             actions: VecDeque::from([UiAction::SetControl(false)]),
             next: VecDeque::from([UiAction::SetControl(true), UiAction::SetControl(false), UiAction::SetMonitor(1), UiAction::Quit]),
@@ -231,7 +231,7 @@ async fn negotiated_cursor_only_displays_current_monitor_positions_while_watchin
         };
         // Saved screen no longer connected. The host falls back to -1 (primary).
         let opts = ClientOptions { desired_monitor: 7, ..Default::default() };
-        let result = run_client_session(conn.clone(), Box::new(sink), opts).await.unwrap();
+        let result = run_client_session(&ep, conn.clone(), Box::new(sink), opts).await.unwrap();
         assert!(result.user_closed);
         conn.closed().await;
     };
@@ -248,10 +248,10 @@ async fn closing_while_the_host_has_not_replied_does_not_wait_for_quic_timeout()
         assert!(read_control(&mut rx).await.is_err());
     };
     let client = async {
-        let (_ep, conn) = connect_lan(host.local_addr()).await.unwrap();
+        let (ep, conn) = connect_lan(host.local_addr()).await.unwrap();
         let sink = Sink { actions: VecDeque::from([UiAction::Quit]), ..Default::default() };
         let finished = sink.finished.clone();
-        let summary = run_client_session(conn.clone(), Box::new(sink), ClientOptions::default()).await.unwrap();
+        let summary = run_client_session(&ep, conn.clone(), Box::new(sink), ClientOptions::default()).await.unwrap();
         assert!(summary.user_closed && finished.load(Ordering::Acquire));
         conn.closed().await;
     };
@@ -269,10 +269,10 @@ async fn quit_during_handshake_does_not_start_a_stream() {
         assert!(read_control(&mut rx).await.is_err());
     };
     let client = async {
-        let (_ep, conn) = connect_lan(host.local_addr()).await.unwrap();
+        let (ep, conn) = connect_lan(host.local_addr()).await.unwrap();
         let sink = Sink { actions: VecDeque::from([UiAction::SetControl(true), UiAction::Quit]), ..Sink::default() };
         let finished = sink.finished.clone();
-        let summary = run_client_session(conn.clone(), Box::new(sink), ClientOptions::default()).await.unwrap();
+        let summary = run_client_session(&ep, conn.clone(), Box::new(sink), ClientOptions::default()).await.unwrap();
         assert!(summary.user_closed && finished.load(Ordering::Acquire));
         conn.closed().await;
     };
@@ -303,10 +303,10 @@ async fn recovery_over_quic(failure: Option<stream_proto::VideoFailure>, cancel:
         conn.close(0u32.into(), &reason);
     };
     let client = async {
-        let (_ep, conn) = connect_lan(host.local_addr()).await.unwrap();
+        let (ep, conn) = connect_lan(host.local_addr()).await.unwrap();
         let sink = Sink { on_recovery: Some(notice), cancel_on_recovery: cancel, ..Default::default() };
         let finished = sink.finished.clone();
-        let result = run_client_session(conn.clone(), Box::new(sink), ClientOptions::default()).await;
+        let result = run_client_session(&ep, conn.clone(), Box::new(sink), ClientOptions::default()).await;
         if cancel {
             assert!(result.unwrap().user_closed);
         } else if let Some(expected) = failure {

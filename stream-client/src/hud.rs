@@ -193,7 +193,7 @@ mod tests {
             elapsed_secs: 42,
             follow_host_resolution: true,
             encoder_kbps: Some(12_000),
-            bandwidth_limit_kbps: None,
+            network_sim: Default::default(),
             host_encoders: Vec::new(),
             chosen_encoder: None,
             host_encoder: None,

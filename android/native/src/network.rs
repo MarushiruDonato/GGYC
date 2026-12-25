@@ -431,7 +431,7 @@ impl Network {
                 let tunnel = self.connect(target, &name, job, rounds.clone()).await?;
                 let media = job.media.as_ref().context("会话未就绪")?;
                 let sink = AndroidSink::new(media.clone(), events.clone(), codecs, preset);
-                let result = run_client_session(tunnel.conn.clone(), Box::new(sink), options).await;
+                let result = run_client_session(&tunnel.endpoint, tunnel.conn.clone(), Box::new(sink), options).await;
                 let ended = matches!(tunnel.conn.close_reason(),Some(quinn::ConnectionError::ApplicationClosed(ref close)) if stream_proto::host_ended_on_purpose(&close.reason));
                 tunnel.close().await;
                 if ended || result.as_ref().is_ok_and(|s| s.host_ended) {
