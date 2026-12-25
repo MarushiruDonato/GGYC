@@ -5048,6 +5048,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "netsim"
+version = "0.1.3"
+dependencies = [
+ "bytes",
+ "diag",
+ "quinn",
+ "tokio",
+]
+
+[[package]]
 name = "netwatch"
 version = "0.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5992,6 +6002,7 @@ dependencies = [
  "diag",
  "dirs 7.0.0",
  "iroh",
+ "netsim",
  "quinn",
  "rcgen",
  "rustls",
@@ -7723,6 +7734,7 @@ dependencies = [
  "diag",
  "flate2",
  "netdev",
+ "netsim",
  "quinn",
  "quinn-proto",
  "rcgen",

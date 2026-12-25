@@ -675,7 +675,7 @@ async fn accept_v6<R: AsyncRead + Unpin>(
         quinn::EndpointConfig::default(),
         Some(quic_server_config(cert, key, vec![ALPN.to_vec()], transport)?),
         socket,
-        Arc::new(quinn::TokioRuntime),
+        netsim::runtime(),
     )?;
     let target = SocketAddr::V6(peer);
     diag::log!("punch: IPv6 waiting for peer, spraying {target}");
@@ -744,7 +744,7 @@ async fn dial_v6(
     transport: Arc<quinn::TransportConfig>,
 ) -> Result<Tunnel> {
     let mut endpoint =
-        quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, Arc::new(quinn::TokioRuntime))?;
+        quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, netsim::runtime())?;
     endpoint.set_default_client_config(quic_client_config(Some(cert_fp), ALPN, transport)?);
     let target = SocketAddr::V6(peer);
     diag::log!("punch: IPv6 dialing {target}");
@@ -1016,7 +1016,7 @@ async fn open_and_accept<W: AsyncWrite + Unpin>(
         quinn::EndpointConfig::default(),
         Some(config),
         socket,
-        Arc::new(quinn::TokioRuntime),
+        netsim::runtime(),
     )?;
 
     for tier in &tiers {
@@ -1328,7 +1328,7 @@ async fn dial(
         quinn::EndpointConfig::default(),
         None,
         socket,
-        Arc::new(quinn::TokioRuntime),
+        netsim::runtime(),
     )?;
     endpoint.set_default_client_config(config);
 
@@ -1693,7 +1693,7 @@ mod tests {
                 quinn::EndpointConfig::default(),
                 None,
                 dialer_socket,
-                Arc::new(quinn::TokioRuntime),
+                netsim::runtime(),
             )
             .unwrap();
             endpoint.set_default_client_config(quic_client_config(Some(&fp), ALPN, transport()).unwrap());

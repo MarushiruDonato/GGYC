@@ -121,7 +121,7 @@ impl LanServer {
 
         let endpoint = udp_socket(addr)
             .and_then(|socket| quinn::Endpoint::new(
-                quinn::EndpointConfig::default(), Some(server_cfg), socket, Arc::new(quinn::TokioRuntime),
+                quinn::EndpointConfig::default(), Some(server_cfg), socket, netsim::runtime(),
             ))
             .with_context(|| format!("无法在 {addr} 启动 QUIC 监听"))?;
         let local_addr = endpoint.local_addr()?;
@@ -221,7 +221,7 @@ async fn connect_lan_with(
         SocketAddr::from(([0u8; 4], 0))
     };
     let mut endpoint = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(), None, udp_socket(bind_ip)?, Arc::new(quinn::TokioRuntime),
+        quinn::EndpointConfig::default(), None, udp_socket(bind_ip)?, netsim::runtime(),
     )?;
     endpoint.set_default_client_config(client_cfg);
     let conn = endpoint

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "diag",
+    "netsim",
     "peerlink",
     "file-transfer",
     "stream-proto",

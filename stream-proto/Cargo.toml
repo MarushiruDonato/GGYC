@@ -10,6 +10,7 @@ base64.workspace = true
 blake3 = "1.8.9"
 bytes.workspace = true
 diag = { path = "../diag" }
+netsim = { path = "../netsim" }
 flate2 = "1.1.11"
 netdev = "0.48.1"
 quinn.workspace = true

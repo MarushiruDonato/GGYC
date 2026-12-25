@@ -15,6 +15,8 @@ pub mod profile;
 pub mod quic;
 pub mod rtx;
 
+pub use netsim;
+
 pub use chain::{ChainHop, LoopDetected, find_loop};
 pub use clock::ClockSync;
 pub use control::{ControlMessage, read_control, write_control};

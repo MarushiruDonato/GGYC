@@ -1,0 +1,13 @@
+[package]
+name = "netsim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+diag = { path = "../diag" }
+bytes.workspace = true
+quinn.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
