@@ -247,6 +247,7 @@ mod macos_impl {
         window: std::sync::Arc<session::Presenter>,
         encoders: Vec<String>,
         queued_action: Option<UiAction>,
+        last_sim: stream_proto::netsim::NetworkSim,
         waiting_for_frame: bool,
         host_recovering: bool,
         /// pts → (frame_id, capture_ts_us, 推入解码器的时刻 [pwp_now 纳秒])
@@ -303,6 +304,7 @@ mod macos_impl {
                 window,
                 encoders: Vec::new(),
                 queued_action: None,
+                last_sim: stream_proto::netsim::NetworkSim::default(),
                 waiting_for_frame: true,
                 host_recovering: false,
                 pending_push: BTreeMap::new(),

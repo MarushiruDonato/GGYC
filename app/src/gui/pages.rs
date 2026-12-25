@@ -2340,7 +2340,12 @@ impl GgycApp {
 
     fn render_settings_keyboard(&self) -> impl IntoElement {
         let prefix = self.snap.ui_state.settings.shortcut_prefix;
-        if cfg!(target_os = "windows") {
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            let hint = if cfg!(target_os = "macos") {
+                "一次只启用一组；默认留出右 Option 输入特殊字符，与远端编辑器冲突时可切回旧组合"
+            } else {
+                "一次只启用一组；默认留出右 Alt 给 AltGr，与远端编辑器冲突时可切回旧组合"
+            };
             div()
                 .flex()
                 .flex_col()
@@ -2379,7 +2384,7 @@ impl GgycApp {
                                             let b = self.backend.clone();
                                             seg_item(
                                                 format!("shortcut-prefix-{}", p.to_u8()),
-                                                p.label(),
+                                                p.platform_label(),
                                                 prefix == p,
                                                 move || {
                                                     b.update_settings(|st| st.shortcut_prefix = p);
@@ -2388,12 +2393,7 @@ impl GgycApp {
                                         }),
                                 )),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(c_ink_muted())
-                                .child("一次只启用一组；默认留出右 Alt 给 AltGr，与远端编辑器冲突时可切回旧组合"),
-                        ),
+                        .child(div().text_xs().text_color(c_ink_muted()).child(hint)),
                 )
                 .child(render_shortcuts_block(prefix))
                 .into_any_element()
@@ -2979,13 +2979,15 @@ fn setting_toggle_row(
 
 fn render_shortcuts_block(prefix: ShortcutPrefix) -> impl IntoElement {
     let keys_for = |tail: &'static str| -> Vec<&'static str> {
-        let mut keys = prefix.mod_keys().to_vec();
+        let mut keys = prefix.platform_mod_keys().to_vec();
         keys.push(tail);
         keys
     };
     let cycle_keys = keys_for("~");
     let slot_keys = keys_for("1～4");
     let control_keys = keys_for("Z");
+    let settings_keys = keys_for("S");
+    let pin_keys = keys_for("T");
     let full_keys = keys_for("F");
     let quit_keys = keys_for("Q");
     tonal_block()
@@ -3014,69 +3016,50 @@ fn render_shortcuts_block(prefix: ShortcutPrefix) -> impl IntoElement {
                                 .child("会话快捷键"),
                         ),
                 )
-                .when(!cfg!(target_os = "macos"), |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(c_ink_muted())
-                            .child("~ 为 Esc 下方键（无需按 Shift）· 1～4 为主键盘数字键"),
-                    )
-                }),
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c_ink_muted())
+                        .child("~ 为 Esc 下方键（无需按 Shift）· 1～4 为主键盘数字键"),
+                ),
         )
-        .when(!cfg!(target_os = "macos"), |el| {
-            el.child(shortcut_row(
-                IconName::Monitor,
-                "循环切换远端屏幕",
-                &cycle_keys,
-            ))
-            .child(shortcut_row(
-                IconName::Monitor,
-                "直达远端屏 1～4",
-                &slot_keys,
-            ))
-            .child(shortcut_row(
-                IconName::ArrowLeftRight,
-                "切换控制 / 仅观看",
-                &control_keys,
-            ))
-            .child(shortcut_row(
-                IconName::Maximize2,
-                "进入 / 退出全屏",
-                &full_keys,
-            ))
-            .child(shortcut_row(
-                IconName::Unlink,
-                "断开会话",
-                &quit_keys,
-            ))
-        })
+        .child(shortcut_row(
+            IconName::Monitor,
+            "循环切换远端屏幕",
+            &cycle_keys,
+        ))
+        .child(shortcut_row(
+            IconName::Monitor,
+            "直达远端屏 1～4",
+            &slot_keys,
+        ))
+        .child(shortcut_row(
+            IconName::ArrowLeftRight,
+            "切换控制 / 仅观看",
+            &control_keys,
+        ))
         .when(cfg!(target_os = "macos"), |el| {
             el.child(shortcut_row(
-                IconName::ArrowLeftRight,
-                "切换控制 / 仅观看",
-                &["Ctrl", "Option", "Shift", "Z"],
-            ))
-            .child(shortcut_row(
                 IconName::Settings,
                 "串流设置",
-                &["Ctrl", "Option", "Shift", "S"],
+                &settings_keys,
             ))
             .child(shortcut_row(
                 IconName::PanelTopOpen,
                 "固定 / 取消固定工具条",
-                &["Ctrl", "Option", "Shift", "T"],
-            ))
-            .child(shortcut_row(
-                IconName::Maximize2,
-                "进入 / 退出全屏",
-                &["Ctrl", "Option", "Shift", "F"],
-            ))
-            .child(shortcut_row(
-                IconName::Unlink,
-                "断开会话",
-                &["Ctrl", "Option", "Shift", "Q"],
+                &pin_keys,
             ))
         })
+        .child(shortcut_row(
+            IconName::Maximize2,
+            "进入 / 退出全屏",
+            &full_keys,
+        ))
+        .child(shortcut_row(
+            IconName::Unlink,
+            "断开会话",
+            &quit_keys,
+        ))
 }
 
 fn shortcut_row(icon: IconName, label: &'static str, keys: &[&'static str]) -> impl IntoElement {

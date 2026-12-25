@@ -89,7 +89,7 @@ impl ActiveSessions {
         self.0.retain(|s| !Arc::ptr_eq(s, session));
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn set_shortcut_prefix(&self, prefix: stream_client::window::ShortcutPrefix) {
         for session in &self.0 {
             if let Some(window) = session.window.get().and_then(std::sync::Weak::upgrade) {

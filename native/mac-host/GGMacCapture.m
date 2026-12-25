@@ -115,6 +115,7 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     GGFrameHandler handler;
     GGAudioHandler audioHandler;
     GGDiagnosticHandler diagnostic;
+    GGGateWait gateWait;
     GGMacAudio *audio;
     SCStreamConfiguration *configuration;
     BOOL audioChanging, audioEnabled;
@@ -386,6 +387,12 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     CVPixelBufferRetain(image);
     dispatch_async(encodeQueue, ^{
         @autoreleasepool {
+            if (self->gateWait) self->gateWait(self->context);
+            if (self->closed || self->failed) {
+                CVPixelBufferRelease(image);
+                dispatch_async(self->queue, ^{ --self->inFlight; });
+                return;
+            }
             double sent = CACurrentMediaTime();
             uint32_t captureUs = micros(sent - captured);
             CMTime pts = CMTimeMakeWithSeconds(sent, 1000000);
@@ -676,7 +683,7 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
 @end
 
 void *gg_capture_create(const GGStreamParams *params, GGFrameHandler handler, GGAudioHandler audio,
-                        GGDiagnosticHandler diagnostic, void *context,
+                        GGDiagnosticHandler diagnostic, GGGateWait gateWait, void *context,
                         char *error, size_t errorSize) {
     @autoreleasepool {
         GGMacCapture *capture = [GGMacCapture new];
@@ -688,6 +695,7 @@ void *gg_capture_create(const GGStreamParams *params, GGFrameHandler handler, GG
         capture->handler = handler;
         capture->audioHandler = params->test ? NULL : audio;
         capture->diagnostic = diagnostic;
+        capture->gateWait = gateWait;
         capture->context = context;
         NSString *failure = [capture start];
         if (failure) {

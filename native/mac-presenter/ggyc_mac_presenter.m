@@ -343,7 +343,9 @@ typedef struct {
     uint32_t mod_state;  // 已上报为按下的修饰键（设备相关位）
     double wheel_acc_x, wheel_acc_y;
     NSMenu *previousMenu, *sessionMenu;
-    NSMenuItem *controlItem;
+    NSMenuItem *controlItem, *settingsItem, *quitItem, *pinItem, *fsItem;
+    int shortcut_prefix;       // 0 = Ctrl + 左 Option, 1 = Ctrl + Option + Shift
+    int suppressed_chord_key;  // -1 表示没有被本地快捷键吞掉的按键
     NSCursor *blankCursor;
     NSString *baseTitle;
     id keyMonitor;
@@ -469,44 +471,77 @@ typedef struct {
     [self sendMove:event clamp:YES];
     [self.presenter emitInput:GGYC_IN_BUTTON a:button b:down ? 1 : 0];
 }
-// 本地快捷键 ⌃⌥⇧ + Z / S / T / F / Q：切换控制、打开设置、固定工具条、全屏、退出。控制远程时其余按键全部转发。
+// 本地快捷键前缀由设置决定（默认 Ctrl + 左 Option，可选 Ctrl + Option + Shift）。
+// 后缀：~ 循环切屏，1~4 直达屏，Z 切换控制，S 打开设置，T 固定工具条，F 全屏，Q 退出。
 - (BOOL)handleLocalChord:(NSEvent *)event
 {
-    NSEventModifierFlags need = NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift;
-    if ((event.modifierFlags & need) != need || (event.modifierFlags & NSEventModifierFlagCommand)) {
-        return NO;
-    }
     PwpPresenter *p = self.presenter;
     if (!p) {
         return NO;
     }
+    uint32_t dev = (uint32_t)event.modifierFlags & 0x207F;
+    BOOL ctrl = (dev & 0x2001) != 0;
+    BOOL lopt = (dev & 0x0020) != 0;
+    BOOL ropt = (dev & 0x0040) != 0;
+    BOOL shift = (dev & 0x0006) != 0;
+    BOOL cmd = (dev & 0x0018) != 0;
+    BOOL matched = p->shortcut_prefix == 1
+        ? (ctrl && (lopt || ropt) && shift && !cmd)
+        : (ctrl && lopt && !ropt && !shift && !cmd);
+    if (!matched) {
+        return NO;
+    }
     switch (event.keyCode) {
+    case 0x32:  // ` / ~
+        if (!event.isARepeat) {
+            [p releaseAllInput];
+            [p->sessionView cycleMonitor];
+        }
+        p->suppressed_chord_key = event.keyCode;
+        return YES;
+    case 0x12:  // 1
+    case 0x13:  // 2
+    case 0x14:  // 3
+    case 0x15: { // 4
+        if (!event.isARepeat) {
+            int slot = event.keyCode == 0x12 ? 0 : event.keyCode == 0x13 ? 1 : event.keyCode == 0x14 ? 2 : 3;
+            [p releaseAllInput];
+            [p->sessionView selectMonitorSlot:slot];
+        }
+        p->suppressed_chord_key = event.keyCode;
+        return YES;
+    }
     case 0x06:  // Z
         if (!event.isARepeat) {
             [p setControl:!atomic_load(&p->control_enabled)];
         }
+        p->suppressed_chord_key = event.keyCode;
         return YES;
     case 0x01:  // S
         if (!event.isARepeat) {
             [p releaseAllInput];
             [p showSettingsMenuAt:NSMakePoint(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5)];
         }
+        p->suppressed_chord_key = event.keyCode;
         return YES;
     case 0x11:  // T
         if (!event.isARepeat) {
             [p releaseAllInput];
             [p->sessionView togglePin];
         }
+        p->suppressed_chord_key = event.keyCode;
         return YES;
     case 0x03:  // F
         if (!event.isARepeat) {
             [p releaseAllInput];
             [p toggleFS];
         }
+        p->suppressed_chord_key = event.keyCode;
         return YES;
     case 0x0C:  // Q
         [p releaseAllInput];
         [p pushEvent:PWP_EVENT_QUIT];
+        p->suppressed_chord_key = event.keyCode;
         return YES;
     default:
         return NO;
@@ -562,8 +597,13 @@ typedef struct {
 }
 - (void)keyUp:(NSEvent *)event
 {
+    PwpPresenter *p = self.presenter;
+    if (p && event.keyCode == p->suppressed_chord_key) {
+        p->suppressed_chord_key = -1;
+        return;
+    }
     if ([self ggycControlling]) {
-        [self.presenter emitInput:GGYC_IN_KEY a:event.keyCode b:0];
+        [p emitInput:GGYC_IN_KEY a:event.keyCode b:0];
     } else {
         [super keyUp:event];
     }
@@ -721,6 +761,7 @@ static void set_qos_interactive(void)
     initialized = 4;
     if (pthread_mutex_init(&cache_lock, NULL)) return nil;
     initialized = 5;
+    suppressed_chord_key = -1;
     return self;
 }
 
@@ -753,7 +794,7 @@ static void set_qos_interactive(void)
     sessionMenu = previousMenu = nil;
     window = nil;
     view = nil;
-    controlItem = nil;
+    controlItem = settingsItem = quitItem = pinItem = fsItem = nil;
     blankCursor = remoteCursor = nil;
     remoteCursorRep = nil;
 }
@@ -961,6 +1002,7 @@ static void set_qos_interactive(void)
 - (void)windowDidResignKey:(NSNotification *)note
 {
     // 窗口失去焦点后收不到按键抬起，先让主机把所有键都抬起来
+    suppressed_chord_key = -1;
     [self releaseAllInput];
     [window invalidateCursorRectsForView:view];
 }
@@ -1061,6 +1103,19 @@ static void set_qos_interactive(void)
     [sessionView togglePin];
 }
 
+- (void)refreshMenuShortcuts
+{
+    NSEventModifierFlags chord = shortcut_prefix == 1
+        ? (NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift)
+        : (NSEventModifierFlagControl | NSEventModifierFlagOption);
+    for (NSMenuItem *item in @[controlItem ?: [NSNull null], settingsItem ?: [NSNull null],
+                               quitItem ?: [NSNull null], pinItem ?: [NSNull null], fsItem ?: [NSNull null]]) {
+        if ([item isKindOfClass:NSMenuItem.class]) {
+            item.keyEquivalentModifierMask = chord;
+        }
+    }
+}
+
 - (void)buildMenu
 {
     NSMenu *bar = [NSMenu new];
@@ -1069,37 +1124,32 @@ static void set_qos_interactive(void)
     NSMenu *appMenu = [NSMenu new];
     // 不给菜单绑定裸 S 键：菜单快捷键会吞掉所有 s 按键（M2 转发键盘时会冲突）。
     // 视频窗口里按 S 打开设置由 PwpView keyDown 处理。
-    // 这里的 ⌃⌥⇧ 快捷键只用于显示：实际由 PwpView 的 handleLocalChord 先处理。
-    NSEventModifierFlags chord = NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift;
+    // 这里的快捷键只用于显示：实际由 PwpView 的 handleLocalChord 先处理（并区分左右 Option）。
     controlItem = [[NSMenuItem alloc] initWithTitle:@"控制远程电脑" action:@selector(toggleControlAction:)
                                       keyEquivalent:@"z"];
-    controlItem.keyEquivalentModifierMask = chord;
     controlItem.target = self;
     [appMenu addItem:controlItem];
-    NSMenuItem *settings = [[NSMenuItem alloc] initWithTitle:@"串流设置" action:@selector(settingsAction:)
+    settingsItem = [[NSMenuItem alloc] initWithTitle:@"串流设置" action:@selector(settingsAction:)
                                                keyEquivalent:@"s"];
-    settings.keyEquivalentModifierMask = chord;
-    settings.target = self;
-    [appMenu addItem:settings];
-    NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"断开连接" action:@selector(quitAction:)
+    settingsItem.target = self;
+    [appMenu addItem:settingsItem];
+    quitItem = [[NSMenuItem alloc] initWithTitle:@"断开连接" action:@selector(quitAction:)
                                            keyEquivalent:@"q"];
-    quit.keyEquivalentModifierMask = chord;
-    quit.target = self;
-    [appMenu addItem:quit];
+    quitItem.target = self;
+    [appMenu addItem:quitItem];
     appItem.submenu = appMenu;
     NSMenuItem *viewItem = [NSMenuItem new];
     [bar addItem:viewItem];
     NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"显示"];
-    NSMenuItem *fs = [[NSMenuItem alloc] initWithTitle:@"切换全屏" action:@selector(toggleFullScreen:)
+    fsItem = [[NSMenuItem alloc] initWithTitle:@"切换全屏" action:@selector(toggleFullScreen:)
                                          keyEquivalent:@"f"];
-    fs.keyEquivalentModifierMask = chord;
-    NSMenuItem *pin = [[NSMenuItem alloc] initWithTitle:@"固定或取消固定工具条" action:@selector(pinAction:)
+    pinItem = [[NSMenuItem alloc] initWithTitle:@"固定或取消固定工具条" action:@selector(pinAction:)
                                           keyEquivalent:@"t"];
-    pin.keyEquivalentModifierMask = chord;
-    pin.target = self;
-    [viewMenu addItem:pin];
-    [viewMenu addItem:fs];
+    pinItem.target = self;
+    [viewMenu addItem:pinItem];
+    [viewMenu addItem:fsItem];
     viewItem.submenu = viewMenu;
+    [self refreshMenuShortcuts];
     previousMenu = NSApp.mainMenu;
     sessionMenu = bar;
     [NSApp setMainMenu:bar];
@@ -2103,6 +2153,10 @@ PWP_EXPORT void pwp_update_ui(void *handle, const uint8_t *bytes, size_t len)
                 [p->window makeKeyAndOrderFront:nil];
                 [NSApp activateIgnoringOtherApps:YES];
             } else {
+                if (update[@"shortcutPrefix"]) {
+                    p->shortcut_prefix = [update[@"shortcutPrefix"] intValue];
+                    [p refreshMenuShortcuts];
+                }
                 // 恢复画面期间不再转发键鼠，先释放已经按下的键。
                 if (update[@"stage"] && p->sessionView.streaming) [p releaseAllInput];
                 [p->sessionView apply:update];

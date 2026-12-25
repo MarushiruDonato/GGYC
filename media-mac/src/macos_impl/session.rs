@@ -3,10 +3,17 @@
 use super::*;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, OnceLock};
-use stream_client::window::{
-    BANDWIDTH_LIMITS, ConnectStep, SessionStage, SessionWindowEvent, StatsMode, lower_profile,
+use stream_client::{
+    ProfileChange,
+    window::{
+        BANDWIDTH_LIMITS, ConnectStep, SessionStage, SessionWindowEvent, ShortcutPrefix, StatsMode,
+        lower_profile,
+    },
 };
-use stream_proto::LatencyMode;
+use stream_proto::{
+    LatencyMode,
+    netsim::{self, NetworkSim},
+};
 
 pub(super) struct Presenter {
     pub(super) raw: *mut c_void,
@@ -162,6 +169,9 @@ impl MacSessionHandle {
         self.0
             .update(json!({"handle":enabled,"center":center.unwrap_or(0.5).clamp(0.0,1.0)}));
     }
+    pub fn set_shortcut_prefix(&self, prefix: ShortcutPrefix) {
+        self.0.update(json!({"shortcutPrefix": prefix.to_u8()}));
+    }
     pub fn set_initial_stats_mode(&self, mode: StatsMode) {
         self.0.update(json!({"stats":mode.to_u8()}));
     }
@@ -199,6 +209,7 @@ impl MacVideoSink {
 
     pub(super) fn update_controls(&mut self, h: &HudSnapshot) {
         self.encoders = h.host_encoders.iter().map(|e| e.id.clone()).collect();
+        self.last_sim = h.network_sim;
         let p = h.active_profile;
         let ms = |v: Option<f64>| v.map_or("—".to_string(), |n| format!("{n:.1}"));
         let res = p.resolution_label();
@@ -242,7 +253,10 @@ impl MacVideoSink {
             ),
         ];
         let suggestion =
-            lower_profile(p).map(|(next, label)| json!([next.height, next.fps, label]));
+            lower_profile(p).map(|(next, label)| json!([next.height, next.fps, label, next.height != p.height]));
+        let sim_presets: Vec<&str> = NetworkSim::PRESETS.iter().map(|(label, _)| *label).collect();
+        let sim_delays: Vec<_> = NetworkSim::DELAYS_MS.iter().map(|ms| json!([ms, format!("{ms} ms")])).collect();
+        let sim_losses: Vec<_> = NetworkSim::LOSSES_PERMILLE.iter().map(|p| json!([p, netsim::loss_label(*p)])).collect();
         let header = format!("{res} {:.0}fps {}", h.fps, p.codec);
         let data = json!({
             "route":route, "heading":format!("{route} · {header}"), "rows":rows, "history":h.rtt_history,
@@ -250,9 +264,13 @@ impl MacVideoSink {
             "summary":format!("{}  ·  {latency} ms  ·  {enc} Mbps",h.profile_label),
             "height":p.height, "fps":p.fps, "quality":p.quality as u8, "codec":p.codec as u8,
             "maxFps":h.host_max_fps, "codecs":h.available_codecs.iter().map(|c| *c as u8).collect::<Vec<_>>(),
-            "follow":h.follow_host_resolution, "monitor":h.active_monitor, "monitors":h.monitors,
+            "follow":h.follow_host_resolution, "autoRes":h.auto_resolution, "monitor":h.active_monitor, "monitors":h.monitors,
             "audio":h.audio_enabled, "offset":h.audio_offset_ms, "latency":h.latency_mode.key(),
             "limit":h.network_sim.limit_kbps.unwrap_or(0), "limits":BANDWIDTH_LIMITS,
+            "simQueue":h.network_sim.limit_queues, "simPreset":h.network_sim.preset(),
+            "simLinkLabel":h.network_sim.link_label(), "simDelay":h.network_sim.delay_ms,
+            "simLoss":h.network_sim.loss_permille, "simPresets":sim_presets,
+            "simDelays":sim_delays, "simLosses":sim_losses,
             "encoders":h.host_encoders, "encoder":h.chosen_encoder, "actualEncoder":h.host_encoder,
             "limited":h.bandwidth_limited, "suggestion":suggestion
         });
@@ -304,7 +322,10 @@ impl MacVideoSink {
                 7 => UiAction::SetCodec(Codec::from_u8(n as u8)?),
                 8 => UiAction::SetLatencyMode(*LatencyMode::ALL.get(n as usize)?),
                 9 => UiAction::SetAudioOffset(stream_client::clamp_audio_offset(n)),
-                10 => UiAction::SetBandwidthLimit((n > 0).then_some(n as u32)),
+                10 => UiAction::SetNetworkSim(NetworkSim {
+                    limit_kbps: (n > 0).then_some(n as u32),
+                    ..self.last_sim
+                }),
                 11 => UiAction::SetEncoder(if n < 0 {
                     None
                 } else {
@@ -328,6 +349,17 @@ impl MacVideoSink {
                     }
                     continue;
                 }
+                16 => UiAction::ChangeProfile(ProfileChange::height(n as u16)),
+                17 => UiAction::ChangeProfile(ProfileChange::fps(n as u8)),
+                18 => UiAction::ChangeProfile(ProfileChange::quality(Quality::from_u8(n as u8)?)),
+                19 => UiAction::SetAutoResolution(n != 0),
+                20 => UiAction::SetNetworkSim(NetworkSim {
+                    limit_queues: n != 0,
+                    ..self.last_sim
+                }),
+                21 => UiAction::SetNetworkSim(self.last_sim.with_preset(n as usize)),
+                22 => UiAction::SetNetworkSim(self.last_sim.with_delay(*NetworkSim::DELAYS_MS.get(n as usize)?)),
+                23 => UiAction::SetNetworkSim(self.last_sim.with_loss(*NetworkSim::LOSSES_PERMILLE.get(n as usize)?)),
                 _ => continue,
             };
             return Some(action);

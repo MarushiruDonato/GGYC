@@ -4,7 +4,9 @@
 typedef NS_ENUM(int32_t, GGAction) {
     GGProfile = 1, GGMonitor, GGQuit, GGControl, GGAudio, GGFollow, GGCodec,
     GGLatency, GGOffset, GGLimit, GGEncoder, GGStats, GGCenter, GGFixedProfile,
-    GGFileTransfer
+    GGFileTransfer,
+    GGSetHeight, GGSetFps, GGSetQuality, GGAutoRes,
+    GGSimQueue, GGSimPreset, GGSimDelay, GGSimLoss
 };
 typedef struct { int32_t kind, arg1, arg2, arg3; } GgycMenuAction;
 
@@ -27,5 +29,7 @@ typedef struct { int32_t kind, arg1, arg2, arg3; } GgycMenuAction;
 - (void)showQualityAt:(NSPoint)point;
 - (BOOL)overControls:(NSPoint)point;
 - (void)togglePin;
+- (void)cycleMonitor;
+- (void)selectMonitorSlot:(int)slot;
 - (void)invalidate;
 @end

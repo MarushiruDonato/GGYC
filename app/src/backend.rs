@@ -673,7 +673,7 @@ impl Backend {
         if old.temp_code_rotation != new.temp_code_rotation {
             self.temp_code_changed.notify_one();
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if old.shortcut_prefix != new.shortcut_prefix {
             let sessions = self.snap.lock().active_sessions.clone();
             sessions.set_shortcut_prefix(new.shortcut_prefix);
@@ -1873,7 +1873,7 @@ impl Backend {
                 )
             };
             handle.set_toolbar_handle(enabled, center);
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             handle.set_shortcut_prefix(shortcut_prefix);
             // 小把手拖到哪，本机记住，之后所有会话都在那里
             let this = self.clone();

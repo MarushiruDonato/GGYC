@@ -61,6 +61,7 @@ struct Params {
 type FrameHandler =
     unsafe extern "C" fn(*const c_void, *const u8, usize, c_int, u32, u32, *const c_char) -> c_int;
 type AudioHandler = unsafe extern "C" fn(*const c_void, u64, *const u8, usize) -> u64;
+type GateWait = unsafe extern "C" fn(*const c_void);
 
 unsafe extern "C" {
     fn gg_displays(out: *mut Display, capacity: usize) -> usize;
@@ -72,6 +73,7 @@ unsafe extern "C" {
         handler: FrameHandler,
         audio: Option<AudioHandler>,
         diagnostic: unsafe extern "C" fn(*const c_char),
+        gate_wait: Option<GateWait>,
         context: *const c_void,
         error: *mut c_char,
         size: usize,
@@ -143,6 +145,14 @@ struct Callback {
     need_key: AtomicBool,
     control: Option<(input::Input, Display, InputTarget)>,
     audio: Option<audio::Audio>,
+    gate: Arc<stream_host::FrameGate>,
+}
+
+unsafe extern "C" fn on_gate_wait(context: *const c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        let cb = unsafe { &*context.cast::<Callback>() };
+        let _ = cb.gate.pass();
+    });
 }
 
 unsafe extern "C" fn on_diagnostic(message: *const c_char) {
@@ -254,6 +264,7 @@ unsafe impl Sync for Pipeline {}
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
+        self.callback.gate.close();
         unsafe { gg_capture_stop(self.handle.as_ptr()) }
         if let Some((input, ..)) = &self.callback.control {
             input.stop();
@@ -298,6 +309,10 @@ impl VideoPipeline for Pipeline {
 
     fn encoder_id(&self) -> Option<String> {
         Some(ENCODER_ID.into())
+    }
+
+    fn frame_gate(&self) -> Option<Arc<stream_host::FrameGate>> {
+        Some(self.callback.gate.clone())
     }
 }
 
@@ -445,6 +460,7 @@ impl VideoPipelineFactory for MacPipelineFactory {
             }),
             tx,
             need_key: AtomicBool::new(true),
+            gate: Arc::default(),
         });
         let mut error = [0; 1024];
         let handle = unsafe {
@@ -453,6 +469,7 @@ impl VideoPipelineFactory for MacPipelineFactory {
                 on_frame,
                 cb.audio.as_ref().map(|_| on_audio as AudioHandler),
                 on_diagnostic,
+                Some(on_gate_wait),
                 Arc::as_ptr(&cb).cast(),
                 error.as_mut_ptr(),
                 error.len(),
@@ -501,6 +518,7 @@ mod tests {
             control: None,
             tx,
             need_key: AtomicBool::new(true),
+            gate: Arc::default(),
         };
         assert!(!cb.frame(&[1], false, 1, 2));
         assert!(cb.frame(&[2], true, 1, 2));

@@ -416,10 +416,33 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     }
 }
 - (void)setControl:(BOOL)on { _control = on; [self refreshTools]; }
+- (void)cycleMonitor {
+    NSArray *monitors = hud[@"monitors"];
+    if (!_streaming || monitors.count < 2) return;
+    int current = [hud[@"monitor"] intValue];
+    NSUInteger idx = 0;
+    for (NSUInteger i = 0; i < monitors.count; ++i) {
+        NSDictionary *d = monitors[i];
+        if ((current < 0 && [d[@"is_primary"] boolValue]) || [d[@"index"] intValue] == current) {
+            idx = i;
+            break;
+        }
+    }
+    NSDictionary *next = monitors[(idx + 1) % monitors.count];
+    [self action:GGMonitor value:[next[@"index"] intValue]];
+}
+- (void)selectMonitorSlot:(int)slot {
+    NSArray *monitors = hud[@"monitors"];
+    if (!_streaming || slot < 0 || (NSUInteger)slot >= monitors.count) return;
+    [self action:GGMonitor value:[monitors[slot][@"index"] intValue]];
+}
 - (void)lower:(id)sender {
     if (!offer) return;
-    [self.delegate pushMenuAction:(GgycMenuAction){GGFixedProfile,[offer[0] intValue],
-                                 [offer[1] intValue],[hud[@"quality"] intValue]}];
+    if (offer.count >= 4 && [offer[3] boolValue]) {
+        [self action:GGSetHeight value:[offer[0] intValue]];
+    } else {
+        [self action:GGSetFps value:[offer[1] intValue]];
+    }
     offer = nil;
     self.needsLayout = YES;
 }
@@ -533,17 +556,20 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     for (NSArray *row in @[@[@720,@"720p　1280 × 720"],@[@1080,@"1080p　1920 × 1080"],
                            @[@1440,@"2K　2560 × 1440"],@[@2160,@"4K　3840 × 2160"]]) {
         [self add:res name:row[1] checked:!follow && [row[0] isEqual:height]
-             command:@[@(GGFixedProfile),row[0],fps,q]];
+             command:@[@(GGSetHeight),row[0]]];
     }
+    BOOL autoRes = [hud[@"autoRes"] boolValue];
+    [res addItem:NSMenuItem.separatorItem];
+    [self add:res name:@"线路太差时自动降分辨率" checked:autoRes command:@[@(GGAutoRes),@(!autoRes)]];
     NSMenu *rate = [self submenu:[NSString stringWithFormat:@"帧率　%@ fps",fps] of:m];
     for (NSNumber *n in @[@30,@60,@90,@120,@144]) {
         if (n.intValue <= [hud[@"maxFps"] intValue])
             [self add:rate name:[n.stringValue stringByAppendingString:@" fps"] checked:[fps isEqual:n]
-                 command:@[@(GGProfile),height,n,q]];
+                 command:@[@(GGSetFps),n]];
     }
     [m addItem:NSMenuItem.separatorItem];
-    [self add:m name:@"标准" checked:!q.intValue command:@[@(GGProfile),height,fps,@0]];
-    [self add:m name:@"高清（1.5 倍码率）" checked:q.intValue == 1 command:@[@(GGProfile),height,fps,@1]];
+    [self add:m name:@"标准" checked:!q.intValue command:@[@(GGSetQuality),@0]];
+    [self add:m name:@"高清（1.5 倍码率）" checked:q.intValue == 1 command:@[@(GGSetQuality),@1]];
     [m addItem:NSMenuItem.separatorItem];
     NSMenu *codec = [self submenu:[hud[@"codec"] intValue] ? @"编码　HEVC" : @"编码　H.264" of:m];
     for (NSNumber *n in hud[@"codecs"]) {
@@ -570,10 +596,48 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
         [self add:enc name:name checked:[e[@"id"] isEqual:hud[@"encoder"]] command:@[@(GGEncoder),@(i++)]];
     }
     [m addItemWithTitle:@"本机解码　VideoToolbox（自动）" action:nil keyEquivalent:@""];
-    NSMenu *limit = [self submenu:@"限制带宽（测试）" of:m];
+    NSNumber *activeLimit = hud[@"limit"];
+    NSString *limitTitle = @"限制带宽（测试）";
+    if (activeLimit.intValue > 0) {
+        for (NSArray *item in hud[@"limits"]) {
+            NSNumber *kbps = item[0] == NSNull.null ? @0 : item[0];
+            if ([kbps isEqual:activeLimit]) {
+                limitTitle = [NSString stringWithFormat:@"限制带宽（测试）：%@", item[1]];
+                break;
+            }
+        }
+    }
+    NSMenu *limit = [self submenu:limitTitle of:m];
     for (NSArray *item in hud[@"limits"]) {
         NSNumber *kbps = item[0] == NSNull.null ? @0 : item[0];
-        [self add:limit name:item[1] checked:[kbps isEqual:hud[@"limit"]] command:@[@(GGLimit),kbps]];
+        [self add:limit name:item[1] checked:[kbps isEqual:activeLimit] command:@[@(GGLimit),kbps]];
+    }
+    BOOL simQueue = [hud[@"simQueue"] boolValue];
+    [limit addItem:NSMenuItem.separatorItem];
+    [self add:limit name:@"超出时先排队，不直接丢包" checked:simQueue command:@[@(GGSimQueue),@(!simQueue)]];
+    NSString *simLabel = [hud[@"simLinkLabel"] isKindOfClass:NSString.class] ? hud[@"simLinkLabel"] : nil;
+    NSString *simTitle = simLabel ? [NSString stringWithFormat:@"模拟网络（测试）：%@", simLabel] : @"模拟网络（测试）";
+    NSMenu *sim = [self submenu:simTitle of:m];
+    id simPreset = hud[@"simPreset"];
+    NSArray *presets = hud[@"simPresets"];
+    for (NSUInteger idx = 0; idx < presets.count; ++idx) {
+        BOOL checked = [simPreset isKindOfClass:NSNumber.class] && [simPreset unsignedIntegerValue] == idx;
+        [self add:sim name:presets[idx] checked:checked command:@[@(GGSimPreset),@(idx)]];
+    }
+    [sim addItem:NSMenuItem.separatorItem];
+    NSMenu *delays = [self submenu:@"增加延迟" of:sim];
+    NSNumber *curDelay = hud[@"simDelay"];
+    NSArray *delayList = hud[@"simDelays"];
+    for (NSUInteger idx = 0; idx < delayList.count; ++idx) {
+        NSArray *row = delayList[idx];
+        [self add:delays name:row[1] checked:[curDelay isEqual:row[0]] command:@[@(GGSimDelay),@(idx)]];
+    }
+    NSMenu *losses = [self submenu:@"丢包率" of:sim];
+    NSNumber *curLoss = hud[@"simLoss"];
+    NSArray *lossList = hud[@"simLosses"];
+    for (NSUInteger idx = 0; idx < lossList.count; ++idx) {
+        NSArray *row = lossList[idx];
+        [self add:losses name:row[1] checked:[curLoss isEqual:row[0]] command:@[@(GGSimLoss),@(idx)]];
     }
     return m;
 }

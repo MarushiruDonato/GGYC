@@ -24,6 +24,7 @@ async fn synthetic_opus_transport() -> Result<()> {
         need_key: AtomicBool::new(false),
         control: None,
         audio: factory.audio.clone(),
+        gate: Arc::default(),
     };
     let packet = |generation, bytes: &[u8]| unsafe {
         on_audio(
