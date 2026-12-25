@@ -147,11 +147,26 @@ static GGButton *button(NSString *title, NSString *icon, id owner, SEL selector)
 - (void)rightMouseDown:(NSEvent *)event {}
 @end
 
+// 仅观看时跟随远端热点绘制的光标容器：自动按源屏幕区域裁剪，不拦截鼠标事件。
+@interface GGViewCursorHost : NSView
+@end
+@implementation GGViewCursorHost
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+@end
+
 enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, KeysButton,
        FilesButton, FullscreenButton, PinButton, DisconnectButton };
 
 @implementation GGSessionView {
     NSView *video, *page;
+    GGViewCursorHost *cursorHost;
+    NSImageView *cursorImageView;
+    NSBitmapImageRep *cursorRep, *cachedCursorRep;
+    NSImage *cachedCursorImage;
+    NSSize cachedCursorSize;
+    int cursorHotX, cursorHotY, cursorSrcW;
+    BOOL cursorHidden, hasCursorPos;
+    uint32_t cursorPosX, cursorPosY, cursorMonitorW, cursorMonitorH;
     NSString *device;
     GGStatsView *badge;
     GGToolbar *bar;
@@ -184,6 +199,14 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     video = surface;
     video.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [self addSubview:video];
+    cursorHost = [GGViewCursorHost new];
+    cursorHost.wantsLayer = YES;
+    cursorHost.layer.masksToBounds = YES;
+    cursorHost.hidden = YES;
+    cursorImageView = [NSImageView new];
+    cursorImageView.imageScaling = NSImageScaleAxesIndependently;
+    [cursorHost addSubview:cursorImageView];
+    [self addSubview:cursorHost];
     badge = [GGStatsView new];
     badge.mode = 2;
     badge.hidden = YES;
@@ -308,8 +331,81 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     }
     CGFloat sw = badge.mode == 1 ? 236 : 184, sh = badge.mode == 1 ? 28 : 156;
     badge.frame = NSMakeRect(round((w+vw)/2-sw-12), round((h-vh)/2+MAX(8,vh*0.06)), sw,sh);
+    [self updateViewCursor];
 }
 - (void)setVideoSize:(NSSize)size { _videoSize = size; self.needsLayout = YES; }
+- (void)updateViewCursor {
+    if (!_streaming || _control || cursorHidden || !hasCursorPos || !cursorRep ||
+        cursorMonitorW == 0 || cursorMonitorH == 0 ||
+        cursorPosX >= cursorMonitorW || cursorPosY >= cursorMonitorH) {
+        cursorHost.hidden = YES;
+        return;
+    }
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    if (w < 1 || h < 1) {
+        cursorHost.hidden = YES;
+        return;
+    }
+    CGFloat vw = w, vh = h;
+    if (_videoSize.width > 0 && _videoSize.height > 0) {
+        CGFloat vs = MIN(w / _videoSize.width, h / _videoSize.height);
+        vw = _videoSize.width * vs;
+        vh = _videoSize.height * vs;
+    }
+    CGFloat vx = (w - vw) * 0.5, vy = (h - vh) * 0.5;
+    CGFloat ds = MIN(vw / cursorMonitorW, vh / cursorMonitorH);
+    CGFloat dw = cursorMonitorW * ds, dh = cursorMonitorH * ds;
+    if (dw < 1 || dh < 1) {
+        cursorHost.hidden = YES;
+        return;
+    }
+    cursorHost.frame = NSMakeRect(vx + (vw - dw) * 0.5, vy + (vh - dh) * 0.5, dw, dh);
+    double scale = cursorSrcW > 0 ? dw / cursorSrcW : ds;
+    scale = MIN(2.0, MAX(0.15, scale));
+    CGFloat imgW = MIN(256.0, MAX(1.0, round(cursorRep.pixelsWide * scale)));
+    CGFloat imgH = MIN(256.0, MAX(1.0, round(cursorRep.pixelsHigh * scale)));
+    if (cachedCursorRep != cursorRep || fabs(cachedCursorSize.width - imgW) > 0.5 ||
+        fabs(cachedCursorSize.height - imgH) > 0.5) {
+        NSBitmapImageRep *rep = [cursorRep copy];
+        rep.size = NSMakeSize(imgW, imgH);
+        NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(imgW, imgH)];
+        [img addRepresentation:rep];
+        cachedCursorRep = cursorRep;
+        cachedCursorSize = NSMakeSize(imgW, imgH);
+        cachedCursorImage = img;
+        cursorImageView.image = img;
+    }
+    double sx = imgW / MAX(1, cursorRep.pixelsWide);
+    double sy = imgH / MAX(1, cursorRep.pixelsHigh);
+    CGFloat px = cursorPosX * ds;
+    CGFloat py = cursorPosY * ds;
+    CGFloat hx = cursorHotX * sx;
+    CGFloat hy = cursorHotY * sy;
+    cursorImageView.frame = NSMakeRect(round(px - hx), round(dh - (py - hy) - imgH), imgW, imgH);
+    cursorHost.hidden = NO;
+}
+- (void)setRemoteCursor:(NSBitmapImageRep *)rep hotX:(int)hotX hotY:(int)hotY sourceWidth:(int)srcW {
+    cursorRep = rep;
+    cursorHotX = hotX;
+    cursorHotY = hotY;
+    cursorSrcW = srcW;
+    cachedCursorRep = nil;
+    cachedCursorImage = nil;
+    [self updateViewCursor];
+}
+- (void)setRemoteCursorVisible:(BOOL)visible {
+    cursorHidden = !visible;
+    [self updateViewCursor];
+}
+- (void)setRemoteCursorPositionVisible:(BOOL)visible x:(uint32_t)x y:(uint32_t)y
+                           sourceWidth:(uint32_t)sw sourceHeight:(uint32_t)sh {
+    hasCursorPos = visible;
+    cursorPosX = x;
+    cursorPosY = y;
+    cursorMonitorW = sw;
+    cursorMonitorH = sh;
+    [self updateViewCursor];
+}
 - (BOOL)overControls:(NSPoint)p {
     return !_streaming || (!bar.hidden && NSPointInRect(p,bar.frame)) || (!handle.hidden && NSPointInRect(p,handle.frame));
 }
@@ -415,7 +511,7 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
         self.window.title = [NSString stringWithFormat:@"%@  ·  %@  %@",device,_control ? @"控制中" : @"仅观看",summary];
     }
 }
-- (void)setControl:(BOOL)on { _control = on; [self refreshTools]; }
+- (void)setControl:(BOOL)on { _control = on; [self refreshTools]; [self updateViewCursor]; }
 - (void)cycleMonitor {
     NSArray *monitors = hud[@"monitors"];
     if (!_streaming || monitors.count < 2) return;
@@ -467,6 +563,8 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
         bar.hidden = badge.hidden = handle.hidden = YES;
         showing = wasLimited = NO;
         offer = nil;
+        hasCursorPos = NO;
+        cursorHost.hidden = YES;
         stage = update[@"stage"];
         [self showPage];
         [self.window invalidateCursorRectsForView:video];
@@ -480,6 +578,7 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
         [self.window makeFirstResponder:video];
         [self.window invalidateCursorRectsForView:video];
         [self refreshTools];
+        [self updateViewCursor];
         if (pinned || !useHandle) [self peek:2.5];
         [timer invalidate];
         __weak GGSessionView *weak = self;

@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 mod audio;
 #[cfg(test)]
 mod audio_loopback;
+mod cursor;
 mod input;
 pub use input::{input_access, request_input_access};
 use stream_host::{InputInjector, InputTarget};
@@ -56,6 +57,7 @@ struct Params {
     keep_awake: c_int,
     compact_refresh: c_int,
     relay_playback: c_int,
+    cursor_embedded: c_int,
 }
 
 type FrameHandler =
@@ -80,6 +82,7 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn gg_capture_keyframe(handle: *mut c_void);
     fn gg_capture_bitrate(handle: *mut c_void, kbps: u32) -> c_int;
+    fn gg_capture_set_cursor_embedded(handle: *mut c_void, embedded: c_int);
     fn gg_capture_stop(handle: *mut c_void);
 }
 
@@ -95,6 +98,43 @@ pub fn request_screen_access() -> bool {
 
 pub fn desktop_active() -> bool {
     unsafe { gg_desktop_active() != 0 }
+}
+
+const SYNTHETIC_STRIDE: i32 = 65_536;
+
+/// 为每个显示器分配互不重叠的合成物理像素框，保持 `right - left == width`、`bottom - top == height`，
+/// 并把几何变化哈希进 `tag`，以便在混合 DPI（Retina + 普通屏）下仍能无损换算光标坐标与检测布局变化。
+fn layout_fingerprint(list: &[Display]) -> Vec<(isize, i32, i32, i32, i32)> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    list.iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let mut h = DefaultHasher::new();
+            (d.id, d.x, d.y, d.points_w, d.points_h, d.width, d.height).hash(&mut h);
+            let left = (i as i32) * SYNTHETIC_STRIDE;
+            (h.finish() as isize, left, 0, left + d.width as i32, d.height as i32)
+        })
+        .collect()
+}
+
+fn map_cursor_point(list: &[Display], gx: f64, gy: f64) -> Option<(i32, i32)> {
+    for (i, d) in list.iter().enumerate() {
+        let (dx, dy) = (f64::from(d.x), f64::from(d.y));
+        let (pw, ph) = (f64::from(d.points_w), f64::from(d.points_h));
+        if pw <= 0.0 || ph <= 0.0 || d.width == 0 || d.height == 0 {
+            continue;
+        }
+        if gx >= dx && gx < dx + pw && gy >= dy && gy < dy + ph {
+            let px = ((gx - dx) * f64::from(d.width) / pw)
+                .floor()
+                .clamp(0.0, f64::from(d.width - 1)) as i32;
+            let py = ((gy - dy) * f64::from(d.height) / ph)
+                .floor()
+                .clamp(0.0, f64::from(d.height - 1)) as i32;
+            return Some(((i as i32) * SYNTHETIC_STRIDE + px, py));
+        }
+    }
+    None
 }
 
 fn displays() -> Vec<Display> {
@@ -314,6 +354,11 @@ impl VideoPipeline for Pipeline {
     fn frame_gate(&self) -> Option<Arc<stream_host::FrameGate>> {
         Some(self.callback.gate.clone())
     }
+
+    fn set_cursor_embedded(&self, embedded: bool) -> Result<()> {
+        unsafe { gg_capture_set_cursor_embedded(self.handle.as_ptr(), embedded.into()) };
+        Ok(())
+    }
 }
 
 /// 每次会话独立创建，默认仅观看。模拟画面不会激活键鼠注入器。
@@ -384,10 +429,19 @@ impl VideoPipelineFactory for MacPipelineFactory {
     }
 
     fn display_layout_fingerprint(&self) -> Vec<(isize, i32, i32, i32, i32)> {
-        displays()
-            .into_iter()
-            .map(|d| (d.id as isize, d.x, d.y, d.width as i32, d.height as i32))
-            .collect()
+        layout_fingerprint(&displays())
+    }
+
+    fn supports_cursor_position(&self) -> bool {
+        true
+    }
+
+    fn watch_cursor(
+        &self,
+        tx: mpsc::Sender<stream_host::CursorUpdate>,
+        position: Option<stream_host::CursorPositionSender>,
+    ) -> Option<Box<dyn Send>> {
+        cursor::watch_cursor(tx, position).map(|w| Box::new(w) as Box<dyn Send>)
     }
 
     fn supported_codecs(&self) -> Vec<Codec> {
@@ -444,6 +498,7 @@ impl VideoPipelineFactory for MacPipelineFactory {
             keep_awake: self.keep_awake.into(),
             compact_refresh: config.wan_initial_kbps.is_some().into(),
             relay_playback: config.relay_playback.into(),
+            cursor_embedded: config.cursor_embedded.into(),
         };
         let cb = Arc::new(Callback {
             audio: self.audio.clone().filter(|_| !test),
@@ -502,6 +557,48 @@ impl VideoPipelineFactory for MacPipelineFactory {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn mixed_dpi_layout_and_cursor_mapping_match_physical_pixels() {
+        let monitors = [
+            Display {
+                id: 1,
+                width: 1920,
+                height: 1080,
+                x: 0,
+                y: 0,
+                points_w: 1920,
+                points_h: 1080,
+            },
+            Display {
+                id: 2,
+                width: 3024,
+                height: 1964,
+                x: -1512,
+                y: -200,
+                points_w: 1512,
+                points_h: 982,
+            },
+        ];
+        let fp = layout_fingerprint(&monitors);
+        assert_eq!(fp[0].3 - fp[0].1, 1920);
+        assert_eq!(fp[0].4 - fp[0].2, 1080);
+        assert_eq!(fp[1].3 - fp[1].1, 3024);
+        assert_eq!(fp[1].4 - fp[1].2, 1964);
+        assert!(fp[0].3 < fp[1].1);
+
+        // Moving Retina display changes fingerprint even when dimensions stay identical.
+        let moved = [monitors[0], Display { y: -150, ..monitors[1] }];
+        assert_ne!(fp, layout_fingerprint(&moved));
+
+        // 1x primary screen
+        assert_eq!(map_cursor_point(&monitors, 100.0, 200.0), Some((100, 200)));
+        // 2x Retina left display with negative origin: midpoint maps to exact physical center.
+        let (mx, my) = map_cursor_point(&monitors, -1512.0 + 756.0, -200.0 + 491.0).unwrap();
+        assert_eq!((mx - fp[1].1, my - fp[1].2), (1512, 982));
+        // Outside all displays returns None.
+        assert_eq!(map_cursor_point(&monitors, 2000.0, 100.0), None);
+    }
 
     #[test]
     fn wan_refresh_precedes_the_hevc_encoder_limit_only() {

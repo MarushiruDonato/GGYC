@@ -1,6 +1,8 @@
 fn main() {
     println!("cargo:rerun-if-changed=../native/mac-host/GGMacInput.h");
     println!("cargo:rerun-if-changed=../native/mac-host/GGMacInput.m");
+    println!("cargo:rerun-if-changed=../native/mac-host/GGMacCursor.h");
+    println!("cargo:rerun-if-changed=../native/mac-host/GGMacCursor.m");
     println!("cargo:rerun-if-changed=../native/mac-host/GGMacCapture.h");
     println!("cargo:rerun-if-changed=../native/mac-host/GGMacCapture.m");
     println!("cargo:rerun-if-changed=../native/mac-host/GGMacAudio.h");
@@ -25,6 +27,7 @@ fn build_media() {
         .includes(opus.include_paths)
         .file("../native/mac-host/GGMacCapture.m")
         .file("../native/mac-host/GGMacAudio.m")
+        .file("../native/mac-host/GGMacCursor.m")
         .file("../native/mac-host/GGMacInput.m")
         .file("../native/mac-presenter/ggyc_mac_presenter.m")
         .file("../native/mac-presenter/GGSessionView.m")

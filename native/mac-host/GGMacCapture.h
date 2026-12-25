@@ -13,6 +13,7 @@ typedef struct {
     int32_t hevc, test, keep_awake, compact_refresh;
     // Include this app's own playback in the captured system audio.
     int32_t relay_playback;
+    int32_t cursor_embedded;
 } GGStreamParams;
 
 // The data pointer is borrowed for the duration of the call. A false result
@@ -37,5 +38,6 @@ void *gg_capture_create(const GGStreamParams *params, GGFrameHandler handler, GG
                         char *error, size_t errorSize);
 int gg_capture_bitrate(void *handle, uint32_t kbps);
 void gg_capture_keyframe(void *handle);
+void gg_capture_set_cursor_embedded(void *handle, int embedded);
 // Synchronous callback barrier. The caller can free context on return.
 void gg_capture_stop(void *handle);

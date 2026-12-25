@@ -118,9 +118,9 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     GGGateWait gateWait;
     GGMacAudio *audio;
     SCStreamConfiguration *configuration;
-    BOOL audioChanging, audioEnabled;
-    uint64_t audioGeneration;
-    double nextAudioCheck;
+    BOOL configUpdating, audioEnabled, appliedCursor, wantedCursor;
+    uint64_t audioGeneration, wantedAudio;
+    double nextAudioCheck, nextConfigCheck;
     void *context;
     VTCompressionSessionRef encoder;
     SCStream *stream;
@@ -152,35 +152,54 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     handler(context, NULL, 0, 0, 0, 0, error.UTF8String);
 }
 
-// SetAudio is independent of video creation and may arrive during a rebuild.
-// The same SCStream owns both outputs. Never start a second screen capture.
-- (void)updateAudio:(double)now {
-    if (!audio || audioChanging || now < nextAudioCheck) return;
-    nextAudioCheck = now + 0.04;
-    uint64_t wanted = audioHandler(context, 0, NULL, 0);
-    if (audioEnabled == (wanted != 0)) {
-        audioGeneration = wanted;
+// SetAudio and cursor visibility share the same SCStream configuration update path.
+// Never start a second screen capture.
+- (void)syncConfiguration {
+    if (closed || failed || configUpdating || !stream || !configuration) return;
+    double now = CACurrentMediaTime();
+    if (now < nextConfigCheck) return;
+    BOOL wantAudio = audio && wantedAudio != 0;
+    BOOL needAudio = audio && (audioEnabled != wantAudio);
+    BOOL needCursor = appliedCursor != wantedCursor;
+    if (!needAudio && !needCursor) {
+        if (audio) audioGeneration = wantedAudio;
         return;
     }
-    audioGeneration = 0;
-    audioChanging = YES;
-    configuration.capturesAudio = wanted != 0;
+    if (needAudio) audioGeneration = 0;
+    configUpdating = YES;
+    uint64_t targetAudioGen = wantedAudio;
+    BOOL targetCursor = wantedCursor;
+    if (audio) configuration.capturesAudio = wantAudio;
+    configuration.showsCursor = targetCursor;
     [stream updateConfiguration:configuration completionHandler:^(NSError *error) {
         dispatch_async(self->queue, ^{
             if (self->closed || self->failed) return;
-            self->audioChanging = NO;
+            self->configUpdating = NO;
             if (error) {
-                self->nextAudioCheck = CACurrentMediaTime() + 2;
+                self->nextConfigCheck = CACurrentMediaTime() + (needAudio ? 2.0 : 0.5);
                 if (self->diagnostic) self->diagnostic([NSString stringWithFormat:
-                    @"audio: ScreenCaptureKit configuration failed (%ld)", (long)error.code].UTF8String);
+                    @"mac-host: ScreenCaptureKit configuration failed (%ld)", (long)error.code].UTF8String);
                 return;
             }
-            self->audioEnabled = wanted != 0;
-            self->audioGeneration = wanted;
-            if (self->diagnostic) self->diagnostic(wanted ? "audio: system output enabled, excluding GGYC" :
-                                                           "audio: system output muted");
+            self->appliedCursor = targetCursor;
+            if (needAudio) {
+                self->audioEnabled = targetAudioGen != 0;
+                self->audioGeneration = targetAudioGen;
+                if (self->diagnostic) self->diagnostic(targetAudioGen ?
+                    "audio: system output enabled, excluding GGYC" : "audio: system output muted");
+            } else if (self->audio) {
+                self->audioGeneration = self->wantedAudio;
+            }
+            [self syncConfiguration];
         });
     }];
+}
+
+- (void)updateAudio:(double)now {
+    if (!audio || now < nextAudioCheck) return;
+    nextAudioCheck = now + 0.04;
+    wantedAudio = audioHandler(context, 0, NULL, 0);
+    [self syncConfiguration];
 }
 
 - (void)report:(double)now {
@@ -568,7 +587,9 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         cfg.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
         cfg.queueDepth = 5;
-        cfg.showsCursor = YES;
+        appliedCursor = params.cursor_embedded != 0;
+        wantedCursor = appliedCursor;
+        cfg.showsCursor = appliedCursor;
         cfg.scalesToFit = YES;
         cfg.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
         if (@available(macOS 14.0, *)) cfg.preservesAspectRatio = YES;
@@ -581,8 +602,8 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
             cfg.sampleRate = 48000;
             cfg.channelCount = 2;
             cfg.excludesCurrentProcessAudio = !params.relay_playback;
-            configuration = cfg;
         }
+        configuration = cfg;
         stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:self];
         NSError *addError = nil;
         if (![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&addError])
@@ -629,6 +650,7 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
                 [capture pattern];
             } else {
                 [capture updateAudio:now];
+                [capture syncConfiguration];
                 [capture report:now];
                 if (capture->latest && !capture->pending &&
                     (capture->forceKey || now - capture->lastSubmitted >= 0.25)) {
@@ -721,6 +743,15 @@ int gg_capture_bitrate(void *handle, uint32_t kbps) {
 void gg_capture_keyframe(void *handle) {
     GGMacCapture *capture = (__bridge GGMacCapture *)handle;
     dispatch_async(capture->queue, ^{ [capture requestKeyframe]; });
+}
+
+void gg_capture_set_cursor_embedded(void *handle, int embedded) {
+    GGMacCapture *capture = (__bridge GGMacCapture *)handle;
+    dispatch_async(capture->queue, ^{
+        capture->wantedCursor = embedded != 0;
+        capture->nextConfigCheck = 0;
+        [capture syncConfiguration];
+    });
 }
 
 void gg_capture_stop(void *handle) {

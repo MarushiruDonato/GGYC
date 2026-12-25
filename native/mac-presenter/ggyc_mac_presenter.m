@@ -2201,6 +2201,7 @@ PWP_EXPORT void pwp_set_remote_cursor(void *handle, const uint8_t *rgba, size_t 
             p->remote_hot_y = hot_y;
             p->remote_src_w = source_width_px;
             p->remoteCursor = nil;
+            [p->sessionView setRemoteCursor:rep hotX:hot_x hotY:hot_y sourceWidth:source_width_px];
             [p applyCursorNow];
         });
     }
@@ -2216,7 +2217,23 @@ PWP_EXPORT void pwp_set_remote_cursor_visible(void *handle, int visible)
     dispatch_async(dispatch_get_main_queue(), ^{
         if (atomic_load(&p->cancelled)) return;
         p->remote_cursor_hidden = visible ? 0 : 1;
+        [p->sessionView setRemoteCursorVisible:visible != 0];
         [p applyCursorNow];
+    });
+}
+
+// 仅观看时远端光标热点在当前显示器内的物理像素坐标。可在任意线程调用。
+PWP_EXPORT void pwp_set_remote_cursor_position(void *handle, int visible, uint32_t x, uint32_t y,
+                                               uint32_t source_width, uint32_t source_height)
+{
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    if (!p) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (atomic_load(&p->cancelled)) return;
+        [p->sessionView setRemoteCursorPositionVisible:visible != 0 x:x y:y
+                                           sourceWidth:source_width sourceHeight:source_height];
     });
 }
 

@@ -31,5 +31,9 @@ typedef struct { int32_t kind, arg1, arg2, arg3; } GgycMenuAction;
 - (void)togglePin;
 - (void)cycleMonitor;
 - (void)selectMonitorSlot:(int)slot;
+- (void)setRemoteCursor:(NSBitmapImageRep *)rep hotX:(int)hotX hotY:(int)hotY sourceWidth:(int)srcW;
+- (void)setRemoteCursorVisible:(BOOL)visible;
+- (void)setRemoteCursorPositionVisible:(BOOL)visible x:(uint32_t)x y:(uint32_t)y
+                           sourceWidth:(uint32_t)sw sourceHeight:(uint32_t)sh;
 - (void)invalidate;
 @end

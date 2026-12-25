@@ -137,6 +137,14 @@ mod macos_impl {
             source_width_px: c_int,
         );
         fn pwp_set_remote_cursor_visible(handle: *mut c_void, visible: c_int);
+        fn pwp_set_remote_cursor_position(
+            handle: *mut c_void,
+            visible: c_int,
+            x: u32,
+            y: u32,
+            source_width: u32,
+            source_height: u32,
+        );
     }
 
     fn last_pwp_error() -> String {
@@ -631,6 +639,26 @@ mod macos_impl {
 
         fn set_remote_cursor_visible(&mut self, visible: bool) {
             unsafe { pwp_set_remote_cursor_visible(self.presenter, c_int::from(visible)) };
+        }
+
+        fn supports_cursor_position(&self) -> bool {
+            true
+        }
+
+        fn set_remote_cursor_position(&mut self, position: Option<stream_client::RemoteCursorPosition>) {
+            unsafe {
+                match position {
+                    Some(p) => pwp_set_remote_cursor_position(
+                        self.presenter,
+                        1,
+                        p.x,
+                        p.y,
+                        p.source_width,
+                        p.source_height,
+                    ),
+                    None => pwp_set_remote_cursor_position(self.presenter, 0, 0, 0, 0, 0),
+                }
+            }
         }
 
         fn finish(&mut self) -> Result<()> {
