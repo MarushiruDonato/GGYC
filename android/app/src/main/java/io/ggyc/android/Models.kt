@@ -170,7 +170,11 @@ internal enum class Platform(val label: String, val controllerOnly: Boolean = fa
     }
 }
 
-internal data class Device(val id: String, val name: String, val platform: Platform? = null) {
+internal data class Device(
+    val id: String, val name: String, val platform: Platform? = null,
+    /** 对方支持文件传输。旧版本不支持，在线检测后才知道。 */
+    val files: Boolean = false,
+) {
     /** 手机只能控制别人，界面不提供连接入口。 */
     val controllerOnly get() = platform?.controllerOnly == true
 }

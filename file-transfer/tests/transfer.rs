@@ -195,6 +195,36 @@ async fn folders_go_both_ways_with_empty_ones_and_times() {
     assert!(saved.lock().tasks.is_empty());
 }
 
+/// 安卓选择器给的文件没有路径，每次都通过系统重新打开。
+#[tokio::test(flavor = "multi_thread")]
+async fn files_without_a_path_are_opened_through_the_system() {
+    let dir = Dir::new();
+    let (src, dst) = (dir.sub("src"), dir.sub("dst"));
+    let file = src.join("1.bin");
+    std::fs::write(&file, data(3_000_000, 9)).unwrap();
+    let real = file.clone();
+    file_transfer::fs::set_source_opener(move |uri| match uri {
+        "content://media/picker/1" => std::fs::File::open(&real),
+        _ => Err(std::io::ErrorKind::PermissionDenied.into()),
+    });
+    let picked = |id: u32| Item { path: format!("content://media/picker/{id}"), name: format!("照片{id}.jpg"), dir: false, size: 0 };
+    let (q, _) = queue();
+    q.set_remote(Some(Peer::new().remote()));
+    q.add(Direction::Upload, vec![picked(1)], dst.to_str().unwrap());
+    assert_eq!(wait_state(&q, TaskState::Done).await.total, 3_000_000);
+    assert_eq!(std::fs::read(dst.join("照片1.jpg")).unwrap(), data(3_000_000, 9));
+
+    q.clear_finished();
+    q.add(Direction::Upload, vec![picked(2)], dst.to_str().unwrap());
+    // 授权没了：说明原因，不把内部地址显示给用户
+    until("a failure", || first(&q).state.can_resume()).await;
+    assert_eq!(first(&q).state, TaskState::Failed("所选的文件 没有访问权限".into()));
+    // 对方不能借这种地址读文件
+    let raw = "content://media/picker/1";
+    let peer = Peer::new().remote();
+    assert!(peer.begin("t", TaskRoot::Read { path: raw.into() }).await.is_err());
+}
+
 /// 断线、换一个队列（重启程序）、再继续：从断点接着传，两个方向都一样。
 #[tokio::test(flavor = "multi_thread")]
 async fn interrupted_transfers_resume_after_a_restart() {

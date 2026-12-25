@@ -4,6 +4,7 @@ members = [
     "diag",
     "netsim",
     "peerlink",
+    "file-session",
     "file-transfer",
     "stream-proto",
     "stream-host",

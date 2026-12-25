@@ -35,6 +35,7 @@ internal enum class Glyph(path: String) {
     Server("M3 3H21V10H3ZM3 14H21V21H3ZM6 6.5H7M6 17.5H7"),
     Globe("M22 12a10 10 0 1 1 -20 0a10 10 0 1 1 20 0M2 12H22M12 2C6 5 6 19 12 22C18 19 18 5 12 2"),
     Copy("M8 8H21V21H8ZM15 4V3H3V15H4"),
+    Paste("M9 4H5V21H19V4H15M9 2H15V6H9ZM9 11H15M9 15H15"),
     Edit("M4 16L17 3L21 7L8 20L3 21ZM14 6L18 10"),
     Pad("M4 4H20Q22 4 22 6V18Q22 20 20 20H4Q2 20 2 18V6Q2 4 4 4ZM2 15H22M12 15V20"),
     Tap("M8 11V4A1.5 1.5 0 0 1 11 4V10V7A1.5 1.5 0 0 1 14 7V10V8A1.5 1.5 0 0 1 17 8V11V10A1.5 1.5 0 0 1 20 10V15C20 23 11 24 7 19L3 13Q2 10 5 11L8 14Z"),
@@ -56,7 +57,29 @@ internal enum class Glyph(path: String) {
     Close("M6 6L18 18M18 6L6 18"),
     Check("M4 12L9 17L20 6"),
     Alert("M22 12a10 10 0 1 1 -20 0a10 10 0 1 1 20 0M12 7V13M12 17h.1"),
-    Down("M5 9L12 16L19 9");
+    Down("M5 9L12 16L19 9"),
+    Up("M5 15L12 8L19 15"),
+    ArrowLeft("M20 12H4M11 5L4 12L11 19"),
+    ArrowUp("M12 20V4M5 11L12 4L19 11"),
+    Folder("M3 5H9L11.5 8H21V19H3Z"),
+    FolderPlus("M3 5H9L11.5 8H21V19H3ZM12 10.5V16.5M9 13.5H15"),
+    Search("M17 10.5a6.5 6.5 0 1 1 -13 0a6.5 6.5 0 1 1 13 0M15.5 15.5L20.5 20.5"),
+    Star("M12 3L14.8 8.8L21 9.7L16.5 14.1L17.6 20.4L12 17.4L6.4 20.4L7.5 14.1L3 9.7L9.2 8.8Z"),
+    Pause("M8 5V19M16 5V19"),
+    Trash("M4 6H20M9 6V3H15V6M6 6L7 21H17L18 6M10 10V17M14 10V17"),
+    Image("M3 4H21V20H3ZM3 17L9 11L14 16L17 13L21 17M17 8.5a1.5 1.5 0 1 1 -3 0a1.5 1.5 0 1 1 3 0"),
+    Film("M3 5H21V19H3ZM10 9L15 12L10 15Z"),
+    Music("M9 18V5L20 3V16M9 18a3 3 0 1 1 -6 0a3 3 0 1 1 6 0M20 16a3 3 0 1 1 -6 0a3 3 0 1 1 6 0"),
+    Page("M5 2H14L19 7V22H5ZM14 2V7H19"),
+    PageText("M5 2H14L19 7V22H5ZM14 2V7H19M9 12H15M9 16H15"),
+    Archive("M5 2H14L19 7V22H5ZM14 2V7H19M10 10h.1M10 13h.1M10 16V18"),
+    Program("M4 4H20V20H4ZM9 9L15 15M15 9L9 15");
+
+    /** 实心版，用于已收藏的星标。 */
+    val filled by lazy {
+        ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f)
+            .apply { addPath(PathParser().parsePathString(path).toNodes(), fill = SolidColor(Color.Black)) }.build()
+    }
 
     val vector by lazy {
         ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).apply {

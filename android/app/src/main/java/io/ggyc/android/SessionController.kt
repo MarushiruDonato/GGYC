@@ -36,6 +36,8 @@ internal data class SessionState(
     val hud: JSONObject? = null,
     val cursor: RemoteCursor? = null,
     val cursorVisible: Boolean = true,
+    /** 这台电脑已配对并支持文件传输。 */
+    val files: Boolean = false,
 ) {
     val connected get() = phase == Phase.Playing
     val terminal get() = phase == Phase.Failed || phase == Phase.Ended
@@ -217,6 +219,7 @@ internal class SessionController(private val app: GgycApp) {
                     lastLink = LastLink(e.text("route"), e.number("rtt"), s.rounds, p.optInt("height"), p.optInt("fps"))
                 }
             }
+            "files" -> state = s.copy(files = e.optBoolean("supported"))
             "visible" -> state = s.copy(cursorVisible = e.optBoolean("visible"))
             "cursor" -> {
                 val w = e.getInt("w")

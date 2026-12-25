@@ -1,0 +1,17 @@
+[package]
+name = "file-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+diag = { path = "../diag" }
+file-transfer = { path = "../file-transfer" }
+parking_lot.workspace = true
+peerlink = { path = "../peerlink" }
+quinn.workspace = true
+serde_json.workspace = true
+stream-proto = { path = "../stream-proto" }
+tokio.workspace = true
+tokio-util.workspace = true

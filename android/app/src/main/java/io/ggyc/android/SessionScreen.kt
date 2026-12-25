@@ -44,7 +44,7 @@ internal enum class Panel { None, Toolbar, Keys, Keyboard, Quality, Mode, Discon
 @Composable
 internal fun SessionScreen(
     controller: SessionController, state: SessionState, input: InputRouter,
-    pip: Boolean, showPip: () -> Unit, rotate: () -> Unit, diagnose: () -> Unit,
+    pip: Boolean, showPip: () -> Unit, rotate: () -> Unit, diagnose: () -> Unit, openFiles: () -> Unit,
     videoBounds: (Rect) -> Unit,
 ) {
     var panel by remember(state.id) { mutableStateOf(Panel.None) }
@@ -98,7 +98,7 @@ internal fun SessionScreen(
         if (!pip) {
             when (state.phase) {
                 Phase.Playing -> if (!keyboard) {
-                    SessionOverlay(controller, input, state, panel, ::open, rotate, showPip, portrait)
+                    SessionOverlay(controller, input, state, panel, ::open, rotate, showPip, openFiles, portrait)
                 }
                 Phase.Recovering -> Box(Modifier.align(Alignment.Center).padding(24.dp)) {
                     Note(state.message, palette.amber)

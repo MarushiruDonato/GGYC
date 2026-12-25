@@ -19,7 +19,7 @@ android {
         applicationId = "io.ggyc.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
+        versionCode = 7
         versionName = workspaceVersion
         ndk { abiFilters += nativeAbis }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -46,7 +46,7 @@ androidComponents.onVariants { variant ->
         workingDir(workspace)
         inputs.files(workspace.resolve("Cargo.lock"), workspace.resolve("Cargo.toml"),
             workspace.resolve("rust-toolchain.toml"), workspace.resolve(".cargo/config.toml"))
-        listOf("android/native", "diag", "netsim", "peerlink", "stream-client", "stream-proto").forEach { dir ->
+        listOf("android/native", "diag", "file-session", "file-transfer", "netsim", "peerlink", "stream-client", "stream-proto").forEach { dir ->
             inputs.files(fileTree(workspace.resolve(dir)) { include("Cargo.toml", "src/**/*.rs") })
         }
         inputs.property("abis", nativeAbis)

@@ -1,10 +1,13 @@
 package io.ggyc.android
 
+import android.Manifest
+import android.app.Activity
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -13,13 +16,16 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
 import android.widget.Toast
+import androidx.activity.result.ActivityResultLauncher
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.edit
 
 class GgycApp : Application() {
     internal val prefs by lazy { Preferences(this) }
     internal val session by lazy { SessionController(this) }
+    internal val files by lazy { FilesController(this) }
     internal var networkGeneration by mutableIntStateOf(0)
         private set
     private var current: Network? = null
@@ -74,6 +80,16 @@ class GgycApp : Application() {
             putExtra(Intent.EXTRA_TEXT, text)
         }, "分享诊断日志"))
     }
+}
+
+/** 通知权限只主动问一次。 */
+internal fun Activity.askNotifications(request: ActivityResultLauncher<String>) {
+    if (Build.VERSION.SDK_INT < 33 ||
+        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+    val prefs = getSharedPreferences("ggyc", Context.MODE_PRIVATE)
+    if (prefs.getBoolean("askedNotifications", false)) return
+    prefs.edit { putBoolean("askedNotifications", true) }
+    request.launch(Manifest.permission.POST_NOTIFICATIONS)
 }
 
 internal fun Context.toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()

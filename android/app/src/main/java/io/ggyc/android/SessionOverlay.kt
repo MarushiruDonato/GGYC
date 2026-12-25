@@ -31,7 +31,7 @@ private val bar = Color(0xD618181B)
 @Composable
 internal fun SessionOverlay(
     vm: SessionController, input: InputRouter, s: SessionState, panel: Panel,
-    open: (Panel) -> Unit, rotate: () -> Unit, pip: () -> Unit, portrait: Boolean,
+    open: (Panel) -> Unit, rotate: () -> Unit, pip: () -> Unit, files: () -> Unit, portrait: Boolean,
 ) {
     val active = s.preset.negotiated(s.hud)
     val lower = active.lower()
@@ -73,6 +73,7 @@ internal fun SessionOverlay(
                     Tool(Glyph.Gauge, "性能角标 · ${s.preset.hud.title}", compact = true) {
                         vm.change(s.preset.copy(hud = s.preset.hud.next()))
                     }
+                    if (s.files) Tool(Glyph.Folder, "文件传输", compact = true) { open(Panel.None); files() }
                     Tool(Glyph.Pip, "画中画", compact = true) { open(Panel.None); pip() }
                     Tool(Glyph.Rotate, if (portrait) "切换到横屏" else "切换到竖屏", compact = true) {
                         feedback()

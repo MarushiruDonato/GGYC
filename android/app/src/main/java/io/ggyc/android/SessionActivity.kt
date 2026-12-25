@@ -26,7 +26,6 @@ import androidx.compose.runtime.*
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
 import androidx.compose.ui.platform.LocalDensity
-import androidx.core.content.edit
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -94,16 +93,10 @@ class SessionActivity : ComponentActivity() {
                 }
             }
             GgycTheme(dark = s.connected || s.phase == Phase.Recovering) {
-                SessionScreen(session, s, input, pip, ::showPip, ::rotate, ::diagnose) { videoRect = it }
+                SessionScreen(session, s, input, pip, ::showPip, ::rotate, ::diagnose, ::openFiles) { videoRect = it }
             }
         }
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            val prefs = getSharedPreferences("ggyc", MODE_PRIVATE)
-            if (!prefs.getBoolean("askedNotifications", false)) {
-                prefs.edit { putBoolean("askedNotifications", true) }
-                notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
+        askNotifications(notifications)
     }
 
     private fun bars() = WindowCompat.getInsetsController(window, window.decorView)
@@ -153,6 +146,12 @@ class SessionActivity : ComponentActivity() {
     private fun diagnose() {
         session.disconnect()
         returnHome(SHOW_DOCTOR)
+    }
+
+    /** 画面转到后台继续，传完按返回回到这里。 */
+    private fun openFiles() {
+        val target = session.state?.target ?: return
+        startActivity((application as GgycApp).filesIntent(Device(target.device ?: return, target.name)))
     }
 
     private fun returnHome(action: String) {

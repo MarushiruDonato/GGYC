@@ -1,4 +1,4 @@
-//! 主控端：一台设备的文件连接和任务队列，对应一个文件传输窗口。
+//! 主控端：一台设备的文件连接和任务队列，对应一个文件传输窗口。桌面和安卓共用。
 //!
 //! 连接断开后自动重试几次，方便继续浏览；断开时正在传的任务停在“连接中断”，由用户点继续。
 //! 用户点继续时如果没连上，马上再试。
@@ -19,13 +19,15 @@ use file_transfer::{
     proto::{LinkSignal, STREAM_LINK, VERSION, write_frame},
     queue::SavedQueue,
 };
-pub(crate) use file_transfer::proto::Reply;
+pub use file_transfer::proto::Reply;
 use parking_lot::Mutex;
 use peerlink::{Event, Sink, punch::Tunnel};
 use stream_proto::courtesy::{Courtesy, Mode};
 use tokio::{io::AsyncWriteExt, sync::Notify};
 use tokio_util::{sync::CancellationToken, task::{AbortOnDropHandle, TaskTracker}};
-use super::{TRAFFIC_CHECK, TrafficLog};
+
+mod traffic;
+pub use traffic::{TRAFFIC_CHECK, TrafficLog};
 
 /// 断开后自动重连的间隔，用完就等用户操作。
 const RETRY: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(4), Duration::from_secs(10)];
@@ -34,7 +36,7 @@ const STABLE: Duration = Duration::from_secs(30);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum LinkState {
+pub enum LinkState {
     /// 正在连接，附当前进度
     Connecting(String),
     Connected,
@@ -42,10 +44,10 @@ pub(crate) enum LinkState {
     Lost { reason: String, retrying: bool },
 }
 
-pub(crate) type BoxFuture<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
+pub type BoxFuture<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// 会话需要外面提供的东西。
-pub(crate) struct Env {
+pub struct Env {
     /// 建立直连通道，进度报给 `Sink`
     pub dial: Box<dyn Fn(Sink) -> BoxFuture<Result<Tunnel>> + Send + Sync>,
     /// 本机现在有没有画面在传、是不是在测速
@@ -54,7 +56,7 @@ pub(crate) struct Env {
     pub state_file: PathBuf,
 }
 
-pub(crate) struct FileSession {
+pub struct FileSession {
     rt: tokio::runtime::Handle,
     env: Env,
     queue: Queue,
@@ -265,7 +267,7 @@ impl FileSession {
         self.set(LinkState::Connecting("已连上，正在读取文件列表…".into()));
         let hello = tokio::time::timeout(HELLO_TIMEOUT, remote.hello()).await.context("对方的文件服务没有响应")?;
         match hello {
-            Ok(places) if places.version != VERSION => anyhow::bail!("两台电脑的 GG远程 版本不一致，请都更新到最新版"),
+            Ok(places) if places.version != VERSION => anyhow::bail!("两端的 GG远程 版本不一致，请都更新到最新版"),
             Ok(places) => *self.places.lock() = Some(places),
             Err(failure) if failure.code == Code::Link => anyhow::bail!("{}", closed_reason(&tunnel.conn)),
             Err(failure) => return Err(failure.into()),
@@ -364,7 +366,7 @@ fn store(path: &std::path::Path, saved: &SavedQueue) -> Result<()> {
 }
 
 /// 取消配对后清理：停掉任务，删掉本机没下载完的部分和保存的进度。对方电脑上没传完的部分够不着，留着。
-pub(crate) async fn forget(session: Option<Arc<FileSession>>, state_file: &std::path::Path) {
+pub async fn forget(session: Option<Arc<FileSession>>, state_file: &std::path::Path) {
     let queue = match &session {
         Some(session) => session.queue.clone(),
         None if state_file.exists() => Queue::new(tokio::runtime::Handle::current(), load(state_file), |_| {}),
@@ -393,7 +395,7 @@ fn run_on<T: Send + 'static>(
 }
 
 /// 在后台线程读写本机文件。
-pub(crate) fn local<T: Send + 'static, F: FnOnce() -> Reply<T> + Send + 'static>(
+pub fn local<T: Send + 'static, F: FnOnce() -> Reply<T> + Send + 'static>(
     rt: &tokio::runtime::Handle, f: F,
 ) -> impl Future<Output = Reply<T>> + Send + use<T, F> {
     let task = rt.spawn_blocking(f);

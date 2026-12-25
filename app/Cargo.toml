@@ -8,6 +8,7 @@ default-run = "ggyc-cli"
 
 [dependencies]
 diag = { path = "../diag" }
+file-session = { path = "../file-session" }
 file-transfer = { path = "../file-transfer" }
 parking_lot.workspace = true
 anyhow.workspace = true
