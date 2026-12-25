@@ -2965,6 +2965,10 @@ impl VideoSink for WinVideoSink {
         Ok(())
     }
 
+    fn network_starved(&mut self) {
+        self.recovery.network_starved(Instant::now());
+    }
+
     fn supported_codecs(&self) -> Vec<Codec> {
         [Codec::H264, Codec::Hevc]
             .into_iter()

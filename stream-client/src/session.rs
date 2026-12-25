@@ -1005,6 +1005,8 @@ async fn run_session(
     let mut kf_pacer = KeyframePacer::new();
     let mut loop_watch = LoopWatch::new();
     let mut end_reason = "connection closed";
+    // 上一次心跳时收到的视频字节数
+    let mut heartbeat_rx_bytes = 0u64;
     let mut request_watermark: Option<u32> = None;
     let mut recovery_decode: Option<Instant> = None;
     let mut next_switch_idx = 0usize;
@@ -1451,6 +1453,11 @@ async fn run_session(
             _ = tick_500ms.tick() => {
                 loop_watch.enter("heartbeat");
                 network_sim.follow(conn.remote_address());
+                // 数据一直在来，却凑不齐一张能解码的画面：是线路的问题，继续等，不结束会话
+                let receiving = total_rx_bytes != std::mem::replace(&mut heartbeat_rx_bytes, total_rx_bytes);
+                if receiving && reassembler.awaiting_keyframe_since().is_some_and(|t| t.elapsed() >= Duration::from_secs(1)) {
+                    sink.network_starved();
+                }
                 sink.check_video_health(host_recovering)
                     .inspect_err(|err| diag::warn!("client: ending session, video output failed: {err:#}"))?;
                 let _ = write_control(&mut ctrl_tx, &ControlMessage::Heartbeat { seq: hb_seq }).await;

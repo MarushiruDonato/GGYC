@@ -26,6 +26,13 @@ impl PlaybackRecovery {
         self.stable_since = None;
     }
 
+    /// 数据还在来，只是线路太差凑不齐画面：时限重新算。本机解码坏了的不走这里，仍按时限结束。
+    pub(super) fn network_starved(&mut self, now: Instant) {
+        if let Some(since) = self.waiting_since.as_mut() {
+            *since = now;
+        }
+    }
+
     pub(super) fn stalled(&self, now: Instant) -> bool {
         self.last_frame.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(3))
     }
@@ -114,6 +121,19 @@ mod tests {
         assert!(r.decoded(now + WAIT_LIMIT));
         assert!(!r.expired(now + WAIT_LIMIT * 2));
         assert!(r.stalled(now + WAIT_LIMIT * 2));
+    }
+
+    #[test]
+    fn a_slow_link_that_still_delivers_data_does_not_end_the_session() {
+        let mut r = PlaybackRecovery::start();
+        let now = Instant::now();
+        r.network_starved(now + WAIT_LIMIT);
+        assert!(!r.expired(now + WAIT_LIMIT + STABLE));
+        // 之后连数据也没有了，照常到时限
+        assert!(r.expired(now + WAIT_LIMIT * 2));
+        r.decoded(now + WAIT_LIMIT * 2);
+        r.network_starved(now + WAIT_LIMIT * 2);
+        assert!(!r.expired(now + WAIT_LIMIT * 4), "正常播放时不该开始计时");
     }
 
     #[test]

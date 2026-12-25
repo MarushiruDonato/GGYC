@@ -209,6 +209,10 @@ pub trait VideoSink: Send {
         Ok(())
     }
 
+    /// 还在收到画面数据，只是一直没收齐一张能解码的：线路的问题，不是本机解码坏了。
+    /// 后端据此继续等，不按“太久没有画面”结束会话。
+    fn network_starved(&mut self) {}
+
     fn push_encoded(&mut self, frame: &CompletedFrame) -> Result<()>;
 
     /// 同 [`Self::push_encoded`]，但要在 `due` 这个时刻才送去解码（均衡、流畅模式的播放缓冲，
