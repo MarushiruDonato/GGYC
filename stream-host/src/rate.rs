@@ -19,6 +19,11 @@
 //!   画面基本不动时不加（没法验证线路过不过得了）。容量 [`CAPACITY_EXPIRY`] 没被验证就作废（线路可能变好了）。
 //! - 突发或补发造成的下降没有测出线路上限，所以线路干净 [`RESTORE_AFTER`] 后逐步恢复到原来的码率，不要求画面
 //!   用满。放慢节奏后仍然大量丢包，就只恢复到降码率前后的中间。刚恢复又遇到突发，等待时间翻倍（最多 [`RESTORE_AFTER_MAX`]）。
+//! - 画面几乎不动时丢的包和码率无关，不降码率，只用来估计线路自己的丢包率（底噪）。降完以后发的
+//!   已经比线路证实能过的少、却还在丢，也算底噪。底噪高的线路上，丢包要明显超过底噪、
+//!   而且连着两个报告都这样，才算塞满：无线线路的丢包常常一来就是一串。
+//! - 持续超速降下来以后，画面要是一直不动，就没有机会验证线路能过多少。线路干净一阵后也慢慢往回加：
+//!   有底噪时那次多半是误判，很快开始；没有底噪时先等 [`LIMIT_RETRY_AFTER`]，加完又塞满就翻倍再等。
 //! - 介于两者之间：不动，零星丢包交给冗余包和重传；但如果是刚加完一档就开始丢，说明这一档超过了线路，
 //!   退回去，[`RETRY_AFTER_REVERT`] 之后再试，连着退回一次等待时间就翻一倍（最多 [`RETRY_AFTER_REVERT_MAX`]）。
 //! - 2 分钟里因为持续超速降了 [`LIMITED_CUTS`] 次以上，或者持续满载且码率一直不到档位的 60%：
@@ -26,6 +31,9 @@
 //!
 //! 2026-12-10 放慢了调整节奏：原来降完 1 秒就能再降、干净 3 秒就往上加，45 Mbps 的线路上码率在
 //! 31～46 Mbps 之间来回锯齿，每次往上试都丢一阵包、画面糊一下。
+//!
+//! 2026-12-24 静止画面的零星丢包不再降码率，静止时也能恢复：原来一条丢包约 5% 的公网线路，63 秒里
+//! 从 36 Mbps 降到 1.5 Mbps，线路好了以后因为桌面不动，20 分钟都停在 4 Mbps 以下。
 //!
 //! 2026-12-23 区分了突发和持续超速、加上恢复：原来看静止桌面时切一次窗口，码率就从 24 Mbps 降到
 //! 11 Mbps，之后画面很少用满，9 分钟才回到 16 Mbps，下次切窗口又糊。
@@ -51,6 +59,8 @@ const DECREASE_HOLD: Duration = Duration::from_secs(2);
 const HEAVY_DECREASE_HOLD: Duration = Duration::from_millis(1000);
 /// 连续干净这么久才往上加一档。
 const INCREASE_AFTER: Duration = Duration::from_secs(5);
+/// 连着几档都没丢包之后，只等这么久。
+const CLIMB_AFTER: Duration = Duration::from_secs(3);
 /// 已经接近测出的线路容量时，要连续干净这么久才往上试探：每次试过头都会丢一阵包。
 const PROBE_AFTER: Duration = Duration::from_secs(20);
 /// 加一档后马上开始丢包、退回去之后，隔这么久才再试着往上加。
@@ -64,6 +74,24 @@ const RESTORE_PROVEN: Duration = Duration::from_secs(60);
 /// （中间可能隔一个变化到一半的报告）。
 const QUIET_SHARE: f64 = 0.3;
 const QUIET_RECENT: Duration = Duration::from_millis(1200);
+/// 连同丢掉的算上，发出的还不到码率的这个比例：丢包不可能是码率太高造成的。
+const IDLE_SHARE: f64 = 0.1;
+/// 底噪每次只采信一点；单次最多按 [`NOISE_SAMPLE_MAX`] 算，突发的尾巴落进静止的报告时不会带偏。
+const NOISE_WEIGHT: f64 = 0.1;
+const NOISE_SAMPLE_MAX: f64 = 0.1;
+/// 底噪到这个程度，就认为线路自己在丢包；这么久之内的都算。
+const NOISY: f64 = 0.015;
+const NOISY_RECENT: Duration = Duration::from_secs(60);
+/// 丢包超过底噪的这么多倍才算塞满，但门槛最高到 [`HEAVY_LOSS`]。
+const NOISE_MARGIN: f64 = 3.0;
+/// 持续超速降下来后，画面一直不动时，线路干净这么久开始往回加。加完又塞满就翻倍，最多等
+/// [`LIMIT_RETRY_AFTER_MAX`]；线路本来就在零星丢包时，那次多半是误判，只等 [`NOISY_RETRY_AFTER`]。
+const LIMIT_RETRY_AFTER: Duration = Duration::from_secs(60);
+const LIMIT_RETRY_AFTER_MAX: Duration = Duration::from_secs(900);
+const NOISY_RETRY_AFTER: Duration = Duration::from_secs(10);
+/// 之后每隔这么久加一步。
+const LIMIT_RETRY_STEP: Duration = Duration::from_secs(20);
+const NOISY_RETRY_STEP: Duration = Duration::from_secs(5);
 /// 从静止突然大变时丢包达到这个比例，不用等下一个报告，直接按持续超速处理。
 const SWAMPED_LOSS: f64 = 0.5;
 /// 突发测出的发送节奏记这么久。突发之间常常隔几分钟，忘得太快每次都要重新丢一遍包。
@@ -144,6 +172,18 @@ pub struct RateController {
     /// 突发或补发降码率之前的码率，线路干净后恢复到这里
     restore_to: Option<u32>,
     restore_wait: Duration,
+    /// 持续超速降下来之前的码率。画面一直不动时慢慢恢复到这里
+    before_limit: Option<u32>,
+    limit_wait: Duration,
+    /// 那次持续超速时线路自己也在丢包，测出的容量不可信
+    limit_doubtful: bool,
+    /// 静止时加上来的码率，还没有真正用满过
+    unproven: bool,
+    /// 画面几乎不动时的丢包率
+    noise: f64,
+    noisy_at: Option<Instant>,
+    /// 连着几个报告丢包超过门槛
+    congested_reports: u32,
     /// 从什么时候起没再丢包。和 `clean_since` 不同，画面不动时也算
     calm_since: Option<Instant>,
     restored_at: Option<Instant>,
@@ -161,6 +201,10 @@ pub struct RateController {
     revert_streak: u32,
     /// 最近因为线路塞满降码率的时刻（只留 [`LIMITED_WINDOW`] 内的）
     cuts: std::collections::VecDeque<Instant>,
+    /// 连着加了几档都没丢包。越多加得越快，一有丢包或排队就清零
+    climb: u32,
+    /// 实测到了比记下的容量更高的速率：线路多半恢复了
+    link_better: bool,
     /// 码率从什么时候开始一直低于档位的 [`LIMITED_SHARE`]
     low_since: Option<Instant>,
     /// 这之前的降码率不计入 `cuts`（见 [`LIMITED_SETTLE`]）
@@ -182,6 +226,13 @@ impl RateController {
             loaded_from_quiet: false,
             restore_to: None,
             restore_wait: RESTORE_AFTER,
+            before_limit: None,
+            limit_wait: LIMIT_RETRY_AFTER,
+            limit_doubtful: false,
+            unproven: false,
+            noise: 0.0,
+            noisy_at: None,
+            congested_reports: 0,
             calm_since: None,
             restored_at: None,
             last_decrease: None,
@@ -193,6 +244,8 @@ impl RateController {
             no_increase_until: None,
             revert_streak: 0,
             cuts: std::collections::VecDeque::new(),
+            climb: 0,
+            link_better: false,
             low_since: None,
             count_cuts_from: now + LIMITED_SETTLE,
         }
@@ -268,6 +321,9 @@ impl RateController {
         self.loaded_from_quiet = false;
         self.restore_to = None;
         self.restore_wait = RESTORE_AFTER;
+        // 从容量允许的码率开始的，画面不动时也要能回到档位
+        self.before_limit = (self.current < ceiling_kbps).then_some(ceiling_kbps);
+        self.unproven = false;
         self.calm_since = None;
         self.restored_at = None;
         self.suspend_rtx = false;
@@ -275,6 +331,8 @@ impl RateController {
         self.last_increase = None;
         self.no_increase_until = None;
         self.revert_streak = 0;
+        self.climb = 0;
+        self.link_better = false;
         // 换了档位（比如刚降了分辨率）：之前的“带不动”不算数了
         self.cuts.clear();
         self.low_since = None;
@@ -378,6 +436,7 @@ impl RateController {
         self.last_change = now;
         self.last_decrease = Some(now);
         self.clean_since = None;
+        self.climb = 0;
         self.note_level(now);
         Some(self.current)
     }
@@ -397,6 +456,51 @@ impl RateController {
         };
         self.restored_at = None;
         self.calm_since = None;
+    }
+
+    /// 测出了线路容量要降码率了，记下现在的。画面一直不动就没法靠用满来证明线路变好，到时慢慢试着恢复。
+    fn remember_before_limit(&mut self, now: Instant) {
+        self.before_limit = self.before_limit.max(self.restore_to).max(Some(self.current));
+        // 从现在起重新等线路干净：靠排队发现的拥塞可能一个包都没丢，之前的稳定时间不能算进去
+        self.calm_since = None;
+        if std::mem::take(&mut self.unproven) {
+            self.limit_wait = (self.limit_wait * 2).min(LIMIT_RETRY_AFTER_MAX);
+        }
+        // 已经恢复过一次、又塞满了，就是真的窄，不管有没有底噪
+        self.limit_doubtful = self.noisy(now) && self.limit_wait == LIMIT_RETRY_AFTER;
+        self.restore_to = None;
+    }
+
+    fn noisy(&self, now: Instant) -> bool {
+        self.noisy_at.is_some_and(|at| now.saturating_duration_since(at) < NOISY_RECENT)
+    }
+
+    /// 画面一直不动、线路也一直干净：把测出容量后降掉的码率慢慢加回来。
+    fn restore_after_limit(&mut self, now: Instant) -> Option<RateChange> {
+        let target = self.before_limit?.min(self.ceiling);
+        if self.current >= target {
+            self.before_limit = None;
+            return None;
+        }
+        let (wait, step) = if self.limit_doubtful {
+            (NOISY_RETRY_AFTER, NOISY_RETRY_STEP)
+        } else {
+            (self.limit_wait, LIMIT_RETRY_STEP)
+        };
+        if self.restore_to.is_some() || self.ramp != Ramp::Off
+            || !self.calm_since.is_some_and(|at| now.saturating_duration_since(at) >= wait)
+            || now.saturating_duration_since(self.last_change) < step
+            || self.no_increase_until.is_some_and(|t| now < t)
+        {
+            return None;
+        }
+        self.capacity = None;
+        self.unproven = true;
+        self.last_increase = Some((now, self.current));
+        self.current = (self.current + self.current / 4).min(target);
+        self.last_change = now;
+        self.restored_at = Some(now);
+        Some(RateChange::Increase)
     }
 
     /// 突发时冲过了线路：发送节奏压低两成。
@@ -519,7 +623,33 @@ impl RateController {
         let busy = f64::from(rx_kbps) >= busy_kbps;
         let offered_busy = received != 0
             && f64::from(rx_kbps) * f64::from(on_wire) >= busy_kbps * f64::from(received);
-        self.suspend_rtx = link_reliable && loss >= HEAVY_LOSS && offered_busy;
+        // 几乎没发什么，丢了就是线路自己的毛病。丢掉一半以上时不算：线路可能快断了
+        let idle = received != 0
+            && loss < SWAMPED_LOSS
+            && f64::from(rx_kbps) * f64::from(on_wire) < f64::from(self.current) * IDLE_SHARE * f64::from(received);
+        // 降完有一阵了，发的比线路证实能过的还少
+        let below_capacity = received != 0 && loss < SWAMPED_LOSS
+            && self.capacity.is_some_and(|(cap, _)| {
+                f64::from(rx_kbps) * f64::from(on_wire) < f64::from(cap) * 0.9 * f64::from(received)
+            })
+            && self.last_decrease.is_some_and(|t| now.saturating_duration_since(t) >= HEAVY_DECREASE_HOLD);
+        if (idle || below_capacity) && link_reliable {
+            self.noise += (loss.min(NOISE_SAMPLE_MAX) - self.noise) * NOISE_WEIGHT;
+            if self.noise >= NOISY {
+                self.noisy_at = Some(now);
+            }
+        }
+        let noisy = self.noisy(now);
+        let congested_loss =
+            if noisy { (self.noise * NOISE_MARGIN).clamp(CONGESTED_LOSS, HEAVY_LOSS) } else { CONGESTED_LOSS };
+        self.congested_reports =
+            if link_reliable && !idle && loss >= congested_loss { self.congested_reports + 1 } else { 0 };
+        // 有底噪时，偶尔一串丢包也不算
+        let tolerated = noisy && loss < SWAMPED_LOSS && self.congested_reports == 1;
+        // 有底噪的线路上等不到完全不丢包
+        let clean_loss = if noisy { congested_loss } else { CLEAN_LOSS };
+        let clean = loss < clean_loss || tolerated;
+        self.suspend_rtx = !tolerated && link_reliable && loss >= HEAVY_LOSS && offered_busy;
         let hold = if loss >= HEAVY_LOSS { HEAVY_DECREASE_HOLD } else { DECREASE_HOLD };
         let own_share = if total > 0 { f64::from(own_drops) / f64::from(total) } else { 0.0 };
         // 画面从几乎不动突然大变，这是第一个塞满的报告
@@ -533,12 +663,14 @@ impl RateController {
         if self.loaded_reports == 0 && f64::from(rx_kbps) < f64::from(self.current) * QUIET_SHARE {
             self.quiet_at = Some(now);
         }
-        if loss >= CLEAN_LOSS || own_share >= CLEAN_LOSS {
+        if !clean || own_share >= CLEAN_LOSS {
             self.calm_since = None;
+            self.climb = 0;
+            self.link_better = false;
         } else if total > 0 {
             self.calm_since.get_or_insert(now);
         }
-        if (link_reliable && loss >= CONGESTED_LOSS) || (reliable && own_share >= CONGESTED_LOSS) {
+        if (link_reliable && !idle && !clean && loss >= congested_loss) || (reliable && own_share >= CONGESTED_LOSS) {
             self.ramp = Ramp::Off;
         } else if self.ramp == Ramp::Paused && link_reliable && !busy && loss < CLEAN_LOSS
             && own_share < CLEAN_LOSS && self.capacity.is_none()
@@ -588,6 +720,10 @@ impl RateController {
             self.last_loss = loss;
             return Some(change);
         }
+        if idle && let Some(change) = self.restore_after_limit(now) {
+            self.last_loss = loss;
+            return Some(change);
+        }
         // 样本不足时不能靠局部的高接收速率推断链路干净。
         if !link_reliable {
             if loss >= CLEAN_LOSS || own_share >= CONGESTED_LOSS {
@@ -599,10 +735,14 @@ impl RateController {
             return None;
         }
         self.last_loss = loss;
+        if idle && !clean {
+            self.clean_since = None;
+            return None;
+        }
         // 收到的速率和发送节奏差不多：是主机自己摊得慢，收到的速率说明不了线路能过多少
         let pace_bound = f64::from(pace_kbps) <= f64::from(rx_kbps) * 1.15;
 
-        if loss >= CONGESTED_LOSS {
+        if !clean && loss >= congested_loss {
             self.clean_since = None;
             self.last_increase = None;
             // 前一次突发后已经放慢了节奏，这次还是丢得多：原来的码率线路多半带不动，恢复时少恢复一些
@@ -621,7 +761,7 @@ impl RateController {
             let mut target = self.current - self.current * 15 / 100;
             let change = if sustained {
                 target = target.min(share_of(rx_kbps));
-                self.restore_to = None;
+                self.remember_before_limit(now);
                 RateChange::Decrease
             } else {
                 self.remember_for_restore(now);
@@ -629,6 +769,9 @@ impl RateController {
                     // 线路窄得多时也别等到下一个报告才明显降下来
                     target = target.min((f64::from(self.current) * (1.0 - loss)) as u32);
                     if too_high {
+                        // 剩下的一半不急着恢复，和持续超速一样等线路干净得更久
+                        self.before_limit = self.before_limit.max(self.restore_to);
+                        self.limit_doubtful = self.noisy(now) && self.limit_wait == LIMIT_RETRY_AFTER;
                         self.restore_to = Some(target.midpoint(self.current));
                     }
                 }
@@ -646,7 +789,7 @@ impl RateController {
             }
             return Some(change);
         }
-        if loss >= CLEAN_LOSS {
+        if !clean {
             self.clean_since = None;
             // 刚往上加过就开始丢：这一档超过线路了，退回去，过一阵再试
             if let Some((at, prev)) = self.last_increase
@@ -668,11 +811,20 @@ impl RateController {
             return None;
         }
 
+        if tolerated {
+            return None;
+        }
         // 干净：线路过得了比记下的容量更多，说明容量估低了
         if let Some((cap, _)) = self.capacity
             && rx_kbps > cap
         {
             self.capacity = Some((rx_kbps, now));
+            self.link_better = true;
+        }
+        if busy && (self.unproven || self.current >= self.ceiling) {
+            // 真的用满了还没丢包，加上来的码率站住了
+            self.unproven = false;
+            self.limit_wait = LIMIT_RETRY_AFTER;
         }
         // 上次往上加的一档干净地站住了：连着退回的计数清零
         if self.last_increase.is_some_and(|(at, _)| now.saturating_duration_since(at) >= INCREASE_AFTER) {
@@ -683,7 +835,15 @@ impl RateController {
         let near_capacity = self
             .capacity
             .is_some_and(|(cap, _)| f64::from(self.current) >= f64::from(share_of(cap)) * 0.95);
-        let wait = if near_capacity { PROBE_AFTER } else { INCREASE_AFTER };
+        // 接近已知容量、又没有迹象说明线路变好时，每一步都小心；否则越加越快：
+        // 限速解除后按固定的 10% 往上爬，从 7 Mbps 回到 48 Mbps 要两分多钟
+        let (percent, wait) = match (near_capacity, self.climb) {
+            (true, _) if !self.link_better => (5, PROBE_AFTER),
+            (true, n) => (5 + 5 * n.min(3), (PROBE_AFTER / (1 << n.min(2))).max(INCREASE_AFTER)),
+            (false, 0 | 1) => (10, INCREASE_AFTER),
+            (false, 2) => (15, INCREASE_AFTER),
+            (false, n) => (15 + 5 * (n - 2).min(2), CLIMB_AFTER),
+        };
         if self.current >= self.ceiling
             || !busy
             || now.saturating_duration_since(since) < wait
@@ -692,7 +852,11 @@ impl RateController {
         {
             return None;
         }
-        let step = if near_capacity { self.current * 5 / 100 } else { self.current / 10 };
+        let step = self.current * percent / 100;
+        // 在已知容量附近试探不算：线路还是原来那样，容量一过期就大步往上会冲过头
+        if !near_capacity || self.link_better {
+            self.climb += 1;
+        }
         self.ramp = Ramp::Off;
         self.last_increase = Some((now, self.current));
         self.current = (self.current + step.max(100)).min(self.ceiling);
@@ -722,6 +886,132 @@ mod tests {
     }
 
     const PACE: u32 = 60_000;
+
+    /// 静止桌面的报告：60 个小包，其中丢 `lost` 个。
+    fn idle_report(rc: &mut RateController, t: Instant, lost: u32) {
+        rc.on_report(t, 60 - lost, lost, 0, 110, PACE);
+    }
+
+    #[test]
+    fn scattered_loss_on_a_still_desktop_does_not_lower_the_bitrate() {
+        let start = Instant::now();
+        let mut rc = RateController::new(36_000, start);
+        for i in 0..240u32 {
+            idle_report(&mut rc, start + Duration::from_millis(500) * i, if i % 4 == 0 { 6 } else { 2 });
+        }
+        assert_eq!((rc.current_kbps(), rc.capacity_kbps()), (36_000, None));
+        // 真的塞满了，仍然一两个报告内降下来
+        let t = start + Duration::from_secs(120);
+        for i in 0..2u32 {
+            rc.on_report(t + Duration::from_millis(500) * i, 210, 1_300, 0, 5_000, PACE);
+        }
+        assert!(rc.current_kbps() <= 5_000, "{}", rc.current_kbps());
+    }
+
+    /// 2026-12-24 公网日志：线路丢约 5%，主机的调整依据（第几秒、丢、总、自己丢、收到的速率、发送节奏）。
+    /// 其余时间按静止桌面、每 60 个包丢 2 个补上。
+    #[test]
+    fn a_lossy_spell_on_a_mostly_still_desktop_barely_lowers_the_bitrate() {
+        const LOG: [(f64, u32, u32, u32, u32, u32); 22] = [
+            (42.6, 108, 464, 0, 10_933, 60_000), (44.6, 6, 58, 0, 116, 48_000), (50.1, 42, 296, 0, 4_579, 38_400),
+            (52.6, 8, 66, 0, 424, 30_720), (55.1, 44, 311, 0, 5_256, 24_576), (60.6, 60, 456, 0, 9_545, 19_656),
+            (63.1, 34, 310, 0, 5_007, 15_720), (65.1, 22, 179, 0, 2_647, 12_697), (79.0, 18, 217, 0, 3_128, 10_793),
+            (81.0, 23, 255, 0, 4_421, 9_175), (83.0, 6, 58, 0, 123, 7_799), (85.0, 49, 299, 0, 5_920, 30_000),
+            (91.0, 8, 60, 0, 156, 24_000), (94.0, 86, 307, 0, 7_483, 19_200), (96.0, 10, 60, 0, 136, 12_288),
+            (100.0, 33, 189, 0, 2_815, 9_824), (102.5, 182, 264, 0, 6_535, 30_000), (105.0, 54, 199, 0, 5_132, 24_000),
+            (113.0, 32, 299, 0, 6_045, 19_200), (138.0, 168, 486, 18, 6_141, 7_856), (154.5, 9, 64, 0, 1_068, 15_360),
+            (180.0, 13, 113, 0, 1_641, 24_000),
+        ];
+        let start = Instant::now();
+        let mut rc = RateController::new(36_000, start);
+        let mut log = LOG.iter().peekable();
+        let mut low = u32::MAX;
+        for i in 40..400u32 {
+            let t = start + Duration::from_millis(500) * i;
+            if let Some(&&(_, lost, total, own, rx, pace)) = log.peek().filter(|e| f64::from(i) * 0.5 >= e.0) {
+                log.next();
+                rc.on_report(t, total - lost, lost, own, rx, pace);
+            } else {
+                idle_report(&mut rc, t, 2);
+            }
+            low = low.min(rc.current_kbps());
+        }
+        assert!(log.next().is_none());
+        assert!(low >= 25_000, "{low}");
+        assert_eq!(rc.current_kbps(), 36_000);
+    }
+
+    #[test]
+    fn a_doubtful_cut_is_undone_on_a_still_desktop() {
+        let start = Instant::now();
+        let mut rc = RateController::new(36_000, start);
+        for i in 0..20u32 {
+            idle_report(&mut rc, start + Duration::from_millis(500) * i, 3);
+        }
+        // 正在动的时候线路有几秒只过得了 2 Mbps，码率降到底
+        for i in 20..28u32 {
+            lossy_report(&mut rc, start + Duration::from_millis(500) * i, 2_000, 0.0);
+        }
+        assert!(rc.current_kbps() < 5_000, "{}", rc.current_kbps());
+        // 线路好了，桌面一直没动
+        let mut last = rc.current_kbps();
+        let mut back = None;
+        for i in 28..628u32 {
+            idle_report(&mut rc, start + Duration::from_millis(500) * i, 0);
+            assert!(rc.current_kbps() <= last + last / 4, "一次最多加四分之一");
+            last = rc.current_kbps();
+            if last == 36_000 {
+                back = Some((i - 28) / 2);
+                break;
+            }
+        }
+        assert!(back.is_some_and(|s| s <= 120), "{back:?} {last}");
+    }
+
+    /// 码率的 1.15 倍发出去，线路过得了 `cap_kbps`，自己再丢 `loss`。
+    fn lossy_report(rc: &mut RateController, t: Instant, cap_kbps: u32, loss: f64) {
+        let sent = f64::from(rc.current_kbps()) * 1.15;
+        let got = sent.min(f64::from(cap_kbps)) * (1.0 - loss);
+        let packets = |kbps: f64| (kbps * 500.0 / 9_600.0).round() as u32;
+        rc.on_report(t, packets(got), packets(sent - got), 0, got as u32, PACE);
+    }
+
+    #[test]
+    fn clustered_random_loss_on_a_wide_link_does_not_spiral_down() {
+        // 平均约 5%，成串：多数报告只丢一点，每隔几个来一次 12% 到 25%
+        const LOSS: [f64; 12] = [0.01, 0.18, 0.02, 0.0, 0.12, 0.03, 0.01, 0.22, 0.0, 0.02, 0.01, 0.03];
+        let start = Instant::now();
+        let mut rc = RateController::new(12_000, start);
+        let mut low = u32::MAX;
+        for i in 0..360usize {
+            lossy_report(&mut rc, start + Duration::from_millis(500) * i as u32, 100_000, LOSS[i % LOSS.len()]);
+            low = low.min(rc.current_kbps());
+        }
+        assert!(low >= 4_500, "{low}");
+        assert!(rc.current_kbps() >= 7_000, "{}", rc.current_kbps());
+        // 这时线路真的变窄，照样很快降下来
+        for i in 360..366u32 {
+            lossy_report(&mut rc, start + Duration::from_millis(500) * i, 3_000, 0.03);
+        }
+        assert!(rc.current_kbps() <= 3_000, "{}", rc.current_kbps());
+    }
+
+    #[test]
+    fn retrying_a_narrow_link_after_a_still_desktop_backs_off() {
+        // 5 Mbps 的线路，没有底噪。每次静止 5 分钟后滚动 10 秒
+        let mut l = Link::new(24_000, 5_000, 30.0);
+        l.run(5_000, 1.0, 0.0);
+        let mut peaks = Vec::new();
+        for _ in 0..8 {
+            l.run(300_000, 0.0, 0.0);
+            peaks.push(l.rc.current_kbps());
+            let from = l.log.len();
+            l.run(10_000, 1.0, 120.0);
+            assert!(l.log[from + 4..].iter().all(|x| x.0 <= 5_500), "{:?}", &l.log[from..]);
+        }
+        let tries = peaks.iter().filter(|&&p| p > 5_500).count();
+        assert!((1..=4).contains(&tries), "{peaks:?}");
+    }
 
     /// 一条有缓冲的线路：桌面平时不动，隔一阵突然大变。每步 5 ms，每 500 ms 报告一次。
     struct Link {
@@ -909,6 +1199,26 @@ mod tests {
     }
 
     #[test]
+    fn climbs_faster_once_the_link_proves_better_than_remembered() {
+        let mut now = Instant::now();
+        let mut rc = RateController::new(48_000, now);
+        for _ in 0..40 {
+            let (got, lost, rx) = link(rc.current_kbps(), 10_000);
+            rc.on_report(now, got, lost, 0, rx, PACE);
+            now += Duration::from_millis(500);
+        }
+        assert!(rc.current_kbps() < 9_000);
+        // 限速解除
+        let from = now;
+        while rc.current_kbps() < 48_000 {
+            let (got, lost, rx) = link(rc.current_kbps(), 1_000_000);
+            rc.on_report(now, got, lost, 0, rx, PACE);
+            now += Duration::from_millis(500);
+            assert!(now - from < Duration::from_secs(80), "{} kbps", rc.current_kbps());
+        }
+    }
+
+    #[test]
     fn does_not_climb_while_the_picture_is_idle() {
         let start = Instant::now();
         let mut rc = RateController::new(24_000, start);
@@ -922,19 +1232,27 @@ mod tests {
     }
 
     #[test]
-    fn low_payload_after_a_cut_waits_for_motion_without_suggesting_a_lower_resolution() {
+    fn low_payload_after_a_cut_recovers_slowly_without_suggesting_a_lower_resolution() {
         let mut t = Instant::now();
         let mut rc = RateController::new(24_000, t);
         assert_eq!(rc.on_report(t, 600, 400, 0, 16_000, PACE), Some(RateChange::Decrease));
         let low = rc.current_kbps();
         assert!(low < 14_400);
-        // 每帧一个小包的空闲桌面，持续超过线路估计的有效期。
+        // 每帧一个小包的空闲桌面。先不动，干净够久了再一步一步加
+        let cut = t;
+        let mut last = low;
         for _ in 0..600 {
             t += Duration::from_millis(500);
-            rc.on_report(t, 30, 0, 0, 120, PACE);
-            assert_eq!(rc.current_kbps(), low);
+            let change = rc.on_report(t, 30, 0, 0, 120, PACE);
+            assert!(rc.current_kbps() <= last + last / 4);
+            assert_eq!(change.is_some(), rc.current_kbps() > last);
+            if t.duration_since(cut) < LIMIT_RETRY_AFTER {
+                assert_eq!(rc.current_kbps(), low);
+            }
+            last = rc.current_kbps();
             assert!(!rc.bandwidth_limited(t));
         }
+        assert_eq!(last, 24_000);
         // 恢复滚动，真实画面占满预算后恢复到用户选择的档位。
         for _ in 0..120 {
             t += Duration::from_millis(500);
@@ -951,7 +1269,8 @@ mod tests {
         let mut rc = RateController::new(24_000, start);
         for i in 0..5 {
             let t = start + LIMITED_SETTLE + DECREASE_HOLD * i;
-            assert_eq!(rc.on_report(t, 27, 3, 0, 110, PACE), Some(RateChange::BurstDecrease));
+            assert_eq!(rc.on_report(t, 27, 3, 0, 110, PACE), None);
+            assert_eq!(rc.current_kbps(), 24_000);
             assert!(!rc.bandwidth_limited(t));
         }
     }
@@ -972,10 +1291,10 @@ mod tests {
         // A low-motion 1440p60 session: the next 120 KB refresh used to
         // take longer than the entire send queue deadline after this report.
         let change = rc.on_report(now, 22, 8, 0, 324, 30_720);
-        assert_eq!(change, Some(RateChange::BurstDecrease));
-        assert!(rc.current_kbps() > 13_000);
+        assert_eq!(change, None);
+        assert_eq!(rc.current_kbps(), 16_213);
         assert_eq!(rc.capacity_kbps(), None);
-        assert_eq!(rc.pace_cap_kbps(), Some(24_576));
+        assert_eq!(rc.pace_cap_kbps(), None);
         assert!(!rc.suspend_rtx());
         assert!((rc.last_loss() - 8. / 30.).abs() < 1e-9);
         rc.on_report(now + Duration::from_secs(3), 0, 30, 0, 0, 24_576);
@@ -1168,7 +1487,7 @@ mod tests {
     fn loss_during_refresh_does_not_restore_a_higher_pre_probe_bitrate() {
         let t = Instant::now();
         let mut rc = RateController::new(24_000, t);
-        rc.on_report(t, 100, 12, 0, 1_600, 16_000);
+        rc.on_report(t, 200, 24, 0, 3_200, 16_000);
         // 突发限速已过期。连续满载 5 秒，触发常规的 10% 加档。
         let t = t + CAPACITY_EXPIRY;
         rc.on_report(t, 800, 0, 0, 16_000, PACE);
