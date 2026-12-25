@@ -164,7 +164,11 @@ internal fun SessionOverlay(
                     vm.mode(it)
                     open(Panel.None)
                 }
-                Label("单指连点两下打开，第二下按住移动可拖拽，松手放下。双指轻点为右键，双指滑动可滚动。直触时右键落在第一指位置，也可以长按。", 12, palette.sub, lines = 4)
+                Label(
+                    if (s.mode == ControlMode.Direct) "像平板一样操作：轻点单击，单指滑动滚动页面，长按松手为右键，长按后拖动可拖拽或选中文字。双指捏合缩放，放大后双指滑动平移。"
+                    else "单指连点两下打开，第二下按住移动可拖拽，松手放下。双指轻点为右键，双指上下或左右滑动可滚动。",
+                    12, palette.sub, lines = 4,
+                )
             }
             Panel.Monitors -> Block(Modifier.align(Alignment.TopCenter).padding(16.dp).widthIn(max = 440.dp)) {
                 Label("选择显示器", bold = true)

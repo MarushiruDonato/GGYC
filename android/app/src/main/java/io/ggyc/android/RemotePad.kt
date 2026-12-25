@@ -2,15 +2,24 @@ package io.ggyc.android
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Canvas
+import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
+import android.widget.OverScroller
 import io.ggyc.android.TwoFingerGesture.Motion
+import kotlin.math.abs
 import kotlin.math.hypot
 
-/** 全屏画面和竖屏下方触控板共用的手势识别器。多指抬起时不把余下的指头当新手势。 */
+/**
+ * 全屏画面和竖屏下方触控板共用的手势识别器。多指抬起时不把余下的指头当新手势。
+ *
+ * 直触像在平板上一样操作：单指滑动滚动手指下的内容，松手后带惯性。长按后松手是右键，按住再移动是拖拽。
+ */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
 internal class RemotePad(
     context: Context,
@@ -24,7 +33,10 @@ internal class RemotePad(
         }
     var direct = false
         set(value) {
-            if (field != value) reset()
+            if (field != value) {
+                reset()
+                router.pointing = false
+            }
             field = value
         }
     var padOnly = false
@@ -39,6 +51,7 @@ internal class RemotePad(
     var onRightClick: (Float, Float) -> Unit = { _, _ -> }
     private val density = resources.displayMetrics.density
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
+    val spots = TouchSpots(density)
     private val twoFinger = TwoFingerGesture(slop.toFloat(), density)
     private var start = 0L
     private var downX = 0f
@@ -52,6 +65,17 @@ internal class RemotePad(
     private var secondTap = false
     private var pendingTap: InputRouter.Tap? = null
     private var rightClicked = false
+    /** 直触单指滑动选定的滚动方向，抬手前不变。 */
+    private var scrolling: Motion? = null
+    /** 直触长按已经生效，等着看是松手还是拖动。 */
+    private var held = false
+    private var dragging = false
+    /** 这次触摸按停了惯性滚动，不能再当成点击。 */
+    private var caught = false
+    private var tracker: VelocityTracker? = null
+    private val scroller = OverScroller(context)
+    private var flingAt = 0
+    private var flingModified = false
     private var lastTap = 0L
     private var tapX = 0f
     private var tapY = 0f
@@ -76,8 +100,22 @@ internal class RemotePad(
 
     private val longPress = Runnable {
         if (controlling && direct && fingers == 1 && !secondTap && !moved) {
-            rightClick()
+            held = true
+            spots.hold()
+            invalidate()
+            router.direct(downX, downY)
+            onRightClick(downX, downY)
             if (settings.vibrate) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        }
+    }
+    private val fling = object : Runnable {
+        override fun run() {
+            // 滚动途中按下或松开 Ctrl 会变成缩放
+            if (scroller.isFinished || router.hasModifiers != flingModified || !scroller.computeScrollOffset()) return stopFling()
+            val at = if (scrolling == Motion.WheelX) scroller.currX else scroller.currY
+            scrollBy((at - flingAt).toFloat())
+            flingAt = at
+            postOnAnimation(this)
         }
     }
     private val releaseTap = Runnable {
@@ -89,16 +127,75 @@ internal class RemotePad(
         lastTriple = 0
     }
 
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (spots.draw(canvas, SystemClock.uptimeMillis())) postInvalidateOnAnimation()
+    }
+
     private fun reset() {
+        spots.liftAll(SystemClock.uptimeMillis())
+        invalidate()
         removeCallbacks(longPress)
         removeCallbacks(releaseTap)
         releaseTap.run()
         removeCallbacks(middleTap)
-        if (secondTap) router.button(0, false)
-        secondTap = false
+        letGo()
+        stopFling()
+        tracker?.recycle()
+        tracker = null
         fingers = 0
         lastTap = 0
         lastTriple = 0
+    }
+
+    /** 松开正在拖动的左键，放弃还没定下来的长按。 */
+    private fun letGo() {
+        if (secondTap || dragging) router.button(0, false)
+        secondTap = false
+        dragging = false
+        held = false
+    }
+
+    private fun stopFling() {
+        removeCallbacks(fling)
+        scroller.forceFinished(true)
+    }
+
+    /** 内容跟着手指走。画面放大后手指移动同样的距离，滚得相应少一些。 */
+    private fun scrollBy(pixels: Float) {
+        if (scrolling == Motion.WheelX) router.scroll(-pixels * WHEEL_PER_SCREEN / router.view.height, 0f)
+        else router.scroll(0f, pixels * WHEEL_PER_SCREEN / router.view.height)
+    }
+
+    /** 直触的单指滑动：没有长按过是滚动，长按过是拖拽。 */
+    private fun slide(x: Float, y: Float) {
+        if (held) {
+            if (!dragging) {
+                dragging = true
+                router.button(0, true)
+            }
+            router.direct(x, y)
+            return
+        }
+        if (scrolling == null) {
+            scrolling = if (abs(x - downX) > abs(y - downY) * 1.25f) Motion.WheelX else Motion.WheelY
+            // 滚轮作用在光标所在的窗口
+            router.direct(downX, downY)
+        }
+        scrollBy(if (scrolling == Motion.WheelX) x - lastX else y - lastY)
+    }
+
+    private fun startFling() {
+        val tracker = tracker ?: return
+        val limits = ViewConfiguration.get(context)
+        tracker.computeCurrentVelocity(1000, limits.scaledMaximumFlingVelocity.toFloat())
+        val speed = if (scrolling == Motion.WheelX) tracker.xVelocity else tracker.yVelocity
+        if (abs(speed) < limits.scaledMinimumFlingVelocity) return
+        flingAt = 0
+        flingModified = router.hasModifiers
+        val (vx, vy) = if (scrolling == Motion.WheelX) speed.toInt() to 0 else 0 to speed.toInt()
+        scroller.fling(0, 0, vx, vy, Int.MIN_VALUE, Int.MAX_VALUE, Int.MIN_VALUE, Int.MAX_VALUE)
+        postOnAnimation(fling)
     }
 
     override fun onDetachedFromWindow() {
@@ -120,15 +217,28 @@ internal class RemotePad(
         if (fingers != 1 || !controlling || !moved || (x == lastX && y == lastY)) return
         if (!direct) router.relative(x - lastX, y - lastY, density)
         else if (secondTap) router.direct(tapX + x - downX, tapY + y - downY)
-        else router.direct(x, y)
+        else slide(x, y)
         lastX = x
         lastY = y
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         if (e.isFromSource(InputDevice.SOURCE_MOUSE)) return mouse(e, false)
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            tracker?.recycle()
+            tracker = VelocityTracker.obtain()
+        }
+        tracker?.addMovement(e)
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) router.pointing = !direct
+        if (direct && controlling) {
+            spots.track(e, SystemClock.uptimeMillis())
+            invalidate()
+        }
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                caught = !scroller.isFinished
+                stopFling()
+                scrolling = null
                 fingers = 1
                 start = e.eventTime
                 downX = e.x
@@ -148,13 +258,13 @@ internal class RemotePad(
                 pendingTap = null
                 lastTap = 0
                 // 单击等到 UP 再定位，双指滚动或侧滑返回的首指不会先把远端光标移走。
-                if (!secondTap && direct && controlling) postDelayed(longPress, 400)
+                if (!secondTap && !caught && direct && controlling) postDelayed(longPress, 400)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (lifting) return true
                 removeCallbacks(longPress)
-                if (secondTap) router.button(0, false)
-                secondTap = false
+                letGo()
+                scrolling = null
                 fingers = maxOf(fingers, e.pointerCount)
                 if (e.pointerCount == 2) {
                     span = distance(e).coerceAtLeast(1f)
@@ -183,7 +293,11 @@ internal class RemotePad(
                     moveFinger(e.x, e.y)
                     router.button(0, false)
                     if (!moved && controlling && e.eventTime - start <= 350) router.click(0)
-                } else if (!moved && !rightClicked && e.eventTime - start <= 350) {
+                } else if (direct && controlling && fingers == 1 && (slid(e) || held)) {
+                    if (dragging) router.button(0, false)
+                    else if (held) router.click(1)
+                    else startFling()
+                } else if (!moved && !caught && !rightClicked && e.eventTime - start <= 350) {
                     when (fingers) {
                         1 -> if (controlling) {
                             if (direct) router.direct(e.x, e.y)
@@ -205,6 +319,8 @@ internal class RemotePad(
                     }
                 }
                 secondTap = false
+                dragging = false
+                held = false
                 fingers = 0
             }
             MotionEvent.ACTION_CANCEL -> {
@@ -215,13 +331,19 @@ internal class RemotePad(
         return true
     }
 
+    /** 有的设备把最后一段位移合并到抬手事件，先补上再看这次有没有滑动。 */
+    private fun slid(e: MotionEvent): Boolean {
+        moveFinger(e.x, e.y)
+        return moved
+    }
+
     private fun distance(e: MotionEvent) = hypot(e.getX(1) - e.getX(0), e.getY(1) - e.getY(0))
 
     private fun twoFingers(e: MotionEvent) {
         val cx = (e.getX(0) + e.getX(1)) / 2
         val cy = (e.getY(0) + e.getY(1)) / 2
         val current = distance(e).coerceAtLeast(1f)
-        val motion = twoFinger.classify(cx, cy, current, e.eventTime, controlling, settings.pinchZoom, router.view.cropped)
+        val motion = twoFinger.classify(cx, cy, current, e.eventTime, controlling, settings.pinchZoom, router.view.cropped, panAtOnce = direct)
         if (twoFinger.moved) moved = true
         if (motion == Motion.Pending || motion == Motion.Ignore) return
         val dx = cx - lastX
@@ -231,6 +353,10 @@ internal class RemotePad(
             val anchorY = if (padOnly) router.view.screenH / 2 else lastY
             router.view = router.view.transform(if (motion == Motion.Pinch) current / span else 1f, anchorX, anchorY, dx, dy)
         } else {
+            if (direct && scrolling == null) {
+                scrolling = motion
+                router.direct(downX, downY)
+            }
             val speed = (if (settings.natural) 3f else -3f) / density
             if (motion == Motion.WheelX) router.scroll(-dx * speed, 0f)
             else router.scroll(0f, dy * speed)
@@ -268,6 +394,7 @@ internal class RemotePad(
 
     private fun mouse(e: MotionEvent, captured: Boolean): Boolean {
         if (!controlling || !settings.hardwareInput) return false
+        router.pointing = true
         if (!captured && captureSuspended) {
             if (e.actionMasked != MotionEvent.ACTION_DOWN) return false
             captureSuspended = false
@@ -299,5 +426,10 @@ internal class RemotePad(
         }
         mouseButtons = e.buttonState
         return true
+    }
+
+    private companion object {
+        /** 手指划过整个画面的高度对应多少滚轮量，120 为一格。1080p 的网页大致跟手。 */
+        const val WHEEL_PER_SCREEN = 1300f
     }
 }

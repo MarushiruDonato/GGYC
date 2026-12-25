@@ -150,6 +150,8 @@ internal class InputRouter(
     var y by mutableFloatStateOf(.5f)
         private set
     var view by mutableStateOf(Viewport())
+    /** 直触时不画光标，除非最后用的是外接鼠标或竖屏下方的触控板。 */
+    var pointing by mutableStateOf(false)
     // 只有当前会话的主机明确支持 Unicode 输入时才设置，重连后重新协商。
     var textSender: ((String) -> Boolean)? by mutableStateOf(null)
     private val modifiers = mutableStateMapOf<Int, Latch>()

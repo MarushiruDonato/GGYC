@@ -57,8 +57,9 @@ internal fun SessionScreen(
     }
     LaunchedEffect(state.phase, pip) {
         // 同一会话短暂重建画面时保持输入框挂载。新会话、画中画和结束会话仍收起键盘。
-        val recoveringWithIme = state.phase == Phase.Recovering && keyboard
-        if (pip || (!state.connected && !recoveringWithIme)) open(Panel.None)
+        // 改分辨率、编码时也会重建画面，画质面板留着，由用户自己收起。
+        val keep = state.phase == Phase.Recovering && (keyboard || panel == Panel.Quality)
+        if (pip || (!state.connected && !keep)) open(Panel.None)
     }
     BackHandler(enabled = panel != Panel.None) { open(Panel.None) }
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
@@ -96,13 +97,17 @@ internal fun SessionScreen(
             }
         }
         if (!pip) {
+            val adjusting = panel == Panel.Quality
+            // 两种状态共用这一处，面板的滚动位置才不会丢
+            if ((state.phase == Phase.Playing && !keyboard) || (state.phase == Phase.Recovering && adjusting)) {
+                SessionOverlay(controller, input, state, panel, ::open, rotate, showPip, openFiles, portrait)
+            }
             when (state.phase) {
-                Phase.Playing -> if (!keyboard) {
-                    SessionOverlay(controller, input, state, panel, ::open, rotate, showPip, openFiles, portrait)
-                }
-                Phase.Recovering -> Box(Modifier.align(Alignment.Center).padding(24.dp)) {
-                    Note(state.message, palette.amber)
-                }
+                Phase.Playing -> Unit
+                // 面板在竖屏占下半边，提示让到上面
+                Phase.Recovering -> Box(
+                    Modifier.align(if (adjusting) Alignment.TopCenter else Alignment.Center).safeDrawingPadding().padding(24.dp),
+                ) { Note(state.message, palette.amber) }
                 else -> ConnectionPage(controller, state, diagnose)
             }
         }
@@ -173,7 +178,8 @@ private fun VideoPane(
             }
             right?.let { point -> ClickRing(point) { right = null } }
         }
-        if (state.connected && !pip && state.cursorVisible && state.mode != ControlMode.Watch) Cursor(input, state.cursor)
+        val pointer = state.mode == ControlMode.Pad || (state.mode == ControlMode.Direct && input.pointing)
+        if (state.connected && !pip && state.cursorVisible && pointer) Cursor(input, state.cursor)
     }
 }
 
