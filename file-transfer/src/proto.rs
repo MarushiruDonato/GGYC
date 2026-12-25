@@ -23,7 +23,7 @@ const BATCH_BYTES: usize = 40 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Code {
-    /// 对方锁屏了
+    /// 对方锁屏了。只有旧版被控端会这样答复
     Locked,
     /// 对方还没有人登录
     NoUser,
@@ -157,7 +157,7 @@ pub enum Policy {
     Overwrite,
 }
 
-/// 任务能碰的范围。锁屏后只有已经登记过的任务能继续，而且不能超出登记的范围。
+/// 任务能碰的范围。登记以后不能超出。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TaskRoot {
