@@ -238,14 +238,13 @@ impl Composed {
 }
 
 /// 把内容叠到底板上，按圆角轮廓（`radius` 逻辑像素）抗锯齿，得到可以贴到分层窗口上的一帧。
-/// 可以在任何线程上调用。`dump_name` 是调试转储（`GGYC_OVERLAY_DUMP`）用的文件名。
+/// 可以在任何线程上调用。
 pub fn compose(
     content: &Content,
     scale: f32,
     radius: f32,
     backdrop: Backdrop,
     border: Option<((u8, u8, u8), f32)>,
-    dump_name: &str,
 ) -> Option<Composed> {
     let (w, h) = (content.w, content.h);
     if w <= 0 || h <= 0 {
@@ -297,10 +296,6 @@ pub fn compose(
                     dst[o + 2] = (px[0].clamp(0.0, 1.0) * 255.0).round() as u8;
                     dst[o + 3] = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
                 }
-            }
-            // 调试用：设了 GGYC_OVERLAY_DUMP=目录 时把合成结果存成 BMP（工具条不进截屏，只能这样看）
-            if let Some(dir) = std::env::var_os("GGYC_OVERLAY_DUMP") {
-                dump_bmp(&std::path::Path::new(&dir).join(format!("{dump_name}.bmp")), dst, w, h);
             }
         }
         // 像素是直接写进 DIB 内存的，交给别的线程贴之前确保 GDI 那边没有挂着的批处理
@@ -368,9 +363,6 @@ pub fn present_handle(hwnd: HWND, w: i32, h: i32, scale: f32, hover: bool) {
                     dst[o + 3] = (a * cov * 255.0).round() as u8;
                 }
             }
-            if let Some(dir) = std::env::var_os("GGYC_OVERLAY_DUMP") {
-                dump_bmp(&std::path::Path::new(&dir).join("overlay-handle.bmp"), dst, w, h);
-            }
             let size = SIZE { cx: w, cy: h };
             let origin = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION {
@@ -383,32 +375,6 @@ pub fn present_handle(hwnd: HWND, w: i32, h: i32, scale: f32, hover: bool) {
         }
         ReleaseDC(null_mut(), screen);
     }
-}
-
-/// 把预乘 alpha 的 BGRA 像素存成 32 位 BMP（铺在白底上，方便直接看）。
-fn dump_bmp(path: &std::path::Path, bgra: &[u8], w: i32, h: i32) {
-    let mut px = Vec::with_capacity(bgra.len());
-    for p in bgra.as_chunks::<4>().0.iter() {
-        let a = u16::from(p[3]);
-        for c in &p[..3] {
-            px.push((u16::from(*c) + (255 - a)).min(255) as u8);
-        }
-        px.push(255);
-    }
-    let size = 54 + px.len() as u32;
-    let mut data = Vec::with_capacity(size as usize);
-    data.extend(b"BM");
-    data.extend(size.to_le_bytes());
-    data.extend(0u32.to_le_bytes());
-    data.extend(54u32.to_le_bytes());
-    data.extend(40u32.to_le_bytes());
-    data.extend(w.to_le_bytes());
-    data.extend((-h).to_le_bytes());
-    data.extend(1u16.to_le_bytes());
-    data.extend(32u16.to_le_bytes());
-    data.extend([0u8; 24]);
-    data.extend(px);
-    let _ = std::fs::write(path, data);
 }
 
 /// 只改分层窗口整体的不透明度，内容不动（工具条滑入滑出的动画每帧调一次，不重画）。

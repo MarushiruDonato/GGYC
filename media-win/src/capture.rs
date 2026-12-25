@@ -595,13 +595,8 @@ impl WinCapturePipeline {
                 )
             }
             CaptureSource::Test => {
-                // 测试图案可以用环境变量换，可以带 videotestsrc 的参数，比如
-                // "zone-plate kx2=20 ky2=20 kt=1"（一直在动的同心圆，测自动调码率用）
                 // smpte75 是纯色条，普通 smpte 图案含有一直变化的噪声块。
-                let pattern = static_probe.map(|_| "smpte75".to_owned())
-                    .or_else(|| std::env::var("GGYC_TEST_PATTERN").ok())
-                    .filter(|p| p.chars().all(|c| c.is_ascii_alphanumeric() || " -=".contains(c)))
-                    .unwrap_or_else(|| "ball".to_string());
+                let pattern = if static_probe.is_some() { "smpte75" } else { "ball" };
                 format!(
                     "videotestsrc is-live=true pattern={pattern} ! video/x-raw,width=1920,height=1080 ! d3d11upload"
                 )

@@ -64,12 +64,7 @@ pub(crate) fn run(pipe: &str, parent: u32) -> Result<()> {
 }
 
 async fn serve(pipe: &str, parent: u32) -> Result<()> {
-    // 开发机锁着屏也能跑测试；正式版没有这个开关
-    #[cfg(debug_assertions)]
-    let locked = if std::env::var_os("GGYC_TEST_UNLOCKED").is_some() { || false } else { session_locked };
-    #[cfg(not(debug_assertions))]
-    let locked = session_locked;
-    let server = Arc::new(FileServer::new(locked));
+    let server = Arc::new(FileServer::new(session_locked));
     let acl = if media_win::input::is_elevated() {
         "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
     } else {

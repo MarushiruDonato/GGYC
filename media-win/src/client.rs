@@ -63,21 +63,6 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// 状态角标的样子，本次运行里记住（下一次连接沿用）。默认详细。
 static LAST_STATS_MODE: AtomicU8 = AtomicU8::new(2);
 
-/// 新会话窗口的角标样子：本次运行里上次选的；还没选过时看测试用的环境变量
-/// `GGYC_STATS_MODE`（detailed / compact / hidden），默认详细。
-fn initial_stats_mode() -> StatsMode {
-    static FROM_ENV: std::sync::Once = std::sync::Once::new();
-    FROM_ENV.call_once(|| {
-        let mode = match std::env::var("GGYC_STATS_MODE").unwrap_or_default().to_ascii_lowercase().as_str() {
-            "compact" => StatsMode::Compact,
-            "hidden" => StatsMode::Hidden,
-            _ => StatsMode::Detailed,
-        };
-        LAST_STATS_MODE.store(mode.to_u8(), Ordering::Relaxed);
-    });
-    StatsMode::from_u8(LAST_STATS_MODE.load(Ordering::Relaxed))
-}
-
 const WM_APP_QUIT: u32 = WM_APP + 1;
 const WM_APP_CURSOR: u32 = WM_APP + 2;
 const WM_APP_TITLE: u32 = WM_APP + 3;
@@ -950,7 +935,6 @@ impl Shared {
                 // 几乎不透明的浅色底，不描边：圆角边缘只靠逐像素透明度抗锯齿，深色画面上不再有白边
                 Backdrop::Tint { rgb: (248, 250, 253), alpha: 0.94 },
                 None,
-                "overlay-toolbar",
             )
         };
         if let Some(frame) = frame {
@@ -1019,7 +1003,7 @@ impl Shared {
             render_content(rc.right, rc.bottom, scale, |hdc, logical| paint_stats_badge(hdc, logical, hud.as_ref(), mode))
             // 80% 透明的黑底，不画边框
             && let Some(frame) =
-                compose(&content, scale, 12.0, Backdrop::Tint { rgb: (0, 0, 0), alpha: 0.2 }, None, "overlay-stats")
+                compose(&content, scale, 12.0, Backdrop::Tint { rgb: (0, 0, 0), alpha: 0.2 }, None)
         {
             *self.stats_frame.lock() = Some(frame);
             *self.stats_key.lock() = (key, Some(Instant::now()));
@@ -1035,7 +1019,6 @@ impl Shared {
         let new_cursor = {
             let src = self.cursor_src.lock();
             let system = src.as_ref().and_then(|(shape, _)| shape.system);
-            let system = if std::env::var_os("GGYC_BITMAP_CURSOR").is_some() { None } else { system };
             self.system_cursor.store(
                 system.map_or(0, |which| crate::cursor::system_cursor_handle(which) as usize),
                 Ordering::Relaxed,
@@ -2398,8 +2381,7 @@ impl WinSessionHandle {
             control: AtomicBool::new(control),
             audio_enabled: AtomicBool::new(audio_enabled),
             clipboard_ctrl: Mutex::new(None),
-            // 测试用：环境变量 GGYC_DECODER_DEVICE 指定一开始用第几块显卡解码（菜单里也能换）
-            decoder_device: Mutex::new(std::env::var("GGYC_DECODER_DEVICE").ok().and_then(|v| v.trim().parse().ok())),
+            decoder_device: Mutex::new(None),
             toolbar_pinned: AtomicBool::new(false),
             toolbar_visible: AtomicBool::new(false),
             toolbar_anim: Mutex::new(ToolbarAnim::new()),
@@ -2408,7 +2390,7 @@ impl WinSessionHandle {
             suggest_quiet_until: Mutex::new(None),
             was_limited: AtomicBool::new(false),
             // 状态角标默认展开，显示全部统计
-            stats_mode: AtomicU8::new(initial_stats_mode().to_u8()),
+            stats_mode: AtomicU8::new(LAST_STATS_MODE.load(Ordering::Relaxed)),
             on_stats_mode: Mutex::new(None),
             on_file_transfer: Mutex::new(None),
             menu_open: AtomicBool::new(false),
@@ -2626,11 +2608,10 @@ impl Drop for WinSessionHandle {
 
 fn sink_tail(prefer_d3d11: bool) -> &'static str {
     const QUEUE: &str = "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream";
-    let want_d3d11 = std::env::var("GGYC_WIN_SINK").is_ok_and(|v| v.eq_ignore_ascii_case("d3d11"));
     let has = |name: &str| gst::ElementFactory::find(name).is_some();
     static D3D12: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     static D3D11: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    if !want_d3d11 && !(prefer_d3d11 && has("d3d11videosink")) && has("d3d12videosink") && has("d3d11download") {
+    if !(prefer_d3d11 && has("d3d11videosink")) && has("d3d12videosink") && has("d3d11download") {
         // 解码和拷出之间隔一个小队列，两步各占一个线程、可以重叠：同一个线程里先等这一帧解完、再拷出来，
         // 核显上每帧合计超过 11 ms，跟不上 90 帧（2026-12-09 实测 2K 90 帧只能解 77 帧，积压后反复清空、画面闪）
         D3D12.get_or_init(|| {

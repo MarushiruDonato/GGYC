@@ -326,7 +326,6 @@ typedef struct {
     int fit_w, fit_h;
     int display_sync;
     int max_drawables;
-    int force_upload;
     // H.264 拉取线程与 HEVC 解码回调线程共用 cache：创建纹理 / Flush / 计数都须持 cache_lock
     pthread_mutex_t cache_lock;
     uint64_t cache_flush_n;  // 受 cache_lock 保护
@@ -1175,14 +1174,6 @@ static void set_qos_interactive(void)
         }
         return event;
     }];
-    if (getenv("PWP_DEBUG")) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            fprintf(stderr, "pwp: window visible=%d occlusion=%lu key=%d onActiveSpace=%d screen=%s frame=%s\n",
-                    window.isVisible, (unsigned long)window.occlusionState, window.isKeyWindow,
-                    window.onActiveSpace, window.screen.localizedName.UTF8String,
-                    NSStringFromRect(window.frame).UTF8String);
-        });
-    }
 }
 
 - (void)fitWindowToVideo:(int)w height:(int)h
@@ -1426,28 +1417,26 @@ static PwpFrame *frame_from_sample(PwpPresenter *p, void *sample, int codec, uin
     int full = 0;
     parse_colorimetry(G.gst_structure_get_string(st, "colorimetry"), &f->kr, &f->kb, &full);
 
-    if (!p->force_upload) {
-        const PwpMetaInfo *info = G.gst_meta_get_info("GstCoreVideoMeta");
-        const PwpCoreVideoMeta *meta = info ? G.gst_buffer_get_meta(buf, info->api) : NULL;
-        CVPixelBufferRef pb = (CVPixelBufferRef)pwp_pixel_buffer(info, meta);
-        pthread_mutex_lock(&p->lock);
-        p->c.cv_meta_found = pb ? 1 : -1;
-        pthread_mutex_unlock(&p->lock);
-        if (pb && CVPixelBufferGetIOSurface(pb) && CVPixelBufferGetPlaneCount(pb) == 2 &&
-            CVPixelBufferGetWidth(pb) == (size_t)w && CVPixelBufferGetHeight(pb) == (size_t)h &&
-            (CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-             CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) {
-            OSType pf = CVPixelBufferGetPixelFormatType(pb);
-            f->full = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? 1 : (float)full;
-            CVMetalTextureRef t0 = NULL, t1 = NULL;
-            if (pwp_cache_wrap_nv12(p, pb, &t0, &t1)) {
-                f->cvtex[0] = t0;
-                f->cvtex[1] = t1;
-                f->tex[0] = CVMetalTextureGetTexture(t0);
-                f->tex[1] = CVMetalTextureGetTexture(t1);
-                f->gstobj = sample;
-                return f;
-            }
+    const PwpMetaInfo *info = G.gst_meta_get_info("GstCoreVideoMeta");
+    const PwpCoreVideoMeta *meta = info ? G.gst_buffer_get_meta(buf, info->api) : NULL;
+    CVPixelBufferRef pb = (CVPixelBufferRef)pwp_pixel_buffer(info, meta);
+    pthread_mutex_lock(&p->lock);
+    p->c.cv_meta_found = pb ? 1 : -1;
+    pthread_mutex_unlock(&p->lock);
+    if (pb && CVPixelBufferGetIOSurface(pb) && CVPixelBufferGetPlaneCount(pb) == 2 &&
+        CVPixelBufferGetWidth(pb) == (size_t)w && CVPixelBufferGetHeight(pb) == (size_t)h &&
+        (CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+         CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) {
+        OSType pf = CVPixelBufferGetPixelFormatType(pb);
+        f->full = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? 1 : (float)full;
+        CVMetalTextureRef t0 = NULL, t1 = NULL;
+        if (pwp_cache_wrap_nv12(p, pb, &t0, &t1)) {
+            f->cvtex[0] = t0;
+            f->cvtex[1] = t1;
+            f->tex[0] = CVMetalTextureGetTexture(t0);
+            f->tex[1] = CVMetalTextureGetTexture(t1);
+            f->gstobj = sample;
+            return f;
         }
     }
 
@@ -1867,7 +1856,6 @@ static void *create_presenter(int display_sync, int drawables, const char *title
     atomic_store(&p->control_enabled, control);
     p->display_sync = display_sync;
     p->max_drawables = drawables < 2 ? 2 : (drawables > 3 ? 3 : drawables);
-    p->force_upload = getenv("PWP_FORCE_UPLOAD") != NULL;
     atomic_store(&p->active, PWP_CODEC_H264);
     NSString *t = title ? [NSString stringWithUTF8String:title] : @"GGYC";
     if ([NSThread isMainThread]) {
