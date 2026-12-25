@@ -27,6 +27,7 @@ use crate::{
     FrameGate, InputTarget, PipelineEvent, VideoPipeline, VideoPipelineFactory,
     gate::{InterruptionWatch, QueueMonitor},
     rate::{RateChange, RateController},
+    redundancy::Redundancy,
     video_recovery::{VideoRecovery, wait_for_driver},
 };
 
@@ -804,6 +805,7 @@ pub async fn run_host_session_with(
         clipboard: clipboard_session.is_some(),
         platform: std::env::consts::OS.into(),
         controller_only: false,
+        whole_frame_fec: false,
     };
     // 控制端选的编码器；None 是自动选
     let mut active_encoder: Option<String> = None;
@@ -1025,6 +1027,8 @@ pub async fn run_host_session_with(
     let mut summary = HostSessionSummary::default();
     // 自动调码率：上限是档位码率，按控制端的接收报告往下调
     let mut rate = RateController::new(active_profile.target_bitrate_kbps(config.bitrate_override_kbps), Instant::now());
+    // 每帧带多少冗余包：按丢包率和线路容量定
+    let mut redundancy = Redundancy::default();
     // 交给发送队列的平均速率（字节每秒，平滑过），发送节奏不能低于它
     let mut peak_pace = 0u64;
     let mut report_peak = 0u64;
@@ -1494,6 +1498,12 @@ pub async fn run_host_session_with(
                             change = Some(queued);
                         }
                         heavy_loss.store(rate.suspend_rtx(), Ordering::Relaxed);
+                        let limited = rate.capacity_kbps().is_some();
+                        if interrupted {
+                            redundancy.on_interruption(limited);
+                        } else {
+                            redundancy.on_report(Instant::now(), received, lost.saturating_sub(own_drops), limited);
+                        }
                         if let Some(change) = change {
                             let kbps = rate.current_kbps();
                             diag::log!(
@@ -1576,6 +1586,7 @@ pub async fn run_host_session_with(
                                 frame.is_keyframe,
                                 frame.data.clone(),
                                 max_payload,
+                                redundancy.plan(now, frame.is_keyframe, client_caps.whole_frame_fec, latency_mode),
                                 &mut seq,
                             );
                             let (shards, fecs) = match packets {
@@ -1889,7 +1900,7 @@ pub async fn run_host_session_with(
                     let backlog = backlog_bytes();
                     let backlog_ms = backlog as f64 * 1000.0 / pace_rate.load(Ordering::Relaxed).max(1) as f64;
                     diag::log!(
-                        "host: stats send_fps={:.0} tx_mbps={:.2} enc_kbps={} ceiling_kbps={} link_est_kbps={} pace_mbps={:.1} backlog_ms={backlog_ms:.0} peak_pace_mbps={:.1} max_wait_ms={:.1} stale_drop={} too_large={} keyframes={stat_keyframes} kf_req={stat_kf_requests} rtx_total={} link_rtt_ms={:.1} cwnd={} link_lost={}/{} congestion={} streaming={streaming} encoder={} raw_mbps={:.2} filler_mbps={:.2} nal_bytes={nal_stats} cwnd_min={} quic_queue_peak_bytes={peak_quic_queue} held_ms={}",
+                        "host: stats send_fps={:.0} tx_mbps={:.2} enc_kbps={} ceiling_kbps={} link_est_kbps={} pace_mbps={:.1} backlog_ms={backlog_ms:.0} peak_pace_mbps={:.1} max_wait_ms={:.1} stale_drop={} too_large={} keyframes={stat_keyframes} kf_req={stat_kf_requests} rtx_total={} link_rtt_ms={:.1} cwnd={} link_lost={}/{} congestion={} streaming={streaming} encoder={} raw_mbps={:.2} filler_mbps={:.2} nal_bytes={nal_stats} cwnd_min={} quic_queue_peak_bytes={peak_quic_queue} held_ms={} fec_group={}{}",
                         stat_frames as f64 / secs,
                         stat_bytes as f64 * 8.0 / 1e6 / secs,
                         rate.current_kbps(),
@@ -1911,6 +1922,8 @@ pub async fn run_host_session_with(
                         nal_stats.filler_bytes as f64 * 8.0 / 1e6 / secs,
                         min_cwnd.min(path.cwnd),
                         gate.gate().map_or(0, |g| g.take_blocked().as_millis()),
+                        redundancy.plan(Instant::now(), false, client_caps.whole_frame_fec, latency_mode).group_size,
+                        if client_caps.whole_frame_fec { "" } else { "(xor)" },
                     );
                     (min_cwnd, peak_quic_queue) = (u64::MAX, 0);
                     nal_stats = crate::NalStats::default();
@@ -3058,6 +3071,132 @@ mod tests {
         assert_eq!(task.await.unwrap().frames_sent, 1);
     }
 
+    /// 开一路一直出帧的流，返回客户端和主机任务。
+    async fn start_streaming(whole_frame_fec: bool) -> (TestClient, JoinHandle<HostSessionSummary>) {
+        let factory = Arc::new(MockFactory { emit_frames: Arc::new(AtomicBool::new(true)), ..Default::default() });
+        let caps = Capabilities { whole_frame_fec, ..Default::default() };
+        let (mut c, task, _) = start_with(factory, HostSessionConfig::default(), caps).await;
+        write_control(&mut c.tx, &ControlMessage::StartStream {
+            profile: VideoProfile::default(), monitor_index: -1,
+        }).await.unwrap();
+        (c, task)
+    }
+
+    /// 发几个丢包 2% 的接收报告，等主机处理完。
+    async fn report_loss(c: &mut TestClient) {
+        for _ in 0..3 {
+            write_control(&mut c.tx, &ControlMessage::ReceiverReport { received: 980, lost: 20, rx_kbps: 15_000 })
+                .await
+                .unwrap();
+        }
+        write_control(&mut c.tx, &ControlMessage::Heartbeat { seq: 1 }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(read_control(&mut c.rx).await.unwrap(), ControlMessage::HeartbeatAck { .. }) {}
+        })
+        .await
+        .unwrap();
+    }
+
+    /// 下一个视频包或冗余包：(帧号, 是否关键帧, 整帧冗余标志, 分组大小, 是否冗余包)。
+    async fn next_video_packet(conn: &quinn::Connection) -> (u32, bool, bool, u8, bool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match Datagram::decode_bytes(conn.read_datagram().await.unwrap()).unwrap() {
+                    Datagram::VideoShard(s) => {
+                        return (s.frame_id, s.is_keyframe, s.whole_frame_fec, s.fec_group_size, false);
+                    }
+                    Datagram::VideoFec(f) => {
+                        return (f.frame_id, f.is_keyframe, f.whole_frame_fec, f.fec_group_size, true);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("2 秒内没有收到视频")
+    }
+
+    #[tokio::test]
+    async fn old_controller_keeps_xor_fec_at_the_standard_size_despite_loss() {
+        let (mut c, task) = start_streaming(false).await;
+        report_loss(&mut c).await;
+        let (mut last, mut keys, mut inters, mut fecs) = (0, 0, 0, 0);
+        // 关键帧每 30 帧一个，看 90 帧足够两种都碰到报告之后的
+        let mut first = None;
+        while last < *first.get_or_insert(last) + 90 {
+            let (frame_id, keyframe, whole, group_size, fec) = next_video_packet(&c.conn).await;
+            assert!(!whole, "{frame_id}");
+            assert_eq!(group_size, if keyframe { 8 } else { 16 }, "{frame_id}");
+            last = frame_id;
+            keys += u32::from(keyframe);
+            inters += u32::from(!keyframe);
+            fecs += u32::from(fec);
+        }
+        assert!(keys > 0 && inters > 0 && fecs > 0);
+        c.conn.close(0u32.into(), b"bye");
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn whole_frame_fec_controller_gets_more_redundancy_after_loss() {
+        let (mut c, task) = start_streaming(true).await;
+        // 报告之前是默认冗余量
+        for _ in 0..8 {
+            let (frame_id, keyframe, whole, group_size, _) = next_video_packet(&c.conn).await;
+            assert!(whole, "{frame_id}");
+            assert_eq!(group_size, if keyframe { 8 } else { 16 }, "{frame_id}");
+        }
+        report_loss(&mut c).await;
+        let (mut new_shard, mut new_fec, mut new_keyframe) = (false, false, false);
+        let mut reported = false;
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !(new_shard && new_fec && new_keyframe) {
+                let (frame_id, keyframe, whole, group_size, fec) = next_video_packet(&c.conn).await;
+                assert!(whole, "{frame_id}");
+                if keyframe {
+                    assert_eq!(group_size, 8, "{frame_id}");
+                    new_keyframe |= reported;
+                } else if group_size == 3 {
+                    reported = true;
+                    new_shard |= !fec;
+                    new_fec |= fec;
+                } else {
+                    // 报告处理前排着队的旧帧
+                    assert!(group_size == 16 && !reported, "{frame_id} {group_size}");
+                }
+            }
+        })
+        .await
+        .expect("丢包后分组没有变小");
+        c.conn.close(0u32.into(), b"bye");
+        task.await.unwrap();
+    }
+
+    /// 丢得很重、码率控制器测出线路容量以后，冗余退回默认量。
+    #[tokio::test]
+    async fn measured_capacity_keeps_the_standard_fec_despite_loss() {
+        let (mut c, task) = start_streaming(true).await;
+        for _ in 0..3 {
+            write_control(&mut c.tx, &ControlMessage::ReceiverReport { received: 600, lost: 400, rx_kbps: 10_000 })
+                .await
+                .unwrap();
+        }
+        write_control(&mut c.tx, &ControlMessage::Heartbeat { seq: 1 }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(read_control(&mut c.rx).await.unwrap(), ControlMessage::HeartbeatAck { .. }) {}
+        })
+        .await
+        .unwrap();
+        let (mut first, mut last) = (None, 0);
+        while last < *first.get_or_insert(last) + 90 {
+            let (frame_id, keyframe, _, group_size, _) = next_video_packet(&c.conn).await;
+            assert_eq!(group_size, if keyframe { 8 } else { 16 }, "{frame_id}");
+            last = frame_id;
+        }
+        c.conn.close(0u32.into(), b"bye");
+        task.await.unwrap();
+    }
+
     #[tokio::test]
     async fn codec_is_limited_to_what_both_sides_support() {
         async fn video_codec(conn: &quinn::Connection) -> Codec {
@@ -3494,7 +3633,7 @@ mod tests {
     fn small_mtu_rejects_unrepresentable_keyframe_before_advancing_seq() {
         let mut seq = 9;
         let payload = video_payload_size(Some(VIDEO_HEADER_LEN + 64)).unwrap();
-        assert!(packetize_bytes(1, 0, Codec::H264, true, Bytes::from(vec![1; 8192 * 64 + 1]), payload, &mut seq).is_err());
+        assert!(packetize_bytes(1, 0, Codec::H264, true, Bytes::from(vec![1; 8192 * 64 + 1]), payload, stream_proto::fec::FecPlan::standard(true, false), &mut seq).is_err());
         assert_eq!(seq, 9);
     }
 }

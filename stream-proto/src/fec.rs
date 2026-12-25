@@ -1,16 +1,38 @@
-//! 视频帧分片与分组 XOR 前向纠错（FEC）。
+//! 视频帧分片与前向纠错（FEC）。
+//!
+//! 两种冗余，每帧用哪种由 [`FecPlan`] 决定，写在每个包的头里：
+//! - 分组异或：每组一个冗余包，一组只能补一个缺的包。所有版本都认识。
+//! - 整帧冗余（纠删码，见 `erasure`）：冗余包覆盖整帧，收到几个就能补几个，不管缺在哪里。
+//!   同样的流量能补回的丢包多得多，要控制端声明 [`crate::Capabilities::whole_frame_fec`] 才能用。
 
 use bytes::Bytes;
 
 use crate::{
     datagram::{VideoFec, VideoShard},
+    erasure,
     profile::Codec,
 };
 
 pub const KEYFRAME_FEC_GROUP: usize = 8;
 pub const INTERFRAME_FEC_GROUP: usize = 16;
 
-/// 把编码帧切分为多个 `VideoShard` 并为每组生成一个 XOR `VideoFec`。
+/// 一帧的冗余怎么配。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FecPlan {
+    /// 每这么多个数据包配一个冗余包
+    pub group_size: u8,
+    pub whole_frame: bool,
+}
+
+impl FecPlan {
+    /// 默认的冗余量。
+    pub fn standard(is_keyframe: bool, whole_frame: bool) -> Self {
+        let group_size = if is_keyframe { KEYFRAME_FEC_GROUP } else { INTERFRAME_FEC_GROUP };
+        Self { group_size: group_size as u8, whole_frame }
+    }
+}
+
+/// 把编码帧切分为多个 `VideoShard`，按默认冗余量为每组生成一个异或 `VideoFec`。
 pub fn packetize_frame(
     frame_id: u32,
     capture_ts_us: u64,
@@ -20,10 +42,12 @@ pub fn packetize_frame(
     max_payload_bytes: usize,
     seq: &mut u32,
 ) -> anyhow::Result<(Vec<VideoShard>, Vec<VideoFec>)> {
-    packetize_bytes(frame_id, capture_ts_us, codec, is_keyframe, Bytes::copy_from_slice(payload), max_payload_bytes, seq)
+    let plan = FecPlan::standard(is_keyframe, false);
+    packetize_bytes(frame_id, capture_ts_us, codec, is_keyframe, Bytes::copy_from_slice(payload), max_payload_bytes, plan, seq)
 }
 
 /// 保留编码器已有的 Bytes 存储，按切片共享给重传缓存。分片过多时不消耗发送序号。
+#[allow(clippy::too_many_arguments)]
 pub fn packetize_bytes(
     frame_id: u32,
     capture_ts_us: u64,
@@ -31,6 +55,7 @@ pub fn packetize_bytes(
     is_keyframe: bool,
     payload: Bytes,
     max_payload_bytes: usize,
+    plan: FecPlan,
     seq: &mut u32,
 ) -> anyhow::Result<(Vec<VideoShard>, Vec<VideoFec>)> {
     let chunk_size = max_payload_bytes.min(usize::from(u16::MAX));
@@ -39,7 +64,7 @@ pub fn packetize_bytes(
     anyhow::ensure!(count <= crate::rtx::MAX_SHARDS_PER_FRAME,
         "视频帧过大，{} 字节需要 {count} 个分片", payload.len());
     let shard_count = count as u16;
-    let group_size = if is_keyframe { KEYFRAME_FEC_GROUP } else { INTERFRAME_FEC_GROUP };
+    let group_size = usize::from(plan.group_size.max(1));
     let fec_count = count.div_ceil(group_size) as u16;
     let fec_group_u8 = group_size as u8;
 
@@ -52,6 +77,7 @@ pub fn packetize_bytes(
             is_keyframe,
             is_retransmit: false,
             codec,
+            whole_frame_fec: plan.whole_frame,
             fec_group_size: fec_group_u8,
             frame_id,
             capture_ts_us,
@@ -64,38 +90,51 @@ pub fn packetize_bytes(
     }
 
     let mut fecs = Vec::with_capacity(fec_count as usize);
+    let blocks = erasure::block_count(count, usize::from(fec_count));
     for (group_idx, group) in shards.chunks(group_size).enumerate() {
-        let max_len = group.iter().map(|c| c.payload.len()).max().unwrap_or(0);
-        let mut xor_buf = vec![0u8; max_len];
-        let mut xor_len = 0u16;
-        for shard in group {
-            let chunk = &shard.payload;
-            xor_len ^= chunk.len() as u16;
-            for (dst, &src) in xor_buf.iter_mut().zip(chunk.iter()) {
-                *dst ^= src;
-            }
-        }
+        let (coded, coded_payload_len) = if plan.whole_frame {
+            // 第一片总是最长的
+            let block = shards.iter().skip(group_idx % blocks).step_by(blocks).map(|s| &s.payload[..]);
+            erasure::encode(block, group_idx / blocks, shards[0].payload.len())
+        } else {
+            xor_group(group)
+        };
         let s = *seq;
         *seq = seq.wrapping_add(1);
         fecs.push(VideoFec {
             is_keyframe,
             codec,
+            whole_frame_fec: plan.whole_frame,
             fec_group_size: fec_group_u8,
             frame_id,
             capture_ts_us,
             group_idx: group_idx as u16,
             shard_count,
             fec_count,
-            xor_payload_len: xor_len,
+            coded_payload_len,
             seq: s,
-            payload: Bytes::from(xor_buf),
+            payload: Bytes::from(coded),
         });
     }
 
     Ok((shards, fecs))
 }
 
-/// 当同一 FEC 组内恰好缺少 1 片且已收到对应 `VideoFec` 时，无损恢复缺失的 `VideoShard`。
+fn xor_group(group: &[VideoShard]) -> (Vec<u8>, u16) {
+    let max_len = group.iter().map(|c| c.payload.len()).max().unwrap_or(0);
+    let mut xor_buf = vec![0u8; max_len];
+    let mut xor_len = 0u16;
+    for shard in group {
+        let chunk = &shard.payload;
+        xor_len ^= chunk.len() as u16;
+        for (dst, &src) in xor_buf.iter_mut().zip(chunk.iter()) {
+            *dst ^= src;
+        }
+    }
+    (xor_buf, xor_len)
+}
+
+/// 分组异或：当同一 FEC 组内恰好缺少 1 片且已收到对应 `VideoFec` 时，无损恢复缺失的 `VideoShard`。
 pub fn recover_group_shard(
     group_shards: &[Option<&VideoShard>],
     fec: &VideoFec,
@@ -106,7 +145,7 @@ pub fn recover_group_shard(
         return None;
     }
 
-    let mut recovered_len = fec.xor_payload_len;
+    let mut recovered_len = fec.coded_payload_len;
     let mut recovered = fec.payload.to_vec();
     for shard in group_shards.iter().flatten() {
         recovered_len ^= shard.payload.len() as u16;
@@ -128,6 +167,7 @@ pub fn recover_group_shard(
         is_keyframe: fec.is_keyframe,
         is_retransmit: false,
         codec: fec.codec,
+        whole_frame_fec: false,
         fec_group_size: fec.fec_group_size,
         frame_id: fec.frame_id,
         capture_ts_us: fec.capture_ts_us,
@@ -142,6 +182,7 @@ pub fn recover_group_shard(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::datagram::FLAG_WHOLE_FRAME_FEC;
 
     #[test]
     fn recovers_any_single_missing_shard_including_short_tail() {
@@ -172,8 +213,27 @@ mod tests {
     fn rejects_frames_larger_than_receiver_before_consuming_seq() {
         let mut seq = 17;
         let bytes = Bytes::from(vec![0; 8192 * 64 + 1]);
-        assert!(packetize_bytes(1, 0, Codec::Hevc, true, bytes, 64, &mut seq).is_err());
+        assert!(packetize_bytes(1, 0, Codec::Hevc, true, bytes, 64, FecPlan::standard(true, false), &mut seq).is_err());
         assert_eq!(seq, 17);
+    }
+
+    /// 只有整帧冗余的包带新标志位，默认的包和旧版一样。
+    #[test]
+    fn whole_frame_flag_is_only_set_when_asked() {
+        let flags = |shards: &[VideoShard], fecs: &[VideoFec]| -> Vec<u8> {
+            let shards = shards.iter().map(|s| s.encode().unwrap()[1]);
+            shards.chain(fecs.iter().map(|f| f.encode()[1])).map(|f| f & FLAG_WHOLE_FRAME_FEC).collect()
+        };
+        let data = Bytes::from(vec![7u8; 3000]);
+        for is_keyframe in [false, true] {
+            let mut seq = 1u32;
+            let (s, f) = packetize_frame(1, 0, Codec::H264, is_keyframe, &data, 1000, &mut seq).unwrap();
+            assert!(flags(&s, &f).iter().all(|&f| f == 0));
+            let plan = FecPlan::standard(is_keyframe, true);
+            let (s, f) =
+                packetize_bytes(1, 0, Codec::H264, is_keyframe, data.clone(), 1000, plan, &mut seq).unwrap();
+            assert!(flags(&s, &f).iter().all(|&f| f == FLAG_WHOLE_FRAME_FEC));
+        }
     }
 
 }

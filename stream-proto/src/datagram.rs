@@ -8,6 +8,8 @@ use crate::profile::Codec;
 pub const VIDEO_HEADER_LEN: usize = 28;
 pub const FLAG_KEYFRAME: u8 = 0x01;
 pub const FLAG_RETRANSMIT: u8 = 0x02;
+/// 这一帧的冗余包覆盖整帧，而不是分组异或。只发给声明了 `Capabilities::whole_frame_fec` 的控制端。
+pub const FLAG_WHOLE_FRAME_FEC: u8 = 0x04;
 
 const KIND_VIDEO_SHARD: u8 = 0x01;
 const KIND_VIDEO_FEC: u8 = 0x02;
@@ -22,6 +24,8 @@ pub struct VideoShard {
     pub is_keyframe: bool,
     pub is_retransmit: bool,
     pub codec: Codec,
+    /// 冗余包覆盖整帧（见 [`crate::fec`]）
+    pub whole_frame_fec: bool,
     pub fec_group_size: u8,
     pub frame_id: u32,
     pub capture_ts_us: u64,
@@ -36,14 +40,16 @@ pub struct VideoShard {
 pub struct VideoFec {
     pub is_keyframe: bool,
     pub codec: Codec,
+    /// 冗余包覆盖整帧（见 [`crate::fec`]）
+    pub whole_frame_fec: bool,
     pub fec_group_size: u8,
     pub frame_id: u32,
     pub capture_ts_us: u64,
     pub group_idx: u16,
     pub shard_count: u16,
     pub fec_count: u16,
-    /// 本组内所有数据分片 `payload.len() as u16` 的异或值，用于精确恢复变长末片。
-    pub xor_payload_len: u16,
+    /// 所覆盖的数据分片 `payload.len() as u16` 按同样方式编码的值，用于精确恢复变长末片。
+    pub coded_payload_len: u16,
     pub seq: u32,
     pub payload: Bytes,
 }
@@ -107,6 +113,9 @@ impl VideoShard {
         if self.is_retransmit {
             flags |= FLAG_RETRANSMIT;
         }
+        if self.whole_frame_fec {
+            flags |= FLAG_WHOLE_FRAME_FEC;
+        }
         buf.put_u8(KIND_VIDEO_SHARD);
         buf.put_u8(flags);
         buf.put_u8(self.codec as u8);
@@ -126,7 +135,10 @@ impl VideoShard {
 impl VideoFec {
     pub fn encode(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(VIDEO_HEADER_LEN + self.payload.len());
-        let flags = if self.is_keyframe { FLAG_KEYFRAME } else { 0 };
+        let mut flags = if self.is_keyframe { FLAG_KEYFRAME } else { 0 };
+        if self.whole_frame_fec {
+            flags |= FLAG_WHOLE_FRAME_FEC;
+        }
         buf.put_u8(KIND_VIDEO_FEC);
         buf.put_u8(flags);
         buf.put_u8(self.codec as u8);
@@ -136,7 +148,7 @@ impl VideoFec {
         buf.put_u16(self.group_idx);
         buf.put_u16(self.shard_count);
         buf.put_u16(self.fec_count);
-        buf.put_u16(self.xor_payload_len);
+        buf.put_u16(self.coded_payload_len);
         buf.put_u32(self.seq);
         buf.extend_from_slice(&self.payload);
         buf.freeze()
@@ -216,6 +228,7 @@ impl Datagram {
                         is_keyframe: flags & FLAG_KEYFRAME != 0,
                         is_retransmit: flags & FLAG_RETRANSMIT != 0,
                         codec,
+                        whole_frame_fec: flags & FLAG_WHOLE_FRAME_FEC != 0,
                         fec_group_size,
                         frame_id,
                         capture_ts_us,
@@ -229,13 +242,14 @@ impl Datagram {
                     Ok(Self::VideoFec(VideoFec {
                         is_keyframe: flags & FLAG_KEYFRAME != 0,
                         codec,
+                        whole_frame_fec: flags & FLAG_WHOLE_FRAME_FEC != 0,
                         fec_group_size,
                         frame_id,
                         capture_ts_us,
                         group_idx: idx,
                         shard_count,
                         fec_count,
-                        xor_payload_len: payload_len_field,
+                        coded_payload_len: payload_len_field,
                         seq,
                         payload: data.slice(VIDEO_HEADER_LEN..),
                     }))
@@ -303,6 +317,7 @@ mod tests {
             is_keyframe: true,
             is_retransmit: true,
             codec: Codec::H264,
+            whole_frame_fec: true,
             fec_group_size: 8,
             frame_id: 42,
             capture_ts_us: 123_456_789,
@@ -320,13 +335,14 @@ mod tests {
         let fec = VideoFec {
             is_keyframe: true,
             codec: Codec::H264,
+            whole_frame_fec: true,
             fec_group_size: 8,
             frame_id: 42,
             capture_ts_us: 123_456_789,
             group_idx: 1,
             shard_count: 10,
             fec_count: 2,
-            xor_payload_len: 512,
+            coded_payload_len: 512,
             seq: 1005,
             payload: Bytes::from_static(&[0xaa; 16]),
         };

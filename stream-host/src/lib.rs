@@ -10,6 +10,7 @@ pub mod clipboard;
 mod cursor;
 mod gate;
 pub mod rate;
+mod redundancy;
 pub mod session;
 mod video_recovery;
 

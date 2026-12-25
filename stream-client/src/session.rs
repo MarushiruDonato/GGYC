@@ -767,6 +767,7 @@ async fn run_session(
         clipboard: opts.allow_clipboard && sink.supports_clipboard(),
         cursor_position: sink.supports_cursor_position(),
         platform: std::env::consts::OS.into(),
+        whole_frame_fec: true,
         ..opts.capabilities.clone()
     };
     write_control(

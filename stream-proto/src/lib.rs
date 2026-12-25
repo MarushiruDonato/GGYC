@@ -8,6 +8,7 @@ pub mod courtesy;
 pub mod cursor;
 pub mod datagram;
 pub mod discovery;
+mod erasure;
 pub mod fec;
 pub mod input;
 pub mod probe;

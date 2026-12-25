@@ -241,6 +241,10 @@ pub struct Capabilities {
     /// 一起传给它也不会绕回来形成回声。旧版默认 false。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub controller_only: bool,
+    /// 控制端能解整帧冗余（见 [`crate::fec`]）。旧版默认 false，会把它当成分组异或，拼出错误的画面，
+    /// 所以主机只在这里为 true 时才用。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_frame_fec: bool,
 }
 
 /// 延迟模式：用多少延迟换画面流畅。
@@ -305,6 +309,7 @@ impl Default for Capabilities {
             platform: String::new(),
             controller_only: false,
             clipboard: false,
+            whole_frame_fec: false,
         }
     }
 }
@@ -411,5 +416,17 @@ mod tests {
         assert_eq!(choose_codec(&host, &m1_pro, false, Some(Codec::Av1)), Some(Codec::Hevc));
         let h264_only = Capabilities::default();
         assert_eq!(choose_codec(&h264_only, &m1_pro, false, Some(Codec::Hevc)), Some(Codec::H264));
+    }
+
+    #[test]
+    fn whole_frame_fec_is_absent_for_old_peers() {
+        // 为 false 时不带这个字段，序列化结果就是旧版发来的样子
+        let old = serde_json::to_string(&Capabilities::default()).unwrap();
+        assert!(!old.contains("whole_frame_fec"), "{old}");
+        assert!(!serde_json::from_str::<Capabilities>(&old).unwrap().whole_frame_fec);
+
+        let new = Capabilities { whole_frame_fec: true, ..Capabilities::default() };
+        let json = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<Capabilities>(&json).unwrap(), new);
     }
 }

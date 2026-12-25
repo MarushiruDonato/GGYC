@@ -9,6 +9,7 @@ use bytes::{Bytes, BytesMut};
 
 use crate::{
     datagram::{VideoFec, VideoNack, VideoShard},
+    erasure,
     fec::recover_group_shard,
     profile::Codec,
 };
@@ -189,6 +190,8 @@ struct PendingFrame {
     capture_ts_us: u64,
     codec: Codec,
     is_keyframe: bool,
+    /// 整帧冗余拆成的块数；0 表示分组异或
+    blocks: usize,
     fec_group_size: usize,
     shard_count: usize,
     first_seen: Instant,
@@ -199,7 +202,7 @@ struct PendingFrame {
     received_shards: usize,
     highest_shard_seen: usize,
     highest_fec_group_end: usize,
-    /// 每个 FEC 组里还缺几片（不管有没有越过接收前沿），用来 O(1) 判断能不能做 FEC 恢复
+    /// 每个 FEC 组（整帧冗余时是每块）里还缺几片（不管有没有越过接收前沿），用来 O(1) 判断能不能做 FEC 恢复
     group_missing: Vec<u16>,
     /// 已越过接收前沿、但还没收到的分片序号。NACK 只扫这里，不再每次从 0 扫到前沿
     gaps: BTreeSet<u16>,
@@ -249,6 +252,7 @@ impl PendingFrame {
         capture_ts_us: u64,
         codec: Codec,
         is_keyframe: bool,
+        whole_frame_fec: bool,
         fec_group_size: usize,
         shard_count: usize,
         fec_count: usize,
@@ -263,17 +267,23 @@ impl PendingFrame {
             })
             .collect();
         let fecs = vec![None; fec_count];
-        let group_missing = (0..fec_count)
-            .map(|g| {
-                let start = g * fec_group_size;
-                (shard_count.min(start + fec_group_size) - start) as u16
-            })
-            .collect();
+        let blocks = if whole_frame_fec { erasure::block_count(shard_count, fec_count) } else { 0 };
+        let group_missing = if whole_frame_fec {
+            (0..blocks).map(|b| (shard_count - b).div_ceil(blocks) as u16).collect()
+        } else {
+            (0..fec_count)
+                .map(|g| {
+                    let start = g * fec_group_size;
+                    (shard_count.min(start + fec_group_size) - start) as u16
+                })
+                .collect()
+        };
         Self {
             frame_id,
             capture_ts_us,
             codec,
             is_keyframe,
+            blocks,
             fec_group_size,
             shard_count,
             first_seen: now,
@@ -301,8 +311,10 @@ impl PendingFrame {
 
     /// 同一帧的所有包必须给出一致的元数据（分片布局、关键帧标记、编解码器、采集时间），
     /// 否则视为异常包丢弃。
+    #[allow(clippy::too_many_arguments)]
     fn meta_matches(
         &self,
+        whole_frame_fec: bool,
         shard_count: usize,
         fec_group_size: usize,
         fec_count: usize,
@@ -310,7 +322,8 @@ impl PendingFrame {
         codec: Codec,
         capture_ts_us: u64,
     ) -> bool {
-        self.shard_count == shard_count
+        (self.blocks > 0) == whole_frame_fec
+            && self.shard_count == shard_count
             && self.fec_group_size == fec_group_size
             && self.fecs.len() == fec_count
             && self.is_keyframe == is_keyframe
@@ -318,18 +331,79 @@ impl PendingFrame {
             && self.capture_ts_us == capture_ts_us
     }
 
+    /// 分片属于哪个 FEC 组；整帧冗余时是哪一块。
+    fn group_of(&self, idx: usize) -> usize {
+        if self.blocks > 0 { idx % self.blocks } else { idx / self.fec_group_size }
+    }
+
     /// 填入一个之前缺的分片，并维护各项计数。调用方保证该槽位为空。
     fn fill(&mut self, idx: usize, shard: VideoShard) {
         debug_assert!(self.slots[idx].shard.is_none());
         self.slots[idx].shard = Some(shard);
         self.received_shards += 1;
-        self.group_missing[idx / self.fec_group_size] -= 1;
+        let group = self.group_of(idx);
+        self.group_missing[group] -= 1;
         if idx < self.scanned_to {
             self.gaps.remove(&(idx as u16));
         }
     }
 
+    /// 整帧冗余：这一块缺的片数不超过收到的冗余包数，就一次全部补出来。
+    fn try_recover_block(&mut self, block: usize) -> usize {
+        let missing = usize::from(self.group_missing[block]);
+        if missing == 0 {
+            return 0;
+        }
+        let parities: Vec<erasure::Parity> = self
+            .fecs
+            .iter()
+            .skip(block)
+            .step_by(self.blocks)
+            .enumerate()
+            .filter_map(|(index, fec)| {
+                fec.as_ref().map(|f| erasure::Parity { index, payload: &f.payload, coded_len: f.coded_payload_len })
+            })
+            .take(missing)
+            .collect();
+        if parities.len() < missing {
+            return 0;
+        }
+        let shards: Vec<Option<&[u8]>> = self
+            .slots
+            .iter()
+            .skip(block)
+            .step_by(self.blocks)
+            .map(|slot| slot.shard.as_ref().map(|s| &s.payload[..]))
+            .collect();
+        let Some(repaired) = erasure::decode(&shards, &parities) else {
+            return 0;
+        };
+        let count = repaired.len();
+        for (i, payload) in repaired {
+            let idx = block + i * self.blocks;
+            let shard = VideoShard {
+                is_keyframe: self.is_keyframe,
+                is_retransmit: false,
+                codec: self.codec,
+                whole_frame_fec: true,
+                fec_group_size: self.fec_group_size as u8,
+                frame_id: self.frame_id,
+                capture_ts_us: self.capture_ts_us,
+                shard_idx: idx as u16,
+                shard_count: self.shard_count as u16,
+                fec_count: self.fecs.len() as u16,
+                seq: 0,
+                payload: payload.into(),
+            };
+            self.fill(idx, shard);
+        }
+        count
+    }
+
     fn try_recover_group(&mut self, group_idx: usize) -> usize {
+        if self.blocks > 0 {
+            return self.try_recover_block(group_idx);
+        }
         // 组内恰好缺 1 片才能恢复；按计数判断，不必每来一片都扫整组
         if self.group_missing.get(group_idx) != Some(&1) {
             return 0;
@@ -397,6 +471,12 @@ impl PendingFrame {
         // 已有更新帧到达 / 尾部久等、帧已等待超过一个冷却期、或后面组的 FEC 已到（本组 FEC 丢了）时不再等。
         let fec_wait_over =
             force_since.is_some() || now.saturating_duration_since(self.first_seen) >= cooldown;
+        // 整帧冗余：缺的还在冗余包能补的范围内，就等最后一个冗余包到
+        if self.blocks > 0 && !fec_wait_over && self.fecs.last().is_some_and(Option::is_none)
+            && self.gaps.len() <= self.fecs.len()
+        {
+            return Vec::new();
+        }
         let gs = self.fec_group_size;
         let mut missing = Vec::new();
         for &idx16 in &self.gaps {
@@ -406,7 +486,7 @@ impl PendingFrame {
                 continue;
             }
             let group = idx / gs;
-            if !fec_wait_over && self.fecs[group].is_none() {
+            if self.blocks == 0 && !fec_wait_over && self.fecs[group].is_none() {
                 let start = group * gs;
                 let end = (start + gs).min(self.shard_count);
                 let later_fec_seen = self.highest_fec_group_end > end;
@@ -804,6 +884,7 @@ impl FrameReassembler {
 
         if let Some(frame) = self.pending.get(&shard.frame_id)
             && !frame.meta_matches(
+            shard.whole_frame_fec,
             shard_count,
             fec_group_size,
             fec_count,
@@ -827,6 +908,7 @@ impl FrameReassembler {
                 shard.capture_ts_us,
                 shard.codec,
                 shard.is_keyframe,
+                shard.whole_frame_fec,
                 fec_group_size,
                 shard_count,
                 fec_count,
@@ -848,7 +930,7 @@ impl FrameReassembler {
             if shard_idx > frame.highest_shard_seen {
                 frame.highest_shard_seen = shard_idx;
             }
-            let group_idx = shard_idx / frame.fec_group_size;
+            let group_idx = frame.group_of(shard_idx);
             let rec = frame.try_recover_group(group_idx);
             self.packets_recovered_fec += rec as u64;
         }
@@ -871,6 +953,7 @@ impl FrameReassembler {
 
         if let Some(frame) = self.pending.get(&fec.frame_id)
             && !frame.meta_matches(
+            fec.whole_frame_fec,
             shard_count,
             fec_group_size,
             fec_count,
@@ -894,6 +977,7 @@ impl FrameReassembler {
                 fec.capture_ts_us,
                 fec.codec,
                 fec.is_keyframe,
+                fec.whole_frame_fec,
                 fec_group_size,
                 shard_count,
                 fec_count,
@@ -902,11 +986,21 @@ impl FrameReassembler {
         });
 
         if frame.fecs.get(group_idx).is_some_and(Option::is_none) {
-            let group_end = ((group_idx + 1) * frame.fec_group_size).min(frame.shard_count);
+            let (group, group_end) = if frame.blocks > 0 {
+                // 冗余包排在全部数据包后面：收到一个，就说明数据包都已经发过了
+                (group_idx % frame.blocks, frame.shard_count)
+            } else {
+                (group_idx, ((group_idx + 1) * frame.fec_group_size).min(frame.shard_count))
+            };
             frame.highest_fec_group_end = frame.highest_fec_group_end.max(group_end);
             frame.fecs[group_idx] = Some(fec);
             frame.last_progress = now;
-            let rec = frame.try_recover_group(group_idx);
+            let rec = frame.try_recover_group(group);
+            if frame.blocks > 0 && group_idx + 1 == fec_count {
+                // 冗余包到齐了还补不上：不用等下一轮扫描，马上看要不要请求补发。
+                // 前面还有没到的，可能只是乱序，和数据包缺口一样先等一小会儿
+                frame.next_gap_scan = frame.fecs.iter().any(Option::is_none).then(|| now + REORDER_WAIT);
+            }
             self.packets_recovered_fec += rec as u64;
         }
         if is_new {
@@ -1158,6 +1252,7 @@ impl FrameReassembler {
 mod tests {
     use super::*;
     use crate::fec::packetize_frame;
+    use crate::fec::{FecPlan, packetize_bytes};
 
     fn deliver_all(
         r: &mut FrameReassembler,
@@ -2038,6 +2133,214 @@ mod tests {
         );
         assert!(st.frames_delivered > 1100, "delivered only {}", st.frames_delivered);
     }
+    /// 带位置花纹的内容：补错位置或长度不对都能比出来。
+    fn patterned(len: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i * 37 + i / 251 + 11) % 256) as u8).collect()
+    }
+
+    fn whole_frame(
+        frame_id: u32,
+        is_keyframe: bool,
+        payload: &[u8],
+        max_payload: usize,
+        seq: &mut u32,
+    ) -> (Vec<VideoShard>, Vec<VideoFec>) {
+        let plan = FecPlan { group_size: if is_keyframe { 3 } else { 8 }, whole_frame: true };
+        let bytes = Bytes::copy_from_slice(payload);
+        packetize_bytes(frame_id, 0, Codec::H264, is_keyframe, bytes, max_payload, plan, seq).unwrap()
+    }
+
+    /// 整帧冗余：缺哪几个都行，只要剩下的冗余包够数，不发补发请求就能交付。
+    #[test]
+    fn whole_frame_fec_repairs_any_losses_without_nack() {
+        let ms = Duration::from_millis;
+        let payload = patterned(20 * 1000 + 77);
+        // （丢掉的数据包，丢掉的冗余包）：含末尾短包、连续丢、冗余包自己也丢
+        let cases: [(&[usize], &[usize]); 4] = [
+            (&[20], &[]),
+            (&[0, 1, 2, 3, 4, 5, 6], &[]),
+            (&[2, 9, 10, 17, 20], &[0, 3]),
+            (&[0, 7, 8, 19, 20], &[1, 6]),
+        ];
+        for (lost, lost_fec) in cases {
+            let t0 = Instant::now();
+            let mut r = FrameReassembler::new(ms(30));
+            let mut seq = 1u32;
+            let (shards, fecs) = whole_frame(1, true, &payload, 1000, &mut seq);
+            assert_eq!((shards.len(), fecs.len()), (21, 7));
+            let mut nacks = Vec::new();
+            let mut done = Vec::new();
+            for (_, s) in shards.into_iter().enumerate().filter(|(i, _)| !lost.contains(i)) {
+                nacks.extend(r.push_shard(s, t0).1);
+            }
+            // 冗余包晚几毫秒到：缺口已经过了乱序等待，也不该请求补发
+            for (_, f) in fecs.into_iter().enumerate().filter(|(i, _)| !lost_fec.contains(i)) {
+                let (d, n) = r.push_fec(f, t0 + ms(4));
+                done.extend(d);
+                nacks.extend(n);
+            }
+            assert!(nacks.is_empty(), "{lost:?} {lost_fec:?}: {nacks:?}");
+            assert_eq!(done.len(), 1, "{lost:?} {lost_fec:?}");
+            assert_eq!(done[0].payload, payload, "{lost:?} {lost_fec:?}");
+            assert_eq!(r.stats(t0 + ms(4)).packets_recovered_fec, lost.len() as u64);
+        }
+    }
+
+    /// 大帧分成多块，连续丢包摊到各块上。
+    #[test]
+    fn whole_frame_fec_repairs_a_long_burst_across_blocks() {
+        let payload = patterned(1499 * 64 + 13);
+        let plan = FecPlan::standard(true, true);
+        let mut seq = 1u32;
+        let (shards, fecs) =
+            packetize_bytes(1, 0, Codec::Hevc, true, Bytes::from(payload.clone()), 64, plan, &mut seq).unwrap();
+        assert_eq!((shards.len(), fecs.len()), (1500, 188));
+        // 7 块：前 6 块各 27 个冗余包，最后一块 26 个
+        assert_eq!(erasure::block_count(1500, 188), 7);
+        let push = |lost: std::ops::Range<usize>| {
+            let now = Instant::now();
+            let mut r = FrameReassembler::new(Duration::from_millis(30));
+            let kept = shards.iter().enumerate().filter(|(i, _)| !lost.contains(i)).map(|(_, s)| s.clone());
+            let done = deliver_all(&mut r, kept.collect(), fecs.clone(), now);
+            (done, r.stats(now).packets_recovered_fec)
+        };
+        // 从 700（7 的倍数）起丢 188 个，正好用完每块的冗余；末尾连短包丢 182 个，每块 26 个
+        for lost in [700..888, 1318..1500] {
+            let (done, recovered) = push(lost.clone());
+            assert_eq!(done.len(), 1, "{lost:?}");
+            assert_eq!(done[0].payload, payload, "{lost:?}");
+            assert_eq!(recovered, lost.len() as u64);
+        }
+        // 同样丢 188 个，起点错开一个，最后一块要补 27 个，超过它的冗余
+        assert!(push(701..889).0.is_empty());
+    }
+
+    /// 缺的比冗余多：请求补发，补回来的加上冗余够数就交付，不用等全部补到。
+    #[test]
+    fn whole_frame_fec_needs_only_part_of_the_retransmits() {
+        let t0 = Instant::now();
+        let mut r = FrameReassembler::new(Duration::from_millis(30));
+        let mut cache = FrameSendCache::default();
+        let mut seq = 1u32;
+        let payload = patterned(20 * 1000 + 77);
+        let (shards, fecs) = whole_frame(1, true, &payload, 1000, &mut seq);
+        cache.insert(1, shards.clone(), t0);
+        assert!(deliver_all(&mut r, shards[10..].to_vec(), fecs, t0).is_empty());
+        let t1 = t0 + REORDER_WAIT;
+        let nacks = r.tick(t1).1;
+        let asked: Vec<u16> = nacks.iter().flat_map(|n| n.missing_shards.clone()).collect();
+        assert_eq!(asked, (0..10).collect::<Vec<u16>>());
+
+        let rtx: Vec<VideoShard> = nacks.iter().flat_map(|n| cache.handle_nack(n)).collect();
+        // 缺 10 个、有 7 个冗余包：补发回来 3 个就够
+        let mut done = Vec::new();
+        for (i, s) in rtx.into_iter().take(3).enumerate() {
+            assert!(done.is_empty(), "第 {i} 个补发到达前不该交付");
+            done = r.push_shard(s, t1).0;
+        }
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].payload, payload);
+        let stats = r.stats(t1);
+        assert_eq!((stats.packets_recovered_rtx, stats.packets_recovered_fec), (3, 7));
+    }
+
+    /// 冗余包还在路上时，能补的缺口不请求补发；最后一个冗余包丢了，下一帧到了就请求。
+    #[test]
+    fn whole_frame_fec_waits_for_last_parity_until_newer_frame() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let mut r = FrameReassembler::new(ms(30));
+        let mut seq = 1u32;
+        let (shards, fecs) = whole_frame(1, true, &patterned(20 * 1000 + 77), 1000, &mut seq);
+        let mut nacks = Vec::new();
+        for s in &shards[5..] {
+            nacks.extend(r.push_shard(s.clone(), t0).1);
+        }
+        nacks.extend(r.tick(t0 + ms(4)).1);
+        assert!(nacks.is_empty(), "冗余包一个没到: {nacks:?}");
+        // 缺 5 个，只到 4 个冗余包，后 3 个丢了
+        for f in &fecs[..4] {
+            nacks.extend(r.push_fec(f.clone(), t0 + ms(4)).1);
+        }
+        nacks.extend(r.tick(t0 + ms(5)).1);
+        assert!(nacks.is_empty(), "最后一个冗余包还没到: {nacks:?}");
+
+        let (next, _) = whole_frame(2, false, &patterned(3000), 1000, &mut seq);
+        let (_, n) = r.push_shard(next[0].clone(), t0 + ms(5) + ms(1) / 2);
+        nacks.extend(n);
+        nacks.extend(r.tick(t0 + ms(7)).1);
+        let asked: Vec<u16> =
+            nacks.iter().filter(|n| n.frame_id == 1).flat_map(|n| n.missing_shards.clone()).collect();
+        assert_eq!(asked, vec![0, 1, 2, 3, 4]);
+    }
+
+    /// 最后一个冗余包可能只是乱序先到，前面的马上就到：先等一小会儿，不请求补发。
+    #[test]
+    fn whole_frame_fec_waits_for_reordered_parity() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let mut r = FrameReassembler::new(ms(30));
+        let mut seq = 1u32;
+        let payload = patterned(20 * 1000 + 77);
+        let (shards, fecs) = whole_frame(1, true, &payload, 1000, &mut seq);
+        let mut nacks = Vec::new();
+        for (_, s) in shards.into_iter().enumerate().filter(|(i, _)| ![2, 9].contains(i)) {
+            nacks.extend(r.push_shard(s, t0).1);
+        }
+        nacks.extend(r.push_fec(fecs[6].clone(), t0 + ms(4)).1);
+        let (done, n) = r.push_fec(fecs[5].clone(), t0 + ms(5));
+        nacks.extend(n);
+        assert!(nacks.is_empty(), "{nacks:?}");
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].payload, payload);
+    }
+
+    /// 前面的冗余包真丢了：等过乱序时间照样请求补发。
+    #[test]
+    fn whole_frame_fec_requests_after_reorder_wait() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let mut r = FrameReassembler::new(ms(30));
+        let mut seq = 1u32;
+        let (shards, fecs) = whole_frame(1, true, &patterned(20 * 1000 + 77), 1000, &mut seq);
+        for s in &shards[2..] {
+            r.push_shard(s.clone(), t0);
+        }
+        let t1 = t0 + ms(4);
+        assert!(r.push_fec(fecs[6].clone(), t1).1.is_empty());
+        let nacks = r.tick(t1 + REORDER_WAIT).1;
+        assert_eq!(nacks.iter().flat_map(|n| n.missing_shards.clone()).collect::<Vec<u16>>(), vec![0, 1]);
+    }
+
+    /// 同一帧里冗余方式标志不一致的包丢弃，不影响正常交付。
+    #[test]
+    fn packets_with_mismatched_fec_mode_are_dropped() {
+        for whole in [false, true] {
+            let now = Instant::now();
+            let mut r = FrameReassembler::new(Duration::from_millis(30));
+            let mut seq = 1u32;
+            let payload = patterned(3000);
+            let plan = FecPlan::standard(true, whole);
+            let (shards, fecs) =
+                packetize_bytes(1, 0, Codec::H264, true, Bytes::from(payload.clone()), 1000, plan, &mut seq).unwrap();
+            r.push_shard(shards[0].clone(), now);
+
+            let mut bad_shard = shards[1].clone();
+            bad_shard.whole_frame_fec = !whole;
+            bad_shard.payload = Bytes::from(vec![0xee; 1000]);
+            let mut bad_fec = fecs[0].clone();
+            bad_fec.whole_frame_fec = !whole;
+            r.push_shard(bad_shard, now);
+            r.push_fec(bad_fec, now);
+            assert_eq!(r.pending[&1].received_shards, 1, "whole={whole}");
+            assert!(r.pending[&1].fecs[0].is_none(), "whole={whole}");
+
+            let done = deliver_all(&mut r, shards[1..2].to_vec(), fecs, now);
+            assert_eq!(done.len(), 1, "whole={whole}");
+            assert_eq!(done[0].payload, payload, "whole={whole}");
+        }
+    }
+
 }
 
 #[cfg(test)]

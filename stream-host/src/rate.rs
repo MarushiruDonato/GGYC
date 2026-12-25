@@ -24,6 +24,9 @@
 //!   而且连着两个报告都这样，才算塞满：无线线路的丢包常常一来就是一串。
 //! - 持续超速降下来以后，画面要是一直不动，就没有机会验证线路能过多少。线路干净一阵后也慢慢往回加：
 //!   有底噪时那次多半是误判，很快开始；没有底噪时先等 [`LIMIT_RETRY_AFTER`]，加完又塞满就翻倍再等。
+//! - 线路之前就有零星丢包时，丢包达到 [`CONGESTED_LOSS`] 的第一个报告先不算塞满（丢了一半以上除外），
+//!   下一个报告还是这样才降：无线线路的丢包一来就是一串，不能当成带宽不够。干净的线路突然重丢，多半真是
+//!   变窄了，照旧马上降。和底噪不同，这里画面在动时的丢包也算；重丢的报告本身不算零星丢包。
 //! - 介于两者之间：不动，零星丢包交给冗余包和重传；但如果是刚加完一档就开始丢，说明这一档超过了线路，
 //!   退回去，[`RETRY_AFTER_REVERT`] 之后再试，连着退回一次等待时间就翻一倍（最多 [`RETRY_AFTER_REVERT_MAX`]）。
 //! - 2 分钟里因为持续超速降了 [`LIMITED_CUTS`] 次以上，或者持续满载且码率一直不到档位的 60%：
@@ -42,6 +45,8 @@
 //! 70 Mbps（档位码率加关键帧、冗余包和重传），丢包 36%，画面 3 分钟一直是 0 帧。
 
 use std::time::{Duration, Instant};
+
+use crate::redundancy::{CLEAN, RecentLoss};
 
 /// 码率最低降到这么多。
 pub const MIN_BITRATE_KBPS: u32 = 1_500;
@@ -184,6 +189,8 @@ pub struct RateController {
     noisy_at: Option<Instant>,
     /// 连着几个报告丢包超过门槛
     congested_reports: u32,
+    /// 最近的零星丢包率，画面动不动都算
+    recent_loss: RecentLoss,
     /// 从什么时候起没再丢包。和 `clean_since` 不同，画面不动时也算
     calm_since: Option<Instant>,
     restored_at: Option<Instant>,
@@ -233,6 +240,7 @@ impl RateController {
             noise: 0.0,
             noisy_at: None,
             congested_reports: 0,
+            recent_loss: RecentLoss::default(),
             calm_since: None,
             restored_at: None,
             last_decrease: None,
@@ -674,6 +682,11 @@ impl RateController {
             self.last_rx_kbps = rx_kbps;
         }
         let loss = if on_wire > 0 { f64::from(lost) / f64::from(on_wire) } else { 0.0 };
+        // 之前就在零星丢包。重丢的报告不记：它可能正是塞满了
+        let scattered = self.recent_loss.get(now) >= CLEAN;
+        if link_reliable && loss < CONGESTED_LOSS {
+            self.recent_loss.note(now, loss);
+        }
         // 桌面小包与关键帧交替出现。实测 16 Mbps 档的一个报告只收到 22 包，
         // 缺 8 包，不能把这半秒的 324 kbps 当成线路上限。重丢包时还原发送
         // 负载，真正的窄带瓶颈（如 24 Mbps 发往 5 Mbps）仍能在一次报告内降速。
@@ -702,12 +715,14 @@ impl RateController {
             if noisy { (self.noise * NOISE_MARGIN).clamp(CONGESTED_LOSS, HEAVY_LOSS) } else { CONGESTED_LOSS };
         self.congested_reports =
             if link_reliable && !idle && loss >= congested_loss { self.congested_reports + 1 } else { 0 };
-        // 有底噪时，偶尔一串丢包也不算
-        let tolerated = noisy && loss < SWAMPED_LOSS && self.congested_reports == 1;
+        // 线路本来就在丢包时，偶尔一串丢包也不算：第一个重丢的报告不降码率
+        let unconfirmed = (noisy || scattered) && loss < SWAMPED_LOSS && self.congested_reports == 1;
+        // 有底噪时还当作干净
+        let tolerated = noisy && unconfirmed;
         // 有底噪的线路上等不到完全不丢包
         let clean_loss = if noisy { congested_loss } else { CLEAN_LOSS };
         let clean = loss < clean_loss || tolerated;
-        self.suspend_rtx = !tolerated && link_reliable && loss >= HEAVY_LOSS && offered_busy;
+        self.suspend_rtx = !unconfirmed && link_reliable && loss >= HEAVY_LOSS && offered_busy;
         let hold = if loss >= HEAVY_LOSS { HEAVY_DECREASE_HOLD } else { DECREASE_HOLD };
         let own_share = if total > 0 { f64::from(own_drops) / f64::from(total) } else { 0.0 };
         // 画面从几乎不动突然大变，这是第一个塞满的报告
@@ -728,7 +743,7 @@ impl RateController {
         } else if total > 0 {
             self.calm_since.get_or_insert(now);
         }
-        if (link_reliable && !idle && !clean && loss >= congested_loss) || (reliable && own_share >= CONGESTED_LOSS) {
+        if (link_reliable && !idle && !clean && !unconfirmed && loss >= congested_loss) || (reliable && own_share >= CONGESTED_LOSS) {
             self.ramp = Ramp::Off;
         } else if self.ramp == Ramp::Paused && link_reliable && !busy && loss < CLEAN_LOSS
             && own_share < CLEAN_LOSS && self.capacity.is_none()
@@ -800,7 +815,7 @@ impl RateController {
         // 收到的速率和发送节奏差不多：是主机自己摊得慢，收到的速率说明不了线路能过多少
         let pace_bound = f64::from(pace_kbps) <= f64::from(rx_kbps) * 1.15;
 
-        if !clean && loss >= congested_loss {
+        if !clean && !unconfirmed && loss >= congested_loss {
             self.clean_since = None;
             self.last_increase = None;
             // 前一次突发后已经放慢了节奏，这次还是丢得多：原来的码率线路多半带不动，恢复时少恢复一些
@@ -1518,7 +1533,7 @@ mod tests {
         assert_eq!(rc.back_off_for_repairs(10, 3_200, t, t + Duration::from_millis(700)), Some(4_856));
 
         let mut rc = RateController::new(24_000, t);
-        rc.on_report(t, 740, 9, 0, 13_666, PACE);
+        rc.on_report(t, 740, 0, 0, 13_666, PACE);
         rc.prepare_refresh(3_200, false, t);
         assert_eq!(rc.on_report(t + Duration::from_millis(300), 200, 100, 0, 4_500, PACE),
                    Some(RateChange::Decrease));
@@ -1657,8 +1672,10 @@ mod tests {
             rc.on_report(start + Duration::from_millis(500 * i), 950, 50, 0, 20_000, PACE);
         }
         assert_eq!(rc.current_kbps(), 24_000);
-        // 40% 丢包：一次降到线路容量的 70%
+        // 40% 丢包：之前就有零星丢包，第二个报告还这样才降，一次降到线路容量的 70%
         let now = start + Duration::from_secs(20);
+        assert_eq!(rc.on_report(now, 600, 400, 0, 16_000, PACE), None);
+        let now = now + Duration::from_millis(500);
         assert_eq!(rc.on_report(now, 600, 400, 0, 16_000, PACE), Some(RateChange::Decrease));
         assert_eq!(rc.current_kbps(), 11_200);
         // 1 秒内不再降
@@ -1668,6 +1685,72 @@ mod tests {
             Some(RateChange::Decrease)
         );
         assert_eq!(rc.current_kbps(), 8_400);
+    }
+
+    /// 满载的 24 Mbps 上跑 20 个报告，1000 个包依次丢 `losses` 里的数。返回控制器和下一个报告的时间。
+    fn after_reports(losses: &[u32]) -> (RateController, Instant) {
+        let start = Instant::now();
+        let mut rc = RateController::new(24_000, start);
+        for i in 0..20u32 {
+            let lost = losses[i as usize % losses.len()];
+            rc.on_report(start + Duration::from_millis(500) * i, 1_000 - lost, lost, 0, 22_000, PACE);
+        }
+        assert_eq!((rc.current_kbps(), rc.capacity_kbps()), (24_000, None));
+        (rc, start + Duration::from_secs(10))
+    }
+
+    #[test]
+    fn scattered_loss_link_needs_two_heavy_reports_in_a_row() {
+        let (mut rc, t) = after_reports(&[10, 20, 30]);
+        assert_eq!(rc.on_report(t, 850, 150, 0, 19_000, PACE), None);
+        assert_eq!((rc.current_kbps(), rc.capacity_kbps()), (24_000, None));
+        assert_eq!(rc.on_report(t + Duration::from_millis(500), 850, 150, 0, 19_000, PACE), Some(RateChange::Decrease));
+        assert!(rc.current_kbps() < 24_000);
+    }
+
+    #[test]
+    fn scattered_loss_link_drops_at_once_when_swamped() {
+        let (mut rc, t) = after_reports(&[10, 20, 30]);
+        assert_eq!(rc.on_report(t, 400, 600, 0, 10_000, PACE), Some(RateChange::Decrease));
+        assert!(rc.current_kbps() < 24_000);
+    }
+
+    #[test]
+    fn clean_link_drops_on_the_first_heavy_report() {
+        let (mut rc, t) = after_reports(&[0]);
+        assert_eq!(rc.on_report(t, 850, 150, 0, 19_000, PACE), Some(RateChange::Decrease));
+        assert!(rc.current_kbps() < 24_000);
+    }
+
+    #[test]
+    fn separated_heavy_reports_on_a_scattered_loss_link_do_not_cut() {
+        let (mut rc, t) = after_reports(&[10, 20, 30]);
+        for i in 0..20u32 {
+            let lost = if i % 2 == 0 { 150 } else { 10 };
+            rc.on_report(t + Duration::from_millis(500) * i, 1_000 - lost, lost, 0, 19_000, PACE);
+        }
+        assert_eq!((rc.current_kbps(), rc.capacity_kbps()), (24_000, None));
+    }
+
+    #[test]
+    fn noisy_link_cuts_on_the_second_heavy_report() {
+        let start = Instant::now();
+        let mut rc = RateController::new(24_000, start);
+        for i in 0..20u32 {
+            idle_report(&mut rc, start + Duration::from_millis(500) * i, 3);
+        }
+        let t = start + Duration::from_secs(10);
+        assert_eq!(rc.on_report(t, 700, 300, 0, 17_000, PACE), None);
+        assert_eq!(rc.on_report(t + Duration::from_millis(500), 700, 300, 0, 17_000, PACE), Some(RateChange::Decrease));
+    }
+
+    #[test]
+    fn repair_stays_suspended_while_a_clean_link_keeps_losing_heavily() {
+        let (mut rc, t) = after_reports(&[0]);
+        assert_eq!(rc.on_report(t, 600, 400, 0, 14_000, PACE), Some(RateChange::Decrease));
+        assert!(rc.suspend_rtx());
+        rc.on_report(t + Duration::from_millis(500), 600, 400, 0, 14_000, PACE);
+        assert!(rc.suspend_rtx());
     }
 
     #[test]
