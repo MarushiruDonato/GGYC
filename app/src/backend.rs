@@ -196,6 +196,8 @@ pub struct BackendSnapshot {
     /// 装了系统服务时，服务和界面里的兼容被控端各自最近一次的状态，合起来就是 `host_status`
     pub agent_host_status: HostStatus,
     legacy_host_status: HostStatus,
+    /// 测试用：之后打开的会话按这个条件模拟网络。只放在内存里，重启程序就恢复成不模拟
+    pub network_sim: stream_proto::netsim::NetworkSim,
     pub local_name: String,
     pub local_device_id: String,
     pub is_elevated: bool,
@@ -354,13 +356,22 @@ fn extend_control_chain(host: &HostStatus, local: stream_proto::ChainHop) -> Vec
 
 impl Backend {
     pub fn new() -> Result<Arc<Self>> {
+        #[cfg(target_os = "windows")]
+        let service_mode = crate::service::check_installed()?;
+        #[cfg(not(target_os = "windows"))]
+        let service_mode = false;
+        Self::with(Store::open()?, service_mode)
+    }
+
+    /// `service_mode` 为真时连接本机的系统服务，并把界面里的被控设置同步过去。测试必须传假：
+    /// 服务只有一个，数据目录换成临时的也照样会改到真正的服务。
+    fn with(store: Store, service_mode: bool) -> Result<Arc<Self>> {
         let rt = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .context("启动后台异步运行时失败")?,
         );
-        let store = Store::open()?;
         let local_device_id = store.secret_key()?.public().to_string();
         let local_name = peerlink::host_name();
         let devices = store.devices().unwrap_or_default();
@@ -408,10 +419,6 @@ impl Backend {
             "当前平台仅作为控制端运行".to_string(),
         );
 
-        #[cfg(target_os = "windows")]
-        let service_mode = crate::service::check_installed()?;
-        #[cfg(not(target_os = "windows"))]
-        let service_mode = false;
         // 旧版本把服务的临时连接码也存进了界面的状态文件；装了服务时界面不用自己的码，清掉
         if service_mode && ui_state.temp_code.take().is_some()
             && let Err(err) = ui_state.save(store.dir())
@@ -452,6 +459,7 @@ impl Backend {
             logs_dir,
             banner_message: None,
             open_diagnostics_flag: false,
+            network_sim: Default::default(),
             newly_paired_device: None,
             lan_found: Vec::new(),
             lan_scanned_at: None,
@@ -998,6 +1006,12 @@ impl Backend {
             self.flash_banner("本机正被远程控制，这台电脑的系统版本没法排除回声，这次连接先不播放声音");
         }
         controlled
+    }
+
+    /// 测试用：设置之后打开的会话要模拟的网络。
+    pub fn set_network_sim(&self, sim: stream_proto::netsim::NetworkSim) {
+        self.snap.lock().network_sim = sim;
+        self.bump();
     }
 
     /// 往外连时带给对方的控制链：正在控制本机的那一串设备（界面里的被控端或系统服务报来的），再加上本机。
@@ -1992,6 +2006,8 @@ impl Backend {
                         }
                     };
 
+                    // 先取出来：写在下面的结构体里，锁要到整条语句结束才放开，outgoing_chain 再锁一次就死锁
+                    let network_sim = self.snap.lock().network_sim;
                     let opts = ClientOptions {
                         desired_profile: preset.to_video_profile(),
                         desired_monitor: -1,
@@ -2006,6 +2022,7 @@ impl Backend {
                         latency_mode: preset.latency_mode,
                         audio_offset_ms: preset.audio_offset_ms,
                         on_user_settings: on_user_settings.clone(),
+                        network_sim,
                         chain: self.outgoing_chain(),
                         allow_loop,
                         allow_clipboard: link.paired,
@@ -2993,5 +3010,64 @@ mod tests {
         assert_eq!(parse_addr("192.168.1.10", DEFAULT_HOST_PORT).unwrap().port(), DEFAULT_HOST_PORT);
         assert_eq!(parse_addr("192.168.1.10:1234", DEFAULT_HOST_PORT).unwrap().port(), 1234);
         assert!(parse_addr("not-an-address", DEFAULT_HOST_PORT).is_err());
+    }
+
+    /// 从界面发起连接要能走到出画面。2026-12-24 打包后才发现：建立会话前把快照锁了两次，窗口停在
+    /// “建立画面”、整个界面无响应，而命令行的连接不走这段代码，其他测试都没碰到。
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "会开窗口；要先编好程序并设置 GGYC_EXE"]
+    fn gui_session_reaches_video() {
+        struct Host(std::process::Child);
+        impl Drop for Host {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        /// 自己建的临时目录，不受环境变量影响。日志还开着，删不掉的留给系统清理
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let exe = std::env::var_os("GGYC_EXE").expect("GGYC_EXE not set");
+        // 目录必须是自己新建的，已经存在就失败，免得结束时删掉别人的文件
+        let home = std::env::temp_dir()
+            .join(format!("ggyc-gui-test-{}-{}", std::process::id(), crate::state::now_unix_secs()));
+        std::fs::create_dir(&home).unwrap();
+        let _scratch = Scratch(home.clone());
+        // 和程序入口一样先指好插件目录，否则找不到解码器
+        // SAFETY: 这时还没用过 GStreamer，也没起别的线程
+        unsafe { media_win::prepare_gstreamer_env() };
+        std::fs::write(home.join("ui-state.json"), r#"{"settings":{"allow_host":false,"prevent_sleep":false}}"#).unwrap();
+        let log = diag::init(&home.join("logs"), "test").unwrap();
+        let addr = "127.0.0.1:50987";
+        let _host = Host(
+            std::process::Command::new(exe)
+                .args(["host", "--source", "test", "--no-p2p", "--allow-unpaired-lan", "--bind", addr])
+                .env("GGYC_HOME", home.join("host"))
+                .env("GGYC_MACHINE_HOME", home.join("machine"))
+                .spawn()
+                .unwrap(),
+        );
+        let backend = Backend::with(Store::at(home.clone()).unwrap(), false).unwrap();
+        assert!(backend.agent.lock().is_none() && !backend.snapshot().service_mode, "测试不能连真正的系统服务");
+        std::thread::sleep(Duration::from_secs(3));
+        backend.connect_lan(addr.into(), ConnectionPreset { audio: false, ..Default::default() }, false);
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let playing = |text: &str| {
+            text.lines()
+                .filter_map(|l| l.split("stats decode_fps=").nth(1)?.split(' ').next()?.parse::<f64>().ok())
+                .filter(|&fps| fps > 10.0)
+                .count() >= 3
+        };
+        while !playing(&std::fs::read_to_string(&log).unwrap_or_default()) {
+            assert!(backend.snap.try_lock_for(Duration::from_secs(3)).is_some(), "快照锁一直没放开，界面会无响应");
+            assert!(Instant::now() < deadline, "没有出画面");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(backend.snapshot().active_sessions.len(), 1);
     }
 }

@@ -2262,6 +2262,65 @@ impl GgycApp {
                         move |v| b4.update_settings(|st| st.toolbar_handle = v),
                     )),
             )
+            .child(self.render_network_sim())
+    }
+
+    /// 测试用的模拟网络：在本机模拟延迟、丢包和限速，体验不同网络下的表现。
+    fn render_network_sim(&self) -> impl IntoElement {
+        use stream_proto::netsim::{NetworkSim, loss_label};
+        let sim = self.snap.network_sim;
+        // 一行：名字在左，一排选项在右
+        let row = |name: &'static str, choices: Vec<(String, bool, NetworkSim)>| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(div().text_sm().text_color(c_ink()).child(name))
+                .child(seg_track().flex_wrap().children(choices.into_iter().enumerate().map(|(i, (label, active, next))| {
+                    let b = self.backend.clone();
+                    seg_item(format!("netsim-{name}-{i}"), label, active, move || b.set_network_sim(next))
+                })))
+        };
+        let presets = NetworkSim::PRESETS.iter().enumerate()
+            .map(|(i, (label, _))| (label.to_string(), sim.preset() == Some(i), sim.with_preset(i)))
+            .collect();
+        let delays = NetworkSim::DELAYS_MS.into_iter()
+            .map(|ms| (if ms == 0 { "不加".into() } else { format!("{ms} ms") }, sim.delay_ms == ms, sim.with_delay(ms)))
+            .collect();
+        let losses = NetworkSim::LOSSES_PERMILLE.into_iter()
+            .map(|l| (if l == 0 { "不丢".into() } else { loss_label(l) }, sim.loss_permille == l, sim.with_loss(l)))
+            .collect();
+        let limits = stream_client::window::BANDWIDTH_LIMITS.into_iter()
+            .map(|(kbps, label)| (label.trim_end_matches(" Mbps").to_string(), sim.limit_kbps == kbps, NetworkSim { limit_kbps: kbps, ..sim }))
+            .collect();
+        let over = [("直接丢包", false), ("先排队", true)].into_iter()
+            .map(|(label, queues)| (label.to_string(), sim.limit_queues == queues, NetworkSim { limit_queues: queues, ..sim }))
+            .collect();
+
+        tonal_block()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(icon_el(IconName::Activity, 16.0, c_ink_sub()))
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(c_ink()).child("模拟网络（测试）")),
+            )
+            .child(
+                div().text_xs().text_color(c_ink_muted()).child(
+                    "在本机模拟较差的网络，延迟会自然起伏，丢包时好时坏。对之后打开的远程窗口生效；窗口里也能随时在“画质”菜单中改。通过打洞连接时，同一台设备的文件传输走同一条线路，也会受影响。重启程序后恢复为不模拟。",
+                ),
+            )
+            .child(row("网络类型", presets))
+            .child(row("增加延迟", delays))
+            .child(row("丢包率", losses))
+            .child(row("限制带宽（Mbps）", limits))
+            .when(sim.limit_kbps.is_some(), |el| el.child(row("超出带宽时", over)))
     }
 
     fn render_settings_keyboard(&self) -> impl IntoElement {
