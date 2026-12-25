@@ -4,7 +4,7 @@ use tokio_util::task::AbortOnDropHandle;
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -24,8 +24,9 @@ use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::{
     CaptureApi, CaptureConfig, CaptureMode, CaptureSource, CursorUpdate, InputInjector,
-    InputTarget, PipelineEvent, VideoPipeline, VideoPipelineFactory,
-    rate::RateController,
+    FrameGate, InputTarget, PipelineEvent, VideoPipeline, VideoPipelineFactory,
+    gate::{InterruptionWatch, QueueMonitor},
+    rate::{RateChange, RateController},
     video_recovery::{VideoRecovery, wait_for_driver},
 };
 
@@ -56,6 +57,11 @@ const WAN_RTX_QUEUE_PACKETS: usize = 8;
 /// 视频包在发送队列里等了这么久还没发出去就丢掉：画面已经过时了，控制端会要关键帧。
 /// 线路突然变窄时（码率还没降下来），队列里一度积了 2 秒多的画面，全部发完画面就晚 2 秒。
 const PACE_MAX_QUEUE_AGE: Duration = Duration::from_millis(250);
+/// 能在编码前拦住新画面时（见 [`FrameGate`]）放宽到这么久。这时排着的只有闸门关上之前那一两帧，
+/// 后面的都以它为参考：关键帧在窄线路上 250 ms 发不完，截断了只能重来一张，永远发不完整。
+const GATED_MAX_QUEUE_AGE: Duration = Duration::from_millis(1500);
+/// 有数据在排队时，隔这么久重新判断一次闸门。
+const GATE_CHECK: Duration = Duration::from_millis(2);
 
 /// 一次最多连发这么多字节。通常攒 10 ms 额度，定时器晚醒时最多补到 20 ms。
 /// 线路很窄时（比如 10 Mbps）一口气发 64 KB 也会超过运营商限速的余量。
@@ -233,6 +239,8 @@ struct PacerCounters {
     stale_primary: Arc<AtomicU64>,
     /// 超过连接当前允许的数据报大小、没发出去的包
     too_large: Arc<AtomicU64>,
+    /// 当前管线能在编码前拦住新画面，排队时限可以放宽
+    gated: Arc<AtomicBool>,
     /// 有包因为太大被丢了：会话循环看到后补一个关键帧
     keyframe_needed: Arc<AtomicBool>,
 }
@@ -307,7 +315,8 @@ async fn run_pacer<S: DatagramSink>(
     while let Some((queued_at, packet, primary)) = rx.recv().await {
         let waited = queued_at.elapsed();
         counters.max_wait_us.fetch_max(waited.as_micros() as u64, Ordering::Relaxed);
-        if waited > PACE_MAX_QUEUE_AGE {
+        let max_age = if counters.gated.load(Ordering::Relaxed) { GATED_MAX_QUEUE_AGE } else { PACE_MAX_QUEUE_AGE };
+        if waited > max_age {
             // 不发也算“发过了”，排队量的统计才对得上
             counters.sent_bytes.fetch_add(packet.len() as u64, Ordering::Relaxed);
             counters.stale_dropped.fetch_add(1, Ordering::Relaxed);
@@ -358,6 +367,94 @@ async fn run_pacer<S: DatagramSink>(
         }
     }
     PacerExit::Closed
+}
+
+/// 会话循环和闸门任务共用的状态。
+struct GateControl {
+    /// 当前管线的闸门；后端不支持时是 `None`
+    gate: Mutex<Option<Arc<FrameGate>>>,
+    monitor: Mutex<QueueMonitor>,
+    kbps: AtomicU32,
+    /// 刚有一帧交给了发送队列
+    frame_queued: tokio::sync::Notify,
+}
+
+impl GateControl {
+    fn new(kbps: u32) -> Self {
+        Self {
+            gate: Mutex::new(None),
+            monitor: Mutex::new(QueueMonitor::new(Instant::now())),
+            kbps: AtomicU32::new(kbps),
+            frame_queued: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn monitor(&self) -> std::sync::MutexGuard<'_, QueueMonitor> {
+        self.monitor.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn gate(&self) -> Option<Arc<FrameGate>> {
+        self.gate.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn install(&self, gate: Option<Arc<FrameGate>>) {
+        self.monitor().restart(Instant::now());
+        *self.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
+    }
+}
+
+/// QUIC 缓冲里还没发出去的字节数。剩余空间里总是预留着一个数据报的开销，不扣掉就永远不是 0。
+fn quic_queued(conn: &quinn::Connection) -> usize {
+    stream_proto::quic::DATAGRAM_BUFFER_BYTES
+        .saturating_sub(conn.datagram_send_buffer_space())
+        .saturating_sub(size_of::<bytes::Bytes>())
+}
+
+/// 盯着积压和往返时间开关闸门。没有数据在排队时睡着，等下一帧。
+async fn run_gate(conn: quinn::Connection, control: Arc<GateControl>, queued: Arc<AtomicU64>, sent: Arc<AtomicU64>) {
+    let mut last = Instant::now();
+    let mut idle = true;
+    loop {
+        if idle {
+            tokio::select! {
+                _ = conn.closed() => return,
+                _ = control.frame_queued.notified() => {}
+            }
+            last = Instant::now();
+        } else {
+            tokio::time::sleep(GATE_CHECK).await;
+            if conn.close_reason().is_some() {
+                // 管线停掉时会自己放行，这里只是早一点
+                if let Some(gate) = control.gate() {
+                    gate.set_hold(false);
+                }
+                return;
+            }
+        }
+        let Some(gate) = control.gate() else {
+            idle = true;
+            continue;
+        };
+        let now = Instant::now();
+        let pacer = queued.load(Ordering::Relaxed).saturating_sub(sent.load(Ordering::Relaxed));
+        let quic = quic_queued(&conn) as u64;
+        let mut monitor = control.monitor();
+        let hold = monitor.update(now, pacer, quic, control.kbps.load(Ordering::Relaxed), conn.rtt());
+        if gate.set_hold(hold) {
+            monitor.note_waiting(now, now.saturating_duration_since(last), quic > 0);
+        }
+        last = now;
+        idle = !hold && pacer + quic == 0;
+    }
+}
+
+fn note_interruption(watch: &mut InterruptionWatch, conn: &quinn::Connection, gate: &GateControl) {
+    let stats = conn.stats();
+    if let Some(silent) = watch.update(Instant::now(), stats.udp_rx.datagrams, stats.udp_tx.datagrams, conn.rtt()) {
+        diag::log!("host: link was interrupted for about {} ms", silent.as_millis());
+        // 中断期间攒下的排队也不算带宽不够
+        gate.monitor().restart(Instant::now());
+    }
 }
 
 /// 视频包负载的分片大小上限。
@@ -806,6 +903,7 @@ pub async fn run_host_session_with(
     let pace_stale_primary = pacer_counters.stale_primary.clone();
     let pace_too_large = pacer_counters.too_large.clone();
     let pace_keyframe_needed = pacer_counters.keyframe_needed.clone();
+    let pace_gated = pacer_counters.gated.clone();
     let local = local_peer(conn.remote_address().ip());
     let wan_start = if local { None } else { factory.wan_startup_kbps() };
     let smooth_bursts = wan_start.is_some();
@@ -817,7 +915,7 @@ pub async fn run_host_session_with(
         let base = pace_rate_limited(kbps, rate, input, mode);
         let speed = if incoming > 0 && pending * 1000 > base * 16 && may_drain(local, rate, mode) {
             let path = conn.stats().path;
-            let queued = stream_proto::quic::DATAGRAM_BUFFER_BYTES.saturating_sub(conn.datagram_send_buffer_space());
+            let queued = quic_queued(&conn);
             drain_rate(base, pending, path.rtt, path.cwnd, queued)
         } else if smooth_bursts {
             wan_pace(base, pending, input)
@@ -828,6 +926,10 @@ pub async fn run_host_session_with(
         speed
     };
     let mut pacer_task = AbortOnDropHandle::new(pacer_task);
+    let gate = Arc::new(GateControl::new(active_profile.target_bitrate_kbps(config.bitrate_override_kbps)));
+    let _gate_task = AbortOnDropHandle::new(tokio::spawn(run_gate(conn.clone(), gate.clone(), pace_queued.clone(), pace_sent.clone())));
+    // 上一次接收报告时交给发送队列的字节数，算这段时间发了多少
+    let mut offered_mark = (Instant::now(), 0u64);
     // 节拍器任务已经结束（发送失败）：不能再 await 它的句柄
     let mut pacer_done = false;
     let mut stale_primary_at_report = 0u64;
@@ -972,6 +1074,7 @@ pub async fn run_host_session_with(
 
     let mut last_repair_count = 0;
     let mut tick_100ms = tokio::time::interval(Duration::from_millis(100));
+    let mut interruptions = InterruptionWatch::default();
     let mut tick_layout = tokio::time::interval(LAYOUT_CHECK_INTERVAL);
     let mut tick_stats = tokio::time::interval(STATS_INTERVAL);
     // 每秒写一行日志用的计数
@@ -984,6 +1087,7 @@ pub async fn run_host_session_with(
     loop {
         if conn.close_reason().is_some() { break; }
         input_target.store(pack_input_target(active_monitor, active_profile), Ordering::Relaxed);
+        gate.kbps.store(rate.current_kbps(), Ordering::Relaxed);
 
         // A fresh channel per capture prevents stale producer callbacks leaking across restarts.
         let desired_audio = (streaming && audio_requested).then(|| {
@@ -1102,6 +1206,9 @@ pub async fn run_host_session_with(
                     }
                     running_encoder = p.encoder_id();
                     frame_since_start = false;
+                    let frame_gate = p.frame_gate();
+                    pace_gated.store(frame_gate.is_some(), Ordering::Relaxed);
+                    gate.install(frame_gate);
                     slot.install(p, ev_rx);
                     rebuild_at = None;
                     started_at = Instant::now();
@@ -1362,7 +1469,30 @@ pub async fn run_host_session_with(
                         let own_drops = stale_primary.saturating_sub(stale_primary_at_report).min(u64::from(u32::MAX)) as u32;
                         stale_primary_at_report = stale_primary;
                         let before_kbps = rate.current_kbps();
-                        let change = rate.on_report(Instant::now(), received, lost, own_drops, rx_kbps, pace_kbps);
+                        note_interruption(&mut interruptions, &conn, &gate);
+                        // 刚断过线：丢的是中断期间的包，不能当成带宽不够
+                        let interrupted = lost > 0 && interruptions.just_recovered(Instant::now());
+                        let mut change = if interrupted {
+                            rate.on_interruption(Instant::now())
+                        } else {
+                            rate.on_report(Instant::now(), received, lost, own_drops, rx_kbps, pace_kbps)
+                        };
+                        let offered = video_queued.load(Ordering::Relaxed);
+                        let offered_kbps = (offered.saturating_sub(offered_mark.1) as f64 * 8.0
+                            / 1000.0 / offered_mark.0.elapsed().as_secs_f64().max(0.1)) as u32;
+                        offered_mark = (Instant::now(), offered);
+                        // 能拦住新画面的管线才按排队降码率：其他后端保持原来的规则
+                        if gate.gate().is_some()
+                            && let Some(queue) = gate.monitor().on_report(Instant::now(), offered_kbps, rx_kbps)
+                            && !matches!(change, Some(RateChange::Decrease | RateChange::BurstDecrease))
+                            && let Some(queued) = rate.on_queue(Instant::now(), rx_kbps, queue.offered_kbps, queue.sustained)
+                        {
+                            diag::log!(
+                                "host: link is queueing, frames held {} ms, rtt at least {} ms above normal, offered {} kbps",
+                                queue.held.as_millis(), queue.standing.as_millis(), queue.offered_kbps
+                            );
+                            change = Some(queued);
+                        }
                         heavy_loss.store(rate.suspend_rtx(), Ordering::Relaxed);
                         if let Some(change) = change {
                             let kbps = rate.current_kbps();
@@ -1380,8 +1510,10 @@ pub async fn run_host_session_with(
                                 {
                                     diag::warn!("host: changing encoder bitrate failed: {err:#}");
                                 }
-                                if smooth_bursts && kbps < before_kbps {
-                                    // 降码率前的旧样本不能把发送速度撑在之前的高位。
+                                if kbps < before_kbps {
+                                    // 降码率前的旧样本不能把发送速度撑在之前的高位，
+                                    // 否则接下来的关键帧还按旧速度往外冲，照样被丢。
+                                    input_mark = (Instant::now(), video_queued.load(Ordering::Relaxed));
                                     input_rate = input_rate.min(f64::from(kbps) * 125.);
                                 }
                                 update_pace(kbps, &rate, input_rate, latency_mode, 0);
@@ -1429,7 +1561,7 @@ pub async fn run_host_session_with(
                         // 还剩多少在 Quinn 内部等待，和应用层节拍器的 backlog 分开记。
                         if diag::enabled() {
                             min_cwnd = min_cwnd.min(conn.stats().path.cwnd);
-                            let queued = stream_proto::quic::DATAGRAM_BUFFER_BYTES.saturating_sub(conn.datagram_send_buffer_space());
+                            let queued = quic_queued(&conn);
                             peak_quic_queue = peak_quic_queue.max(queued);
                         }
 
@@ -1495,6 +1627,8 @@ pub async fn run_host_session_with(
                                 permit.send((now, packet, true));
                             }
                             cache.insert(frame_id, shards, now);
+                            drop(cache);
+                            gate.frame_queued.notify_one();
                         } else {
                             diag::warn!("host: connection datagram limit {:?} too small for video", conn.max_datagram_size());
                             conn.close(0u32.into(), &stream_proto::host_ended_reason("video-mtu-too-small"));
@@ -1603,6 +1737,7 @@ pub async fn run_host_session_with(
             }
 
             _ = tick_100ms.tick() => {
+                note_interruption(&mut interruptions, &conn, &gate);
                 if let Some(initial) = wan_start {
                     let total = rtx_count.load(Ordering::Relaxed);
                     let repairs = total.saturating_sub(last_repair_count);
@@ -1754,7 +1889,7 @@ pub async fn run_host_session_with(
                     let backlog = backlog_bytes();
                     let backlog_ms = backlog as f64 * 1000.0 / pace_rate.load(Ordering::Relaxed).max(1) as f64;
                     diag::log!(
-                        "host: stats send_fps={:.0} tx_mbps={:.2} enc_kbps={} ceiling_kbps={} link_est_kbps={} pace_mbps={:.1} backlog_ms={backlog_ms:.0} peak_pace_mbps={:.1} max_wait_ms={:.1} stale_drop={} too_large={} keyframes={stat_keyframes} kf_req={stat_kf_requests} rtx_total={} link_rtt_ms={:.1} cwnd={} link_lost={}/{} congestion={} streaming={streaming} encoder={} raw_mbps={:.2} filler_mbps={:.2} nal_bytes={nal_stats} cwnd_min={} quic_queue_peak_bytes={peak_quic_queue}",
+                        "host: stats send_fps={:.0} tx_mbps={:.2} enc_kbps={} ceiling_kbps={} link_est_kbps={} pace_mbps={:.1} backlog_ms={backlog_ms:.0} peak_pace_mbps={:.1} max_wait_ms={:.1} stale_drop={} too_large={} keyframes={stat_keyframes} kf_req={stat_kf_requests} rtx_total={} link_rtt_ms={:.1} cwnd={} link_lost={}/{} congestion={} streaming={streaming} encoder={} raw_mbps={:.2} filler_mbps={:.2} nal_bytes={nal_stats} cwnd_min={} quic_queue_peak_bytes={peak_quic_queue} held_ms={}",
                         stat_frames as f64 / secs,
                         stat_bytes as f64 * 8.0 / 1e6 / secs,
                         rate.current_kbps(),
@@ -1775,6 +1910,7 @@ pub async fn run_host_session_with(
                         nal_stats.raw_bytes as f64 * 8.0 / 1e6 / secs,
                         nal_stats.filler_bytes as f64 * 8.0 / 1e6 / secs,
                         min_cwnd.min(path.cwnd),
+                        gate.gate().map_or(0, |g| g.take_blocked().as_millis()),
                     );
                     (min_cwnd, peak_quic_queue) = (u64::MAX, 0);
                     nal_stats = crate::NalStats::default();
@@ -1988,6 +2124,28 @@ mod tests {
         assert_eq!(counters.stale_dropped.load(Ordering::Relaxed), 0);
         let wait = counters.max_wait_us.load(Ordering::Relaxed);
         assert!(wait > 80_000 && wait <= PACE_MAX_QUEUE_AGE.as_micros() as u64, "{wait} us");
+    }
+
+    /// 能在编码前拦住新画面时，窄线路上的大关键帧要完整发完，不能在 250 ms 处截断。
+    #[tokio::test]
+    async fn gated_pipeline_sends_a_whole_keyframe_over_a_slow_link() {
+        for gated in [false, true] {
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let counters = PacerCounters::default();
+            counters.gated.store(gated, Ordering::Relaxed);
+            let sink = FakeSink { limit: 1200, lost: false, sent: sent.clone() };
+            // 1 MB/s 发 400 KB
+            let (tx, _, task) = spawn_pacer(sink, Arc::new(AtomicU64::new(1_000_000)), counters.clone(), false);
+            let now = Instant::now();
+            for _ in 0..333 {
+                tx.try_send((now, Bytes::from(vec![0; 1200]), true)).unwrap();
+            }
+            drop(tx);
+            tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+            let whole = sent.lock().unwrap().len() == 333;
+            assert_eq!(whole, gated);
+            assert_eq!(counters.stale_dropped.load(Ordering::Relaxed) == 0, gated);
+        }
     }
 
     #[test]

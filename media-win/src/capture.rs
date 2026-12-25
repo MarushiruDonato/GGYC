@@ -16,7 +16,7 @@ use gstreamer::{self as gst, prelude::*};
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use stream_host::{
-    CaptureApi, CaptureConfig, CaptureMode, CaptureSource, EncodedFrame, PipelineEvent,
+    CaptureApi, CaptureConfig, CaptureMode, CaptureSource, EncodedFrame, FrameGate, PipelineEvent,
     VideoPipeline, VideoPipelineFactory,
 };
 use stream_proto::{Codec, MonitorInfo, VideoProfile};
@@ -511,6 +511,8 @@ pub struct WinCapturePipeline {
     /// 当前帧率（NVIDIA 的码率缓冲按一帧的量算）
     fps: AtomicU32,
     stop: Arc<AtomicBool>,
+    /// 发送积压时让新画面等在编码器前面
+    gate: Arc<FrameGate>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -712,10 +714,14 @@ impl WinCapturePipeline {
         let encoded_timings: Arc<Mutex<HashMap<u64, (u32, u32)>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
+        let gate = Arc::new(FrameGate::default());
         if let Some(convert_sink_pad) = convert.static_pad("sink") {
             let pending_clone = pending_raw.clone();
             let conv_weak = convert.downgrade();
+            let gate = gate.clone();
             convert_sink_pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                // 先等再计时：等的时间算进采集耗时，端到端延迟才是真的。采集插件在这期间会留着最新的画面
+                gate.pass();
                 if let Some(buf) = info.buffer()
                     && let Some(pts) = buf.pts()
                     && let Some(seg_ev) = pad.sticky_event::<gst::event::Segment>(0)
@@ -896,6 +902,7 @@ impl WinCapturePipeline {
             current_bitrate_kbps: Arc::new(AtomicU32::new(bitrate_kbps)),
             fps: AtomicU32::new(u32::from(fps)),
             stop,
+            gate,
             worker: Some(worker),
         })
     }
@@ -983,6 +990,10 @@ impl VideoPipeline for WinCapturePipeline {
         Some(self.encoder_id.clone())
     }
 
+    fn frame_gate(&self) -> Option<Arc<FrameGate>> {
+        Some(self.gate.clone())
+    }
+
     fn set_cursor_embedded(&self, embedded: bool) -> Result<()> {
         // 采集插件每帧读取这个属性，运行中修改立即生效
         if let Some(capture) = &self.capture {
@@ -999,6 +1010,8 @@ impl VideoPipeline for WinCapturePipeline {
 impl Drop for WinCapturePipeline {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // 停管线要等采集线程返回，先放走等在闸门前的画面
+        self.gate.close();
         let _ = self.pipeline.set_state(gst::State::Null);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();

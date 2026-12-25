@@ -8,12 +8,14 @@ use tokio::sync::mpsc;
 mod annexb;
 pub mod clipboard;
 mod cursor;
+mod gate;
 pub mod rate;
 pub mod session;
 mod video_recovery;
 
 pub use annexb::NalStats;
 pub use clipboard::{HostClipboardEvent, HostClipboardSession};
+pub use gate::FrameGate;
 pub use session::{HostSessionConfig, HostSessionSummary, OpenedControl, accept_control, run_host_session, run_host_session_with};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +135,12 @@ pub trait VideoPipeline: Send + Sync {
 
     /// 实际在用的编码器 id（[`VideoPipelineFactory::encoders`] 里的），不知道时为 `None`。
     fn encoder_id(&self) -> Option<String> {
+        None
+    }
+
+    /// 画面进编码器之前经过的闸门。后端不支持在编码前拦画面时返回 `None`，
+    /// 发送队列就仍然按较短的时限丢掉过时的包。
+    fn frame_gate(&self) -> Option<std::sync::Arc<FrameGate>> {
         None
     }
 

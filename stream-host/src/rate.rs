@@ -583,6 +583,64 @@ impl RateController {
         change
     }
 
+    /// 数据在线路或 QUIC 缓冲里持续排队：缓冲大的线路要排满才开始丢包，等看到丢包，画面已经晚了几百毫秒。
+    /// `offered_kbps` 是排队期间交给发送队列的速率，`sustained` 表示连着两个报告都在排队。
+    pub(crate) fn on_queue(&mut self, now: Instant, rx_kbps: u32, offered_kbps: u32, sustained: bool) -> Option<RateChange> {
+        if rx_kbps == 0 || self.last_decrease.is_some_and(|t| now.saturating_duration_since(t) < HEAVY_DECREASE_HOLD) {
+            return None;
+        }
+        // 发得不多、收到的也不少：排队的是别人的流量，静止桌面的低速率不能当成线路容量
+        let ours = f64::from(rx_kbps) >= f64::from(self.current) * BUSY_SHARE
+            || f64::from(offered_kbps) > f64::from(rx_kbps) * 1.15;
+        if !ours {
+            return None;
+        }
+        let target = (self.current - self.current * 15 / 100).min(share_of(rx_kbps));
+        if sustained {
+            self.remember_before_limit(now);
+            self.capacity = Some((rx_kbps.max(MIN_BITRATE_KBPS), now));
+            if now >= self.count_cuts_from {
+                self.cuts.push_back(now);
+            }
+        } else {
+            // 也可能只是一张特别大的帧：先降下来，线路没事就很快恢复
+            self.remember_for_restore(now);
+        }
+        self.current = target.max(MIN_BITRATE_KBPS).min(self.ceiling);
+        self.ramp = Ramp::Off;
+        self.climb = 0;
+        self.link_better = false;
+        self.last_increase = None;
+        self.clean_since = None;
+        self.last_decrease = Some(now);
+        self.last_change = now;
+        self.note_level(now);
+        Some(if sustained { RateChange::Decrease } else { RateChange::BurstDecrease })
+    }
+
+    /// 线路刚断过一下：这份报告里的丢包和速率说明不了带宽，不记容量。
+    /// 只小降一档，线路干净就恢复；要是恢复后真的变窄了，后面的报告会照常处理。
+    pub(crate) fn on_interruption(&mut self, now: Instant) -> Option<RateChange> {
+        self.clean_since = None;
+        self.calm_since = None;
+        self.last_increase = None;
+        self.loaded_reports = 0;
+        if self.ramp == Ramp::Active {
+            // 还在从低码率往上试，停在这一档，等下一个正常的报告
+            self.last_change = now;
+            return None;
+        }
+        if self.last_decrease.is_some_and(|t| now.saturating_duration_since(t) < DECREASE_HOLD) {
+            return None;
+        }
+        self.remember_for_restore(now);
+        self.current = (self.current - self.current * 15 / 100).max(MIN_BITRATE_KBPS).min(self.ceiling);
+        self.last_decrease = Some(now);
+        self.last_change = now;
+        self.note_level(now);
+        Some(RateChange::BurstDecrease)
+    }
+
     fn adjust(
         &mut self,
         now: Instant,
@@ -1013,6 +1071,19 @@ mod tests {
         assert!((1..=4).contains(&tries), "{peaks:?}");
     }
 
+    #[test]
+    fn a_short_interruption_does_not_become_a_capacity_estimate() {
+        let t = Instant::now();
+        let mut rc = RateController::new(12_000, t);
+        assert_eq!(rc.on_interruption(t + Duration::from_secs(10)), Some(RateChange::BurstDecrease));
+        assert_eq!(rc.on_interruption(t + Duration::from_millis(10_500)), None);
+        assert_eq!((rc.current_kbps(), rc.capacity_kbps()), (10_200, None));
+        for i in 0..14 {
+            rc.on_report(t + Duration::from_millis(11_000 + 500 * i), 600, 0, 0, 11_000, 36_000);
+        }
+        assert_eq!(rc.current_kbps(), 12_000);
+    }
+
     /// 一条有缓冲的线路：桌面平时不动，隔一阵突然大变。每步 5 ms，每 500 ms 报告一次。
     struct Link {
         cap_kbps: u32,
@@ -1216,6 +1287,56 @@ mod tests {
             now += Duration::from_millis(500);
             assert!(now - from < Duration::from_secs(80), "{} kbps", rc.current_kbps());
         }
+    }
+
+    #[test]
+    fn queueing_measures_the_link_only_when_we_fill_it() {
+        let now = Instant::now();
+        let sec = Duration::from_secs(1);
+        // 静止桌面，别人的流量在排队：不动
+        let mut rc = RateController::new(48_000, now);
+        assert_eq!(rc.on_queue(now, 600, 500, true), None);
+        assert_eq!(rc.on_queue(now, 0, 40_000, true), None);
+        // 48 Mbps 发往 10 Mbps 的线路：一次降到位，并记下容量
+        assert_eq!(rc.on_queue(now, 10_000, 45_000, true), Some(RateChange::Decrease));
+        assert_eq!((rc.current_kbps(), rc.capacity_kbps()), (share_of(10_000), Some(10_000)));
+        // 刚降过，先等它生效
+        assert_eq!(rc.on_queue(now + sec / 2, 10_000, 45_000, true), None);
+        assert_eq!(rc.on_queue(now + sec, 100, 45_000, true), Some(RateChange::Decrease));
+        assert_eq!(rc.current_kbps(), MIN_BITRATE_KBPS);
+    }
+
+    /// 靠排队发现的拥塞可以一个包都没丢：之前的稳定时间不能抵掉恢复前要等的时间。
+    #[test]
+    fn time_spent_calm_before_queueing_does_not_shorten_the_wait() {
+        let mut now = Instant::now();
+        let mut rc = RateController::new(24_000, now);
+        let step = Duration::from_millis(500);
+        for _ in 0..140 {
+            now += step;
+            rc.on_report(now, 40, 0, 0, 500, PACE);
+        }
+        assert_eq!(rc.on_queue(now, 16_000, 24_000, true), Some(RateChange::Decrease));
+        let (cut, low) = (now, rc.current_kbps());
+        while rc.current_kbps() == low {
+            now += step;
+            rc.on_report(now, 40, 0, 0, 500, PACE);
+            assert!(now - cut < LIMIT_RETRY_AFTER * 2, "一直没有恢复");
+        }
+        assert!(now - cut >= LIMIT_RETRY_AFTER, "{:?} 就恢复了", now - cut);
+    }
+
+    #[test]
+    fn a_single_queued_burst_is_undone_when_the_link_is_calm() {
+        let mut now = Instant::now();
+        let mut rc = RateController::new(48_000, now);
+        assert_eq!(rc.on_queue(now, 20_000, 40_000, false), Some(RateChange::BurstDecrease));
+        assert_eq!(rc.capacity_kbps(), None);
+        for _ in 0..80 {
+            now += Duration::from_millis(500);
+            rc.on_report(now, 40, 0, 0, 500, PACE);
+        }
+        assert_eq!(rc.current_kbps(), 48_000);
     }
 
     #[test]
