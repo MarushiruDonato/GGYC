@@ -1760,13 +1760,6 @@ impl Backend {
                 self.flash_banner("网络测试进行中，请等测试结束或取消后再连接");
                 return;
             }
-            // Mac 的 Metal 展示器和 HEVC 解码器仍是进程单例，必须在建窗前占位。
-            #[cfg(target_os = "macos")]
-            if !s.active_sessions.is_empty() {
-                drop(s);
-                self.flash_banner("当前已有正在进行的远程会话，请先关闭当前会话窗口");
-                return;
-            }
             match s.active_sessions.reserve(&target) {
                 Ok(session) => {
                     if let Some(id) = session.device_id() {

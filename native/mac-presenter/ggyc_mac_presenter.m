@@ -263,7 +263,64 @@ typedef struct {
 
 // ---- Presenter ------------------------------------------------------------------------------------
 @class PwpPresenter;
-static atomic_int g_presenter_busy;
+
+// 每个会话窗口独立持有自己的 HEVC 硬解会话与参数集缓存，支持多窗口并发。
+@interface PwpHevc : NSObject {
+@public
+    pthread_mutex_t lock;
+    int lock_inited;
+    VTDecompressionSessionRef session;
+    CMVideoFormatDescriptionRef fmt;
+    NSData *ps[3];      // VPS, SPS, PPS the current format description was built from
+    NSData *cached[3];  // May arrive in separate parameter-only access units.
+    atomic_int failed;  // a decode error happened: wait for the next keyframe
+}
+@end
+
+static void hevc_teardown_locked(PwpHevc *h)
+{
+    if (!h) {
+        return;
+    }
+    if (h->session) {
+        VTDecompressionSessionWaitForAsynchronousFrames(h->session);
+        VTDecompressionSessionInvalidate(h->session);
+        CFRelease(h->session);
+        h->session = NULL;
+    }
+    if (h->fmt) {
+        CFRelease(h->fmt);
+        h->fmt = NULL;
+    }
+    for (int i = 0; i < 3; i++) {
+        h->ps[i] = nil;
+    }
+}
+
+@implementation PwpHevc
+- (instancetype)init
+{
+    if (!(self = [super init])) return nil;
+    if (pthread_mutex_init(&lock, NULL)) return nil;
+    lock_inited = 1;
+    return self;
+}
+- (void)dealloc
+{
+    if (lock_inited) {
+        pthread_mutex_lock(&lock);
+        hevc_teardown_locked(self);
+        pthread_mutex_unlock(&lock);
+        pthread_mutex_destroy(&lock);
+    } else {
+        hevc_teardown_locked(self);
+    }
+}
+@end
+
+// 主线程管理：最后一个会话窗口关闭时恢复主应用菜单栏。
+static NSMenu *g_saved_app_menu = nil;
+static NSInteger g_presenter_count = 0;
 
 typedef struct {
     gpointer sink;
@@ -345,7 +402,9 @@ typedef struct {
     void *focus_ctx;
     uint32_t mod_state;  // 已上报为按下的修饰键（设备相关位）
     double wheel_acc_x, wheel_acc_y;
-    NSMenu *previousMenu, *sessionMenu;
+    PwpHevc *hevc;
+    NSMenu *sessionMenu;
+    BOOL menu_registered;
     NSMenuItem *controlItem, *settingsItem, *quitItem, *pinItem, *fsItem;
     int shortcut_prefix;       // 0 = Ctrl + 左 Option, 1 = Ctrl + Option + Shift
     int suppressed_chord_key;  // -1 表示没有被本地快捷键吞掉的按键
@@ -764,6 +823,8 @@ static void set_qos_interactive(void)
     initialized = 4;
     if (pthread_mutex_init(&cache_lock, NULL)) return nil;
     initialized = 5;
+    hevc = [PwpHevc new];
+    if (!hevc) return nil;
     suppressed_chord_key = -1;
     return self;
 }
@@ -792,9 +853,18 @@ static void set_qos_interactive(void)
     window.delegate = nil;
     [window orderOut:nil];
     [window close];
-    if (sessionMenu && NSApp.mainMenu == sessionMenu)
-        [NSApp setMainMenu:previousMenu];
-    sessionMenu = previousMenu = nil;
+    if (menu_registered) {
+        menu_registered = NO;
+        g_presenter_count--;
+        if (g_presenter_count <= 0) {
+            [NSApp setMainMenu:g_saved_app_menu];
+            g_saved_app_menu = nil;
+            g_presenter_count = 0;
+        } else if (sessionMenu && NSApp.mainMenu == sessionMenu) {
+            [NSApp setMainMenu:g_saved_app_menu];
+        }
+    }
+    sessionMenu = nil;
     window = nil;
     view = nil;
     controlItem = settingsItem = quitItem = pinItem = fsItem = nil;
@@ -1022,6 +1092,9 @@ static void set_qos_interactive(void)
 
 - (void)windowDidBecomeKey:(NSNotification *)note
 {
+    if (sessionMenu) {
+        [NSApp setMainMenu:sessionMenu];
+    }
     [self emitFocus:1];
     [window invalidateCursorRectsForView:view];
 }
@@ -1164,9 +1237,7 @@ static void set_qos_interactive(void)
     [viewMenu addItem:fsItem];
     viewItem.submenu = viewMenu;
     [self refreshMenuShortcuts];
-    previousMenu = NSApp.mainMenu;
     sessionMenu = bar;
-    [NSApp setMainMenu:bar];
 }
 
 // Main thread only.
@@ -1174,7 +1245,13 @@ static void set_qos_interactive(void)
 {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    if (g_presenter_count == 0) {
+        g_saved_app_menu = NSApp.mainMenu;
+    }
+    g_presenter_count++;
+    menu_registered = YES;
     [self buildMenu];
+    [NSApp setMainMenu:sessionMenu];
     NSScreen *screen = NSScreen.mainScreen;
     for (NSScreen *candidate in NSScreen.screens) {
         if (NSPointInRect(NSEvent.mouseLocation, candidate.frame)) { screen = candidate; break; }
@@ -1217,8 +1294,12 @@ static void set_qos_interactive(void)
     sessionView = [[GGSessionView alloc] initWithVideo:view name:baseTitle];
     sessionView.delegate = self;
     window.contentView = sessionView;
-    [window setFrameOrigin:NSMakePoint(round(NSMidX(work)-NSWidth(window.frame)/2),
-                                        round(NSMidY(work)-NSHeight(window.frame)/2))];
+    NSInteger offset = (g_presenter_count - 1) % 6;
+    CGFloat ox = round(NSMidX(work) - NSWidth(window.frame) / 2) + offset * 28.0;
+    CGFloat oy = round(NSMidY(work) - NSHeight(window.frame) / 2) - offset * 28.0;
+    ox = MAX(NSMinX(work), MIN(NSMaxX(work) - NSWidth(window.frame), ox));
+    oy = MAX(NSMinY(work), MIN(NSMaxY(work) - NSHeight(window.frame), oy));
+    [window setFrameOrigin:NSMakePoint(ox, oy)];
     [self rememberSize];
     if (atomic_load(&cancelled)) return;
     [window makeKeyAndOrderFront:nil];
@@ -1610,33 +1691,6 @@ static void dec_ring_push(PwpPresenter *p, uint64_t pts, uint64_t done)
     pthread_mutex_unlock(&p->ring_lock);
 }
 
-typedef struct {
-    pthread_mutex_t lock;
-    VTDecompressionSessionRef session;
-    CMVideoFormatDescriptionRef fmt;
-    NSData *ps[3];  // VPS, SPS, PPS the current format description was built from
-    NSData *cached[3];  // May arrive in separate parameter-only access units.
-    atomic_int failed;  // a decode error happened: wait for the next keyframe
-} PwpHevc;
-static PwpHevc g_hevc = {.lock = PTHREAD_MUTEX_INITIALIZER};
-
-static void hevc_teardown_locked(void)
-{
-    if (g_hevc.session) {
-        VTDecompressionSessionWaitForAsynchronousFrames(g_hevc.session);
-        VTDecompressionSessionInvalidate(g_hevc.session);
-        CFRelease(g_hevc.session);
-        g_hevc.session = NULL;
-    }
-    if (g_hevc.fmt) {
-        CFRelease(g_hevc.fmt);
-        g_hevc.fmt = NULL;
-    }
-    for (int i = 0; i < 3; i++) {
-        g_hevc.ps[i] = nil;
-    }
-}
-
 static void hevc_output(void *refcon, void *frame_refcon, OSStatus status, VTDecodeInfoFlags info,
                         CVImageBufferRef image, CMTime pts_time, CMTime duration)
 {
@@ -1644,11 +1698,12 @@ static void hevc_output(void *refcon, void *frame_refcon, OSStatus status, VTDec
     uint64_t done = pwp_now_ns();
     uint64_t pts = (uint64_t)(uintptr_t)frame_refcon;
     PwpPresenter *p = (__bridge PwpPresenter *)refcon;
-    if (!p) {
+    if (!p || !p->hevc) {
         return;
     }
+    PwpHevc *h = p->hevc;
     if (status != noErr || !image) {
-        atomic_store(&g_hevc.failed, 1);
+        atomic_store(&h->failed, 1);
         pthread_mutex_lock(&p->lock);
         p->c.errors++;
         pthread_mutex_unlock(&p->lock);
@@ -1663,7 +1718,7 @@ static void hevc_output(void *refcon, void *frame_refcon, OSStatus status, VTDec
     @autoreleasepool {
         CVPixelBufferRef pb = (CVPixelBufferRef)image;
         if (!CVPixelBufferGetIOSurface(pb) || CVPixelBufferGetPlaneCount(pb) != 2) {
-            atomic_store(&g_hevc.failed, 1);
+            atomic_store(&h->failed, 1);
             return;
         }
         dec_ring_push(p, pts, done);
@@ -1699,10 +1754,11 @@ static void hevc_output(void *refcon, void *frame_refcon, OSStatus status, VTDec
 }
 
 // (Re)creates the session when the parameter sets changed. Returns 0 on success.
-static int hevc_configure_locked(void *owner, NSData *vps, NSData *sps, NSData *pps)
+static int hevc_configure_locked(PwpPresenter *p, NSData *vps, NSData *sps, NSData *pps)
 {
-    if (g_hevc.session && [g_hevc.ps[0] isEqualToData:vps] && [g_hevc.ps[1] isEqualToData:sps] &&
-        [g_hevc.ps[2] isEqualToData:pps]) {
+    PwpHevc *h = p->hevc;
+    if (h->session && [h->ps[0] isEqualToData:vps] && [h->ps[1] isEqualToData:sps] &&
+        [h->ps[2] isEqualToData:pps]) {
         return 0;
     }
     const uint8_t *ptrs[3] = {vps.bytes, sps.bytes, pps.bytes};
@@ -1713,20 +1769,20 @@ static int hevc_configure_locked(void *owner, NSData *vps, NSData *sps, NSData *
         pwp_set_error("HEVC parameter sets rejected");
         return -1;
     }
-    if (g_hevc.session && VTDecompressionSessionCanAcceptFormatDescription(g_hevc.session, fmt)) {
-        if (g_hevc.fmt) {
-            CFRelease(g_hevc.fmt);
+    if (h->session && VTDecompressionSessionCanAcceptFormatDescription(h->session, fmt)) {
+        if (h->fmt) {
+            CFRelease(h->fmt);
         }
-        g_hevc.fmt = fmt;
+        h->fmt = fmt;
     } else {
-        hevc_teardown_locked();
+        hevc_teardown_locked(h);
         NSDictionary *spec = @{(id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder : @YES};
         NSDictionary *attrs = @{
             (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
             (id)kCVPixelBufferMetalCompatibilityKey : @YES,
             (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
         };
-        VTDecompressionOutputCallbackRecord cb = {hevc_output, owner};
+        VTDecompressionOutputCallbackRecord cb = {hevc_output, (__bridge void *)p};
         VTDecompressionSessionRef session = NULL;
         st = VTDecompressionSessionCreate(NULL, fmt, (__bridge CFDictionaryRef)spec,
                                           (__bridge CFDictionaryRef)attrs, &cb, &session);
@@ -1736,12 +1792,12 @@ static int hevc_configure_locked(void *owner, NSData *vps, NSData *sps, NSData *
             return -1;
         }
         VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
-        g_hevc.session = session;
-        g_hevc.fmt = fmt;
+        h->session = session;
+        h->fmt = fmt;
     }
-    g_hevc.ps[0] = vps;
-    g_hevc.ps[1] = sps;
-    g_hevc.ps[2] = pps;
+    h->ps[0] = vps;
+    h->ps[1] = sps;
+    h->ps[2] = pps;
     return 0;
 }
 
@@ -1807,53 +1863,59 @@ static int hevc_decode(void *handle, const uint8_t *data, size_t len, uint64_t p
             i++;
         }
     }
-    pthread_mutex_lock(&g_hevc.lock);
+    PwpPresenter *p = (__bridge PwpPresenter *)handle;
+    PwpHevc *h = p ? p->hevc : nil;
+    if (!h) {
+        free(out);
+        return -1;
+    }
+    pthread_mutex_lock(&h->lock);
     for (int j = 0; j < 3; ++j) {
-        if (ps[j]) g_hevc.cached[j] = ps[j];
-        ps[j] = g_hevc.cached[j];
+        if (ps[j]) h->cached[j] = ps[j];
+        ps[j] = h->cached[j];
     }
     if (!n_vcl) {
-        pthread_mutex_unlock(&g_hevc.lock);
+        pthread_mutex_unlock(&h->lock);
         free(out);
         return have_nal ? 2 : 1;
     }
-    if (is_keyframe) atomic_store(&g_hevc.failed, 0);
-    if (atomic_load(&g_hevc.failed) || !ps[0] || !ps[1] || !ps[2]) {
-        pthread_mutex_unlock(&g_hevc.lock);
+    if (is_keyframe) atomic_store(&h->failed, 0);
+    if (atomic_load(&h->failed) || !ps[0] || !ps[1] || !ps[2]) {
+        pthread_mutex_unlock(&h->lock);
         free(out);
         return 1;
     }
-    if (hevc_configure_locked(handle, ps[0], ps[1], ps[2]) != 0) {
-        pthread_mutex_unlock(&g_hevc.lock);
+    if (hevc_configure_locked(p, ps[0], ps[1], ps[2]) != 0) {
+        pthread_mutex_unlock(&h->lock);
         free(out);
         return -1;
     }
     CMBlockBufferRef bb = NULL;
     OSStatus st = CMBlockBufferCreateWithMemoryBlock(NULL, out, out_len, kCFAllocatorMalloc, NULL, 0, out_len, 0, &bb);
     if (st != noErr || !bb) {
-        pthread_mutex_unlock(&g_hevc.lock);
+        pthread_mutex_unlock(&h->lock);
         free(out);
         return -1;
     }
     CMSampleTimingInfo timing = {kCMTimeInvalid, CMTimeMake((int64_t)pts, 1000000000), kCMTimeInvalid};
     CMSampleBufferRef sb = NULL;
-    st = CMSampleBufferCreateReady(NULL, bb, g_hevc.fmt, 1, 1, &timing, 1, &out_len, &sb);
+    st = CMSampleBufferCreateReady(NULL, bb, h->fmt, 1, 1, &timing, 1, &out_len, &sb);
     CFRelease(bb);  // the block buffer owns `out` now
     if (st != noErr || !sb) {
-        pthread_mutex_unlock(&g_hevc.lock);
+        pthread_mutex_unlock(&h->lock);
         return -1;
     }
-    st = VTDecompressionSessionDecodeFrame(g_hevc.session, sb, kVTDecodeFrame_EnableAsynchronousDecompression,
+    st = VTDecompressionSessionDecodeFrame(h->session, sb, kVTDecodeFrame_EnableAsynchronousDecompression,
                                            (void *)(uintptr_t)pts, NULL);
     CFRelease(sb);
     int rc = 0;
     if (st != noErr) {
         // typically kVTInvalidSessionErr after sleep or a GPU switch: start over at the next keyframe
-        hevc_teardown_locked();
-        atomic_store(&g_hevc.failed, 1);
+        hevc_teardown_locked(h);
+        atomic_store(&h->failed, 1);
         rc = 1;
     }
-    pthread_mutex_unlock(&g_hevc.lock);
+    pthread_mutex_unlock(&h->lock);
     return rc;
 }
 
@@ -1864,13 +1926,17 @@ PWP_EXPORT int pwp_hevc_decode(void *handle, const uint8_t *data, size_t len, ui
     }
 }
 
-static void hevc_shutdown(void)
+static void hevc_shutdown(PwpPresenter *p)
 {
-    pthread_mutex_lock(&g_hevc.lock);
-    hevc_teardown_locked();
-    for (int i = 0; i < 3; ++i) g_hevc.cached[i] = nil;
-    atomic_store(&g_hevc.failed, 0);
-    pthread_mutex_unlock(&g_hevc.lock);
+    PwpHevc *h = p ? p->hevc : nil;
+    if (!h) {
+        return;
+    }
+    pthread_mutex_lock(&h->lock);
+    hevc_teardown_locked(h);
+    for (int i = 0; i < 3; ++i) h->cached[i] = nil;
+    atomic_store(&h->failed, 0);
+    pthread_mutex_unlock(&h->lock);
 }
 
 // ---- C API ------------------------------------------------------------------------------------------
@@ -1961,13 +2027,7 @@ static void *create_presenter(int display_sync, int drawables, const char *title
 PWP_EXPORT void *pwp_create(int display_sync, int drawables, const char *title, uint32_t w, uint32_t h, int control)
 {
     @autoreleasepool {
-        if (atomic_exchange(&g_presenter_busy, 1)) {
-            pwp_set_error("presenter already exists");
-            return NULL;
-        }
-        void *handle = create_presenter(display_sync, drawables, title, w, h, control);
-        if (!handle) atomic_store(&g_presenter_busy, 0);
-        return handle;
+        return create_presenter(display_sync, drawables, title, w, h, control);
     }
 }
 
@@ -2010,7 +2070,7 @@ PWP_EXPORT void pwp_stop_sources(void *handle)
         return;
     }
     atomic_store(&p->src_stop, 1);
-    hevc_shutdown();  // waits for decodes in flight, so no output callback runs after this
+    hevc_shutdown(p);  // waits for decodes in flight, so no output callback runs after this
     for (int i = 0; i < p->n_sources; i++) {
         if (p->sources[i].running) {
             pthread_join(p->sources[i].thread, NULL);
@@ -2050,7 +2110,6 @@ PWP_EXPORT void pwp_destroy(void *handle)
     p->pending = nil;
     p->last = nil;
     pthread_mutex_unlock(&p->lock);
-    atomic_store(&g_presenter_busy, 0);
     CFBridgingRelease(handle);
 }
 
