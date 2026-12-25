@@ -31,7 +31,7 @@ mod paired;
 mod slots;
 pub(crate) use paired::PairedHost;
 pub(crate) use slots::{MAX_CONTROLLERS, SessionLease, SlotGuard, Slots};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) use slots::traffic;
 
 use crate::files::host::{FileHost, Files};

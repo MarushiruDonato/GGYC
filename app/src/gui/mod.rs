@@ -1,6 +1,6 @@
 //! GPUI 桌面主窗口入口、柔光浅色平面 + 透明磨玻璃主题、状态管理与极简双栏布局。
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 mod files;
 mod link_test;
 mod prompt;
@@ -404,7 +404,7 @@ impl GgycApp {
                     });
                 }
                 // 会话工具条上点了“文件传输”：主窗口藏在托盘里时也开窗，不把主窗口叫出来
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 {
                     if files::quitting() {
                         break;
@@ -463,12 +463,12 @@ impl GgycApp {
                                     visible = true;
                                     view.backend.request_service_restart();
                                 }
-                                #[cfg(target_os = "windows")]
+                                #[cfg(any(target_os = "windows", target_os = "macos"))]
                                 TrayEvent::QuitApp => {
                                     let backend = view.backend.clone();
                                     files::confirm_leave(&view.backend, false, cx, move |cx| files::quit(&backend, cx));
                                 }
-                                #[cfg(not(target_os = "windows"))]
+                                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                                 TrayEvent::QuitApp => {
                                     quitting = true;
                                     view.backend.stop_host();
@@ -481,7 +481,7 @@ impl GgycApp {
                         if matches!(view.update.status(), crate::update::UpdateStatus::Launched(_)) {
                             diag::log!("gui: installer launched, quitting for update");
                             // 要不要装在确认框那里问过了，这里只管存好进度
-                            #[cfg(target_os = "windows")]
+                            #[cfg(any(target_os = "windows", target_os = "macos"))]
                             files::shutdown(&view.backend, cx);
                             view.backend.stop_host();
                             cx.quit();
@@ -1549,6 +1549,7 @@ pub fn run_gui(start_in_tray: bool) -> Result<()> {
             // AppKit 正常退出时不会返回 run 后面的代码。菜单、Dock 和安装器请求退出都走这里。
             let exiting = backend_for_app.clone();
             cx.on_app_quit(move |_| {
+                exiting.close_all_files();
                 exiting.stop_host();
                 exiting.wait_for_host_shutdown();
                 if let Err(err) = exiting.flush_settings() {
@@ -1582,7 +1583,7 @@ pub fn run_gui(start_in_tray: bool) -> Result<()> {
                 {
                     return false;
                 }
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 {
                     if b_should_close.unfinished_files(None) > 0 {
                         let backend = b_should_close.clone();

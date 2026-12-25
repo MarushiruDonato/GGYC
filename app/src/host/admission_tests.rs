@@ -205,6 +205,6 @@ async fn stopping_a_waiting_restart_preserves_the_first_exit_barrier() {
     assert!(!slot.is_running());
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 mod files;
 mod recovery;

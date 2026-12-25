@@ -164,6 +164,8 @@ pub(crate) fn traffic(lease: &str, streaming: bool) -> stream_proto::courtesy::M
     use stream_proto::courtesy::Mode;
     #[cfg(target_os = "windows")]
     let streaming = streaming || SessionLease::exists(lease);
+    #[cfg(target_os = "macos")]
+    let streaming = streaming || SessionLease::busy(lease);
     if SessionLease::testing(lease) { Mode::Hold } else if streaming { Mode::Yield } else { Mode::Free }
 }
 
@@ -299,6 +301,13 @@ impl SessionLease {
             Err(e) => e.kind() != std::io::ErrorKind::NotFound,
         }
     }
+
+    pub(crate) fn busy(path: &str) -> bool {
+        match std::fs::OpenOptions::new().write(true).open(path) {
+            Ok(file) => file.try_lock().is_err(),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -326,6 +335,16 @@ mod tests {
         drop(test);
         assert!(SessionLease::session(&name).is_ok());
         #[cfg(target_os = "macos")]
-        std::fs::remove_file(name).unwrap();
+        {
+            use stream_proto::courtesy::Mode;
+            assert_eq!(traffic(&name, false), Mode::Free);
+            let s = SessionLease::session(&name).unwrap();
+            assert_eq!(traffic(&name, false), Mode::Yield);
+            drop(s);
+            let t = SessionLease::test(&name).unwrap();
+            assert_eq!(traffic(&name, false), Mode::Hold);
+            drop(t);
+            std::fs::remove_file(name).unwrap();
+        }
     }
 }

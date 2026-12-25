@@ -13,6 +13,7 @@ pub(super) struct Presenter {
     stage: Mutex<SessionStage>,
     stats: OnceLock<Box<dyn Fn(StatsMode) + Send + Sync>>,
     moved: OnceLock<Box<dyn Fn(f32) + Send + Sync>>,
+    file_transfer: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 // 原生引用由 Arc 保管。FFI 入口通过锁、原子变量或主队列访问展示器。
@@ -75,6 +76,7 @@ impl MacSessionHandle {
             stage: Mutex::new(stage.clone()),
             stats: OnceLock::new(),
             moved: OnceLock::new(),
+            file_transfer: Mutex::new(None),
         }));
         handle.0.update(json!({"audio": audio}));
         handle.set_stage(stage);
@@ -168,6 +170,14 @@ impl MacSessionHandle {
     }
     pub fn on_toolbar_handle_moved(&self, f: impl Fn(f32) + Send + Sync + 'static) {
         let _ = self.0.moved.set(Box::new(f));
+    }
+    pub fn on_file_transfer(&self, f: impl Fn() + Send + Sync + 'static) {
+        *self.0.file_transfer.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+        self.0.update(json!({"fileTransfer": true}));
+    }
+    pub fn clear_file_transfer(&self) {
+        *self.0.file_transfer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.0.update(json!({"fileTransfer": false}));
     }
     pub fn closed_size(&self) -> Option<(u32, u32)> {
         let (mut w, mut h) = (0, 0);
@@ -309,6 +319,12 @@ impl MacVideoSink {
                 13 => {
                     if let Some(save) = self.window.moved.get() {
                         save((n as f32 / 10000.).clamp(0., 1.));
+                    }
+                    continue;
+                }
+                15 => {
+                    if let Some(cb) = self.window.file_transfer.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        cb();
                     }
                     continue;
                 }

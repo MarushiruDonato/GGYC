@@ -30,8 +30,8 @@ const REPLACED: &[u8] = b"replaced";
 pub(crate) enum Files {
     #[cfg(target_os = "windows")]
     Worker(super::worker::Worker),
-    /// 在本进程里直接处理，测试用
-    #[cfg(test)]
+    /// 在本进程里直接处理（macOS 与测试用）
+    #[cfg(any(test, target_os = "macos"))]
     Local(Arc<file_transfer::FileServer>),
     /// 这个系统暂不支持
     #[allow(dead_code)]
@@ -42,7 +42,9 @@ impl Default for Files {
     fn default() -> Self {
         #[cfg(target_os = "windows")]
         return Self::Worker(Default::default());
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        return Self::Local(Arc::new(file_transfer::FileServer::default()));
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         Self::Unsupported
     }
 }
@@ -179,7 +181,7 @@ impl FileHost {
                         Ok(pipe) => return bridge(tx, rx, pipe).await,
                         Err(failure) => failure,
                     },
-                    #[cfg(test)]
+                    #[cfg(any(test, target_os = "macos"))]
                     Files::Local(server) => {
                         let (near, far) = tokio::io::duplex(256 * 1024);
                         let server = server.clone();

@@ -132,7 +132,7 @@ pub(crate) fn open(backend: Arc<Backend>, device_id: &str, display: Option<Displ
         titlebar: Some(TitlebarOptions {
             title: Some(format!("文件传输 - {device_name}").into()),
             appears_transparent: true,
-            traffic_light_position: None,
+            traffic_light_position: cfg!(target_os = "macos").then_some(point(px(12.0), px(12.0))),
         }),
         ..Default::default()
     };
@@ -230,6 +230,8 @@ pub(crate) fn quit(backend: &Arc<Backend>, cx: &mut App) {
     QUITTING.store(true, Ordering::Relaxed);
     shutdown(backend, cx);
     backend.stop_host();
+    #[cfg(target_os = "macos")]
+    backend.wait_for_host_shutdown();
     cx.quit();
 }
 
@@ -494,7 +496,8 @@ impl FilesView {
         if !free || !self.focus.is_focused(window) || self.manage_key(key, window, cx) {
             return;
         }
-        if key.key == "a" && key.modifiers.control {
+        let primary = if cfg!(target_os = "macos") { key.modifiers.platform } else { key.modifiers.control };
+        if key.key == "a" && primary {
             self.select_all(self.active, cx);
         }
     }
@@ -578,7 +581,7 @@ impl FilesView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .pl(px(14.0))
+                    .pl(px(if cfg!(target_os = "macos") { 76.0 } else { 14.0 }))
                     .child(img("logo/logo-square.png").size(px(22.0)).flex_shrink_0())
                     .when(!narrow, |el| {
                         el.child(div().flex_shrink_0().text_sm().font_weight(FontWeight::BOLD).child("文件传输"))
@@ -593,14 +596,16 @@ impl FilesView {
                     .flex()
                     .items_center()
                     .child(drag().flex_1())
-                    .child(win_caption_btn("ft-min", ComponentIconName::WindowMinimize, WindowControlArea::Min, false))
-                    .child(win_caption_btn(
-                        "ft-max",
-                        if maximized { ComponentIconName::WindowRestore } else { ComponentIconName::WindowMaximize },
-                        WindowControlArea::Max,
-                        false,
-                    ))
-                    .child(win_caption_btn("ft-close", ComponentIconName::WindowClose, WindowControlArea::Close, true)),
+                    .when(!cfg!(target_os = "macos"), |el| {
+                        el.child(win_caption_btn("ft-min", ComponentIconName::WindowMinimize, WindowControlArea::Min, false))
+                            .child(win_caption_btn(
+                                "ft-max",
+                                if maximized { ComponentIconName::WindowRestore } else { ComponentIconName::WindowMaximize },
+                                WindowControlArea::Max,
+                                false,
+                            ))
+                            .child(win_caption_btn("ft-close", ComponentIconName::WindowClose, WindowControlArea::Close, true))
+                    }),
             )
             .into_any_element()
     }

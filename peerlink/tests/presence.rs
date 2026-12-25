@@ -153,9 +153,10 @@ async fn only_paired_devices_learn_the_platform_and_old_hosts_still_answer() {
     let stranger = local(&lookup, &[]).await;
     let platform = Platform::current();
     // 旧版手机不报告系统，“仅主控”本身就说明是安卓
+    let files_supported = cfg!(any(target_os = "windows", target_os = "macos"));
     let cases = [
-        (HOST, Available, platform, cfg!(windows)),
-        (HOST, Busy, platform, cfg!(windows)),
+        (HOST, Available, platform, files_supported),
+        (HOST, Busy, platform, files_supported),
         (NO_FILES_HOST, Available, platform, false),
         (OLD_HOST, Available, None, false),
         (OLD_HOST, Busy, None, false),

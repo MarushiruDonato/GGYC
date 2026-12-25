@@ -7,12 +7,21 @@ use std::{collections::HashSet, time::Duration};
 
 use file_transfer::{DirAccess, Entry};
 
-/// 用户输入或收藏里的路径整理成统一写法：反斜杠，盘符根带 `\`，其余不带结尾分隔符。
+fn is_unix(path: &str) -> bool {
+    path.starts_with('/')
+}
+
+/// 用户输入或收藏里的路径整理成统一写法：Unix 路径保留 `/`，Windows 路径用反斜杠，盘符根带 `\`。
 pub(super) fn normalize(raw: &str) -> String {
-    let text = raw.trim().trim_matches('"').replace('/', "\\");
+    let text = raw.trim().trim_matches('"');
     if text == "此电脑" {
         return String::new();
     }
+    if text.starts_with('/') {
+        let parts: Vec<&str> = text.split('/').filter(|p| !p.is_empty()).collect();
+        return if parts.is_empty() { "/".to_owned() } else { format!("/{}", parts.join("/")) };
+    }
+    let text = text.replace('/', "\\");
     let unc = text.starts_with("\\\\");
     let parts: Vec<&str> = text.split('\\').filter(|p| !p.is_empty()).collect();
     let mut out = parts.join("\\");
@@ -66,6 +75,8 @@ pub(super) fn is_drive_root(path: &str) -> bool {
 pub(super) fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_owned()
+    } else if is_unix(dir) {
+        if dir == "/" { format!("/{name}") } else { format!("{dir}/{name}") }
     } else if dir.ends_with('\\') {
         format!("{dir}{name}")
     } else {
@@ -79,6 +90,14 @@ pub(super) fn crumbs(path: &str) -> Vec<(String, String)> {
         return vec![("此电脑".into(), String::new())];
     }
     let mut out: Vec<(String, String)> = Vec::new();
+    if is_unix(path) {
+        out.push(("/".into(), "/".into()));
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            let next = join(&out[out.len() - 1].1, part);
+            out.push((part.to_owned(), next));
+        }
+        return out;
+    }
     if let Some(rest) = path.strip_prefix("\\\\") {
         // 网络路径的根是“服务器\共享”，只有服务器名不能浏览
         let parts: Vec<&str> = rest.split('\\').filter(|p| !p.is_empty()).collect();
@@ -100,12 +119,15 @@ pub(super) fn crumbs(path: &str) -> Vec<(String, String)> {
     out
 }
 
-/// 上级目录；“此电脑”没有上级。
+/// 上级目录；“此电脑”和 `/` 没有上级。
 pub(super) fn parent(path: &str) -> Option<String> {
-    if path.is_empty() {
+    if path.is_empty() || path == "/" {
         return None;
     }
     let all = crumbs(path);
+    if is_unix(path) {
+        return all.len().checked_sub(2).map(|i| all[i].1.clone());
+    }
     Some(all.len().checked_sub(2).map(|i| all[i].1.clone()).unwrap_or_default())
 }
 
@@ -115,7 +137,7 @@ pub(super) fn leaf(path: &str) -> String {
 }
 
 pub(super) fn same_path(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    if is_unix(a) || is_unix(b) { a == b } else { a.to_lowercase() == b.to_lowercase() }
 }
 
 /// 右键粘贴到子文件夹时只看那个文件夹自己的权限。老版本没有权限信息，
@@ -154,7 +176,8 @@ pub(super) fn may_send(
 /// `path` 是 `from` 或在它里面时，返回 `from` 换成 `to` 之后的路径。
 pub(super) fn relocate(path: &str, from: &str, to: &str) -> Option<String> {
     let (head, rest) = (path.get(..from.len())?, path.get(from.len()..)?);
-    (same_path(head, from) && (rest.is_empty() || rest.starts_with('\\'))).then(|| format!("{to}{rest}"))
+    (same_path(head, from) && (rest.is_empty() || rest.starts_with('\\') || rest.starts_with('/')))
+        .then(|| format!("{to}{rest}"))
 }
 
 /// 新名字哪里不对；没问题时为空。更细的规则由那台电脑检查。
@@ -261,6 +284,7 @@ pub(super) fn format_ago(at: i64, now: i64) -> String {
 }
 
 /// Unix 毫秒按本机时区写成 `2026/12/19 16:30`。
+#[cfg(windows)]
 pub(super) fn format_time(ms: i64) -> String {
     use windows_sys::Win32::{
         Foundation::{FILETIME, SYSTEMTIME},
@@ -279,6 +303,40 @@ pub(super) fn format_time(ms: i64) -> String {
         return "—".into();
     }
     format!("{}/{:02}/{:02} {:02}:{:02}", local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute)
+}
+
+/// Unix 毫秒按本机时区写成 `2026/12/19 16:30`。
+#[cfg(not(windows))]
+pub(super) fn format_time(ms: i64) -> String {
+    use std::ffi::{c_char, c_int, c_long};
+    #[repr(C)]
+    #[derive(Default)]
+    struct Tm {
+        tm_sec: c_int,
+        tm_min: c_int,
+        tm_hour: c_int,
+        tm_mday: c_int,
+        tm_mon: c_int,
+        tm_year: c_int,
+        tm_wday: c_int,
+        tm_yday: c_int,
+        tm_isdst: c_int,
+        tm_gmtoff: c_long,
+        tm_zone: *const c_char,
+    }
+    unsafe extern "C" {
+        fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+    }
+    if ms == 0 {
+        return "—".into();
+    }
+    let secs = ms.div_euclid(1000);
+    let mut tm = Tm { tm_zone: std::ptr::null(), ..Tm::default() };
+    let ptr = unsafe { localtime_r(&secs, &mut tm) };
+    if ptr.is_null() {
+        return "—".into();
+    }
+    format!("{:04}/{:02}/{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
 }
 
 pub(super) const SIZE_COL: f32 = 74.0;
@@ -328,6 +386,26 @@ mod tests {
         assert_eq!(parent("\\\\srv\\share\\x").as_deref(), Some("\\\\srv\\share"));
         assert_eq!(leaf("C:\\"), "C:");
         assert!(is_drive_root("C:\\") && !is_drive_root("C:\\a"));
+    }
+
+    #[test]
+    fn unix_paths_work_alongside_windows() {
+        assert_eq!(normalize(" / "), "/");
+        assert_eq!(normalize("///"), "/");
+        assert_eq!(normalize("/Users//a/b/"), "/Users/a/b");
+        assert_eq!(join("/", "a"), "/a");
+        assert_eq!(join("/Users/a", "b"), "/Users/a/b");
+        let pairs = |p: &str| crumbs(p).into_iter().map(|c| c.1).collect::<Vec<_>>();
+        assert_eq!(pairs("/"), ["/"]);
+        assert_eq!(pairs("/Users/a"), ["/", "/Users", "/Users/a"]);
+        assert_eq!(parent("/"), None);
+        assert_eq!(parent("/Users").as_deref(), Some("/"));
+        assert_eq!(parent("/Users/a").as_deref(), Some("/Users"));
+        assert_eq!(leaf("/"), "/");
+        assert_eq!(leaf("/Users/a"), "a");
+        assert!(same_path("/Users/a", "/Users/a") && !same_path("/Users/a", "/Users/A"));
+        assert_eq!(relocate("/a/b", "/a", "/c").as_deref(), Some("/c/b"));
+        assert_eq!(relocate("/ab", "/a", "/c"), None);
     }
 
     #[test]

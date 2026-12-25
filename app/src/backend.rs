@@ -259,7 +259,7 @@ impl BackendSnapshot {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 mod files;
 mod persistence;
 mod sessions;
@@ -304,7 +304,7 @@ pub struct Backend {
     agent_ask: Mutex<Option<(u64, tokio::task::AbortHandle)>>,
     /// 本进程唯一的信令端点（见 [`signal_endpoint`]）。
     signal: SignalSlot,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     files: files::FileSessions,
     /// 已经打通的线路，看画面和传文件谁先连上都能给另一个用
     paths: Arc<peerlink::path::Paths>,
@@ -485,9 +485,10 @@ impl Backend {
             snap: Arc::new(Mutex::new(snap)),
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             host: HostSlot::new(),
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
             #[cfg(target_os = "windows")]
             agent: Mutex::new(None),
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            files: Default::default(),
             temp_code_changed,
             pair_listen_task: Arc::new(Mutex::new(None)),
             link_test_task: Mutex::new(None),
@@ -777,7 +778,7 @@ impl Backend {
         let entries: Vec<_> = ids.iter().map(|&id| (id, Some(at))).collect();
         self.store.remove_devices_at(&entries)?;
         let removed = device;
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         self.paths.forget(removed.id);
         self.forget_files(&removed.id.to_string());
         // 取消配对后立刻终止对应活跃会话的剪贴板同步
@@ -1980,7 +1981,7 @@ impl Backend {
                     }
                 }
                 ConnectAttempt::Connected(link) => {
-                    #[cfg(target_os = "windows")]
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
                     self.offer_file_transfer(&handle, link.peer_id);
                     let starting = match &link.notice {
                         Some(notice) => {
@@ -2234,7 +2235,7 @@ impl Backend {
     }
 
     /// 对方是已配对、并且报告过支持传文件的设备时，让会话工具条显示“文件传输”。
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn offer_file_transfer(self: &Arc<Self>, handle: &Arc<SessionHandle>, peer_id: Option<peerlink::EndpointId>) {
         self.show_file_transfer(handle, peer_id);
         // 看画面期间不做在线检测，对方可能刚更新过，所以连上后问一次。0.1.2 及更早的版本这时不会应答
@@ -2250,7 +2251,7 @@ impl Backend {
         });
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn show_file_transfer(self: &Arc<Self>, handle: &SessionHandle, peer_id: Option<peerlink::EndpointId>) {
         let device = peer_id.and_then(|id| self.store.paired_host(id).ok()).filter(|d| d.files);
         let Some(device) = device else {

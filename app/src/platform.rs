@@ -1001,6 +1001,14 @@ pub fn reveal(path: &Path) -> bool {
     imp::reveal(path)
 }
 
+#[cfg(target_os = "macos")]
+pub fn reveal(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    std::process::Command::new("open").arg("-R").arg(path).spawn().is_ok()
+}
+
 /// 同一个数据目录只允许一个主程序（比如按住 Shift 点任务栏图标会再启动一个）。
 /// 已经有一个在运行时返回 false，调用方应直接退出；`activate` 时顺便把它的主窗口叫到前台
 /// （开机自启时不叫，免得弹窗）。

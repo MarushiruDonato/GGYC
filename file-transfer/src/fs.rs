@@ -18,6 +18,9 @@ use std::{
 #[cfg(windows)]
 use std::time::Instant;
 
+#[cfg(not(windows))]
+use std::time::Instant;
+
 use crate::proto::{Code, DirAccess, Entry, Failure, FileInfo, Outcome, Place, Places, Policy, Reply, Target, VERSION};
 
 #[cfg(windows)]
@@ -161,6 +164,29 @@ fn part_path(folder: &Path, id: &str) -> Reply<PathBuf> {
     Ok(folder.join(format!("{PART_PREFIX}{id}{PART_SUFFIX}")))
 }
 
+#[cfg(unix)]
+fn dir_access(path: &Path) -> DirAccess {
+    use std::ffi::{CString, c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+    const W_OK: c_int = 2;
+    unsafe extern "C" {
+        fn access(path: *const c_char, mode: c_int) -> c_int;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return DirAccess::default();
+    };
+    if unsafe { access(c_path.as_ptr(), W_OK) } == 0 {
+        DirAccess::WRITABLE
+    } else {
+        DirAccess::default()
+    }
+}
+
+#[cfg(all(not(windows), not(unix)))]
+fn dir_access(_: &Path) -> DirAccess {
+    DirAccess::WRITABLE
+}
+
 pub fn places() -> Places {
     let mut places = Vec::new();
     let mut add = |label: &str, path: Option<PathBuf>| {
@@ -173,6 +199,36 @@ pub fn places() -> Places {
     add("文档", dirs::document_dir());
     add("图片", dirs::picture_dir());
     add("视频", dirs::video_dir());
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir().filter(|p| p.is_dir()) {
+            let s = home.to_string_lossy().into_owned();
+            if !places.iter().any(|p| p.path == s) {
+                places.push(Place { label: "主目录".into(), path: s, access: Some(dir_access(&home)) });
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir("/Volumes") {
+            let mut vols = Vec::new();
+            for item in entries.flatten() {
+                let path = item.path();
+                let name = item.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if std::fs::canonicalize(&path).is_ok_and(|real| real == Path::new("/")) {
+                    continue;
+                }
+                if path.is_dir() {
+                    let access = Some(dir_access(&path));
+                    vols.push(Place { label: name, path: path.to_string_lossy().into_owned(), access });
+                }
+            }
+            vols.sort_by(|a, b| a.label.cmp(&b.label));
+            places.extend(vols);
+        }
+        let root = Path::new("/");
+        places.push(Place { label: "/".into(), path: "/".into(), access: Some(dir_access(root)) });
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::{
@@ -192,8 +248,8 @@ pub fn places() -> Places {
             places.push(Place { label: format!("{letter}: 盘"), path, access });
         }
     }
-    #[cfg(not(windows))]
-    places.push(Place { label: "/".into(), path: "/".into(), access: None });
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    places.push(Place { label: "/".into(), path: "/".into(), access: Some(dir_access(Path::new("/"))) });
     let home = places.first().map(|p| p.path.clone()).unwrap_or_default();
     Places { version: VERSION, user: user(), home, places }
 }
@@ -245,16 +301,13 @@ fn list_here(path: &Path) -> Reply<Vec<Entry>> {
 }
 
 /// 探测子文件夹权限最多花这么久。网络共享或有上万个子文件夹时不能让列目录跟着变慢。
-#[cfg(windows)]
 const PROBE_TIME: Duration = Duration::from_millis(500);
 
 /// 先用进程的读取权限列出全部项目，再用普通用户身份探测当前目录和各子目录。
 /// 每个目录单独判断，不沿用上级的结果。不能取得普通令牌时仍可浏览和复制出来。
 /// 来不及探测的子目录不带权限，能不能改到操作时再由系统决定。
 pub fn listing(path: &Path) -> Reply<Tree> {
-    let entries = list(path)?;
-    #[cfg(windows)]
-    let mut entries = entries;
+    let mut entries = list(path)?;
     #[cfg(windows)]
     let access = ordinary(|| {
         let began = Instant::now();
@@ -272,7 +325,16 @@ pub fn listing(path: &Path) -> Reply<Tree> {
         DirAccess::default()
     });
     #[cfg(not(windows))]
-    let access = DirAccess::WRITABLE;
+    let access = {
+        let began = Instant::now();
+        for item in entries.iter_mut().filter(|e| e.dir) {
+            if began.elapsed() > PROBE_TIME {
+                break;
+            }
+            item.access = Some(dir_access(&path.join(&item.name)));
+        }
+        dir_access(path)
+    };
     Ok(Tree { entries, access: Some(access), ..Tree::default() })
 }
 
@@ -361,7 +423,19 @@ fn child(dir: &Path, name: &str) -> Reply<PathBuf> {
 /// 改名和删除不碰系统和用户的主目录，也不碰包着它们的文件夹。
 fn check_expendable(path: &Path) -> Reply<()> {
     let vars = ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"];
-    let mut kept = vars.iter().filter_map(std::env::var_os).map(PathBuf::from).chain(dirs::home_dir());
+    #[cfg(target_os = "macos")]
+    let system = [
+        "/", "/System", "/Library", "/Applications", "/Users", "/Volumes",
+        "/bin", "/sbin", "/usr", "/etc", "/var", "/private",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let system: [&str; 0] = [];
+    let mut kept = vars
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .chain(system.into_iter().map(PathBuf::from))
+        .chain(dirs::home_dir());
     let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
     let target = low(path);
     if kept.any(|k| low(&k).starts_with(&target)) {
@@ -383,6 +457,10 @@ fn check_editable(path: &Path) -> Reply<Metadata> {
         if meta.is_dir() && access::directory(path).read_only() {
             return Err(denied(path));
         }
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() && dir_access(parent).read_only() {
+        return Err(denied(parent));
     }
     Ok(meta)
 }
@@ -961,6 +1039,55 @@ fn free_space(dir: &Path) -> Option<u64> {
 #[cfg(not(windows))]
 fn free_space(_: &Path) -> Option<u64> {
     None
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn mac_places_include_root_and_home() {
+        let p = places();
+        assert!(p.places.iter().any(|x| x.path == "/"));
+        if let Some(home) = dirs::home_dir() {
+            let s = home.to_string_lossy();
+            assert!(p.places.iter().any(|x| x.path == s));
+        }
+        assert!(p.places.iter().any(|x| x.path == "/").then_some(()).is_some());
+    }
+
+    #[test]
+    fn mac_system_folders_and_home_are_kept() {
+        let refused = |p: &str| check_expendable(Path::new(p)).is_err();
+        for sys in ["/", "/System", "/system", "/Library", "/Applications", "/Users", "/Volumes", "/usr"] {
+            assert!(refused(sys), "expected refused: {sys}");
+        }
+        let home = dirs::home_dir().unwrap();
+        assert!(refused(home.to_str().unwrap()));
+        assert!(!refused(home.join("Desktop").join("ggyc-test-file").to_str().unwrap()));
+        assert!(!refused("/System.old"));
+    }
+
+    #[test]
+    fn mac_listing_detects_read_only_directories() {
+        let root_tree = listing(Path::new("/")).unwrap();
+        assert!(root_tree.access.is_some());
+        let dir = std::env::temp_dir().join(format!("ggyc-ro-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ro = dir.join("readonly");
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let tree = listing(&dir).unwrap();
+        assert_eq!(tree.access, Some(DirAccess::WRITABLE));
+        let child = tree.entries.iter().find(|e| e.name == "readonly").unwrap();
+        // Root user bypasses 0o555 checks, so only assert read-only when running unprivileged.
+        if std::env::var("USER").as_deref() != Ok("root") {
+            assert_eq!(child.access, Some(DirAccess::default()));
+        }
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(all(test, windows))]

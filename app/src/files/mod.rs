@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) mod host;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) mod link;
 #[cfg(target_os = "windows")]
 pub(crate) mod worker;

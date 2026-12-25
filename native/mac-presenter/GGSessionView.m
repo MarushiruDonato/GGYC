@@ -148,7 +148,7 @@ static GGButton *button(NSString *title, NSString *icon, id owner, SEL selector)
 @end
 
 enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, KeysButton,
-       FullscreenButton, PinButton, DisconnectButton };
+       FilesButton, FullscreenButton, PinButton, DisconnectButton };
 
 @implementation GGSessionView {
     NSView *video, *page;
@@ -163,7 +163,7 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     GGButton *suggest;
     NSDictionary *hud, *stage;
     NSTimer *timer;
-    BOOL useHandle, pinned, showing, menuOpen, audio, wasLimited;
+    BOOL useHandle, pinned, showing, menuOpen, audio, wasLimited, fileTransfer;
     CGFloat center;
     NSTimeInterval hoverSince, leaveSince, peekUntil, quietUntil, suggestUntil, lastBadge;
     NSArray *offer;
@@ -206,13 +206,15 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     divider = [NSView new];
     rounded(divider,0,rgb(0xe2e8f0));
     [bar addSubview:divider];
-    NSArray *names = @[@"屏幕 ▾",@"控制中",@"画质 ▾",@"信息 ▾",@"声音",@"按键 ▾",@"全屏",@"固定",@"断开"];
+    NSArray *names = @[@"屏幕 ▾",@"控制中",@"画质 ▾",@"信息 ▾",@"声音",@"按键 ▾",@"文件",@"全屏",@"固定",@"断开"];
     NSArray *icons = @[@"display",@"cursorarrow",@"slider.horizontal.3",@"chart.xyaxis.line",
-                       @"speaker.wave.2",@"keyboard",@"arrow.up.left.and.arrow.down.right",@"pin",@"power"];
+                       @"speaker.wave.2",@"keyboard",@"arrow.left.arrow.right",
+                       @"arrow.up.left.and.arrow.down.right",@"pin",@"power"];
     NSMutableArray *list = [NSMutableArray array];
     for (NSUInteger i=0; i<names.count; ++i) {
         GGButton *b = button(names[i],icons[i],self,@selector(tool:));
         b.tag = i;
+        if (i == FilesButton) b.hidden = YES;
         [bar addSubview:b];
         [list addObject:b];
     }
@@ -259,18 +261,21 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
     page.frame = self.bounds;
     if (card && !page.hidden) [self layoutCard];
-    CGFloat bw = MIN(860,MAX(1,w-16));
+    BOOL showFiles = fileTransfer;
+    NSInteger visibleCount = showFiles ? 10 : 9;
+    tools[FilesButton].hidden = !showFiles;
+    CGFloat bw = MIN(showFiles ? 928 : 860,MAX(1,w-16));
     CGFloat x = MAX(8,MIN(w-bw-8,round(w*(useHandle ? center : 0.5)-bw/2)));
     bar.frame = NSMakeRect(x,h-(showing ? 54 : -2),bw,44);
     handle.frame = NSMakeRect(MAX(0,MIN(w-40,round(w*center)-20)),h-20,40,20);
     // 宽窗口与 Windows 一样直接列出屏幕。空间不足时收进菜单，再缩成图标。
-    const CGFloat widths[] = {64,66,62,60,54,60,66,56,58};
-    BOOL compact = bw < 638 || (offer && bw < 738);
+    const CGFloat widths[] = {64,66,62,60,54,60,54,66,56,58};
+    BOOL compact = bw < (showFiles ? 698 : 638) || (offer && bw < (showFiles ? 798 : 738));
     CGFloat gap = compact ? 3 : 6;
-    CGFloat slot = MIN(43,floor((bw-(offer ? 165 : 36))/9)-gap);
+    CGFloat slot = MIN(43,floor((bw-(offer ? 165 : 36))/visibleCount)-gap);
     CGFloat right = bw-12;
     for (GGButton *b in tools.reverseObjectEnumerator) {
-        if (b.tag == ScreenButton) continue;
+        if (b.tag == ScreenButton || b.hidden) continue;
         b.imagePosition = compact ? NSImageOnly : NSNoImage;
         right -= compact ? slot : widths[b.tag];
         b.frame = NSMakeRect(right,8,compact ? slot : widths[b.tag],28);
@@ -400,6 +405,7 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     tools[AudioButton].toolTip = audio ? @"关闭远端声音" : @"打开远端声音";
     tools[PinButton].toolTip = pinned ? @"取消固定" : @"固定工具条";
     tools[KeysButton].toolTip = _control ? @"特殊按键" : @"切换为控制中后可用";
+    tools[FilesButton].toolTip = @"打开文件传输";
     tools[InfoButton].toolTip = @"状态角标";
     [self refreshTitle];
 }
@@ -425,6 +431,11 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     }
     if (update[@"stats"]) badge.mode = [update[@"stats"] integerValue];
     if (update[@"audio"]) audio = [update[@"audio"] boolValue];
+    if (update[@"fileTransfer"]) {
+        fileTransfer = [update[@"fileTransfer"] boolValue];
+        tools[FilesButton].hidden = !fileTransfer;
+        self.needsLayout = YES;
+    }
     if (update[@"stage"]) {
         _streaming = NO;
         [activeMenu cancelTracking];
@@ -630,6 +641,7 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
         case QualityButton: [self showQualityAt:pt]; break;
         case AudioButton: audio = !audio; [self action:GGAudio value:audio]; break;
         case KeysButton: if (_control) [self popup:[self keyMenu] at:pt]; break;
+        case FilesButton: [self action:GGFileTransfer value:0]; break;
         case InfoButton: [self popup:[self infoMenu] at:pt]; break;
         case FullscreenButton: [self.delegate toggleFS]; break;
         case PinButton: [self togglePin]; break;

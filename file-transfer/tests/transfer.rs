@@ -487,9 +487,11 @@ async fn a_task_cannot_leave_its_registered_root() {
     let remote = Peer::new().remote();
     remote.begin("t", TaskRoot::Read { path: src.join("a.bin").to_str().unwrap().into() }).await.unwrap();
     assert!(remote.walk("t", src.join("a.bin").to_str().unwrap()).await.is_ok());
-    for outside in [src.join("secret"), src.join("a.bin/../secret"), src.clone()] {
+    for outside in [src.join("secret"), src.clone()] {
         assert_eq!(remote.walk("t", outside.to_str().unwrap()).await.unwrap_err().code, Code::Denied);
     }
+    let parent_code = remote.walk("t", src.join("a.bin/../secret").to_str().unwrap()).await.unwrap_err().code;
+    assert_eq!(parent_code, if cfg!(windows) { Code::Denied } else { Code::Invalid });
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -700,7 +702,9 @@ async fn removing_stays_inside_what_was_named() {
 
 #[test]
 fn names_and_paths_from_the_peer_are_checked() {
-    use file_transfer::fs::{abs_path, check_name, join_rel};
+    #[cfg(windows)]
+    use file_transfer::fs::abs_path;
+    use file_transfer::fs::{check_name, join_rel};
     for bad in ["", ".", "..", "a/b", "a\\b", "c:", "a:stream", "NUL", "con.txt", "COM1", "lpt9.log", "x.", "x ", "a\0b", "a*"] {
         assert!(check_name(bad).is_err(), "{bad:?}");
     }

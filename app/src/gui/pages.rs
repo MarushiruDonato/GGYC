@@ -1112,7 +1112,7 @@ impl GgycApp {
                                                 removed.name
                                             ));
                                             this.nav = NavPage::LocalHost;
-                                            #[cfg(target_os = "windows")]
+                                            #[cfg(any(target_os = "windows", target_os = "macos"))]
                                             super::files::close_window(&removed.id.to_string(), cx);
                                         }
                                         this.confirm_unpair = None;
@@ -1956,7 +1956,7 @@ impl GgycApp {
     /// 设备页上的“文件传输”按钮。对方报告过支持传文件才显示。
     /// 设备离线也能打开，看得到暂停着的任务。
     fn render_files_button(&self, device: &peerlink::Device, cx: &mut Context<Self>) -> Option<AnyElement> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if device.files {
             let id = device.id.to_string();
             return Some(
@@ -2590,7 +2590,7 @@ impl GgycApp {
                                                         "已移除：{}",
                                                         r.name
                                                     ));
-                                                    #[cfg(target_os = "windows")]
+                                                    #[cfg(any(target_os = "windows", target_os = "macos"))]
                                                     super::files::close_window(&r.id.to_string(), cx);
                                                 }
                                                 cx.notify();

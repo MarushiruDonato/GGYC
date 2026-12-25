@@ -150,17 +150,22 @@ impl FilesView {
             _ => "粘贴".to_owned(),
         };
         // 快捷键粘贴到当前目录，和放进文件夹不是一回事
-        let paste_key = if into_folder { "" } else { "Ctrl+V" };
+        let (copy_key, paste_key_label, del_key) = if cfg!(target_os = "macos") {
+            ("⌘C", "⌘V", "⌫")
+        } else {
+            ("Ctrl+C", "Ctrl+V", "Del")
+        };
+        let paste_key = if into_folder { "" } else { paste_key_label };
         let may_paste = self.clip.as_ref().is_some_and(|c| pane.accepts(&dest, &c.items));
         let paste = (Action::Paste, IconName::ClipboardPaste, paste, paste_key, may_paste);
         let refresh = (Action::Refresh, IconName::RefreshCw, "刷新".to_owned(), "", true);
         let edit = pane.may_edit();
         let items = match (&menu.row, pane.browsing()) {
             (Some(_), true) => vec![
-                (Action::Copy, IconName::Copy, "复制".to_owned(), "Ctrl+C", true),
+                (Action::Copy, IconName::Copy, "复制".to_owned(), copy_key, true),
                 paste,
                 (Action::Rename, IconName::Pencil, "重命名".to_owned(), "F2", edit && pane.selected.len() == 1),
-                (Action::Delete, IconName::Trash, "删除".to_owned(), "Del", edit),
+                (Action::Delete, IconName::Trash, "删除".to_owned(), del_key, edit),
             ],
             (None, true) => {
                 vec![paste, (Action::NewFolder, IconName::FolderPlus, "新建文件夹".to_owned(), "", pane.access().folders), refresh]
@@ -235,12 +240,17 @@ impl FilesView {
     /// 文件列表的快捷键，焦点在窗口本身、没有弹窗时才有效。返回有没有用上。
     pub(super) fn manage_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let side = self.active;
-        let ctrl = key.modifiers.control && !key.modifiers.alt && !key.modifiers.shift;
+        let primary = if cfg!(target_os = "macos") {
+            key.modifiers.platform && !key.modifiers.control && !key.modifiers.alt && !key.modifiers.shift
+        } else {
+            key.modifiers.control && !key.modifiers.alt && !key.modifiers.shift
+        };
         match key.key.as_str() {
-            "c" if ctrl => self.copy_selected(side, cx),
-            "v" if ctrl => self.paste(side, self.pane(side).path.clone(), cx),
+            "c" if primary => self.copy_selected(side, cx),
+            "v" if primary => self.paste(side, self.pane(side).path.clone(), cx),
             "f2" if !key.modifiers.modified() => self.start_rename(side, window, cx),
             "delete" if !key.modifiers.modified() => self.ask_delete(side, window, cx),
+            "backspace" if cfg!(target_os = "macos") && primary => self.ask_delete(side, window, cx),
             _ => return false,
         }
         self.close_menu(cx);

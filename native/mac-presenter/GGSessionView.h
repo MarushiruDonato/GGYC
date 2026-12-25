@@ -3,7 +3,8 @@
 // 与 media-mac/src/macos_impl/session.rs 的操作队列同步。
 typedef NS_ENUM(int32_t, GGAction) {
     GGProfile = 1, GGMonitor, GGQuit, GGControl, GGAudio, GGFollow, GGCodec,
-    GGLatency, GGOffset, GGLimit, GGEncoder, GGStats, GGCenter, GGFixedProfile
+    GGLatency, GGOffset, GGLimit, GGEncoder, GGStats, GGCenter, GGFixedProfile,
+    GGFileTransfer
 };
 typedef struct { int32_t kind, arg1, arg2, arg3; } GgycMenuAction;
 
