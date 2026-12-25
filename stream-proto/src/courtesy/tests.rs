@@ -518,6 +518,39 @@ fn settled(now: &mut Instant) -> Polite {
 }
 
 #[test]
+fn a_longer_path_is_measured_with_the_queue_empty() {
+    let ms = Duration::from_millis;
+    let start = Instant::now();
+    // 每 10 ms 一个确认。`propagation` 是线路本身的往返时间，`queue` 是没停下来时自己排的队
+    let run = |p: &mut LongerPath, roomy: bool, from: u64, to: u64, propagation: u64, queue: u64| {
+        let mut drains = 0;
+        for t in (from..to).step_by(10) {
+            let now = start + ms(t);
+            let clear = p.draining.is_some_and(|d| now >= d.clear_at + ms(propagation));
+            let rtt = if clear { propagation } else { propagation + queue };
+            let before = p.draining.is_some();
+            p.on_ack(now, now - ms(rtt), ms(propagation + queue), ms(5), roomy);
+            drains += u32::from(!before && p.draining.is_some());
+        }
+        drains
+    };
+    let mut p = LongerPath::new(start);
+    assert_eq!(run(&mut p, false, 200, 2_000, 5, 5), 0);
+    // 窗口没卡着发送就不用量
+    assert_eq!(run(&mut p, true, 2_000, 3_000, 5, 60), 0);
+    // 只是自己在排队：量出来没变远，十秒内不再停
+    assert_eq!(run(&mut p, false, 3_000, 11_000, 5, 60), 1);
+    assert_eq!(p.rtt, None);
+    // 真的变远了
+    assert_eq!(run(&mut p, false, 11_000, 18_000, 80, 0), 1);
+    assert_eq!(p.rtt, Some(ms(80)));
+    assert_eq!(run(&mut p, false, 18_000, 40_000, 80, 20), 0);
+    // 又变近
+    assert_eq!(run(&mut p, false, 40_000, 43_000, 5, 0), 0);
+    assert_eq!(p.rtt, None);
+}
+
+#[test]
 fn shrinks_when_packets_queue_and_grows_when_they_do_not() {
     let mut now = Instant::now();
     let mut p = settled(&mut now);

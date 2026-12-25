@@ -60,6 +60,16 @@ const DEAF: Duration = Duration::from_secs(10);
 const MIN_PACKETS: f64 = 4.0;
 /// 只因为延迟减速、或者给画面让出时，至少留着这条连接跑过的最高速度的这么多。
 const KEEP_SHARE: f64 = 0.1;
+/// 往返时间一直明显偏高，持续这么久就停一下重新量。
+const REMEASURE_AFTER: Duration = Duration::from_millis(400);
+/// 丢到这个程度算丢了很多。
+const SWAMPED_LOSS: f64 = 0.2;
+/// 丢了很多包之后，这么久内都让 BBR 按实际情况收窗口。
+const SWAMPED_HOLD: Duration = Duration::from_secs(5);
+/// BBR 每 10 秒自己也会收窄窗口量一次，占这么久再加一个往返，不能当成窗口卡住。
+const BBR_PROBE: Duration = Duration::from_millis(200);
+/// 量过之后至少隔这么久再量：每次量都要停发两个往返。
+const REMEASURE_EVERY: Duration = Duration::from_secs(10);
 
 static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// 画面最近一次报告丢包的时间，从 [`STARTED`] 起的毫秒数，0 是还没有过。
@@ -108,12 +118,17 @@ impl ControllerFactory for Factory {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
         Box::new(Control {
             bbr: self.0.clone().build(now, current_mtu),
+            config: self.0.clone(),
             mode: Arc::default(),
             mtu: f64::from(current_mtu),
             polite: None,
             peak: 0.0,
             recent: 0.0,
             idle_rtt: Duration::MAX,
+            smooth_rtt: Duration::ZERO,
+            bucket_lost: 0.0,
+            swamped_at: None,
+            longer: LongerPath::new(now),
             video: VideoRate::new(now, VIDEO_SENT.load(Relaxed)),
             bucket: (now, 0.0),
         })
@@ -123,6 +138,7 @@ impl ControllerFactory for Factory {
 struct Control {
     /// 让路时也一直喂给它，恢复时能接着用
     bbr: Box<dyn Controller>,
+    config: Arc<BbrConfig>,
     mode: Arc<AtomicU8>,
     mtu: f64,
     /// 只在让路时有
@@ -133,6 +149,12 @@ struct Control {
     recent: f64,
     /// 最短的往返时间
     idle_rtt: Duration,
+    /// 现在的往返时间，平滑过
+    smooth_rtt: Duration,
+    /// 正在统计的这一小段里丢了多少字节，和最近一次丢得很多的时间
+    bucket_lost: f64,
+    swamped_at: Option<Instant>,
+    longer: LongerPath,
     video: VideoRate,
     /// 正在统计的这一小段：开始时间和确认的字节
     bucket: (Instant, f64),
@@ -145,6 +167,30 @@ impl Control {
             m if m == Mode::Hold as u8 => Mode::Hold,
             _ => Mode::Free,
         }
+    }
+
+    /// 实际只用到窗口的一小部分。画面一帧一帧地发，某一刻缓冲里还有数据，不等于线路被用满。
+    ///
+    /// BBR 以为用满了的话，每 10 秒会把窗口收到几个包，停几百毫秒去量往返时间，画面就卡一下；
+    /// 而 Quinn 并不用那时量到的结果，白停一次。
+    ///
+    /// 刚丢了很多包时不算：线路可能突然变窄，要让 BBR 照实收窗口。
+    fn barely_used(&self, now: Instant) -> bool {
+        self.recent > 0.0
+            && self.swamped_at.is_none_or(|at| now.duration_since(at) > SWAMPED_HOLD)
+            && self.bbr.window() as f64 > self.recent * self.smooth_rtt.as_secs_f64() * 4.0
+    }
+
+    /// BBR 的窗口；线路变远后按新的往返时间补足，和 BBR 一样留两倍余量。
+    fn free_window(&self) -> u64 {
+        let window = self.bbr.window();
+        if self.longer.draining.is_some() {
+            return window.min((MIN_PACKETS * self.mtu) as u64);
+        }
+        let (Some(rtt), Some(bits)) = (self.longer.rtt, self.bbr.metrics().pacing_rate) else { return window };
+        // 刚起步时 BBR 的速率是按最短往返时间猜的，会大出百倍，以实际跑到过的为准
+        let speed = (bits as f64 / 8.0).min(self.peak.max(self.recent) * 3.0);
+        window.max((speed * rtt.as_secs_f64() * 2.0) as u64)
     }
 
     /// BBR 的窗口约是线路容量的两倍，从容量的一半起步，正好把另一半让出来。
@@ -181,14 +227,28 @@ impl Controller for Control {
     }
 
     fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool, rtt: &RttEstimator) {
-        self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
+        self.smooth_rtt = rtt.get();
+        self.bbr.on_ack(now, sent, bytes, app_limited || self.barely_used(now), rtt);
         self.idle_rtt = self.idle_rtt.min(rtt.min());
+        if self.mode() == Mode::Free {
+            // 窗口比正在跑的速度所需的两倍还小，才可能是它拖慢了发送。带宽骤降时窗口通常很大，
+            // 那时停下来量，只会让急着发的关键帧更慢
+            let roomy = self.bbr.window() as f64 >= self.recent * rtt.get().as_secs_f64() * 2.0;
+            if self.longer.on_ack(now, sent, rtt.get(), rtt.min(), roomy) {
+                // 之前按近路估的带宽已经偏低，像新连接一样重新起步
+                self.bbr = self.config.clone().build(now, self.mtu as u16);
+            }
+        } else {
+            // 让路时窗口本来就小，也有自己的量法
+            self.longer.watch_again(now);
+        }
         let took = now.duration_since(self.bucket.0);
         if took > Duration::from_millis(500) {
             // 隔了很久才来的确认不算，那是空闲过
             self.recent = if took < Duration::from_secs(1) { self.bucket.1 / took.as_secs_f64() } else { 0.0 };
             self.peak = self.peak.max(self.recent);
             self.bucket = (now, 0.0);
+            self.bucket_lost = 0.0;
         }
         self.bucket.1 += bytes as f64;
         if let Some(polite) = &mut self.polite {
@@ -197,7 +257,7 @@ impl Controller for Control {
     }
 
     fn on_end_acks(&mut self, now: Instant, in_flight: u64, app_limited: bool, largest_packet_num_acked: Option<u64>) {
-        self.bbr.on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+        self.bbr.on_end_acks(now, in_flight, app_limited || self.barely_used(now), largest_packet_num_acked);
         self.video.sample(now, VIDEO_SENT.load(Relaxed));
         if let Some(polite) = &mut self.polite {
             polite.reserve = self.video.per_sec() * self.idle_rtt.min(Duration::from_secs(1)).as_secs_f64();
@@ -211,6 +271,11 @@ impl Controller for Control {
 
     fn on_congestion_event(&mut self, now: Instant, sent: Instant, is_persistent_congestion: bool, lost_bytes: u64) {
         self.bbr.on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+        self.bucket_lost += lost_bytes as f64;
+        // 按半秒的量算比例：无线网络一小串丢包不算，线路突然变窄会丢掉一大半
+        if self.bucket_lost > self.bucket.1.max(self.recent * 0.5) * SWAMPED_LOSS + 10.0 * self.mtu {
+            self.swamped_at = Some(now);
+        }
         // QUIC 容忍乱序后，切入让路或减速前发的包可能现在才判丢。
         // BBR 照常处理，不能凭这批过期反馈认定新窗口还太大。
         if let Some(polite) = &mut self.polite && sent >= polite.last_cut {
@@ -225,7 +290,7 @@ impl Controller for Control {
 
     fn window(&self) -> u64 {
         match self.mode() {
-            Mode::Free => self.bbr.window(),
+            Mode::Free => self.free_window(),
             Mode::Yield => self.polite.as_ref().map_or_else(|| self.entry_window(), |p| p.window(self.mtu)) as u64,
             // 不能为 0，保活包也要占窗口
             Mode::Hold => self.mtu as u64,
@@ -237,7 +302,7 @@ impl Controller for Control {
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
-        Box::new(Self { bbr: self.bbr.clone_box(), mode: self.mode.clone(), mtu: self.mtu, polite: self.polite.clone(), peak: self.peak, recent: self.recent, idle_rtt: self.idle_rtt, video: self.video, bucket: self.bucket })
+        Box::new(Self { bbr: self.bbr.clone_box(), config: self.config.clone(), mode: self.mode.clone(), mtu: self.mtu, polite: self.polite.clone(), peak: self.peak, recent: self.recent, idle_rtt: self.idle_rtt, smooth_rtt: self.smooth_rtt, bucket_lost: self.bucket_lost, swamped_at: self.swamped_at, longer: self.longer, video: self.video, bucket: self.bucket })
     }
 
     fn initial_window(&self) -> u64 {
@@ -246,6 +311,87 @@ impl Controller for Control {
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
+    }
+}
+
+/// 发现线路中途变远了。
+///
+/// BBR 按最短往返时间算窗口，而 Quinn 给它的是整条连接的最小值，从不过期。中途换了一条更远的路
+/// （换了出口、VPN 切换节点，或者打开了模拟延迟），窗口就一直按原来的算，小到只剩几 Mbps，再也涨不回来。
+///
+/// 往返时间变长也可能只是自己发得太多在排队，所以先停下来放空队列再量，量到的才算数。
+#[derive(Debug, Clone, Copy)]
+struct LongerPath {
+    /// 放空队列后量出的往返时间，比 BBR 用的长得多时才有
+    rtt: Option<Duration>,
+    /// 正在统计的这一段：开始时间、最短的往返时间、收到的确认数、窗口有没有宽松过
+    since: Instant,
+    lowest: Duration,
+    acks: u32,
+    roomy: bool,
+    draining: Option<Draining>,
+    measured_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Draining {
+    /// 这之后发的包，前面已经没有我们自己的包在排队
+    clear_at: Instant,
+    until: Instant,
+    lowest: Duration,
+    acks: u32,
+}
+
+impl LongerPath {
+    fn new(now: Instant) -> Self {
+        Self { rtt: None, since: now, lowest: Duration::MAX, acks: 0, roomy: false, draining: None, measured_at: None }
+    }
+
+    fn watch_again(&mut self, now: Instant) {
+        self.draining = None;
+        self.watch_since(now);
+    }
+
+    /// `smooth` 是平滑后的往返时间，`shortest` 是 BBR 用的那个最小值，`roomy` 是窗口还宽松。刚量出线路变远时返回 `true`。
+    fn on_ack(&mut self, now: Instant, sent: Instant, smooth: Duration, shortest: Duration, roomy: bool) -> bool {
+        if let Some(d) = &mut self.draining {
+            if sent >= d.clear_at {
+                d.lowest = d.lowest.min(now.duration_since(sent));
+                d.acks += 1;
+            }
+            if d.acks < 4 && now < d.until {
+                return false;
+            }
+            let known = self.rtt.unwrap_or(shortest);
+            let farther = d.acks > 0 && d.lowest > known + known / 2;
+            if d.acks > 0 {
+                self.rtt = Some(d.lowest).filter(|&r| r > shortest + shortest / 2);
+            }
+            self.measured_at = Some(now);
+            self.watch_again(now);
+            return farther;
+        }
+        self.lowest = self.lowest.min(smooth);
+        self.acks += 1;
+        self.roomy |= roomy;
+        if now.duration_since(self.since) < REMEASURE_AFTER.max(BBR_PROBE + 2 * smooth) || self.acks < 8 {
+            return false;
+        }
+        // 又变近了，不用停下来量
+        self.rtt = self.rtt.map(|r| r.min(self.lowest)).filter(|&r| r > shortest + shortest / 2);
+        let known = self.rtt.unwrap_or(shortest);
+        if !self.roomy && self.lowest > known * 2 + Duration::from_millis(10)
+            && self.measured_at.is_none_or(|at| now.duration_since(at) >= REMEASURE_EVERY)
+        {
+            let clear_at = now + smooth;
+            self.draining = Some(Draining { clear_at, until: clear_at + 2 * smooth + Duration::from_millis(100), lowest: Duration::MAX, acks: 0 });
+        }
+        self.watch_since(now);
+        false
+    }
+
+    fn watch_since(&mut self, now: Instant) {
+        (self.since, self.lowest, self.acks, self.roomy) = (now, Duration::MAX, 0, false);
     }
 }
 
