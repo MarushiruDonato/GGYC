@@ -513,6 +513,50 @@ impl ReportWindow {
     }
 }
 
+/// 会话循环停顿超过这么久就写日志。
+const LOOP_STALL: Duration = Duration::from_millis(100);
+
+/// 盯着会话循环有没有卡住，卡住时记下当时在做什么。循环卡住时收包、送解码全停，
+/// 看起来和断网一样，光看丢包率分不出来。
+struct LoopWatch {
+    doing: &'static str,
+    since: Instant,
+    last_tick: Instant,
+}
+
+impl LoopWatch {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self { doing: "", since: now, last_tick: now }
+    }
+
+    /// 开始处理一件事。
+    fn enter(&mut self, doing: &'static str) {
+        self.doing = doing;
+        self.since = Instant::now();
+    }
+
+    /// 处理完了，回去等。
+    fn idle(&mut self) {
+        let took = self.since.elapsed();
+        if !self.doing.is_empty() && took >= LOOP_STALL {
+            diag::warn!("client: session loop blocked {} ms while handling {}", took.as_millis(), self.doing);
+            // 已经说明原因了，不再按“没轮到运行”报一次
+            self.last_tick = Instant::now();
+        }
+        self.doing = "";
+    }
+
+    /// 10 ms 定时器到了。没有哪件事做得久、定时器却晚了很多，就是线程没轮到运行。
+    fn tick(&mut self) {
+        let gap = self.last_tick.elapsed();
+        if gap >= LOOP_STALL {
+            diag::warn!("client: session loop was not scheduled for {} ms", gap.as_millis());
+        }
+        self.last_tick = Instant::now();
+    }
+}
+
 /// 固定内存的分布统计（算分位数用），代替每帧往无界 `Vec<f64>` 里追加：
 /// 按微秒分桶，1024 µs 以下每微秒一桶，往上每个 2 倍区间分 512 桶（相对误差 < 0.2%），
 /// 最大约 71 分钟，更大的算进最后一桶。负数按 0 算。一个约 96 KB，用到时才分配。
@@ -959,6 +1003,8 @@ async fn run_session(
 
     let mut keyframe_requests_sent = 0u64;
     let mut kf_pacer = KeyframePacer::new();
+    let mut loop_watch = LoopWatch::new();
+    let mut end_reason = "connection closed";
     let mut request_watermark: Option<u32> = None;
     let mut recovery_decode: Option<Instant> = None;
     let mut next_switch_idx = 0usize;
@@ -975,6 +1021,7 @@ async fn run_session(
     tokio::pin!(decode_timer);
     let mut armed_for = None;
     'session: loop {
+        loop_watch.idle();
         let deadline = sink.next_decode_deadline();
         if deadline != armed_for {
             if let Some(at) = deadline {
@@ -984,10 +1031,12 @@ async fn run_session(
         }
         tokio::select! {
             _ = &mut decode_timer, if armed_for.is_some() => {
+                loop_watch.enter("decode deadline");
                 armed_for = None;
                 sink.submit_due_frames(Instant::now())?;
             }
             ctrl_msg = ctrl_in_rx.recv() => {
+                loop_watch.enter("control message");
                 match ctrl_msg {
                     Some(Ok(ControlMessage::HostStats { capture_us, encode_us, bitrate_kbps, profile, encoder, selected_encoder, bandwidth_limited: limited })) => {
                         host_encoder = encoder;
@@ -1067,11 +1116,15 @@ async fn run_session(
                         sink.set_remote_cursor_position(point);
                     }
                     Some(Ok(_)) => {}
-                    Some(Err(_)) | None => break,
+                    Some(Err(_)) | None => {
+                        end_reason = "control stream closed";
+                        break;
+                    }
                 }
             }
 
             ev = recv_input(&mut input_rx) => {
+                loop_watch.enter("input");
                 let Some(batch) = ev else {
                     input_rx = None;
                     continue;
@@ -1087,6 +1140,7 @@ async fn run_session(
             }
 
             dg = next_datagram(&conn, &mut jitter_sim) => {
+                loop_watch.enter("network packet");
                 let Some(bytes) = dg else { break };
                 let now = Instant::now();
                 let pkt_len = bytes.len();
@@ -1136,6 +1190,8 @@ async fn run_session(
             }
 
             _ = tick_10ms.tick() => {
+                loop_watch.tick();
+                loop_watch.enter("decode and window events");
                 let now = Instant::now();
                 let (frames, nacks) = reassembler.tick(now);
                 for nack in nacks {
@@ -1371,6 +1427,7 @@ async fn run_session(
                         }
                         UiAction::Quit => {
                             user_closed = true;
+                            end_reason = "closed by user";
                             break 'session;
                         }
                     }
@@ -1379,19 +1436,23 @@ async fn run_session(
                 if let Some(limit) = opts.max_frames
                     && frames_decoded >= limit
                 {
+                    end_reason = "frame limit reached";
                     break;
                 }
             }
 
             _ = tick_report.tick(), if send_reports => {
+                loop_watch.enter("receiver report");
                 if let Some(msg) = report.take(&mut reassembler, Instant::now()) {
                     let _ = write_control(&mut ctrl_tx, &msg).await;
                 }
             }
 
             _ = tick_500ms.tick() => {
+                loop_watch.enter("heartbeat");
                 network_sim.follow(conn.remote_address());
-                sink.check_video_health(host_recovering)?;
+                sink.check_video_health(host_recovering)
+                    .inspect_err(|err| diag::warn!("client: ending session, video output failed: {err:#}"))?;
                 let _ = write_control(&mut ctrl_tx, &ControlMessage::Heartbeat { seq: hb_seq }).await;
                 hb_seq += 1;
                 // 对时探测与心跳同一节拍（每 500ms），不再额外判断间隔，避免定时器抖动跳过一次
@@ -1400,6 +1461,7 @@ async fn run_session(
             }
 
             _ = tick_hud.tick() => {
+                loop_watch.enter("HUD update");
                 let now = Instant::now();
                 while let Some(&(t, bytes)) = bytes_window.front() {
                     if now.saturating_duration_since(t) > Duration::from_secs(1) {
@@ -1504,6 +1566,11 @@ async fn run_session(
                 }
             }
         }
+    }
+
+    match conn.close_reason() {
+        Some(close) => diag::log!("client: session loop ended: {end_reason} ({close})"),
+        None => diag::log!("client: session loop ended: {end_reason}"),
     }
 
     // End ownership before waiting for decoder/window teardown. StopStream alone
