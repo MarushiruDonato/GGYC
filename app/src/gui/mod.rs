@@ -237,6 +237,48 @@ fn platform_text(platform: peerlink::Platform) -> String {
     format!("{}{only}", platform.label())
 }
 
+pub(crate) fn format_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let n = bytes as f64;
+    if n < KB {
+        format!("{bytes} B")
+    } else if n < KB * KB {
+        format!("{:.1} KB", n / KB)
+    } else if n < KB * KB * KB {
+        let mb = n / KB / KB;
+        if mb < 100.0 { format!("{mb:.2} MB") } else { format!("{mb:.1} MB") }
+    } else {
+        format!("{:.2} GB", n / KB / KB / KB)
+    }
+}
+
+/// 一处诊断日志目录。
+#[derive(Clone, PartialEq)]
+pub(crate) struct LogDir {
+    pub label: &'static str,
+    pub dir: std::path::PathBuf,
+    /// 占用的字节数，没有权限读取时为空
+    pub size: Option<u64>,
+}
+
+/// 界面和命令行写在用户自己的数据目录；装了系统服务时，服务写在公用数据目录，只有管理员能读。
+fn log_dirs(snap: &BackendSnapshot) -> Vec<LogDir> {
+    let at = |label, dir: std::path::PathBuf| {
+        let size = match diag::dir_size(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(0),
+            size => size.ok(),
+        };
+        LogDir { label, dir, size }
+    };
+    #[allow(unused_mut)]
+    let mut dirs = vec![at("界面日志", snap.logs_dir.clone())];
+    #[cfg(target_os = "windows")]
+    if snap.service_mode {
+        dirs.push(at("系统服务日志", crate::service::machine_dir().join("logs")));
+    }
+    dirs
+}
+
 pub struct GgycApp {
     pub(crate) backend: Arc<Backend>,
     pub(crate) snap: BackendSnapshot,
@@ -269,6 +311,9 @@ pub struct GgycApp {
     // 局域网页：是否展开手动输入地址；上次自动查找的时刻
     pub(crate) lan_manual_open: bool,
     last_lan_scan: Option<Instant>,
+    // 设置页里显示的日志目录和大小，页面开着时每 5 秒更新
+    pub(crate) logs: Vec<LogDir>,
+    last_log_scan: Option<Instant>,
     // 主窗口藏在托盘里（或最小化）：这期间不发局域网发现广播、不刷新界面
     hidden: bool,
 
@@ -294,6 +339,7 @@ impl GgycApp {
     fn new(backend: Arc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let last_version = backend.version();
         let snap = backend.snapshot();
+        let logs = log_dirs(&snap);
         let initial_nav = snap
             .devices
             .first()
@@ -501,6 +547,15 @@ impl GgycApp {
                             view.last_lan_scan = Some(Instant::now());
                             view.backend.scan_lan();
                         }
+                        if view.nav == NavPage::Settings
+                            && view.settings_tab == SettingsTab::General
+                            && view.last_log_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                        {
+                            view.last_log_scan = Some(Instant::now());
+                            let logs = log_dirs(&view.snap);
+                            changed |= logs != view.logs;
+                            view.logs = logs;
+                        }
                         // 配对码显示中：每秒刷新一次倒计时
                         if matches!(view.snap.host_status, HostStatus::Controlled { .. })
                             || (view.show_pair_modal && matches!(view.snap.pair_listen, crate::backend::PairListenStatus::Waiting { .. }))
@@ -566,6 +621,8 @@ impl GgycApp {
             last_tick_sec: 0,
             lan_manual_open: false,
             last_lan_scan: None,
+            logs,
+            last_log_scan: None,
             hidden: false,
             local_toast: None,
             update,

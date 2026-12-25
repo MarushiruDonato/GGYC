@@ -2120,15 +2120,6 @@ impl GgycApp {
         let b1 = self.backend.clone();
         let b2 = self.backend.clone();
         let b3 = self.backend.clone();
-        let logs_dir = self.snap.logs_dir.clone();
-        let logs_short = logs_dir
-            .file_name()
-            .map(|f| {
-                let parent = logs_dir.parent().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-                format!(".../{parent}/{}", f.to_string_lossy())
-            })
-            .unwrap_or_else(|| logs_dir.display().to_string());
-
         div()
             .flex()
             .flex_col()
@@ -2183,38 +2174,64 @@ impl GgycApp {
                         move |v| b3.update_settings(|st| st.minimize_to_tray = v),
                     )),
             ))
-            // 分组 2：诊断日志目录
+            // 分组 2：诊断日志
+            .child(self.render_logs())
+    }
+
+    /// 诊断日志写在哪里、占多大。装了系统服务时服务另有一个目录。
+    fn render_logs(&self) -> impl IntoElement {
+        let keep = format!("保留 {} 天", diag::KEEP_DAYS);
+        // 有一处读不到就不写总数，免得把一部分当成全部
+        let summary = match self.logs.iter().map(|l| l.size).sum::<Option<u64>>() {
+            Some(total) => format!("共 {}，{keep}", super::format_size(total)),
+            None => keep,
+        };
+        tonal_block()
+            .p(px(0.0))
+            .flex()
+            .flex_col()
             .child(
-                tonal_block()
+                div()
                     .px(px(16.0))
-                    .py(px(12.0))
+                    .py(px(13.0))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(10.0))
                             .child(icon_el(IconName::FileText, 16.0, c_ink_sub()))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c_ink())
-                                    .child("诊断日志"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c_ink_muted())
-                                    .child(logs_short),
-                            ),
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(c_ink()).child("诊断日志")),
+                    )
+                    .child(div().text_xs().text_color(c_ink_muted()).child(summary)),
+            )
+            .children(self.logs.iter().enumerate().map(|(i, log)| {
+                let dir = log.dir.clone();
+                let size = log.size.map_or_else(|| "没有权限查看大小".to_owned(), super::format_size);
+                div()
+                    .px(px(16.0))
+                    .py(px(10.0))
+                    .border_t_1()
+                    .border_color(c_hairline())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(div().text_sm().text_color(c_ink()).child(format!("{} · {size}", log.label)))
+                            .child(div().text_xs().text_color(c_ink_muted()).truncate().child(dir.display().to_string())),
                     )
                     .child(
                         div()
-                            .id("open-logs-dir")
+                            .id(("open-logs-dir", i))
+                            .flex_shrink_0()
                             .px(px(12.0))
                             .py(px(6.0))
                             .rounded(px(8.0))
@@ -2225,11 +2242,9 @@ impl GgycApp {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(c_ink())
                             .child("打开目录")
-                            .on_click(move |_, _, _| {
-                                platform::open_directory(&logs_dir);
-                            }),
-                    ),
-            )
+                            .on_click(move |_, _, _| platform::open_directory(&dir)),
+                    )
+            }))
     }
 
     fn render_settings_media(&self, cx: &mut Context<Self>) -> impl IntoElement {

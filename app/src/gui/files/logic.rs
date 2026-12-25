@@ -2,6 +2,7 @@
 //!
 //! 路径按 Windows 的写法处理；空字符串表示“此电脑”（盘符列表）。
 
+pub(super) use crate::gui::format_size;
 use std::{collections::HashSet, time::Duration};
 
 use file_transfer::{DirAccess, Entry};
@@ -233,21 +234,6 @@ pub(super) fn select_range(selected: &mut HashSet<String>, names: &[&str], ancho
     let Some(to) = names.iter().position(|n| *n == target) else { return };
     let from = anchor.and_then(|a| names.iter().position(|n| *n == a)).unwrap_or(to);
     selected.extend(names[from.min(to)..=from.max(to)].iter().map(|n| (*n).to_owned()));
-}
-
-pub(super) fn format_size(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    let n = bytes as f64;
-    if n < KB {
-        format!("{bytes} B")
-    } else if n < KB * KB {
-        format!("{:.1} KB", n / KB)
-    } else if n < KB * KB * KB {
-        let mb = n / KB / KB;
-        if mb < 100.0 { format!("{mb:.2} MB") } else { format!("{mb:.1} MB") }
-    } else {
-        format!("{:.2} GB", n / KB / KB / KB)
-    }
 }
 
 pub(super) fn format_remaining(left: Duration) -> String {
