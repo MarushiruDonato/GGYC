@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app as gst_app;
 use std::time::{Duration, Instant};
-use stream_client::audio::{AudioJitter, AudioLimits, opus_packet_duration};
+use stream_client::audio::{AudioFrame, AudioJitter, AudioLimits, opus_packet_duration};
 
 pub(super) struct AudioPlayback {
     pipeline: gst::Pipeline,
@@ -68,21 +68,51 @@ impl AudioPlayback {
             .current_running_time()
             .unwrap_or(gst::ClockTime::ZERO);
         let now = Duration::from_nanos(t.nseconds());
-        let Some((pts, discont)) = self.jitter.place(seq, dur, now) else {
+        let frames = self.jitter.push(seq, payload, dur, now);
+        self.play(frames, now)
+    }
+
+    /// 没有新包时也要定期调用，见 [`AudioJitter::poll`]。
+    pub(super) fn poll(&mut self) -> Result<()> {
+        let t = self
+            .pipeline
+            .current_running_time()
+            .unwrap_or(gst::ClockTime::ZERO);
+        let now = Duration::from_nanos(t.nseconds());
+        let frames = self.jitter.poll(now);
+        self.play(frames, now)
+    }
+
+    fn play(&mut self, frames: Vec<AudioFrame>, now: Duration) -> Result<()> {
+        let Some(pts) = frames.last().map(|f| f.pts) else {
             return Ok(());
         };
-        let mut buffer = gst::Buffer::from_slice(payload.to_vec());
-        {
-            let b = buffer.get_mut().unwrap();
-            b.set_pts(gst::ClockTime::from_nseconds(pts.as_nanos() as u64));
-            b.set_duration(gst::ClockTime::from_nseconds(dur.as_nanos() as u64));
-            if discont {
-                b.set_flags(gst::BufferFlags::DISCONT);
+        for frame in frames {
+            // 没收到的一段发 GAP 事件，opusdec 收到后按时长补声音（空缓冲会被它忽略）
+            if frame.payload.is_empty() {
+                let gap = gst::event::Gap::builder(gst::ClockTime::from_nseconds(
+                    frame.pts.as_nanos() as u64,
+                ))
+                .duration(gst::ClockTime::from_nseconds(frame.dur.as_nanos() as u64))
+                .build();
+                if !self.appsrc.send_event(gap) {
+                    bail!("音频 GAP 事件没有送进管线");
+                }
+                continue;
             }
+            let mut buffer = gst::Buffer::from_slice(frame.payload);
+            {
+                let b = buffer.get_mut().unwrap();
+                b.set_pts(gst::ClockTime::from_nseconds(frame.pts.as_nanos() as u64));
+                b.set_duration(gst::ClockTime::from_nseconds(frame.dur.as_nanos() as u64));
+                if frame.discont {
+                    b.set_flags(gst::BufferFlags::DISCONT);
+                }
+            }
+            self.appsrc
+                .push_buffer(buffer)
+                .map_err(|e| anyhow::anyhow!("音频 push_buffer 失败: {e:?}"))?;
         }
-        self.appsrc
-            .push_buffer(buffer)
-            .map_err(|e| anyhow::anyhow!("音频 push_buffer 失败: {e:?}"))?;
         if Instant::now() >= self.next_log {
             self.next_log = Instant::now() + Duration::from_secs(5);
             self.log_timing(pts.saturating_sub(now));
@@ -93,13 +123,15 @@ impl AudioPlayback {
     fn log_timing(&self, lead: Duration) {
         let stats = self.jitter.stats();
         diag::log!(
-            "mac-client: audio target_ms={} pts_lead_ms={:.1} queued={} late_rebase={} backlog_drop={} old_drop={} resync={}",
+            "mac-client: audio target_ms={} pts_lead_ms={:.1} queued={} late_rebase={} backlog_drop={} old_drop={} reordered={} concealed={} resync={}",
             self.jitter.target().as_millis(),
             lead.as_secs_f64() * 1000.,
             self.appsrc.property::<u64>("current-level-buffers"),
             stats.rebased_late,
             stats.dropped_backlog,
             stats.dropped_old,
+            stats.reordered,
+            stats.concealed,
             stats.resynced,
         );
     }
@@ -109,11 +141,13 @@ impl Drop for AudioPlayback {
     fn drop(&mut self) {
         let stats = self.jitter.stats();
         diag::log!(
-            "mac-client: audio end pushed={} late_rebase={} backlog_drop={} old_drop={} resync={} max_target_ms={} final_target_ms={}",
+            "mac-client: audio end pushed={} late_rebase={} backlog_drop={} old_drop={} reordered={} concealed={} resync={} max_target_ms={} final_target_ms={}",
             stats.pushed,
             stats.rebased_late,
             stats.dropped_backlog,
             stats.dropped_old,
+            stats.reordered,
+            stats.concealed,
             stats.resynced,
             stats.max_target_ms,
             self.jitter.target().as_millis(),

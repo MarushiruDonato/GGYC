@@ -296,6 +296,9 @@ pub trait VideoSink: Send {
     /// 收到一个音频帧（Opus，48 kHz 立体声，10 ms）。`seq` 连续递增，跳号说明中间丢了包。
     fn push_audio(&mut self, _seq: u32, _payload: &[u8]) {}
 
+    /// 每 10 ms 调用一次：没有新包时，也要把等不到前一个包的声音按时送出去。
+    fn poll_audio(&mut self) {}
+
     /// 仅当能在视频上独立显示远端光标时才启用。其余平台沿用画面内光标。
     fn supports_cursor_position(&self) -> bool {
         false

@@ -2,12 +2,39 @@
 //!
 //! 按序号计算时间戳，按包时长等间隔播放。
 //! 起点比定起点那一刻晚 `target`，用来吸收网络抖动。播放按音频管线的运行时钟走。
-//! - 序号不连续时在时间戳里留出空当，避免把后续音频整体提前。
+//! - 跳号时先扣住后面的包，等缺的那个：公网线路会把连着发的两个包颠倒过来，晚几毫秒的包还来得及播。
+//!   等到再不送就来不及播了，才当它丢了，由解码器补一段近似的声音；丢得太多就在时间戳里留出空当。
 //! - 包来得太晚（抖动超过缓冲，或者对方时钟比声卡慢）：以这个包重新定起点，断一下，缓冲加深一档。
 //! - 积压比目标多（对方时钟比声卡快，或者缓冲刚变浅）：丢掉一个包，后面的时间戳整体前移一帧，不留空当。
 //! - 一段时间没有来晚的包，缓冲变浅一档。网络稳的时候保持在最浅。
 
+use std::collections::VecDeque;
 use std::time::Duration;
+
+/// 跳号后最多扣住往后这么多号以内的包，再远的不等缺的包。
+const AUDIO_HOLD_MAX: i32 = 32;
+/// 连着丢了不超过这么多包才补近似的声音，再长补出来的也不像了。
+const AUDIO_CONCEAL_MAX: u32 = 5;
+/// 缺的包提前这么久放弃：会话每 10 ms 才来问一次，留出半个周期。
+const AUDIO_POLL_SLACK: Duration = Duration::from_millis(5);
+
+/// 按播放顺序送给解码器的一段声音。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFrame {
+    /// Opus 包；空的表示这一段没收到，由解码器补。
+    pub payload: Vec<u8>,
+    pub pts: Duration,
+    pub dur: Duration,
+    pub discont: bool,
+}
+
+/// 等前面缺的包时扣住的包。
+struct HeldPacket {
+    seq: u32,
+    payload: Vec<u8>,
+    dur: Duration,
+    arrived: Duration,
+}
 
 /// 抖动缓冲的排期部分（不碰 GStreamer，可以单独测试）：决定每个包丢掉还是在什么时刻播放。
 pub struct AudioJitter {
@@ -25,6 +52,12 @@ pub struct AudioJitter {
     /// 最后推进去（或主动丢掉）的包相对起点的帧序号
     last_index: Option<i64>,
     discont: bool,
+    /// 下一个该播的序号
+    next: Option<u32>,
+    /// 序号比 `next` 大、在等前面的包，按序号排好
+    held: VecDeque<HeldPacket>,
+    /// 最近一次放弃等待的 (起始序号, 个数)
+    given_up: Option<(u32, u32)>,
     /// 最近一次来晚或缩短缓冲的管线运行时刻。
     last_late: Duration,
     stats: AudioJitterStats,
@@ -39,6 +72,10 @@ pub struct AudioJitterStats {
     pub dropped_old: u64,
     /// 序号乱跳（大幅往前或往回）后重新定起点的次数
     pub resynced: u64,
+    /// 晚到但赶上播放、排回原位的包
+    pub reordered: u64,
+    /// 没等到、由解码器补声音的包
+    pub concealed: u64,
     pub max_target_ms: u64,
 }
 
@@ -120,6 +157,9 @@ impl AudioJitter {
             base: None,
             last_index: None,
             discont: true,
+            next: None,
+            held: VecDeque::new(),
+            given_up: None,
             last_late: Duration::ZERO,
             stats: AudioJitterStats {
                 max_target_ms: AUDIO_TARGET_MIN.as_millis() as u64,
@@ -190,11 +230,151 @@ impl AudioJitter {
         self.rebase(seq, now);
     }
 
+    /// 第 `seq` 号包现在（管线运行时间 `now`）到了：返回可以送给解码器的声音，按播放顺序排好。
+    pub fn push(
+        &mut self,
+        seq: u32,
+        payload: &[u8],
+        dur: Duration,
+        now: Duration,
+    ) -> Vec<AudioFrame> {
+        let mut out = Vec::new();
+        let ahead = self.next.map_or(0, |next| seq.wrapping_sub(next) as i32);
+        let packet = HeldPacket {
+            seq,
+            payload: payload.to_vec(),
+            dur,
+            arrived: now,
+        };
+        if ahead < 0 && dur.saturating_mul(ahead.unsigned_abs()) <= AUDIO_RESYNC_BACK {
+            self.stats.dropped_old += 1;
+            if self
+                .given_up
+                .is_some_and(|(first, count)| seq.wrapping_sub(first) < count)
+            {
+                self.given_up = None;
+                self.deepen(dur, now, &mut out);
+            }
+        } else if (1..=AUDIO_HOLD_MAX).contains(&ahead) {
+            let next = self.next.unwrap_or(seq);
+            let at = self
+                .held
+                .partition_point(|p| p.seq.wrapping_sub(next) < ahead as u32);
+            if self.held.get(at).is_none_or(|p| p.seq != seq) {
+                self.held.insert(at, packet);
+            }
+        } else {
+            if ahead > 0 {
+                // 跳得太远，缺的包不等了
+                while let Some(p) = self.held.pop_front() {
+                    self.emit(p, now, &mut out);
+                }
+            } else if ahead < 0 {
+                // 对方重新开始计数，扣住的旧包没用了
+                self.held.clear();
+            } else if !self.held.is_empty() {
+                self.stats.reordered += 1;
+            }
+            self.emit(packet, now, &mut out);
+        }
+        self.release(now, &mut out);
+        out
+    }
+
+    /// 没有新包时也要定期调用：扣住的包到了非播不可的时候，返回要送给解码器的声音。
+    pub fn poll(&mut self, now: Duration) -> Vec<AudioFrame> {
+        let mut out = Vec::new();
+        self.release(now, &mut out);
+        out
+    }
+
+    /// `seq` 按现在的排期该在什么时刻播放。
+    fn scheduled(&self, seq: u32, dur: Duration) -> Option<Duration> {
+        let (base_seq, base_pts) = self.base?;
+        let index = u32::try_from(seq.wrapping_sub(base_seq) as i32).ok()?;
+        base_pts.checked_add(dur.checked_mul(index)?)
+    }
+
+    /// 送出已经接得上的包。缺的包到了最后期限还没来，就补上它的位置接着播。
+    fn release(&mut self, now: Duration, out: &mut Vec<AudioFrame>) {
+        while let Some((first, dur)) = self.held.front().map(|p| (p.seq, p.dur)) {
+            let next = self.next.unwrap_or(first);
+            let missing = first.wrapping_sub(next);
+            if missing > 0 {
+                let pts = self.scheduled(next, dur);
+                if pts.is_some_and(|pts| pts > now + self.limits.min_lead + AUDIO_POLL_SLACK) {
+                    return;
+                }
+                self.given_up = Some((next, missing));
+                if let Some(pts) = pts.filter(|_| missing <= AUDIO_CONCEAL_MAX) {
+                    for i in 0..missing {
+                        out.push(AudioFrame {
+                            payload: Vec::new(),
+                            pts: pts + dur * i,
+                            dur,
+                            discont: false,
+                        });
+                    }
+                    self.stats.concealed += u64::from(missing);
+                }
+            }
+            let packet = self.held.pop_front().expect("held packet");
+            self.emit(packet, now, out);
+        }
+    }
+
+    fn emit(&mut self, packet: HeldPacket, now: Duration, out: &mut Vec<AudioFrame>) {
+        self.next = Some(packet.seq.wrapping_add(1));
+        // 扣住期间花掉的时间不算它来晚，只要现在送出去还赶得上播放
+        let in_time = self
+            .scheduled(packet.seq, packet.dur)
+            .is_some_and(|pts| pts >= now + self.limits.min_lead / 2);
+        let at = if in_time { packet.arrived } else { now };
+        if let Some((pts, discont)) = self.place(packet.seq, packet.dur, at) {
+            out.push(AudioFrame {
+                payload: packet.payload,
+                pts,
+                dur: packet.dur,
+                discont,
+            });
+        }
+    }
+
+    /// 放弃的包后来又到了，说明缓冲不够深：加深一包的时长，多出来的这段由解码器补，不留空当。
+    fn deepen(&mut self, dur: Duration, now: Duration, out: &mut Vec<AudioFrame>) {
+        self.last_late = now;
+        let target = self.deeper_target();
+        if target == self.target {
+            return;
+        }
+        self.target = target;
+        self.stats.max_target_ms = self.stats.max_target_ms.max(target.as_millis() as u64);
+        let next_pts = self.next.and_then(|next| self.scheduled(next, dur));
+        if let (Some(pts), Some((_, base_pts))) = (next_pts, self.base.as_mut()) {
+            *base_pts += dur;
+            out.push(AudioFrame {
+                payload: Vec::new(),
+                pts,
+                dur,
+                discont: false,
+            });
+        }
+    }
+
+    /// 来晚一次后的缓冲深度。
+    fn deeper_target(&self) -> Duration {
+        (self.target + AUDIO_TARGET_STEP_UP).min(
+            self.limits
+                .max_target
+                .max(self.floor + (AUDIO_TARGET_STEP_UP * 4).min(self.limits.max_extra)),
+        )
+    }
+
     /// 第 `seq` 号包（时长 `dur`）现在（管线运行时间 `now`）到了：返回它的播放时间戳和是否要标 DISCONT；
     /// 该丢掉时返回 None。
     ///
     /// 序号按“相对起点的有符号差”比较（`wrapping_sub` 后当 i32），`u32` 绕回 0 时照样连续。
-    pub fn place(&mut self, seq: u32, dur: Duration, now: Duration) -> Option<(Duration, bool)> {
+    fn place(&mut self, seq: u32, dur: Duration, now: Duration) -> Option<(Duration, bool)> {
         // 一段时间没有来晚的包：缓冲变浅一档（多出来的积压由下面的“丢包追上”消化）
         if self.target > self.floor && now.saturating_sub(self.last_late) >= self.limits.decay_after
         {
@@ -233,10 +413,7 @@ impl AudioJitter {
                 Some(pts) if pts < now + self.limits.min_lead => {
                     // 来晚了：缓冲加深一档，按这个包重新定起点
                     self.stats.rebased_late += 1;
-                    self.target =
-                        (self.target + AUDIO_TARGET_STEP_UP).min(self.limits.max_target.max(
-                            self.floor + (AUDIO_TARGET_STEP_UP * 4).min(self.limits.max_extra),
-                        ));
+                    self.target = self.deeper_target();
                     self.stats.max_target_ms =
                         self.stats.max_target_ms.max(self.target.as_millis() as u64);
                     self.last_late = now;
@@ -490,6 +667,155 @@ mod audio_jitter_tests {
         let next = burst.len() as u32;
         let (after, discont) = j.place(next, DUR, DUR * 4).unwrap();
         assert_eq!((after, discont), (before + DUR, false));
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// 按到达时间送包，中间每 10 ms 问一次，返回送给解码器的 (序号, 时间戳)，补的声音序号是 None。
+    fn play(
+        j: &mut AudioJitter,
+        mut arrivals: Vec<(u32, Duration)>,
+    ) -> Vec<(Option<u32>, Duration)> {
+        arrivals.sort_by_key(|&(_, at)| at);
+        let mut out = Vec::new();
+        let mut tick = Duration::ZERO;
+        let mut take = |frames: Vec<AudioFrame>| {
+            for f in frames {
+                let seq = <[u8; 4]>::try_from(f.payload.as_slice())
+                    .ok()
+                    .map(u32::from_le_bytes);
+                out.push((seq, f.pts));
+            }
+        };
+        for (seq, at) in arrivals {
+            while tick < at {
+                take(j.poll(tick));
+                tick += DUR;
+            }
+            take(j.push(seq, &seq.to_le_bytes(), DUR, at));
+        }
+        out
+    }
+
+    /// 和 WASAPI 采集一样每 20 ms 到两个包。
+    fn paired(seq: u32) -> Duration {
+        DUR * (seq - seq % 2)
+    }
+
+    fn assert_contiguous(frames: &[(Option<u32>, Duration)]) {
+        for pair in frames.windows(2) {
+            assert_eq!(pair[1].1, pair[0].1 + DUR, "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn swapped_pairs_play_in_order_without_loss() {
+        for limits in [AudioLimits::WASAPI, AudioLimits::CORE_AUDIO] {
+            // 序号绕回 0 时照样排得对
+            for first in [0, u32::MAX - 100] {
+                let mut j = AudioJitter::new(limits);
+                j.set_floor(Some(MS * 40));
+                // 每隔几对就有一个包晚 6 ms，落到后一个包后面
+                let arrivals = (0..400)
+                    .map(|i| {
+                        (
+                            first.wrapping_add(i),
+                            paired(i) + if i % 12 == 4 { MS * 6 } else { Duration::ZERO },
+                        )
+                    })
+                    .collect();
+                let frames = play(&mut j, arrivals);
+                let seqs: Vec<_> = frames.iter().map(|f| f.0).collect();
+                assert_eq!(
+                    seqs,
+                    (0..400)
+                        .map(|i| Some(first.wrapping_add(i)))
+                        .collect::<Vec<_>>()
+                );
+                assert_contiguous(&frames);
+                assert_eq!((j.stats.dropped_old, j.stats.concealed), (0, 0));
+                assert_eq!(j.stats.reordered, 33);
+            }
+        }
+    }
+
+    #[test]
+    fn lost_packets_are_concealed_in_time_to_play() {
+        let mut j = AudioJitter::new(AudioLimits::WASAPI);
+        j.set_floor(Some(MS * 40));
+        let lost = [20, 41, 60, 61];
+        let arrivals = (0..100)
+            .filter(|i| !lost.contains(i))
+            .map(|i| (i, paired(i)))
+            .collect();
+        let frames = play(&mut j, arrivals);
+        let seqs: Vec<_> = frames.iter().map(|f| f.0).collect();
+        assert_eq!(
+            seqs,
+            (0..100)
+                .map(|i| (!lost.contains(&i)).then_some(i))
+                .collect::<Vec<_>>()
+        );
+        assert_contiguous(&frames);
+        assert_eq!((j.stats.concealed, j.stats.rebased_late), (4, 0));
+        // 真丢的包不是来晚，不加深缓冲
+        assert_eq!(j.target(), MS * 40);
+    }
+
+    #[test]
+    fn packet_given_up_too_early_deepens_the_buffer_without_a_gap() {
+        let mut j = AudioJitter::new(AudioLimits::WASAPI);
+        // 起始缓冲太浅，等不了晚 12 ms 的包；加深以后就等得到
+        let arrivals = (0..400)
+            .map(|i| {
+                (
+                    i,
+                    paired(i) + if i % 12 == 4 { MS * 12 } else { Duration::ZERO },
+                )
+            })
+            .collect();
+        let frames = play(&mut j, arrivals);
+        assert!(j.target() > AUDIO_TARGET_MIN);
+        let tail = &frames[60..];
+        assert!(tail.iter().all(|f| f.0.is_some()), "{tail:?}");
+        assert_contiguous(tail);
+    }
+
+    #[test]
+    fn long_outage_leaves_a_gap_and_recovers() {
+        for outage in [10, 31, 60, 500] {
+            let mut j = AudioJitter::new(AudioLimits::WASAPI);
+            let arrivals = (0..20)
+                .chain(20 + outage..200 + outage)
+                .map(|i| (i, paired(i)))
+                .collect();
+            let frames = play(&mut j, arrivals);
+            assert!(frames.iter().all(|f| f.0.is_some()), "{outage}");
+            assert!(frames.len() > 190, "{outage}: {}", frames.len());
+            assert_contiguous(&frames[frames.len() - 100..]);
+            assert!(j.held.is_empty());
+        }
+    }
+
+    #[test]
+    fn duplicates_and_restarts_do_not_disturb_held_packets() {
+        let mut j = AudioJitter::new(AudioLimits::WASAPI);
+        j.set_floor(Some(MS * 60));
+        assert_eq!(j.push(100, b"a", DUR, Duration::ZERO).len(), 1);
+        assert!(j.push(102, b"c", DUR, MS).is_empty());
+        assert!(j.push(102, b"c", DUR, MS).is_empty());
+        assert!(j.push(100, b"a", DUR, MS).is_empty());
+        let out = j.push(101, b"b", DUR, MS * 2);
+        assert_eq!(
+            out.iter().map(|f| f.payload.as_slice()).collect::<Vec<_>>(),
+            [b"b", b"c"]
+        );
+        // 对方重新计数：扣着的旧包不再播
+        assert!(j.push(104, b"e", DUR, MS * 3).is_empty());
+        let out = j.push(0, b"new", DUR, MS * 4);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].payload, b"new");
+        assert!(j.held.is_empty());
     }
 
     #[test]

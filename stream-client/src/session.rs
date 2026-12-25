@@ -1233,6 +1233,7 @@ async fn run_session(
             _ = tick_10ms.tick() => {
                 loop_watch.tick();
                 loop_watch.enter("decode and window events");
+                sink.poll_audio();
                 let now = Instant::now();
                 let (frames, nacks) = reassembler.tick(now);
                 for nack in nacks {

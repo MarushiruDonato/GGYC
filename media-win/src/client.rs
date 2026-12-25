@@ -2666,7 +2666,7 @@ impl Drop for Chain {
     }
 }
 
-use stream_client::audio::{AudioJitter, AudioLimits, opus_packet_duration};
+use stream_client::audio::{AudioFrame, AudioJitter, AudioLimits, opus_packet_duration};
 
 /// 控制端声音播放，使用与 Mac 共用的按序号排期的缓冲。
 /// 管线延迟设成 0：声卡输出本身的延迟不计入同步，否则 GStreamer 会在缓冲之外再推迟约 20 ms。
@@ -2687,6 +2687,24 @@ fn audio_extra(offset_ms: i32) -> Duration {
 
 fn ct(d: Duration) -> gst::ClockTime {
     gst::ClockTime::from_nseconds(d.as_nanos() as u64)
+}
+
+/// 没收到的一段发 GAP 事件，和包一起排队，`opusdec` 收到后按时长补声音（空缓冲会被它忽略）。
+fn push_audio_frame(appsrc: &gst_app::AppSrc, frame: AudioFrame) -> Result<()> {
+    if frame.payload.is_empty() {
+        let gap = gst::event::Gap::builder(ct(frame.pts)).duration(ct(frame.dur)).build();
+        anyhow::ensure!(appsrc.send_event(gap), "音频 GAP 事件没有送进管线");
+        return Ok(());
+    }
+    let mut buffer = gst::Buffer::from_slice(frame.payload);
+    let b = buffer.get_mut().unwrap();
+    b.set_pts(ct(frame.pts));
+    b.set_duration(ct(frame.dur));
+    if frame.discont {
+        b.set_flags(gst::BufferFlags::DISCONT);
+    }
+    appsrc.push_buffer(buffer).map_err(|e| anyhow::anyhow!("音频 push_buffer 失败: {e:?}"))?;
+    Ok(())
 }
 
 impl AudioPlayback {
@@ -2726,22 +2744,21 @@ impl AudioPlayback {
         }
         let dur = opus_packet_duration(payload).unwrap_or(Duration::from_millis(10));
         let now = self.pipeline.current_running_time().unwrap_or(gst::ClockTime::ZERO);
-        let Some((pts, discont)) = self.jitter.place(seq, dur, Duration::from_nanos(now.nseconds())) else {
-            return Ok(());
-        };
+        let frames = self.jitter.push(seq, payload, dur, Duration::from_nanos(now.nseconds()));
+        self.play(frames)
+    }
 
-        let mut buffer = gst::Buffer::from_slice(payload.to_vec());
-        {
-            let b = buffer.get_mut().unwrap();
-            b.set_pts(ct(pts));
-            b.set_duration(ct(dur));
-            if discont {
-                b.set_flags(gst::BufferFlags::DISCONT);
-            }
+    /// 没有新包时也要定期调用，见 [`AudioJitter::poll`]。
+    fn poll(&mut self) -> Result<()> {
+        let now = self.pipeline.current_running_time().unwrap_or(gst::ClockTime::ZERO);
+        let frames = self.jitter.poll(Duration::from_nanos(now.nseconds()));
+        self.play(frames)
+    }
+
+    fn play(&self, frames: Vec<AudioFrame>) -> Result<()> {
+        for frame in frames {
+            push_audio_frame(&self.appsrc, frame)?;
         }
-        self.appsrc
-            .push_buffer(buffer)
-            .map_err(|e| anyhow::anyhow!("音频 push_buffer 失败: {e:?}"))?;
         Ok(())
     }
 }
@@ -2750,11 +2767,13 @@ impl Drop for AudioPlayback {
     fn drop(&mut self) {
         let s = self.jitter.stats();
         diag::log!(
-            "win-client: audio jitter buffer pushed={} late_rebase={} backlog_drop={} old_drop={} resync={} max_target_ms={} final_target_ms={}",
+            "win-client: audio jitter buffer pushed={} late_rebase={} backlog_drop={} old_drop={} reordered={} concealed={} resync={} max_target_ms={} final_target_ms={}",
             s.pushed,
             s.rebased_late,
             s.dropped_backlog,
             s.dropped_old,
+            s.reordered,
+            s.concealed,
             s.resynced,
             s.max_target_ms,
             self.jitter.target().as_millis()
@@ -2763,6 +2782,8 @@ impl Drop for AudioPlayback {
     }
 }
 
+#[cfg(test)]
+mod audio_tests;
 mod video_pacer;
 mod playback_recovery;
 use playback_recovery::{PlaybackRecovery, RenderProgress};
@@ -3148,6 +3169,16 @@ impl VideoSink for WinVideoSink {
         }
         if let Some(playback) = &mut self.audio
             && let Err(err) = playback.push(seq, payload)
+        {
+            diag::warn!("client: audio playback stopped: {err:#}");
+            self.audio = None;
+            self.audio_failed = true;
+        }
+    }
+
+    fn poll_audio(&mut self) {
+        if let Some(playback) = &mut self.audio
+            && let Err(err) = playback.poll()
         {
             diag::warn!("client: audio playback stopped: {err:#}");
             self.audio = None;

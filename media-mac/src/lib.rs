@@ -597,6 +597,16 @@ mod macos_impl {
             }
         }
 
+        fn poll_audio(&mut self) {
+            if let Some(playback) = &mut self.audio
+                && let Err(err) = playback.poll()
+            {
+                diag::warn!("mac-client: {err:#}，停止播放声音");
+                self.audio = None;
+                self.audio_failed = true;
+            }
+        }
+
         fn set_remote_cursor(&mut self, shape: &CursorShape, source_width_px: u32) {
             if !shape.is_valid() {
                 return;
