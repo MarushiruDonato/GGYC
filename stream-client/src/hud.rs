@@ -192,6 +192,7 @@ mod tests {
             available_codecs: vec![stream_proto::Codec::H264, stream_proto::Codec::Hevc],
             elapsed_secs: 42,
             follow_host_resolution: true,
+            auto_resolution: true,
             encoder_kbps: Some(12_000),
             network_sim: Default::default(),
             host_encoders: Vec::new(),

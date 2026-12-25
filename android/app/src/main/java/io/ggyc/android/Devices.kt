@@ -239,6 +239,7 @@ internal fun PresetPanel(
     Segments(listOf(0) + Preset.heights, if (p.follow) 0 else p.height, title = { if (it == 0) "跟随" else it.resolution() }) {
         (pickResolution ?: change)(p.copy(height = it.takeIf { h -> h != 0 } ?: p.height, follow = it == 0))
     }
+    Toggle("线路太差时自动降低分辨率", p.autoResolution) { change(p.copy(autoResolution = it)) }
     Label("帧率", 12, palette.sub)
     Segments(Preset.rates, p.fps) { change(p.copy(fps = it)) }
     BoxWithConstraints {

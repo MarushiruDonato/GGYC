@@ -437,6 +437,72 @@ async fn switching_to_balanced_does_not_delay_lowering() {
     assert!(after < Duration::from_millis(2500), "{after:?} 太晚");
 }
 
+/// 关掉自动降分辨率后，画面再怎么卡也保持用户选的。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_resolution_stays_when_lowering_is_turned_off() {
+    let action = UiAction::SetAutoResolution(false);
+    assert_eq!(time_to_lower(false, true, Some(action), Duration::from_secs(5)).await, None);
+}
+
+/// 已经临时降了档才关掉：马上回到用户要的分辨率，并记住。
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_off_automatic_lowering_restores_the_resolution() {
+    let host = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let actions: Arc<Mutex<VecDeque<UiAction>>> = Default::default();
+    let saved: Arc<Mutex<Vec<(u16, bool)>>> = Default::default();
+    let server = async {
+        let conn = host.accept().await.unwrap().await.unwrap();
+        let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
+        assert!(matches!(read_control(&mut rx).await.unwrap(), ControlMessage::Hello { .. }));
+        write_control(&mut tx, &state(2160)).await.unwrap();
+        let (mut id, mut seq) = (0, 1);
+        let mut heights = Vec::new();
+        let mut profile = VideoProfile { height: 2160, codec: Codec::Hevc, ..Default::default() };
+        let mut restored: Option<Instant> = None;
+        // 恢复后线路还是不行，也不能再降
+        while restored.is_none_or(|t| t.elapsed() < Duration::from_secs(4)) {
+            match read_control(&mut rx).await.unwrap() {
+                ControlMessage::StartStream { .. } | ControlMessage::RequestKeyframe => {
+                    id += 1;
+                    half_keyframe(&conn, id, &mut seq);
+                }
+                ControlMessage::SetProfile { profile: p } => {
+                    heights.push(p.height);
+                    profile = p;
+                    if heights.len() == 1 {
+                        actions.lock().unwrap().push_back(UiAction::SetAutoResolution(false));
+                    } else {
+                        restored.get_or_insert_with(Instant::now);
+                    }
+                }
+                ControlMessage::Heartbeat { seq } => {
+                    write_control(&mut tx, &ControlMessage::HeartbeatAck { seq, video_recovering: false }).await.unwrap();
+                    write_control(&mut tx, &stats(profile, 3_000)).await.unwrap();
+                }
+                _ => {}
+            }
+        }
+        conn.close(0u32.into(), b"done");
+        heights
+    };
+    let client = async {
+        let (ep, conn) = connect_lan(host.local_addr()).await.unwrap();
+        let sink = NarrowSink { decoded: None, actions: actions.clone() };
+        let saved = saved.clone();
+        let opts = ClientOptions {
+            desired_profile: VideoProfile { height: 2160, ..Default::default() },
+            on_user_settings: Some(stream_client::UserSettingsCallback(Arc::new(move |s| {
+                saved.lock().unwrap().push((s.height, s.auto_resolution))
+            }))),
+            ..Default::default()
+        };
+        let _ = run_client_session(&ep, conn, Box::new(sink), opts).await;
+    };
+    let (heights, ()) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(server, client) }).await.unwrap();
+    assert_eq!(heights, [1440, 2160]);
+    assert_eq!(*saved.lock().unwrap(), [(2160, false)]);
+}
+
 /// 降档后线路够用了一阵子才改帧率：码率要求变了，要重新等，不能接着之前的时间马上升分辨率。
 #[tokio::test(flavor = "multi_thread")]
 async fn changing_the_frame_rate_restarts_the_wait_for_a_higher_resolution() {

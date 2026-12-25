@@ -1309,6 +1309,7 @@ pub fn show_quality_menu(
 ) -> Option<QualityChoice> {
     let profile = hud.map_or_else(VideoProfile::default, |h| h.active_profile);
     let follow = hud.is_some_and(|h| h.follow_host_resolution);
+    let auto_resolution = hud.is_none_or(|h| h.auto_resolution);
     let codecs = hud.map_or_else(|| vec![Codec::H264, Codec::Hevc], |h| h.available_codecs.clone());
 
     const ID_FOLLOW: usize = 100;
@@ -1316,6 +1317,7 @@ pub fn show_quality_menu(
     const ID_H_1080: usize = 102;
     const ID_H_1440: usize = 103;
     const ID_H_2160: usize = 104;
+    const ID_AUTO_RESOLUTION: usize = 105;
     const ID_FPS_30: usize = 201;
     const ID_FPS_60: usize = 202;
     const ID_FPS_90: usize = 203;
@@ -1364,6 +1366,7 @@ pub fn show_quality_menu(
         add(ID_H_1080, "1080p (1920×1080)", !follow && profile.height == 1080);
         add(ID_H_1440, "2K (2560×1440)", !follow && profile.height == 1440);
         add(ID_H_2160, "4K (3840×2160)", !follow && profile.height == 2160);
+        add(ID_AUTO_RESOLUTION, "线路太差时自动降低", auto_resolution);
 
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, wide("帧率").as_ptr());
@@ -1525,6 +1528,7 @@ pub fn show_quality_menu(
         ID_H_1080 => Some(UiAction::ChangeProfile(ProfileChange::height(1080))),
         ID_H_1440 => Some(UiAction::ChangeProfile(ProfileChange::height(1440))),
         ID_H_2160 => Some(UiAction::ChangeProfile(ProfileChange::height(2160))),
+        ID_AUTO_RESOLUTION => Some(UiAction::SetAutoResolution(!auto_resolution)),
         ID_FPS_30 => Some(UiAction::ChangeProfile(ProfileChange::fps(30))),
         ID_FPS_60 => Some(UiAction::ChangeProfile(ProfileChange::fps(60))),
         ID_FPS_90 => Some(UiAction::ChangeProfile(ProfileChange::fps(90))),
@@ -2004,6 +2008,7 @@ mod gdi_tests {
             host_max_fps: 60,
             elapsed_secs: 1,
             follow_host_resolution: false,
+            auto_resolution: true,
             encoder_kbps: None,
             network_sim: Default::default(),
             host_encoders: Vec::new(),

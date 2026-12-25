@@ -119,6 +119,8 @@ pub enum UiAction {
     SetCodec(Codec),
     /// 切换“跟随对方屏幕”分辨率模式。
     SetFollowHostResolution(bool),
+    /// 线路太窄、画面出不来时，是否允许临时降分辨率。关掉时如果正降着，马上恢复。
+    SetAutoResolution(bool),
     SetMonitor(i32),
     /// 用户打开 / 关闭了"控制远程电脑"。仅观看时优先在本地按主机下发的位置绘制光标。
     SetControl(bool),
@@ -139,10 +141,11 @@ pub enum UiAction {
     Quit,
 }
 
-/// 用户在会话窗口里改的、要按设备记住的设置（分辨率、帧率、画质、声音偏移）。
+/// 用户在会话窗口里改的、要按设备记住的设置（分辨率、是否自动降、帧率、画质、声音偏移）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserSettings {
     pub follow_host_resolution: bool,
+    pub auto_resolution: bool,
     pub height: u16,
     pub fps: u8,
     pub quality: stream_proto::Quality,
@@ -195,6 +198,7 @@ pub struct HudSnapshot {
     pub host_max_fps: u8,
     pub elapsed_secs: u64,
     pub follow_host_resolution: bool,
+    pub auto_resolution: bool,
     /// 主机编码器当前的码率（自动调码率后的值）；主机还没报告时为 None
     pub encoder_kbps: Option<u32>,
     /// 测试用的模拟网络（见 [`UiAction::SetNetworkSim`]）

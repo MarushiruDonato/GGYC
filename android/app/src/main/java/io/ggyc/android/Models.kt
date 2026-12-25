@@ -78,13 +78,15 @@ internal data class Preset(
     val audio: Boolean = true,
     val offset: Int = 0,
     val hud: HudStyle = HudStyle.Compact,
+    /** 线路太差、画面出不来时，临时降低分辨率。 */
+    val autoResolution: Boolean = true,
 ) {
     val quality get() = if (high) "高清" else "标准"
     val label get() = listOf(if (follow) "跟随" else height.resolution(), "$fps fps", quality, codec.title).joinToString(" · ")
 
     fun toJson() = obj(
         "height" to height, "fps" to fps, "quality" to if (high) "high" else "standard",
-        "follow" to follow, "codec" to codec.wire, "latency" to latency.wire,
+        "follow" to follow, "auto_resolution" to autoResolution, "codec" to codec.wire, "latency" to latency.wire,
         "audio" to audio, "offset" to offset, "hud" to hud.name,
     )
 
@@ -107,7 +109,7 @@ internal data class Preset(
         high = if (edited.high != shown.high) edited.high else high,
         follow = if (picked || edited.follow != shown.follow) edited.follow else follow,
         codec = if (edited.codec != shown.codec) edited.codec else codec,
-        latency = edited.latency, audio = edited.audio, offset = edited.offset, hud = edited.hud,
+        autoResolution = edited.autoResolution, latency = edited.latency, audio = edited.audio, offset = edited.offset, hud = edited.hud,
     )
 
     fun lower(): Preset? = when {
@@ -127,6 +129,7 @@ internal data class Preset(
             height = json.optInt("height").takeIf { it in heights } ?: 1080,
             fps = json.optInt("fps").takeIf { it in rates } ?: 60,
             follow = json.optBoolean("follow"),
+            autoResolution = json.optBoolean("auto_resolution", true),
             high = json.text("quality") == "high",
             codec = Codec.entries.firstOrNull { it.wire == json.text("codec") } ?: Codec.Auto,
             latency = Delay.entries.firstOrNull { it.wire == json.text("latency") } ?: Delay.Low,

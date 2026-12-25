@@ -94,6 +94,7 @@ fn monitor_hotkeys_respect_single_dual_missing_and_window_isolation() {
         host_max_fps: 60,
         elapsed_secs: 1,
         follow_host_resolution: false,
+        auto_resolution: true,
         encoder_kbps: None,
         network_sim: Default::default(),
         host_encoders: Vec::new(),

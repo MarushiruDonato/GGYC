@@ -86,6 +86,17 @@ impl GgycApp {
             LatencyMode::Balanced => "多缓冲 20–50 ms，公网波动更稳",
             LatencyMode::Smooth => "多缓冲 50–150 ms，弱网观看更顺滑",
         };
+        let auto_resolution = {
+            let (cb, preset) = (on_change.clone(), preset.clone());
+            Switch::new(SharedString::from(format!("{id}-auto-resolution"))).checked(preset.auto_resolution).color(c_blue()).on_click(
+                move |checked, _, _| cb(ConnectionPreset { auto_resolution: *checked, ..preset.clone() }),
+            )
+        };
+        let auto_note = if preset.auto_resolution {
+            "线路太差、画面卡住时临时降低，恢复后升回"
+        } else {
+            "保持选定的分辨率，线路太差时画面可能长时间卡住"
+        };
         let audio = {
             let (cb, preset) = (on_change.clone(), preset.clone());
             Switch::new(SharedString::from(format!("{id}-audio"))).checked(preset.audio).color(c_blue()).on_click(
@@ -124,6 +135,7 @@ impl GgycApp {
         };
         let picture = vec![
             row("分辨率", None, true, resolution.into_any_element()),
+            row("自动降分辨率", Some(auto_note), false, auto_resolution.into_any_element()),
             row("帧率", None, false, fps.into_any_element()),
             row("画质", None, false, quality.into_any_element()),
             row("编码", None, false, codec.into_any_element()),

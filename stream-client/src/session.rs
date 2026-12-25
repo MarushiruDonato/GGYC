@@ -45,6 +45,9 @@ pub struct ClientOptions {
     pub audio: bool,
     /// 是否让分辨率跟随主机当前显示器的实际高度（不放大超过主机屏幕）
     pub follow_host_resolution: bool,
+    /// 线路太窄、关键帧怎么也收不齐时，临时降一档分辨率，线路恢复后再升回去。
+    /// 会话中也可以用 [`UiAction::SetAutoResolution`] 改。
+    pub auto_resolution: bool,
     /// 测试用：在本机模拟延迟、丢包和限速。会话中也可以用 [`UiAction::SetNetworkSim`] 改。
     pub network_sim: NetworkSim,
     /// 测试用：开流前让主机换成这个编码器（主机 `Capabilities::encoders` 里的 id）。
@@ -80,6 +83,7 @@ impl Default for ClientOptions {
             show_present_row: false,
             audio: false,
             follow_host_resolution: false,
+            auto_resolution: true,
             network_sim: NetworkSim::default(),
             encoder: None,
             latency_mode: LatencyMode::LowLatency,
@@ -197,10 +201,11 @@ fn codec_list(codecs: &[Codec]) -> String {
 }
 
 /// 告诉界面用户改了要记住的设置。
-fn notify_user_settings(opts: &ClientOptions, follow_host: bool, profile: VideoProfile, audio_offset_ms: i32) {
+fn notify_user_settings(opts: &ClientOptions, follow_host: bool, auto_resolution: bool, profile: VideoProfile, audio_offset_ms: i32) {
     if let Some(cb) = &opts.on_user_settings {
         (cb.0)(crate::UserSettings {
             follow_host_resolution: follow_host,
+            auto_resolution,
             height: profile.height,
             fps: profile.fps,
             quality: profile.quality,
@@ -1022,6 +1027,7 @@ async fn run_session(
     let mut keyframe_requests_sent = 0u64;
     let mut kf_pacer = KeyframePacer::new();
     let mut fallback = ResolutionFallback::new();
+    let mut auto_resolution = opts.auto_resolution;
     // 画面停了多久最早从这里算起：开始会话，或上一次重新开始画面
     let mut frozen_from = session_start;
     let mut loop_watch = LoopWatch::new();
@@ -1318,10 +1324,11 @@ async fn run_session(
                         }
                         // 一帧都没解出来过时，从开始等画面算起
                         let frozen = now.saturating_duration_since(last_decoded_at.map_or(frozen_from, |t| t.max(frozen_from)));
-                        let lowered = fallback.keyframe_failed(
-                            reassembler.failed_keyframes(), frozen, encoder_kbps, active_profile, now,
-                        );
-                        if let Some(profile) = lowered {
+                        if auto_resolution
+                            && let Some(profile) = fallback.keyframe_failed(
+                                reassembler.failed_keyframes(), frozen, encoder_kbps, active_profile, now,
+                            )
+                        {
                             diag::log!("client: keyframes keep failing on this link, lowering to {}p", profile.height);
                             reassembler.forget_failed_keyframes();
                             active_profile = profile;
@@ -1383,7 +1390,7 @@ async fn run_session(
                                 let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile }).await;
                             }
                             if changed || picked_height {
-                                notify_user_settings(&opts, follow_host, fallback.wanted(active_profile), audio_offset_ms);
+                                notify_user_settings(&opts, follow_host, auto_resolution, fallback.wanted(active_profile), audio_offset_ms);
                             }
                         }
                         UiAction::SetCodec(codec) => {
@@ -1400,7 +1407,7 @@ async fn run_session(
                         }
                         UiAction::SetFollowHostResolution(enable) => {
                             follow_host = enable;
-                            notify_user_settings(&opts, follow_host, fallback.wanted(active_profile), audio_offset_ms);
+                            notify_user_settings(&opts, follow_host, auto_resolution, fallback.wanted(active_profile), audio_offset_ms);
                             if follow_host {
                                 restart_fallback(&mut fallback, &mut reassembler, &mut frozen_from);
                                 let target_h = follow_host_height(&monitors_list, active_monitor);
@@ -1414,6 +1421,18 @@ async fn run_session(
                                     .await;
                                 }
                             }
+                        }
+                        UiAction::SetAutoResolution(enable) => {
+                            auto_resolution = enable;
+                            let wanted = fallback.wanted(active_profile);
+                            if !enable && wanted != active_profile {
+                                diag::log!("client: automatic resolution turned off, back to {}p", wanted.height);
+                                restart_fallback(&mut fallback, &mut reassembler, &mut frozen_from);
+                                active_profile = wanted;
+                                profile_barrier = Some(hb_seq);
+                                let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile: wanted }).await;
+                            }
+                            notify_user_settings(&opts, follow_host, auto_resolution, wanted, audio_offset_ms);
                         }
                         UiAction::SetMonitor(monitor_index) => {
                             let monitor_index = requested_monitor(&monitors_list, monitor_index);
@@ -1482,7 +1501,7 @@ async fn run_session(
                                 diag::log!("client: audio offset {ms:+} ms");
                                 audio_offset_ms = ms;
                                 sink.set_audio_offset(ms);
-                                notify_user_settings(&opts, follow_host, fallback.wanted(active_profile), audio_offset_ms);
+                                notify_user_settings(&opts, follow_host, auto_resolution, fallback.wanted(active_profile), audio_offset_ms);
                             }
                         }
                         UiAction::SetEncoder(id) => {
@@ -1593,6 +1612,7 @@ async fn run_session(
                     available_codecs: available_codecs.clone(),
                     elapsed_secs: session_start.elapsed().as_secs(),
                     follow_host_resolution: follow_host,
+                    auto_resolution,
                     encoder_kbps,
                     network_sim: network_sim.current(),
                     host_encoders: host_caps.encoders.clone(),

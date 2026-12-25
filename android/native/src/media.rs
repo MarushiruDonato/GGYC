@@ -289,6 +289,9 @@ impl Media {
                 if previous.follow != p.follow || (picked && p.follow) {
                     actions.push_back(UiAction::SetFollowHostResolution(p.follow));
                 }
+                if previous.auto_resolution != p.auto_resolution {
+                    actions.push_back(UiAction::SetAutoResolution(p.auto_resolution));
+                }
                 if p.codec != previous.codec
                     && let Some(codec) = p.codec
                 {
@@ -538,6 +541,7 @@ mod tests {
             height: 1080,
             fps: 60,
             follow: true,
+            auto_resolution: true,
             quality: Quality::Standard,
             codec: None,
             audio: true,
@@ -654,6 +658,10 @@ mod tests {
         media.action(Action::Preset { preset, picked: false })?;
         assert_eq!(sink.poll_ui_action(), Some(UiAction::ChangeProfile(ProfileChange::fps(90))));
         assert_eq!(sink.poll_ui_action(), None, "跟随时不能改掉实际的高度");
+        preset.auto_resolution = false;
+        media.action(Action::Preset { preset, picked: false })?;
+        assert_eq!(sink.poll_ui_action(), Some(UiAction::SetAutoResolution(false)));
+        assert_eq!(sink.poll_ui_action(), None);
         // 关掉跟随就是选了固定的高度，和原来记着的相同也要发
         preset.follow = false;
         media.action(Action::Preset { preset, picked: false })?;
@@ -669,7 +677,7 @@ mod tests {
         let (media, mut sink) = sink();
         let action = |follow: bool, picked: &str| -> Action {
             serde_json::from_str(&format!(
-                r#"{{"kind":"preset","preset":{{"height":1080,"fps":60,"quality":"standard","follow":{follow},"latency":"low_latency","audio":true,"offset":0}}{picked}}}"#
+                r#"{{"kind":"preset","preset":{{"height":1080,"fps":60,"quality":"standard","follow":{follow},"auto_resolution":true,"latency":"low_latency","audio":true,"offset":0}}{picked}}}"#
             )).unwrap()
         };
         media.action(action(false, ""))?;

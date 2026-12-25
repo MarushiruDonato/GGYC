@@ -53,6 +53,16 @@ class ModelsTest {
         assertEquals(1440, requested.applyEdits(shown, shown.copy(follow = false)).height)
     }
 
+    @Test fun automaticResolutionIsOnUnlessTurnedOff() {
+        assertTrue(Preset.parse(obj("height" to 1080)).autoResolution)
+        val off = Preset(height = 2160, autoResolution = false)
+        assertEquals(off, Preset.parse(off.toJson()))
+        // 临时降档时关掉：只改这一项，记着的分辨率不变
+        val requested = Preset(height = 2160)
+        val shown = requested.negotiated(obj("profile" to obj("height" to 1440)))
+        assertEquals(off, requested.applyEdits(shown, shown.copy(autoResolution = false)))
+    }
+
     @Test fun pickingTheTemporarilyLoweredResolutionIsRemembered() {
         val requested = Preset(height = 2160)
         val shown = requested.negotiated(obj("profile" to obj("height" to 1440)))

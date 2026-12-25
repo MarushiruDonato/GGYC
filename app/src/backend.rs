@@ -1889,11 +1889,12 @@ impl Backend {
             let this = self.clone();
             stream_client::UserSettingsCallback(Arc::new(move |s: stream_client::UserSettings| {
                 diag::log!(
-                    "gui: remembering for device: follow={} {}p{} {:?} audio_offset={}",
-                    s.follow_host_resolution, s.height, s.fps, s.quality, s.audio_offset_ms
+                    "gui: remembering for device: follow={} auto_resolution={} {}p{} {:?} audio_offset={}",
+                    s.follow_host_resolution, s.auto_resolution, s.height, s.fps, s.quality, s.audio_offset_ms
                 );
                 this.remember_for_device(&id, |p| {
                     p.follow_host_resolution = s.follow_host_resolution;
+                    p.auto_resolution = s.auto_resolution;
                     if !s.follow_host_resolution {
                         p.height = s.height;
                     }
@@ -2019,6 +2020,7 @@ impl Backend {
                         show_present_row: cfg!(target_os = "macos"),
                         audio,
                         follow_host_resolution: preset.follow_host_resolution,
+                        auto_resolution: preset.auto_resolution,
                         latency_mode: preset.latency_mode,
                         audio_offset_ms: preset.audio_offset_ms,
                         on_user_settings: on_user_settings.clone(),

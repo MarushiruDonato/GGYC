@@ -93,7 +93,7 @@ impl VideoPipelineFactory for TestHost {
 fn connect(target: Value, control: bool) -> Request {
     serde_json::from_value(json!({"op":"start","id":11,"task":{
         "kind":"connect","name":"Android","target":target,"control":control,"codecs":["h264"],
-        "preset":{"height":1080,"fps":60,"quality":"standard","follow":false,"latency":"low_latency","audio":false,"offset":0}
+        "preset":{"height":1080,"fps":60,"quality":"standard","follow":false,"auto_resolution":true,"latency":"low_latency","audio":false,"offset":0}
     }})).unwrap()
 }
 

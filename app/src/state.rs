@@ -19,6 +19,9 @@ use stream_proto::{Codec, LatencyMode, Quality, VideoProfile};
 pub struct ConnectionPreset {
     #[serde(default = "default_true")]
     pub follow_host_resolution: bool,
+    /// 线路太差、画面出不来时，临时降低分辨率
+    #[serde(default = "default_true")]
+    pub auto_resolution: bool,
     #[serde(default = "default_height")]
     pub height: u16,
     #[serde(default = "default_fps")]
@@ -70,6 +73,7 @@ impl Default for ConnectionPreset {
     fn default() -> Self {
         Self {
             follow_host_resolution: true,
+            auto_resolution: true,
             height: 1080,
             fps: 60,
             quality: Quality::Standard,
@@ -627,6 +631,14 @@ mod tests {
         }
         assert_eq!(state.unpaired_ids.len(), 101);
         assert_eq!(state.unpaired_ids[0], host.to_string(), "未确认的撤销不能因超过 64 条被丢弃");
+    }
+
+    #[test]
+    fn automatic_resolution_is_on_for_settings_saved_before_it_existed() {
+        let old: ConnectionPreset = serde_json::from_str(r#"{"follow_host_resolution":false,"height":2160}"#).unwrap();
+        assert!(old.auto_resolution);
+        let off = ConnectionPreset { auto_resolution: false, ..old };
+        assert_eq!(serde_json::from_str::<ConnectionPreset>(&serde_json::to_string(&off).unwrap()).unwrap(), off);
     }
 
     #[test]
