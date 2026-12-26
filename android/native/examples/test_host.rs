@@ -2,6 +2,7 @@
 //! 不采集屏幕，不注入输入，局域网部分只监听回环地址。
 //!
 //! 用法：`test_host <素材目录> [端口] [--pair]`。素材由 `ios/scripts/test-host.sh` 生成。
+//! 身份默认是临时的，设了 `GGYC_TEST_IDENTITY` 就存在那个目录，重启后仍是同一台设备。
 //! 标准输出每行一条 JSON。`--pair` 会经公网信令生成配对码，并等已配对的设备打洞连入。
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -242,8 +243,9 @@ async fn main() -> Result<()> {
         hevc: Clip::open(&dir.join("v.hevc"), Codec::Hevc)?,
         audio: opus_packets(&dir.join("a.opus"))?,
     }));
-    let identity = tempfile::tempdir()?;
-    let store = Store::at(identity.path().to_owned())?;
+    let temporary = tempfile::tempdir()?;
+    let identity = std::env::var_os("GGYC_TEST_IDENTITY").map_or_else(|| temporary.path().to_owned(), PathBuf::from);
+    let store = Store::at(identity)?;
     if rest.iter().any(|a| a == "--pair") {
         let (store, host) = (store.clone(), host.clone());
         tokio::spawn(async move {
