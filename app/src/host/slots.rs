@@ -296,17 +296,26 @@ impl SessionLease {
     }
 
     pub fn testing(path: &str) -> bool {
-        match std::fs::File::open(path) {
-            Ok(file) => file.try_lock_shared().is_err(),
-            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-        }
+        Self::held(path).is_none_or(|kind| kind == libc::F_WRLCK)
     }
 
     pub(crate) fn busy(path: &str) -> bool {
-        match std::fs::OpenOptions::new().write(true).open(path) {
-            Ok(file) => file.try_lock().is_err(),
-            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-        }
+        Self::held(path).is_none_or(|kind| kind != libc::F_UNLCK)
+    }
+
+    /// 现在是哪种锁：没有、共享（会话）或独占（测试），查不到时为 `None`。
+    /// 只查询，不去试着加锁：传文件时每 100 毫秒查一次，试锁会让恰好这时连入的会话被拒绝。
+    fn held(path: &str) -> Option<libc::c_short> {
+        use std::os::fd::AsRawFd;
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) => return (e.kind() == std::io::ErrorKind::NotFound).then_some(libc::F_UNLCK),
+        };
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK;
+        lock.l_whence = libc::SEEK_SET as libc::c_short;
+        let ok = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) } == 0;
+        ok.then_some(lock.l_type)
     }
 }
 
@@ -344,6 +353,28 @@ mod tests {
             let t = SessionLease::test(&name).unwrap();
             assert_eq!(traffic(&name, false), Mode::Hold);
             drop(t);
+            // 一直查询也不会挡住会话和测试
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            traffic(&name, false);
+                        }
+                    });
+                }
+                // 同时在跑的别的测试启动子进程时，子进程会短暂带着这个文件，那一小段时间里都会被拒绝。
+                // 所以分成 50 批，看是不是到处都有拒绝
+                let refused = (0..50)
+                    .filter(|_| {
+                        (0..100)
+                            .filter(|_| SessionLease::session(&name).is_err() || SessionLease::test(&name).is_err())
+                            .count() > 0
+                    })
+                    .count();
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                assert!(refused < 25, "refused in {refused} of 50 batches");
+            });
             std::fs::remove_file(name).unwrap();
         }
     }
