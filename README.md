@@ -7,7 +7,7 @@
 <p align="center"><strong>低延迟、点对点直连、无需账号的远程桌面与文件传输工具。</strong></p>
 
 <p align="center">
-  当前发布 Windows 与 Android 版本；Mac 版已有源码，可自行构建体验。<br>
+  当前发布 Windows 与 Android 版本；Mac 和 iOS 版已有源码，可自行构建体验。<br>
   局域网直接连接，公网通过 NAT 打洞建立直连；画面、声音、键鼠、剪贴板和文件不经过媒体中继。
 </p>
 
@@ -43,8 +43,9 @@
 | Windows | 支持 | 支持 | 支持 | Windows 10 / 11 x64；被控端需要支持硬件编码的显卡 | 主要平台 |
 | macOS | 源码支持 | 源码支持 | 源码支持 | Apple 芯片 | 未发布，需自行构建 |
 | Android | 支持 | 不支持 | 支持 | Android 8.0 及以上 ARM64 设备 | 预览版 |
+| iOS / iPadOS | 源码支持 | 不支持 | 源码支持 | iOS / iPadOS 26.1 及以上 | 开发预览，未发布，需在 Mac 上自行构建 |
 
-Windows 安装包目前没有代码签名，SmartScreen 可能会弹出提示。Android 与 Windows 的安装说明见[使用说明](docs/usage.md)；Mac 自行构建与权限说明见 [macOS 说明](docs/macos.md)。
+Windows 安装包目前没有代码签名，SmartScreen 可能会弹出提示。Android 与 Windows 的安装说明见[使用说明](docs/usage.md)；Mac 自行构建与权限说明见 [macOS 说明](docs/macos.md)；iOS 的构建与安装见 [iOS 说明](ios/README.md)。
 
 ## 核心能力
 
@@ -92,20 +93,22 @@ GG远程 主要使用 Rust 开发，桌面界面基于 GPUI。仓库按职责拆
 | `media-mac` | Mac 采集、VideoToolbox 编解码、Metal 显示、输入与剪贴板 |
 | `file-transfer` | 文件浏览、传输协议、任务队列、续传与校验 |
 | `file-session` | 桌面与 Android 共用的文件连接和任务会话 |
-| `android` | Android 应用与 Rust 原生层 |
+| `android` | Android 应用，以及与 iOS 共用的 Rust 原生层 |
+| `ios` | iOS / iPadOS 应用 |
 | `diag` / `netsim` / `native` | 诊断日志、弱网模拟、自建 GStreamer 插件及 Mac 原生组件 |
 
 构建入口：
 
 - Windows 与 macOS：见[从源码构建](docs/building.md)
 - Android：见 [Android 说明](android/README.md)
+- iOS：见 [iOS 说明](ios/README.md)，只能在 Mac 上编译
 - Mac 更新与远程恢复设计：见 [macOS 更新说明](docs/macos-updates.md)
 
 项目包含协议、码率控制、文件传输和媒体管线的单元测试，并提供弱网模拟与合成测试图，可在不采集真实桌面的情况下验证串流链路。优化以实验和实测为准：先证明有收益再改代码，只处理实际出现过的问题。
 
 ## 已知限制
 
-- Android 目前只作主控端，一次保持一个远程会话。
+- Android 和 iOS 目前只作主控端，一次保持一个远程会话。
 - Mac 版尚未发布正式安装包，需自行从源码构建；其被控端退出应用后停止监听，目前没有登录前服务、后台保活或自动更新恢复。
 - 剪贴板同步支持已配对的 Windows 设备及 Mac 源码版，内容限文本和图片，不支持直接复制文件本身。
 - 文件传输要求两端更新到支持该功能的版本，并开启被控或屏幕共享；删除不进回收站或废纸篓。

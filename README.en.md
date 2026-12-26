@@ -7,7 +7,7 @@
 <p align="center"><strong>A low-latency, peer-to-peer remote desktop and file transfer tool. No account required.</strong></p>
 
 <p align="center">
-  Currently released for Windows and Android; the Mac version exists in source and can be built by hand.<br>
+  Currently released for Windows and Android; the Mac and iOS versions exist in source and can be built by hand.<br>
   Direct connection on LAN, NAT hole punching over the internet; video, audio, input, clipboard and files never go through a media relay.
 </p>
 
@@ -43,8 +43,9 @@ Windows and Android are the released versions, available from [Releases](https:/
 | Windows | Yes | Yes | Yes | Windows 10 / 11 x64; the host needs a GPU with hardware encoding | Primary platform |
 | macOS | From source | From source | From source | Apple silicon | Not released; build it yourself |
 | Android | Yes | No | Yes | Android 8.0+, ARM64 | Preview |
+| iOS / iPadOS | From source | No | From source | iOS / iPadOS 26.1+ | Development preview, not released; build it yourself on a Mac |
 
-The Windows installer is not code-signed yet, so SmartScreen may show a warning. Installation notes for Windows and Android are in the [usage guide](docs/usage.en.md); Mac build and permission notes are in the [macOS notes](docs/macos.en.md).
+The Windows installer is not code-signed yet, so SmartScreen may show a warning. Installation notes for Windows and Android are in the [usage guide](docs/usage.en.md); Mac build and permission notes are in the [macOS notes](docs/macos.en.md); iOS build and install notes are in the [iOS notes](ios/README.md) (Chinese).
 
 ## Core capabilities
 
@@ -92,20 +93,22 @@ GG Remote is written mainly in Rust, with a GPUI desktop interface. The reposito
 | `media-mac` | Mac capture, VideoToolbox encode/decode, Metal display, input and clipboard |
 | `file-transfer` | File browsing, transfer protocol, task queue, resume and verification |
 | `file-session` | File connection and task session shared by desktop and Android |
-| `android` | Android app and Rust native layer |
+| `android` | Android app, and the Rust native layer shared with iOS |
+| `ios` | iOS / iPadOS app |
 | `diag` / `netsim` / `native` | Diagnostic logging, weak-network simulation, custom GStreamer plugins and Mac native components |
 
 Build entry points:
 
 - Windows and macOS: see [Build from source](docs/building.en.md)
 - Android: see the [Android notes](android/README.en.md)
+- iOS: see the [iOS notes](ios/README.md) (Chinese); builds only on a Mac
 - Mac update and remote recovery design: see [macOS update notes](docs/macos-updates.en.md)
 
 The project includes unit tests for the protocol, bitrate control, file transfer and media pipeline, plus weak-network simulation and synthetic test patterns, so the streaming path can be verified without capturing a real desktop. Optimization is driven by experiment and measurement: prove the gain first, then change the code; only fix problems that actually occur.
 
 ## Known limitations
 
-- Android is controller-only for now, with one remote session at a time.
+- Android and iOS are controller-only for now, with one remote session at a time.
 - The Mac version has no official installer yet and must be built from source. Its host stops listening when the app quits; there is no pre-login service, background keep-alive or automatic update recovery yet.
 - Clipboard sync works between paired Windows devices and the Mac source build, for text and images only; copying files themselves is not supported.
 - File transfer requires both ends on a version that supports it, with hosting or screen sharing enabled. Deletions do not go to the Recycle Bin or Trash.
