@@ -10,7 +10,6 @@ fn main() {
     println!("cargo:rerun-if-changed=../native/mac-host/GGMacClipboard.h");
     println!("cargo:rerun-if-changed=../native/mac-host/GGMacClipboard.m");
     println!("cargo:rerun-if-changed=../native/mac-presenter/ggyc_mac_presenter.m");
-    println!("cargo:rerun-if-changed=../native/mac-presenter/ggyc_video.h");
     println!("cargo:rerun-if-changed=../native/mac-presenter/GGSessionView.h");
     println!("cargo:rerun-if-changed=../native/mac-presenter/GGSessionView.m");
     println!("cargo:rerun-if-changed=../native/mac-presenter/GGStatusItem.m");
