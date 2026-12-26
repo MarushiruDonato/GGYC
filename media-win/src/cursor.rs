@@ -2,11 +2,15 @@
 //!
 //! 控制端在本地绘制光标时，主机不再把光标画进视频，而是把形状单独发过去；
 //! 控制时跟着控制端自己的鼠标走，观看时使用主机发送的远端位置。
+//!
+//! **大号光标要另外藏起来**：光标显示出来超过 64 像素时显卡画不了，系统会直接画进桌面。
+//! 系统服务（SYSTEM 身份）截屏去不掉它，控制端就会看到两个鼠标；A 再连 B 时每多一台就多一个。
+//! 这时在会话期间用放大镜接口让系统不画光标（见 [`HiddenCursor`]），形状和显隐仍然读得到。
 
 use std::{
     mem::size_of,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -16,7 +20,7 @@ use stream_host::{CursorPositionSender, CursorUpdate};
 use stream_proto::{CursorShape, SystemCursor};
 use tokio::sync::mpsc;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, POINT},
+    Foundation::{CloseHandle, ERROR_NO_TOKEN, GetLastError, POINT},
     Graphics::Gdi::{
         BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
         GetObjectW, HBITMAP, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, ReleaseDC,
@@ -30,6 +34,7 @@ use windows_sys::Win32::{
     },
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+        Magnification::{MagInitialize, MagShowSystemCursor},
         WindowsAndMessaging::{
             CURSORINFO, GetCursorInfo, GetIconInfo, GetSystemMetrics, HCURSOR, ICONINFO, LoadCursorW,
             SM_CXCURSOR,
@@ -42,6 +47,8 @@ const CURSOR_SHOWING: u32 = 0x1;
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
 /// 仅观看时每秒最多下发约 60 次位置，停下即不再发送。
 const POSITION_INTERVAL: Duration = Duration::from_millis(16);
+/// 显卡能单独画的光标最大边长（像素），更大的由系统直接画进桌面。
+const MAX_HARDWARE_CURSOR_PX: u32 = 64;
 
 /// 把一张位图读成自上而下的 32 位 BGRA 像素。
 fn read_bitmap(hbm: HBITMAP) -> Option<(usize, usize, Vec<u8>)> {
@@ -142,13 +149,15 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// 系统设置里的"鼠标指针大小"：32 是默认大小，每调大一档加 16。
-/// 系统服务的代理自己的注册表里没有用户的设置，要读登录用户的。
-fn cursor_base_size() -> u32 {
+/// 另外返回本进程是不是系统服务的代理：它自己的注册表里没有用户的设置，要读登录用户的。
+fn cursor_base_size() -> (u32, bool) {
     unsafe {
         let (mut session, mut token) = (0, std::ptr::null_mut());
         // 只有 SYSTEM 身份取得到登录用户的令牌
         if ProcessIdToSessionId(std::process::id(), &mut session) == 0 || WTSQueryUserToken(session, &mut token) == 0 {
-            return read_cursor_base_size(HKEY_CURRENT_USER);
+            // 有权限取、只是没人登录（停在登录界面）时报的是这个错
+            let as_service = GetLastError() == ERROR_NO_TOKEN;
+            return (read_cursor_base_size(HKEY_CURRENT_USER), as_service);
         }
         let mut size = 32;
         if ImpersonateLoggedOnUser(token) != 0 {
@@ -161,7 +170,7 @@ fn cursor_base_size() -> u32 {
             }
         }
         CloseHandle(token);
-        size
+        (size, true)
     }
 }
 
@@ -188,13 +197,8 @@ pub fn displayed_cursor_px(base_size: u32, dpi: u32) -> u32 {
     (base_size * dpi.max(96) + 48) / 96
 }
 
-/// 系统实际把光标位图放大到百分之多少来显示。
-///
-/// `GetIconInfo` 给出的位图不包含"鼠标指针大小"设置和显示器缩放带来的放大
-/// （例如指针大小第 2 档、显示器 175% 缩放时位图是 48 像素，实际显示 84 像素），
-/// 控制端要按这个比例放大才和主机上看到的一样大。
-fn cursor_scale_percent(pos: POINT, base: u32) -> u16 {
-    let nominal = unsafe { GetSystemMetrics(SM_CXCURSOR) }.max(1) as u32;
+/// 光标在 `pos` 处实际显示的宽度（物理像素）。
+fn cursor_px_at(pos: POINT, base: u32) -> u32 {
     let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
     unsafe {
         let monitor = MonitorFromPoint(pos, MONITOR_DEFAULTTONEAREST);
@@ -202,8 +206,74 @@ fn cursor_scale_percent(pos: POINT, base: u32) -> u16 {
             dpi_x = 96;
         }
     }
-    let percent = displayed_cursor_px(base, dpi_x) * 100 / nominal;
-    percent.clamp(25, 1600) as u16
+    displayed_cursor_px(base, dpi_x)
+}
+
+/// 系统是不是把光标直接画进桌面。`px` 是标准光标的显示宽度，`custom` 是自定义光标的位图边长（标准光标为 0）：
+/// 自定义光标不跟着指针大小的设置走，例如本机正在远程的另一台电脑传来的大光标。
+fn drawn_into_desktop(px: u32, custom: u32) -> bool {
+    px.max(custom) > MAX_HARDWARE_CURSOR_PX
+}
+
+/// 系统实际把光标位图放大到百分之多少来显示，`px` 是实际显示的宽度。
+///
+/// `GetIconInfo` 给出的位图不包含"鼠标指针大小"设置和显示器缩放带来的放大
+/// （例如指针大小第 2 档、显示器 175% 缩放时位图是 48 像素，实际显示 84 像素），
+/// 控制端要按这个比例放大才和主机上看到的一样大。
+fn cursor_scale_percent(px: u32) -> u16 {
+    let nominal = unsafe { GetSystemMetrics(SM_CXCURSOR) }.max(1) as u32;
+    (px * 100 / nominal).clamp(25, 1600) as u16
+}
+
+/// 现在有几路会话要把光标藏起来。
+static HIDING: Mutex<usize> = Mutex::new(0);
+
+/// 让系统画或不画光标，返回是否成功。所有桌面（包括锁屏）共用这个状态，进程结束时系统会自己恢复。
+fn draw_system_cursor(draw: bool) -> bool {
+    // 整个进程只初始化一次，也不释放：释放一次就全部失效，别的会话再也藏不住
+    static READY: AtomicBool = AtomicBool::new(false);
+    unsafe {
+        if !READY.load(Ordering::Relaxed) && MagInitialize() != 0 {
+            READY.store(true, Ordering::Relaxed);
+        }
+        MagShowSystemCursor(draw.into()) != 0
+    }
+}
+
+/// 多一路会话要藏光标：第一路才真的藏。
+fn hide_for_one_more(hiding: &mut usize, draw: impl FnOnce(bool) -> bool) {
+    if *hiding == 0 {
+        if draw(false) {
+            diag::log!("cursor: oversized system cursor hidden while a controller draws it");
+        } else {
+            diag::warn!("host: cannot hide the oversized system cursor, controllers may see two");
+        }
+    }
+    *hiding += 1;
+}
+
+/// 少一路会话要藏光标：最后一路走了才恢复。
+fn show_for_one_less(hiding: &mut usize, draw: impl FnOnce(bool) -> bool) {
+    *hiding -= 1;
+    if *hiding == 0 && !draw(true) {
+        diag::warn!("host: cannot restore the system cursor");
+    }
+}
+
+/// 存在期间系统不画光标，坐在这台电脑前的人也看不到。最后一个丢弃后恢复。
+struct HiddenCursor(());
+
+impl HiddenCursor {
+    fn new() -> Self {
+        hide_for_one_more(&mut HIDING.lock().unwrap_or_else(|e| e.into_inner()), draw_system_cursor);
+        Self(())
+    }
+}
+
+impl Drop for HiddenCursor {
+    fn drop(&mut self) {
+        show_for_one_less(&mut HIDING.lock().unwrap_or_else(|e| e.into_inner()), draw_system_cursor);
+    }
 }
 
 /// 单色光标重新描一遍时用的放大倍数：先放大这么多倍，在大图上把轮廓磨圆，再缩到实际显示的大小。
@@ -435,10 +505,12 @@ pub fn watch_cursor(
     let spawned = std::thread::Builder::new()
         .name("ggyc-cursor-watch".into())
         .spawn(move || {
-            let mut base = cursor_base_size();
+            let (mut base, mut as_service) = cursor_base_size();
+            let mut hidden: Option<HiddenCursor> = None;
             let mut sampled = std::time::Instant::now();
             let mut last_handle: usize = 0;
             let mut last_scale: u16 = 0;
+            let mut custom_px = 0;
             let mut last_showing: Option<bool> = None;
             let mut next_position = std::time::Instant::now();
             while !thread_stop.load(Ordering::Relaxed) {
@@ -464,10 +536,11 @@ pub fn watch_cursor(
                     let handle = ci.hCursor as usize;
                     // 光标移到缩放比例不同的显示器上时，句柄不变但显示大小变了，也要重发
                     if sampled.elapsed() >= Duration::from_secs(2) {
-                        base = cursor_base_size();
+                        (base, as_service) = cursor_base_size();
                         sampled = std::time::Instant::now();
                     }
-                    let scale = cursor_scale_percent(ci.ptScreenPos, base);
+                    let px = cursor_px_at(ci.ptScreenPos, base);
+                    let scale = cursor_scale_percent(px);
                     if showing
                         && handle != 0
                         && (handle != last_handle || scale != last_scale)
@@ -475,6 +548,7 @@ pub fn watch_cursor(
                     {
                         shape.scale_percent = scale;
                         shape.system = identify_system_cursor(ci.hCursor);
+                        custom_px = if shape.system.is_some() { 0 } else { u32::from(shape.width.max(shape.height)) };
                         if monochrome {
                             shape = smooth_monochrome(&shape);
                         }
@@ -483,6 +557,9 @@ pub fn watch_cursor(
                         if tx.blocking_send(CursorUpdate::Shape(shape)).is_err() {
                             return;
                         }
+                    }
+                    if (as_service && drawn_into_desktop(px, custom_px)) != hidden.is_some() {
+                        hidden = hidden.is_none().then(HiddenCursor::new);
                     }
                     if last_showing != Some(showing) {
                         last_showing = Some(showing);
@@ -504,6 +581,63 @@ pub fn watch_cursor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_cursors_are_the_ones_drawn_into_the_desktop() {
+        assert!(!drawn_into_desktop(displayed_cursor_px(32, 168), 0)); // 默认大小，175% 缩放
+        assert!(drawn_into_desktop(displayed_cursor_px(48, 168), 0)); // 第 2 档，175% 缩放
+        assert!(drawn_into_desktop(32, 84)); // 远程的另一台电脑传来的大光标
+        assert!(!drawn_into_desktop(32, 48));
+    }
+
+    #[test]
+    fn cursor_is_restored_only_after_the_last_session() {
+        let (mut hiding, calls) = (0, std::cell::RefCell::new(Vec::new()));
+        let draw = |on| {
+            calls.borrow_mut().push(on);
+            true
+        };
+        hide_for_one_more(&mut hiding, draw);
+        hide_for_one_more(&mut hiding, draw);
+        show_for_one_less(&mut hiding, draw);
+        assert_eq!(*calls.borrow(), [false]);
+        show_for_one_less(&mut hiding, draw);
+        assert_eq!(*calls.borrow(), [false, true]);
+    }
+
+    /// 只保证接口调得通、发给控制端的形状和显隐照样读得到。画面里还有没有光标要靠截屏看。
+    #[test]
+    #[ignore = "会让本机的鼠标指针消失约 1 秒"]
+    fn hidden_cursor_is_still_readable() {
+        // 每路会话各有一个线程，前一个退出后，后一个仍要藏得住
+        for _ in 0..2 {
+            let ok = std::thread::spawn(|| (draw_system_cursor(false), draw_system_cursor(true))).join().unwrap();
+            assert_eq!(ok, (true, true));
+        }
+        let read = || unsafe {
+            let mut ci: CURSORINFO = std::mem::zeroed();
+            ci.cbSize = size_of::<CURSORINFO>() as u32;
+            (GetCursorInfo(&mut ci) != 0).then_some((ci.flags, ci.hCursor as usize))
+        };
+        // 有人正在用这台电脑时指针会变形状，打字时会消失：等它显示出来再试，前后一致的那次才算
+        let mut tried = 0;
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(100));
+            let before = read();
+            if before.is_none_or(|(flags, _)| flags != CURSOR_SHOWING) {
+                continue;
+            }
+            tried += 1;
+            let hidden = HiddenCursor::new();
+            std::thread::sleep(Duration::from_millis(50));
+            let during = read();
+            drop(hidden);
+            if during == before {
+                return;
+            }
+        }
+        panic!("试了 {tried} 次都没读到原来的光标；0 次说明指针一直没显示，动一下鼠标再跑");
+    }
 
     fn px(v: u8) -> [u8; 4] {
         [v, v, v, 0]
@@ -546,7 +680,7 @@ mod tests {
         assert_eq!(displayed_cursor_px(32, 96), 32); // 默认大小，100% 缩放
         assert_eq!(displayed_cursor_px(32, 144), 48); // 默认大小，150% 缩放
         assert_eq!(displayed_cursor_px(48, 168), 84); // 第 2 档，175% 缩放
-        assert!((16..=512).contains(&cursor_base_size()));
+        assert!((16..=512).contains(&cursor_base_size().0));
     }
 
     /// 单色光标按主机上的显示大小重新生成：尺寸、热点跟着放大，边缘出现半透明的过渡像素。
