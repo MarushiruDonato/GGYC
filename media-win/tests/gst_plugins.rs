@@ -5,9 +5,6 @@ use std::path::PathBuf;
 use gstreamer::prelude::*;
 
 fn resolve_plugin_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("GGYC_GST_PLUGIN_DIR") {
-        return PathBuf::from(dir);
-    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("media-win should live under workspace root")

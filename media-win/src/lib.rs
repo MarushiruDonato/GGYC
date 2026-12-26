@@ -418,9 +418,7 @@ fn start_pipeline(pipeline: &gstreamer::Pipeline) -> anyhow::Result<()> {
 
 #[cfg(test)]
 fn test_plugin_dir() -> PathBuf {
-    std::env::var_os("GGYC_GST_PLUGIN_DIR").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../native/build/plugins")
-    })
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../native/build/plugins")
 }
 
 #[cfg(test)]

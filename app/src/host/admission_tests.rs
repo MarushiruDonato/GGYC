@@ -64,7 +64,7 @@ fn test_lease(host: &Hooks, name: &str) -> String {
 }
 
 fn local_files() -> Files {
-    Files::Local(Arc::new(file_transfer::FileServer::new(|| false)))
+    Files::Local(Arc::new(file_transfer::FileServer::default()))
 }
 
 fn file_host(hooks: &Hooks) -> Arc<FileHost> {

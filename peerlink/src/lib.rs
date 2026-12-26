@@ -39,14 +39,11 @@ pub fn host_name() -> String {
 }
 
 /// 让本进程忽略系统代理设置：打洞用的 UDP 本来就不经过 HTTP 代理，而地址查询请求
-/// 走代理时常常失败。设置了环境变量 `GGYC_USE_PROXY` 时什么都不做。
+/// 走代理时常常失败。
 ///
 /// # Safety
 /// 修改环境变量，必须在创建任何其他线程之前调用。
 pub unsafe fn ignore_system_proxy() {
-    if std::env::var_os("GGYC_USE_PROXY").is_some() {
-        return;
-    }
     for var in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
         // SAFETY: 由调用方保证此时没有其他线程。
         unsafe { std::env::remove_var(var) };

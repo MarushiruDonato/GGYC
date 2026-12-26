@@ -39,11 +39,10 @@ impl Drop for Dir {
     }
 }
 
-/// 一台“对方电脑”：可以锁屏、断线，也可以限制每条流能传多少字节后卡住。
+/// 一台“对方电脑”：可以断线，也可以限制每条流能传多少字节后卡住。
 #[derive(Clone)]
 struct Peer {
     server: Arc<FileServer>,
-    locked: Arc<AtomicBool>,
     link: Arc<Mutex<tokio_util::sync::CancellationToken>>,
     /// 所有流合计还能传的字节数，用完就卡住
     budget: Arc<AtomicU64>,
@@ -51,11 +50,8 @@ struct Peer {
 
 impl Peer {
     fn new() -> Self {
-        let locked = Arc::new(AtomicBool::new(false));
-        let flag = locked.clone();
         Self {
-            server: Arc::new(FileServer::new(move || flag.load(Ordering::Relaxed))),
-            locked,
+            server: Arc::default(),
             link: Arc::default(),
             budget: Arc::new(AtomicU64::new(u64::MAX)),
         }
@@ -481,38 +477,16 @@ async fn compressible_files_use_less_bandwidth() {
     }
 }
 
-/// 锁屏后：已经开始的任务能继续（断线重连也行），浏览和新任务不行，也不能借旧任务读别的文件。
+/// 任务只能碰登记的范围。
 #[tokio::test(flavor = "multi_thread")]
-async fn a_locked_peer_only_continues_known_tasks() {
+async fn a_task_cannot_leave_its_registered_root() {
     let dir = Dir::new();
-    let (src, dst) = (dir.sub("src"), dir.sub("dst"));
-    std::fs::write(src.join("a.bin"), data(4_000_000, 1)).unwrap();
+    let src = dir.sub("src");
+    std::fs::write(src.join("a.bin"), b"a").unwrap();
     std::fs::write(src.join("secret"), b"x").unwrap();
-    let peer = Peer::new();
-    let (q, _) = queue();
-    peer.budget.store(1_000_000, Ordering::SeqCst);
-    q.set_remote(Some(peer.remote()));
-    q.add(Direction::Download, vec![item(&src.join("a.bin"))], dst.to_str().unwrap());
-    until("预算用完", || peer.budget.load(Ordering::SeqCst) < 20_000).await;
-    peer.locked.store(true, Ordering::Relaxed);
-    peer.disconnect();
-    wait_state(&q, TaskState::Interrupted).await;
-    peer.budget.store(u64::MAX, Ordering::SeqCst);
-    let remote = peer.remote();
-    q.set_remote(Some(remote.clone()));
-    q.resume_all();
-    wait_state(&q, TaskState::Done).await;
-
-    let path = src.to_str().unwrap();
-    assert_eq!(remote.list(path).await.unwrap_err().code, Code::Locked);
-    assert_eq!(remote.mkdir(path, "x").await.unwrap_err().code, Code::Locked);
-    let root = TaskRoot::Read { path: path.into() };
-    assert_eq!(remote.begin("new", root.clone()).await.unwrap_err().code, Code::Locked);
-
-    peer.locked.store(false, Ordering::Relaxed);
+    let remote = Peer::new().remote();
     remote.begin("t", TaskRoot::Read { path: src.join("a.bin").to_str().unwrap().into() }).await.unwrap();
-    peer.locked.store(true, Ordering::Relaxed);
-    assert_eq!(remote.begin("t", root).await.unwrap_err().code, Code::Locked);
+    assert!(remote.walk("t", src.join("a.bin").to_str().unwrap()).await.is_ok());
     for outside in [src.join("secret"), src.join("a.bin/../secret"), src.clone()] {
         assert_eq!(remote.walk("t", outside.to_str().unwrap()).await.unwrap_err().code, Code::Denied);
     }
@@ -722,19 +696,6 @@ async fn removing_stays_inside_what_was_named() {
     assert_eq!((out.done, out.failed), (3, 4), "{out:?}");
     assert_eq!(visible(&home), ["留下"]);
     assert_eq!(std::fs::read(kept.join("important.txt")).unwrap(), b"keep");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_locked_peer_refuses_to_change_files() {
-    let dir = Dir::new();
-    let (peer, home) = (Peer::new(), dir.sub("home"));
-    let (remote, home_s) = (peer.remote(), home.to_str().unwrap());
-    std::fs::write(home.join("a"), b"a").unwrap();
-    peer.locked.store(true, Ordering::Relaxed);
-    assert_eq!(remote.rename(home_s, "a", "b").await.unwrap_err().code, Code::Locked);
-    assert_eq!(remote.remove(home_s, names(&["a"])).await.unwrap_err().code, Code::Locked);
-    assert_eq!(remote.copy(home_s, names(&["a"]), home_s).await.unwrap_err().code, Code::Locked);
-    assert_eq!(visible(&home), ["a"]);
 }
 
 #[test]

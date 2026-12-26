@@ -1,6 +1,6 @@
 //! 被主控端访问的一方：处理一条流上的一个操作。以登录用户的身份运行，能访问什么由系统决定。
 //!
-//! 锁屏以后不能浏览，也不能开始新任务；锁屏前登记过的任务可以继续，但不能超出登记的范围。
+//! 传输前先登记任务，之后的读写都不能超出登记的范围。
 
 use std::{collections::HashMap, path::Path, sync::atomic::AtomicBool};
 
@@ -15,25 +15,12 @@ use crate::{
 /// 最多记住这么多个任务，超出时忘掉最早的。
 const MAX_TASKS: usize = 4096;
 
+#[derive(Default)]
 pub struct FileServer {
     tasks: Mutex<(u64, HashMap<String, (u64, TaskRoot)>)>,
-    locked: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl FileServer {
-    /// `locked` 返回现在是否锁屏，每个操作都会问一次。
-    pub fn new(locked: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        Self { tasks: Mutex::default(), locked: Box::new(locked) }
-    }
-
-    fn unlocked(&self) -> Reply<()> {
-        if (self.locked)() {
-            Err(Failure::new(Code::Locked, "对方电脑已锁屏，解锁后才能浏览文件或开始新任务"))
-        } else {
-            Ok(())
-        }
-    }
-
     fn begin(&self, task: String, root: TaskRoot) -> Reply<()> {
         match &root {
             TaskRoot::Read { path } => drop(fs::abs_path(path)?),
@@ -46,7 +33,6 @@ impl FileServer {
         if tasks.1.get(&task).is_some_and(|(_, known)| *known == root) {
             return Ok(());
         }
-        self.unlocked()?;
         if tasks.1.len() >= MAX_TASKS
             && let Some(oldest) = tasks.1.iter().min_by_key(|(_, (at, _))| *at).map(|(id, _)| id.clone())
         {
@@ -109,39 +95,20 @@ impl FileServer {
         match request {
             Request::Hello { .. } => answer(&mut tx, blocking(|| Ok(fs::places())).await).await,
             Request::List { path } => {
-                let listed = match self.unlocked() {
-                    Ok(()) => blocking(move || fs::listing(&fs::abs_path(&path)?)).await,
-                    Err(e) => Err(e),
-                };
-                send_entries(&mut tx, listed).await
+                send_entries(&mut tx, blocking(move || fs::listing(&fs::abs_path(&path)?)).await).await
             }
             Request::Mkdir { parent, name } => {
-                let made = match self.unlocked() {
-                    Ok(()) => blocking(move || fs::mkdir(&fs::abs_path(&parent)?, &name)).await,
-                    Err(e) => Err(e),
-                };
+                let made = blocking(move || fs::mkdir(&fs::abs_path(&parent)?, &name)).await;
                 answer(&mut tx, made.map(|p| p.to_string_lossy().into_owned())).await
             }
             Request::Rename { dir, name, to } => {
-                let renamed = match self.unlocked() {
-                    Ok(()) => blocking(move || fs::rename(&fs::abs_path(&dir)?, &name, &to)).await,
-                    Err(e) => Err(e),
-                };
-                answer(&mut tx, renamed).await
+                answer(&mut tx, blocking(move || fs::rename(&fs::abs_path(&dir)?, &name, &to)).await).await
             }
             Request::Remove { dir, names } => {
-                let removed = match self.unlocked() {
-                    Ok(()) => blocking(move || Ok(fs::remove(&fs::abs_path(&dir)?, &names))).await,
-                    Err(e) => Err(e),
-                };
-                answer(&mut tx, removed).await
+                answer(&mut tx, blocking(move || Ok(fs::remove(&fs::abs_path(&dir)?, &names))).await).await
             }
             Request::Copy { dir, names, to } => {
-                let copied = match self.unlocked() {
-                    Ok(()) => fs::copy_until_dropped(dir, names, to, ()).await,
-                    Err(e) => Err(e),
-                };
-                answer(&mut tx, copied).await
+                answer(&mut tx, fs::copy_until_dropped(dir, names, to, ()).await).await
             }
             Request::Begin { task, root } => answer(&mut tx, self.begin(task, root).map(|()| fs::user())).await,
             Request::Walk { task, path } => {

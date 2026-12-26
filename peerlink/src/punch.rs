@@ -541,15 +541,13 @@ where
     let mut early: Option<Signal> = None;
     let mut signal_reader = crate::net::FrameReader::new(rx);
     let mut dialed_v6 = false;
-    // GGYC_FORCE_V6：同一个局域网里也走 IPv6（本机自测这条路径用），所以不加会先连上的局域网路径
-    let force_v6 = std::env::var_os("GGYC_FORCE_V6").is_some();
     match (socket6, my_v6, peer.v6) {
-        (Some(socket6), Some(_), Some(peer_v6)) if !try_lan || peer.all_paths || force_v6 => {
+        (Some(socket6), Some(_), Some(peer_v6)) if !try_lan || peer.all_paths => {
             report.stage = "IPv6 direct";
             let started = Instant::now();
             let lan = peer.lan_direct();
             let mut paths = Vec::new();
-            if let Some(socket) = lan_socket.filter(|_| try_lan && !force_v6 && !lan.is_empty()) {
+            if let Some(socket) = lan_socket.filter(|_| try_lan && !lan.is_empty()) {
                 paths.push(DirectPath { socket: socket.into_std()?, targets: lan, after: Duration::ZERO });
             }
             let after = if paths.is_empty() { Duration::ZERO } else { V6_LAN_DELAY };

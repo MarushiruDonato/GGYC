@@ -541,9 +541,9 @@ mod tests {
         assert!(alphas.iter().any(|&a| a > 0 && a < 255), "斜边应该有半透明的过渡像素");
     }
 
-    /// 把系统自带的反色箭头按 150% 生成出来存成文件，人工看效果用（文件不存在就跳过）。
+    /// 系统自带的反色箭头按 150% 生成（光标文件不存在就跳过）。
     #[test]
-    fn dumps_inverted_arrow_preview() {
+    fn smooths_the_system_inverted_arrow() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{IMAGE_CURSOR, LR_LOADFROMFILE, LoadImageW};
         let path = wide("C:\\Windows\\Cursors\\arrow_i.cur");
         let handle = unsafe { LoadImageW(std::ptr::null_mut(), path.as_ptr(), IMAGE_CURSOR, 32, 32, LR_LOADFROMFILE) };
@@ -555,14 +555,6 @@ mod tests {
         shape.scale_percent = 150;
         let out = smooth_monochrome(&shape);
         assert_eq!((out.width, out.height), (48, 48));
-        if let Ok(dir) = std::env::var("GGYC_CURSOR_DUMP") {
-            let mut data = vec![out.width as u8, out.height as u8];
-            data.extend_from_slice(&out.rgba);
-            std::fs::write(std::path::Path::new(&dir).join("cursor-smooth.bin"), data).unwrap();
-            let mut data = vec![shape.width as u8, shape.height as u8];
-            data.extend_from_slice(&shape.rgba);
-            std::fs::write(std::path::Path::new(&dir).join("cursor-raw.bin"), data).unwrap();
-        }
     }
 
     /// 标准光标都认得出来，而且各不相同。

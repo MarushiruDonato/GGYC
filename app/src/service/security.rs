@@ -213,26 +213,34 @@ impl MachineDir {
     }
 }
 
-fn protect_children(dir: &Path, depth: usize) -> Result<()> {
+fn protect_children(dir: &Path, depth: usize, in_logs: bool) -> Result<()> {
     if depth > 8 {
         bail!("服务目录层数异常");
     }
     for item in std::fs::read_dir(dir)? {
-        let item = item?;
-        let path = item.path();
-        if item.file_type()?.is_dir() {
-            let _guard = secure(&path, true, PRIVATE_DIR_SDDL, false)?;
-            protect_children(&path, depth + 1)?;
-        } else {
-            let policy = if depth == 0 && item.file_name() == "host-id" {
-                HOST_ID_SDDL
-            } else {
-                SECRET_SDDL
-            };
-            secure(&path, false, policy, false)?;
+        let result = protect_child(&item?, depth, in_logs);
+        // 服务只新建日志，不读里面已有的文件。用户在这里打包日志留下的文件不该让服务起不来。
+        if !in_logs {
+            result?;
         }
     }
     Ok(())
+}
+
+fn protect_child(item: &std::fs::DirEntry, depth: usize, in_logs: bool) -> Result<()> {
+    let path = item.path();
+    if item.file_type()?.is_dir() {
+        let _guard = secure(&path, true, PRIVATE_DIR_SDDL, false)?;
+        let logs = depth == 0 && item.file_name() == "logs";
+        protect_children(&path, depth + 1, in_logs || logs)
+    } else {
+        let policy = if depth == 0 && item.file_name() == "host-id" {
+            HOST_ID_SDDL
+        } else {
+            SECRET_SDDL
+        };
+        secure(&path, false, policy, false).map(drop)
+    }
 }
 
 pub(super) fn prepare(dir: &Path) -> Result<MachineDir> {
@@ -249,7 +257,7 @@ pub(super) fn prepare(dir: &Path) -> Result<MachineDir> {
             .with_context(|| format!("无法创建 {}", dir.display()));
     }
     let guard = secure(dir, true, DIR_SDDL, false)?;
-    protect_children(dir, 0)?;
+    protect_children(dir, 0, false)?;
     Ok(MachineDir {
         _guard: guard,
         path: dir.to_owned(),
@@ -291,6 +299,9 @@ mod tests {
         let err = secure(&link, false, SECRET_SDDL, false).unwrap_err();
         assert!(err.to_string().contains("拒绝使用链接"), "{err:#}");
         assert_eq!(std::fs::read(&file).unwrap(), b"test");
+        // 日志目录里有不合格的文件时跳过，别处照样拒绝
+        assert!(protect_children(&root, 0, false).is_err());
+        protect_children(&root, 1, true).unwrap();
         std::fs::remove_file(link).unwrap();
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(root).unwrap();

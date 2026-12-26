@@ -2,7 +2,6 @@
 //! 再静默运行安装包完成升级。
 //!
 //! 只在窗口程序里跑：启动后过一会儿查一次，之后每天查一次；“关于”页可以手动查。
-//! 用户在 `GGYC_NO_UPDATE_CHECK` 设了值时完全不联网检查。
 //!
 //! 升级流程：下载到 `%TEMP%\ggyc-update`，核对发布时附带的 `.sha256`，然后以
 //! `/SILENT /LaunchApp=1` 运行安装包（会弹 UAC），状态变成 [`UpdateStatus::Launched`]，界面随即退出。
@@ -271,10 +270,6 @@ impl UpdateChecker {
         let status = Arc::new(Mutex::new(UpdateStatus::NotChecked));
         // 当前 Release 与 Atom 回退都只提供 Inno Setup，不能让 Mac 下载、执行 .exe。
         if !cfg!(target_os = "windows") {
-            return Self { status, commands: None };
-        }
-        if std::env::var_os("GGYC_NO_UPDATE_CHECK").is_some() {
-            diag::log!("update: disabled by GGYC_NO_UPDATE_CHECK");
             return Self { status, commands: None };
         }
         let (tx, rx) = mpsc::unbounded_channel();

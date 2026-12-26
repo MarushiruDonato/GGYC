@@ -17,10 +17,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// 日志目录里最多保留这么多个文件，超出的删最旧的。
-const KEEP_FILES: usize = 30;
-/// 超过这么久没写过的日志删掉。
-const KEEP_AGE: Duration = Duration::from_secs(14 * 24 * 3600);
+/// 日志保留这么多天，更久没写过的删掉。
+pub const KEEP_DAYS: u64 = 7;
+const KEEP_AGE: Duration = Duration::from_secs(KEEP_DAYS * 24 * 3600);
 /// 整个日志目录最多占这么大，超出从最旧的删起。
 const MAX_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
 /// 单个文件写到这么大就换一个新文件接着写（GUI 常驻托盘，一开好几天，不换的话一个文件会无限变大）。
@@ -198,15 +197,25 @@ pub fn current_path() -> Option<PathBuf> {
     LOG.get().and_then(|log| log.with_current(|c| c.path.clone()))
 }
 
-/// 清理日志目录：超过 [`KEEP_AGE`] 没写过的删掉，再从最旧的删起，直到不超过 [`KEEP_FILES`] 个、
-/// 总共不超过 [`MAX_TOTAL_BYTES`]。正在写的文件 `keep` 不删。
+/// 目录里的日志现在占多少字节，和 [`prune`] 一样只看 `.log`。没有权限读取时报错。
+pub fn dir_size(dir: &Path) -> io::Result<u64> {
+    let logs = std::fs::read_dir(dir)?.flatten().filter(|e| is_log(&e.path()));
+    Ok(logs.filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
+}
+
+fn is_log(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "log")
+}
+
+/// 清理日志目录：超过 [`KEEP_DAYS`] 天没写过的删掉，再从最旧的删起，直到总共不超过 [`MAX_TOTAL_BYTES`]。
+/// 正在写的文件 `keep` 不删。
 fn prune(dir: &Path, keep: &Path, now: SystemTime) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut logs: Vec<(PathBuf, u64, SystemTime)> = entries
         .flatten()
         .filter_map(|e| {
             let path = e.path();
-            if path.extension().is_none_or(|ext| ext != "log") || path == keep {
+            if !is_log(&path) || path == keep {
                 return None;
             }
             let meta = e.metadata().ok()?;
@@ -218,18 +227,17 @@ fn prune(dir: &Path, keep: &Path, now: SystemTime) {
     }
 }
 
-/// 从 (路径, 大小, 最后写入时间) 里挑出要删的；`kept_bytes` 是正在写的文件的大小（它占一个名额）。
+/// 从 (路径, 大小, 最后写入时间) 里挑出要删的；`kept_bytes` 是正在写的文件的大小。
 fn pick_for_removal(logs: &mut Vec<(PathBuf, u64, SystemTime)>, now: SystemTime, kept_bytes: u64) -> Vec<PathBuf> {
     // 新的在前
     logs.sort_by_key(|log| std::cmp::Reverse(log.2));
     let mut remove = Vec::new();
-    let (mut count, mut total) = (1usize, kept_bytes);
+    let mut total = kept_bytes;
     for (path, len, modified) in logs.drain(..) {
         let old = now.duration_since(modified).is_ok_and(|age| age > KEEP_AGE);
-        if old || count >= KEEP_FILES || total.saturating_add(len) > MAX_TOTAL_BYTES {
+        if old || total.saturating_add(len) > MAX_TOTAL_BYTES {
             remove.push(path);
         } else {
-            count += 1;
             total += len;
         }
     }
@@ -466,18 +474,16 @@ mod tests {
     }
 
     #[test]
-    fn prune_keeps_recent_files_within_count_and_size() {
+    fn prune_keeps_a_week_of_files_within_the_size_limit() {
         let now = UNIX_EPOCH + Duration::from_secs(1_000 * 24 * 3600);
         let day = Duration::from_secs(24 * 3600);
         let entry = |name: &str, len: u64, age: Duration| (PathBuf::from(name), len, now - age);
         // 太旧的删
-        let mut logs = vec![entry("fresh.log", 10, day), entry("stale.log", 10, day * 15)];
+        let mut logs = vec![entry("fresh.log", 10, day), entry("edge.log", 10, day * 7), entry("stale.log", 10, day * 7 + PRUNE_EVERY)];
         assert_eq!(pick_for_removal(&mut logs, now, 0), vec![PathBuf::from("stale.log")]);
-        // 超过个数：正在写的占一个名额，留最新的 KEEP_FILES - 1 个
-        let mut logs: Vec<_> = (0..40).map(|i| entry(&format!("{i}.log"), 1, Duration::from_secs(i))).collect();
-        let removed = pick_for_removal(&mut logs, now, 0);
-        assert_eq!(removed.len(), 40 - (KEEP_FILES - 1));
-        assert!(removed.contains(&PathBuf::from("39.log")) && !removed.contains(&PathBuf::from("0.log")));
+        // 一周内的不管有多少个都留着
+        let mut logs: Vec<_> = (0..500).map(|i| entry(&format!("{i}.log"), 1, Duration::from_secs(i))).collect();
+        assert!(pick_for_removal(&mut logs, now, 0).is_empty());
         // 超过总大小：从旧的删起
         let big = MAX_TOTAL_BYTES / 3;
         let mut logs = vec![entry("a.log", big, day), entry("b.log", big, day * 2), entry("c.log", big, day * 3)];
@@ -554,16 +560,18 @@ mod tests {
         let (path, file) = create_unique(&dir, "first").unwrap();
         assert_eq!(path, dir.join("first-1.log"));
         assert_eq!(std::fs::read(old).unwrap(), b"keep");
-        for i in 0..KEEP_FILES {
-            std::fs::write(dir.join(format!("old{i}.log")), b"x").unwrap();
-        }
+        let stale = dir.join("stale.log");
+        std::fs::write(&stale, b"x").unwrap();
+        File::options().write(true).open(&stale).unwrap().set_modified(SystemTime::now() - KEEP_AGE - PRUNE_EVERY).unwrap();
         let log = Log {
             dir: dir.clone(), role: "test".to_owned(), started: Instant::now(),
             current: Mutex::new(Current { file, path, written: MAX_FILE_BYTES, budget: Budget::default() }),
         };
         append_line(&log, Level::Info, "next");
         assert_eq!(std::fs::read(&log.current.lock().unwrap().path).unwrap(), b"next");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEEP_FILES);
+        assert!(!stale.exists() && dir.join("first.log").exists());
+        std::fs::write(dir.join("packed.zip"), b"not a log").unwrap();
+        assert_eq!(dir_size(&dir).unwrap(), 8, "keep + next");
         drop(log);
         std::fs::remove_dir_all(dir).unwrap();
     }

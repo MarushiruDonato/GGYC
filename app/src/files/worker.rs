@@ -26,33 +26,12 @@ use windows_sys::Win32::{
     },
 };
 
-/// 没有连接后再留这么久：锁屏期间断线重连时，进程还记得哪些任务是锁屏前开始的。
+/// 没有连接后再留这么久，断线重连时不用重新启动。
 const LINGER: Duration = Duration::from_secs(30 * 60);
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
-}
-
-/// 当前会话是不是锁屏了。问不到时按锁屏处理。
-pub(crate) fn session_locked() -> bool {
-    use windows_sys::Win32::System::RemoteDesktop::{
-        WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
-    };
-    const UNLOCKED: i32 = 1;
-    unsafe {
-        let (mut buf, mut len) = (null_mut(), 0);
-        if WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut buf, &mut len) == 0 {
-            diag::warn!("files: cannot query session lock state ({})", GetLastError());
-            return true;
-        }
-        let info = &*(buf as *const WTSINFOEXW);
-        let unlocked = len as usize >= size_of::<WTSINFOEXW>()
-            && info.Level == 1
-            && info.Data.WTSInfoExLevel1.SessionFlags == UNLOCKED;
-        WTSFreeMemory(buf.cast());
-        !unlocked
-    }
 }
 
 /// `ggyc.exe file-worker` 的主函数，由启动它的进程结束。
@@ -64,12 +43,7 @@ pub(crate) fn run(pipe: &str, parent: u32) -> Result<()> {
 }
 
 async fn serve(pipe: &str, parent: u32) -> Result<()> {
-    // 开发机锁着屏也能跑测试；正式版没有这个开关
-    #[cfg(debug_assertions)]
-    let locked = if std::env::var_os("GGYC_TEST_UNLOCKED").is_some() { || false } else { session_locked };
-    #[cfg(not(debug_assertions))]
-    let locked = session_locked;
-    let server = Arc::new(FileServer::new(locked));
+    let server = Arc::new(FileServer::default());
     let acl = if media_win::input::is_elevated() {
         "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
     } else {
