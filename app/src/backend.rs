@@ -497,8 +497,6 @@ impl Backend {
             #[cfg(target_os = "windows")]
             agent_ask: Mutex::new(None),
             signal: Arc::new(tokio::sync::Mutex::new(None)),
-            #[cfg(target_os = "windows")]
-            files: Default::default(),
             paths: Default::default(),
             version: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         });
