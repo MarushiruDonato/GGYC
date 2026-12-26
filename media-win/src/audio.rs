@@ -10,6 +10,11 @@
 //! [`process_loopback_supported`] 为 false，由界面另做兜底。
 //! 控制端不能被控制（手机）时声音不可能绕回来，连同远程声音一起传：手机 → A → B 时也听得到 B。
 //! 这时仍走进程环回（排除 [`SYSTEM_PID`]），和平时是同一条采集路径，只差排除的进程。
+//!
+//! **采集时垫一路静音**：进程环回在系统从安静到突然出声时会停约 45 ms，并丢掉开头约 30 ms，通知声这类
+//! 短促的声音听着就是失真的（2026-12-26 实测，加大缓冲没用）。声音引擎一直有东西在播就只丢 0～10 ms，
+//! 见 [`play_silence`]。普通环回不丢，但只采得到默认播放设备，走别的设备的声音会没有。
+//!
 //! 2026-12-09 试过 5 ms 一帧：整条声音链路只快约 5 ms，音质（频谱偏差）略差，包数翻倍，已改回。
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -54,6 +59,8 @@ pub struct WinAudioCapture {
     pipeline: gst::Pipeline,
     /// 采集时排除了哪个进程播放的声音（退回普通环回时为 None）
     excluding: Option<u32>,
+    /// 见 [`play_silence`]
+    silence: Option<gst::Pipeline>,
 }
 
 impl WinAudioCapture {
@@ -67,6 +74,12 @@ impl WinAudioCapture {
             .then(|| if relay_playback { SYSTEM_PID } else { playback_pid() });
         let (mut capture, excluding) = select_loopback(target, |source| Self::start_with(source, tx.clone()))?;
         capture.excluding = excluding;
+        // 普通环回自己会垫静音
+        if excluding.is_some() {
+            capture.silence = play_silence()
+                .inspect_err(|err| diag::warn!("host-audio: short sounds may lose their beginning: {err:#}"))
+                .ok();
+        }
         Ok(capture)
     }
 
@@ -122,7 +135,7 @@ impl WinAudioCapture {
         }
 
         crate::start_pipeline(&pipeline).context("启动系统声音采集失败")?;
-        Ok(Self { pipeline, excluding: None })
+        Ok(Self { pipeline, excluding: None, silence: None })
     }
 
     /// 采集时排除了哪个进程播放的声音；退回普通环回（可能回声）时为 None。
@@ -159,7 +172,50 @@ fn select_loopback<T>(target: Option<u32>, mut launch: impl FnMut(&str) -> Resul
 impl Drop for WinAudioCapture {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
+        if let Some(silence) = &self.silence {
+            let _ = silence.set_state(gst::State::Null);
+        }
     }
+}
+
+/// 在默认播放设备上一直播放静音，让声音引擎不进入空闲。
+fn play_silence() -> Result<gst::Pipeline> {
+    const CHUNK: gst::ClockTime = gst::ClockTime::from_mseconds(100);
+    let pipeline = gst::parse::launch(&format!(
+        "appsrc name=src format=time max-bytes=1 \
+         caps=audio/x-raw,format=F32LE,rate={AUDIO_SAMPLE_RATE},channels={AUDIO_CHANNELS},layout=interleaved ! \
+         audioconvert ! audioresample ! wasapi2sink"
+    ))?
+    .downcast::<gst::Pipeline>()
+    .map_err(|_| anyhow::anyhow!("launch 结果不是 GstPipeline"))?;
+    let src = pipeline
+        .by_name("src")
+        .and_then(|src| src.downcast::<gst_app::AppSrc>().ok())
+        .context("找不到音频 appsrc")?;
+    let mut pts = gst::ClockTime::ZERO;
+    src.set_callbacks(
+        gst_app::AppSrcCallbacks::builder()
+            .need_data(move |src, _| {
+                let samples = CHUNK.mseconds() * u64::from(AUDIO_SAMPLE_RATE / 1000 * AUDIO_CHANNELS);
+                let mut buffer = gst::Buffer::from_slice(vec![0u8; samples as usize * size_of::<f32>()]);
+                let timing = buffer.get_mut().expect("刚建的缓冲没有别的引用");
+                timing.set_pts(pts);
+                timing.set_duration(CHUNK);
+                pts += CHUNK;
+                let _ = src.push_buffer(buffer);
+            })
+            .build(),
+    );
+    if let Some(bus) = pipeline.bus() {
+        bus.set_sync_handler(|_, msg| {
+            if let gst::MessageView::Error(e) = msg.view() {
+                diag::warn!("host-audio: silence stopped, short sounds may lose their beginning: {}", e.error());
+            }
+            gst::BusSyncReply::Drop
+        });
+    }
+    crate::start_pipeline(&pipeline).context("启动静音播放失败")?;
+    Ok(pipeline)
 }
 
 #[cfg(test)]
@@ -177,6 +233,82 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let capture = WinAudioCapture::start(tx, false).unwrap();
         assert_eq!(capture.excluding(), Some(std::process::id()));
+    }
+
+    /// 解码收到的全部 Opus 帧，得到单声道采样。
+    fn decode(rx: &mut mpsc::Receiver<Bytes>) -> Vec<f64> {
+        let decoder = gst::parse::launch(
+            "appsrc name=in format=time caps=audio/x-opus,channel-mapping-family=0,rate=48000,channels=2 ! \
+             opusdec ! audioconvert ! audio/x-raw,format=F32LE,channels=1,rate=48000 ! appsink name=out sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let input = decoder.by_name("in").unwrap().downcast::<gst_app::AppSrc>().unwrap();
+        let output = decoder.by_name("out").unwrap().downcast::<gst_app::AppSink>().unwrap();
+        decoder.set_state(gst::State::Playing).unwrap();
+        for index in 0u64.. {
+            let Ok(packet) = rx.try_recv() else { break };
+            let mut buffer = gst::Buffer::from_slice(packet);
+            buffer.get_mut().unwrap().set_pts(gst::ClockTime::from_mseconds(index * u64::from(AUDIO_FRAME_MS)));
+            input.push_buffer(buffer).unwrap();
+        }
+        input.end_of_stream().unwrap();
+        let mut samples = Vec::new();
+        while let Ok(sample) = output.pull_sample() {
+            let map = sample.buffer().unwrap().map_readable().unwrap();
+            samples.extend(map.chunks(4).map(|b| f64::from(f32::from_le_bytes(b.try_into().unwrap()))));
+        }
+        decoder.set_state(gst::State::Null).unwrap();
+        samples
+    }
+
+    /// 从安静到突然出声（通知声就是这样）时，开头不能丢。
+    #[test]
+    #[ignore = "需要播放设备，会播放几声很轻的短音，运行时不要有别的声音"]
+    fn short_sounds_keep_their_beginning() {
+        gst::init().unwrap();
+        // 用系统播放通知声的那套接口：自己建的 GStreamer 管线会先播一点静音，测不出问题
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn PlaySoundW(sound: *const u8, module: *const u8, flags: u32) -> i32;
+        }
+        const SND_MEMORY: u32 = 4;
+        // 一声 200 ms，后面接静音：停止播放时最后几毫秒可能播不出来，不算采集丢的
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36u32 + 28_800).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        wav.extend([48_000u32, 96_000].map(u32::to_le_bytes).concat());
+        wav.extend(b"\x02\0\x10\0data");
+        wav.extend(28_800u32.to_le_bytes());
+        for i in 0..14_400u32 {
+            let v = if i < 9_600 { (std::f32::consts::TAU * i as f32 / 48.0).sin() * 327.0 } else { 0.0 };
+            wav.extend((v as i16).to_le_bytes());
+        }
+        // 返回各声采到的毫秒数
+        let lengths = |start: &dyn Fn(mpsc::Sender<Bytes>) -> Result<WinAudioCapture>| {
+            let (tx, mut rx) = mpsc::channel(1024);
+            let capture = start(tx).unwrap();
+            for _ in 0..4 {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                assert_ne!(unsafe { PlaySoundW(wav.as_ptr(), std::ptr::null(), SND_MEMORY) }, 0);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(capture);
+            let loud: Vec<bool> =
+                decode(&mut rx).chunks(48).map(|ms| ms.iter().any(|s| s.abs() > 0.004)).collect();
+            loud.split(|on| !on).map(<[bool]>::len).filter(|ms| *ms > 20).collect::<Vec<_>>()
+        };
+        let process = format!("{LOOPBACK} loopback-mode=exclude-process-tree loopback-target-pid={SYSTEM_PID}");
+        let old = lengths(&|tx| WinAudioCapture::start_with(&process, tx));
+        // 声音是本进程播的，按转发来采才不会被排除。平时静音在被排除的进程里播，效果一样（2026-12-26 单独测过），
+        // 这里测不到：子进程的声音也会被一起排除
+        let new = lengths(&|tx| WinAudioCapture::start(tx, true));
+        eprintln!("captured ms of 200: without silence {old:?}, now {new:?}");
+        assert!(old.iter().any(|ms| *ms < 185), "不垫静音也没丢，这次测不出来：可能有别的程序正在播放或采集声音 {old:?}");
+        // 垫了静音仍可能丢 10 ms
+        assert!(new.len() == 4 && new.iter().all(|ms| *ms >= 188), "{new:?}");
     }
 
     /// 本进程播放很轻的 1 kHz 声音（约 -46 dB）：平时要排除掉，转发给手机时要采到。
@@ -199,29 +331,7 @@ mod tests {
             let capture = WinAudioCapture::start(tx, relay).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(1200));
             drop(capture);
-            let decoder = gst::parse::launch(
-                "appsrc name=in format=time caps=audio/x-opus,channel-mapping-family=0,rate=48000,channels=2 ! \
-                 opusdec ! audioconvert ! audio/x-raw,format=F32LE,channels=1,rate=48000 ! appsink name=out sync=false",
-            )
-            .unwrap()
-            .downcast::<gst::Pipeline>()
-            .unwrap();
-            let input = decoder.by_name("in").unwrap().downcast::<gst_app::AppSrc>().unwrap();
-            let output = decoder.by_name("out").unwrap().downcast::<gst_app::AppSink>().unwrap();
-            decoder.set_state(gst::State::Playing).unwrap();
-            for index in 0u64.. {
-                let Ok(packet) = rx.try_recv() else { break };
-                let mut buffer = gst::Buffer::from_slice(packet);
-                buffer.get_mut().unwrap().set_pts(gst::ClockTime::from_mseconds(index * u64::from(AUDIO_FRAME_MS)));
-                input.push_buffer(buffer).unwrap();
-            }
-            input.end_of_stream().unwrap();
-            let mut samples = Vec::new();
-            while let Ok(sample) = output.pull_sample() {
-                let map = sample.buffer().unwrap().map_readable().unwrap();
-                samples.extend(map.chunks(4).map(|b| f64::from(f32::from_le_bytes(b.try_into().unwrap()))));
-            }
-            decoder.set_state(gst::State::Null).unwrap();
+            let samples = decode(&mut rx);
             // 只看 1 kHz 的幅度，用户同时在放别的声音也不容易误判
             let (mut re, mut im) = (0.0, 0.0);
             for (i, s) in samples.iter().enumerate() {
