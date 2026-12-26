@@ -306,7 +306,7 @@ mod macos_impl {
 
             let (tx, rx) = stream_client::input_channel();
             let input_tx = Box::into_raw(Box::new(tx));
-            let (focus_handle, clip_session) = super::clipboard::MacClientClipboardSession::new_pair();
+            let (focus_handle, clip_session) = super::clipboard::MacClientClipboardSession::new_pair(&window.peer.lock().unwrap());
             let focus_ctx = Box::into_raw(Box::new(focus_handle));
             unsafe {
                 pwp_set_input_callback(presenter, Some(input_trampoline), input_tx as *mut c_void);

@@ -2340,6 +2340,14 @@ PWP_EXPORT void pwp_set_input_callback(void *handle, GgycInputCallback cb, void 
     p->input_cb = cb;
     p->input_ctx = ctx;
     pthread_mutex_unlock(&p->action_lock);
+    if (cb) {
+        // 窗口在连接时就已经有焦点，不会再有通知，这里补发一次
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (p->window.isKeyWindow) {
+                [p emitFocus:1];
+            }
+        });
+    }
 }
 
 // 注册窗口焦点回调（在主线程、持 action_lock 调用）。传 NULL 注销，返回后不会再有回调。

@@ -17,6 +17,8 @@ use stream_proto::{
 
 pub(super) struct Presenter {
     pub(super) raw: *mut c_void,
+    /// 剪贴板用来区分设备，见 [`MacSessionHandle::set_peer`]
+    pub(super) peer: Mutex<String>,
     stage: Mutex<SessionStage>,
     stats: OnceLock<Box<dyn Fn(StatsMode) + Send + Sync>>,
     moved: OnceLock<Box<dyn Fn(f32) + Send + Sync>>,
@@ -73,14 +75,15 @@ impl MacSessionHandle {
             bail!("Metal 展示器 FFI 结构不匹配");
         }
         gst::init().context("GStreamer 初始化失败")?;
-        let title = CString::new(title).unwrap_or_else(|_| CString::new("GG远程").unwrap());
+        let c_title = CString::new(title).unwrap_or_else(|_| CString::new("GG远程").unwrap());
         let (w, h) = size.unwrap_or_default();
-        let raw = unsafe { pwp_create(sync.into(), 2, title.as_ptr(), w, h, control.into()) };
+        let raw = unsafe { pwp_create(sync.into(), 2, c_title.as_ptr(), w, h, control.into()) };
         if raw.is_null() {
             bail!("创建 Metal 渲染窗口失败: {}", last_pwp_error());
         }
         let handle = Self(Arc::new(Presenter {
             raw,
+            peer: Mutex::new(title.to_owned()),
             stage: Mutex::new(stage.clone()),
             stats: OnceLock::new(),
             moved: OnceLock::new(),
@@ -90,6 +93,11 @@ impl MacSessionHandle {
         handle.0.update(json!({"audio": audio}));
         handle.set_stage(stage);
         Ok(handle)
+    }
+
+    /// 握手核实过的设备 ID，在 `attach_sink` 之前设置。不设时用窗口标题。
+    pub fn set_peer(&self, id: &str) {
+        *self.0.peer.lock().unwrap() = id.to_owned();
     }
 
     pub fn attach_sink(&self) -> Result<MacVideoSink> {

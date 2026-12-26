@@ -1974,6 +1974,10 @@ impl Backend {
                 ConnectAttempt::Connected(link) => {
                     #[cfg(any(target_os = "windows", target_os = "macos"))]
                     self.offer_file_transfer(&handle, link.peer_id);
+                    #[cfg(target_os = "macos")]
+                    if let Some(id) = link.peer_id {
+                        handle.set_peer(&id.to_string());
+                    }
                     let starting = match &link.notice {
                         Some(notice) => {
                             self.set_banner(notice.clone());
