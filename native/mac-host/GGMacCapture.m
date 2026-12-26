@@ -110,7 +110,8 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
 
 @interface GGMacCapture : NSObject <SCStreamDelegate, SCStreamOutput> {
 @public
-    dispatch_queue_t queue, encodeQueue;
+    // gateQueue only waits for the network gate, so encodeQueue is never held up by it.
+    dispatch_queue_t queue, gateQueue, encodeQueue;
     GGStreamParams params;
     GGFrameHandler handler;
     GGAudioHandler audioHandler;
@@ -128,6 +129,11 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     dispatch_source_t timer, videoDeadline;
     CVPixelBufferRef latest;
     uint64_t frameNumber;
+    // Number of encoder rebuilds. Written on encodeQueue while queue waits, read on both.
+    uint32_t encoderEpoch;
+    // Submissions are numbered on queue. The rest describes the last encoded frame, on encodeQueue.
+    uint64_t submitted, encodedOrder, encodedKeyOrder;
+    uint32_t encodedEpoch;
     double latestTime, lastSubmitted, lastAccessCheck, lastKey;
     double nextVideoTime, statsSince;
     uint32_t fresh, idle, coalesced, busy, refreshes, encoded, vtDrops, keyframes;
@@ -321,6 +327,7 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
             if (self->diagnostic) self->diagnostic("compact refresh unavailable, using regular IDR");
             return;
         }
+        self->encoderEpoch++;
         VTCompressionSessionInvalidate(previous);
         CFRelease(previous);
     });
@@ -357,10 +364,13 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
         // A requested refresh still has to reach the receiver.
         if (requestedKey) forceKey = YES;
     }
-    if (pending && latest) {
-        if (params.test) [self submit:latest captured:latestTime];
-        else [self drainDesktop];
-    }
+    [self submitPending];
+}
+
+- (void)submitPending {
+    if (!pending || !latest) return;
+    if (params.test) [self submit:latest captured:latestTime];
+    else [self drainDesktop];
 }
 
 // A display at 144 Hz does not divide evenly into 60 Hz. Keep only the newest
@@ -393,6 +403,10 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
 // EncodeFrame. Keep that call off the SCStream queue and replace waiting
 // frames with the most recent surface instead of accumulating latency.
 - (void)submit:(CVPixelBufferRef)image captured:(double)captured {
+    [self submit:image captured:captured gated:YES];
+}
+
+- (void)submit:(CVPixelBufferRef)image captured:(double)captured gated:(BOOL)gated {
     if (closed || failed) return;
     if (inFlight >= (lowLatency ? 1 : 2)) {
         pending = YES;
@@ -408,14 +422,47 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     forceKey = NO;
     ++inFlight;
     CVPixelBufferRetain(image);
+    uint32_t epoch = encoderEpoch;
+    uint64_t order = ++submitted;
+    if (!gated) {
+        [self encode:image captured:captured options:options requestedKey:requestedKey epoch:epoch order:order];
+        return;
+    }
+    dispatch_async(gateQueue, ^{
+        if (self->gateWait) self->gateWait(self->context);
+        [self encode:image captured:captured options:options requestedKey:requestedKey epoch:epoch order:order];
+    });
+}
+
+- (void)encode:(CVPixelBufferRef)image captured:(double)captured options:(NSDictionary *)options
+  requestedKey:(BOOL)requestedKey epoch:(uint32_t)epoch order:(uint64_t)order {
     dispatch_async(encodeQueue, ^{
         @autoreleasepool {
-            if (self->gateWait) self->gateWait(self->context);
-            if (self->closed || self->failed) {
+            // A frame that waited at the gate while the encoder was rebuilt is stale. Encoding it
+            // would add an extra IDR right before the requested one, so send the newest instead.
+            // This slot has already waited: the replacement must not queue at the gate again, or
+            // repeated requests on a congested link would hold back every frame until the session
+            // is considered stalled.
+            // The replacement overtakes a frame still waiting at the gate. That one is stale too:
+            // its picture is older, and the keyframe it asked for has usually been sent already.
+            BOOL stale = epoch != self->encoderEpoch || order < self->encodedOrder;
+            // After a rebuild the next frame is a keyframe anyway.
+            BOOL keyLost = requestedKey && epoch == self->encoderEpoch && order > self->encodedKeyOrder;
+            if (stale || self->closed || self->failed) {
                 CVPixelBufferRelease(image);
-                dispatch_async(self->queue, ^{ --self->inFlight; });
+                dispatch_async(self->queue, ^{
+                    --self->inFlight;
+                    if (stale && keyLost) self->forceKey = YES;
+                    if (stale && self->latest) {
+                        [self submit:self->latest captured:MAX(captured, self->latestTime) gated:NO];
+                    }
+                });
                 return;
             }
+            // The first frame of a new encoder is always a keyframe.
+            if (requestedKey || epoch != self->encodedEpoch) self->encodedKeyOrder = order;
+            self->encodedOrder = order;
+            self->encodedEpoch = epoch;
             double sent = CACurrentMediaTime();
             uint32_t captureUs = micros(sent - captured);
             CMTime pts = CMTimeMakeWithSeconds(sent, 1000000);
@@ -683,6 +730,8 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
         }
         if (self->latest) { CVPixelBufferRelease(self->latest); self->latest = NULL; }
     });
+    // The caller has already opened the gate. Frames leaving it still go to encodeQueue.
+    dispatch_sync(gateQueue, ^{});
     // No new submissions after closed. Drain existing submissions before
     // invalidation. Late callbacks only observe closed on the first queue.
     dispatch_sync(encodeQueue, ^{
@@ -714,6 +763,8 @@ void *gg_capture_create(const GGStreamParams *params, GGFrameHandler handler, GG
     @autoreleasepool {
         GGMacCapture *capture = [GGMacCapture new];
         capture->queue = dispatch_queue_create("ggyc.capture", dispatch_queue_attr_make_with_qos_class(
+                                             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        capture->gateQueue = dispatch_queue_create("ggyc.gate", dispatch_queue_attr_make_with_qos_class(
                                              DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         capture->encodeQueue = dispatch_queue_create("ggyc.encode", dispatch_queue_attr_make_with_qos_class(
                                              DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));

@@ -688,6 +688,155 @@ mod tests {
         }
     }
 
+    /// 闸门关着时，调码率和请求关键帧都不能跟着等；放行后先出来的就是请求的关键帧。
+    #[test]
+    #[ignore = "需要硬件编码器"]
+    fn a_held_frame_does_not_block_the_session() {
+        for &codec in hardware_codecs() {
+            let cfg = CaptureConfig {
+                source: CaptureSource::Test,
+                profile: VideoProfile { codec, height: 1080, ..Default::default() },
+                wan_initial_kbps: Some(3_200),
+                ..Default::default()
+            };
+            let (tx, mut rx) = mpsc::channel(64);
+            let pipeline = MacPipelineFactory::default().create(&cfg, tx).unwrap();
+            assert!(next_frame(&mut rx, false).is_keyframe);
+            let gate = pipeline.frame_gate().unwrap();
+            let start = Instant::now();
+            while !gate.set_hold(true) {
+                assert!(start.elapsed() < Duration::from_secs(2), "no frame reached the gate");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let start = Instant::now();
+            pipeline.set_bitrate_kbps(2_000).unwrap();
+            pipeline.force_keyframe().unwrap();
+            pipeline.set_bitrate_kbps(1_800).unwrap();
+            let took = start.elapsed();
+            assert!(took < Duration::from_millis(300), "session blocked for {took:?}");
+            std::thread::sleep(Duration::from_millis(100));
+            while rx.try_recv().is_ok() {}
+            gate.set_hold(false);
+            assert!(next_frame(&mut rx, false).is_keyframe);
+            let keys = (0..20).filter(|_| next_frame(&mut rx, false).is_keyframe).count();
+            assert_eq!(keys, 0, "{codec:?}: extra keyframes after the requested one");
+            // 关着闸时也能停下
+            while !gate.set_hold(true) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let start = Instant::now();
+            drop(pipeline);
+            assert!(start.elapsed() < Duration::from_millis(500));
+        }
+    }
+
+    /// 线路一直堵着、对方又反复请求关键帧时，仍要每秒放出一帧，否则会话会被当成采集停顿而断开。
+    #[test]
+    #[ignore = "需要硬件编码器"]
+    fn a_congested_link_still_gets_a_frame_every_second() {
+        for (height, request_ms) in [(1080, 150), (1080, 900), (2160, 400)] {
+            let cfg = CaptureConfig {
+                source: CaptureSource::Test,
+                profile: VideoProfile { codec: Codec::H264, height, ..Default::default() },
+                wan_initial_kbps: Some(3_200),
+                ..Default::default()
+            };
+            let (tx, mut rx) = mpsc::channel(64);
+            let pipeline = MacPipelineFactory::default().create(&cfg, tx).unwrap();
+            next_frame(&mut rx, false);
+            let gate = pipeline.frame_gate().unwrap();
+            gate.set_hold(true);
+            let start = Instant::now();
+            let (mut last, mut requested) = (start, start);
+            let (mut frames, mut longest) = (0, Duration::ZERO);
+            while start.elapsed() < Duration::from_millis(4_500) {
+                if requested.elapsed() >= Duration::from_millis(request_ms) {
+                    requested = Instant::now();
+                    pipeline.force_keyframe().unwrap();
+                }
+                while let Ok(PipelineEvent::Frame(_)) = rx.try_recv() {
+                    longest = longest.max(last.elapsed());
+                    last = Instant::now();
+                    frames += 1;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            longest = longest.max(last.elapsed());
+            eprintln!("{height}p request every {request_ms} ms: frames={frames} longest gap={longest:?}");
+            assert!(longest < Duration::from_millis(1_500), "no frame for {longest:?}");
+            // 闸门仍然要起作用
+            assert!(frames <= 9, "{frames} frames passed a closed gate");
+        }
+    }
+
+    /// 闸门一直没开、画面等到超时才放行：请求一次关键帧也只能出一张，排在后面的旧画面不能再补一张。
+    #[test]
+    #[ignore = "需要硬件编码器"]
+    fn a_request_on_a_congested_link_makes_one_keyframe() {
+        for &codec in hardware_codecs() {
+            let cfg = CaptureConfig {
+                source: CaptureSource::Test,
+                profile: VideoProfile { codec, height: 1080, ..Default::default() },
+                wan_initial_kbps: Some(3_200),
+                ..Default::default()
+            };
+            let (tx, mut rx) = mpsc::channel(64);
+            let pipeline = MacPipelineFactory::default().create(&cfg, tx).unwrap();
+            assert!(next_frame(&mut rx, false).is_keyframe);
+            let gate = pipeline.frame_gate().unwrap();
+            let start = Instant::now();
+            while !gate.set_hold(true) {
+                assert!(start.elapsed() < Duration::from_secs(2), "no frame reached the gate");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // 只有一帧在等时请求，关键帧才会排在它后面
+            pipeline.force_keyframe().unwrap();
+            let start = Instant::now();
+            let (mut frames, mut keys) = (0, 0);
+            while start.elapsed() < Duration::from_millis(3_500) {
+                while let Ok(PipelineEvent::Frame(frame)) = rx.try_recv() {
+                    frames += 1;
+                    keys += usize::from(frame.is_keyframe);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(frames >= 3, "{codec:?}: only {frames} frames");
+            assert_eq!(keys, 1, "{codec:?}: keyframes in {frames} frames");
+        }
+    }
+
+    /// 等待期间请求了两次关键帧，放行后也只出一张。
+    #[test]
+    #[ignore = "需要硬件编码器"]
+    fn a_repeated_request_while_held_makes_one_keyframe() {
+        for &codec in hardware_codecs() {
+            let cfg = CaptureConfig {
+                source: CaptureSource::Test,
+                profile: VideoProfile { codec, height: 1080, ..Default::default() },
+                wan_initial_kbps: Some(3_200),
+                ..Default::default()
+            };
+            let (tx, mut rx) = mpsc::channel(64);
+            let pipeline = MacPipelineFactory::default().create(&cfg, tx).unwrap();
+            assert!(next_frame(&mut rx, false).is_keyframe);
+            let gate = pipeline.frame_gate().unwrap();
+            let start = Instant::now();
+            while !gate.set_hold(true) {
+                assert!(start.elapsed() < Duration::from_secs(2), "no frame reached the gate");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for _ in 0..2 {
+                pipeline.force_keyframe().unwrap();
+                // 等被请求的帧排进闸门
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            while rx.try_recv().is_ok() {}
+            gate.set_hold(false);
+            let keys = (0..30).filter(|_| next_frame(&mut rx, false).is_keyframe).count();
+            assert_eq!(keys, 1, "{codec:?}");
+        }
+    }
+
     fn assert_random_access(first: &EncodedFrame, codec: Codec) {
         assert!(first.is_keyframe);
         assert!(first.data.starts_with(&[0, 0, 0, 1]));

@@ -74,7 +74,7 @@ impl FrameGate {
     }
 
     /// 开闸或关闸，返回现在是否有画面在等。
-    pub(crate) fn set_hold(&self, hold: bool) -> bool {
+    pub fn set_hold(&self, hold: bool) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.hold != hold {
             s.hold = hold;
