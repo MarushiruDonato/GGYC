@@ -164,6 +164,7 @@ internal enum class Platform(val label: String, val controllerOnly: Boolean = fa
     WINDOWS("Windows"),
     MACOS("Mac"),
     ANDROID("Android", true),
+    IOS("iOS", true),
     LINUX("Linux");
 
     companion object {

@@ -620,6 +620,7 @@ mod tests {
         assert!(store.set_platform(id, Platform::Android).unwrap());
         assert!(!store.set_platform(id, Platform::Android).unwrap(), "没变化不用再写");
         assert!(!store.set_platform(stranger, Platform::Android).unwrap());
+        assert!(Platform::parse("ios").is_some_and(Platform::controller_only));
         assert!(store.devices().unwrap()[0].controller_only());
 
         assert!(!store.devices().unwrap()[0].files, "没报告过就当不支持");

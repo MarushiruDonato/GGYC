@@ -9,6 +9,7 @@ pub enum Platform {
     Windows,
     Macos,
     Android,
+    Ios,
     Linux,
 }
 
@@ -23,6 +24,7 @@ impl Platform {
             "windows" => Self::Windows,
             "macos" => Self::Macos,
             "android" => Self::Android,
+            "ios" => Self::Ios,
             "linux" => Self::Linux,
             _ => return None,
         })
@@ -33,6 +35,7 @@ impl Platform {
             Self::Windows => "windows",
             Self::Macos => "macos",
             Self::Android => "android",
+            Self::Ios => "ios",
             Self::Linux => "linux",
         }
     }
@@ -42,13 +45,14 @@ impl Platform {
             Self::Windows => "Windows",
             Self::Macos => "Mac",
             Self::Android => "Android",
+            Self::Ios => "iOS",
             Self::Linux => "Linux",
         }
     }
 
     /// 只能控制别人、不能被连接。
     pub fn controller_only(self) -> bool {
-        self == Self::Android
+        matches!(self, Self::Android | Self::Ios)
     }
 
     /// 读设备列表和对端消息用：新版本写的未知系统不能让整份数据读不出来。
