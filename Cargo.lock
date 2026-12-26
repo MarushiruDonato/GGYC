@@ -2402,6 +2402,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bytes",
+ "diag",
  "file-session",
  "file-transfer",
  "jni 0.22.4",

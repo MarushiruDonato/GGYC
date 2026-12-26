@@ -1,6 +1,6 @@
 //! 低频命令用 JSON，媒体包拷到 JVM 调用方持有的 DirectByteBuffer。
 //! 不跨 JNI 保存局部引用，也不在 Tokio 线程反调界面。
-use crate::Core;
+use crate::{Core, entry::{CORE, core, input}};
 use anyhow::{Context, Result, ensure};
 use jni::{
     Env, EnvUnowned,
@@ -9,14 +9,7 @@ use jni::{
     sys::{jboolean, jint, jlong, jstring},
 };
 use serde_json::{Value, json};
-use std::{ptr, sync::OnceLock, time::Duration};
-use stream_proto::{InputEvent, MouseButton};
-
-static CORE: OnceLock<Core> = OnceLock::new();
-
-fn core() -> Result<&'static Core> {
-    CORE.get().context("主控端尚未初始化")
-}
+use std::{ptr, time::Duration};
 
 fn reply(mut env: EnvUnowned, run: impl FnOnce(&mut Env) -> Result<Value>) -> jstring {
     env.with_env(|env| -> jni::errors::Result<_> {
@@ -42,7 +35,7 @@ pub extern "system" fn Java_io_ggyc_android_Native_init(
             #[cfg(target_os = "android")]
             {
                 // iroh 的 Android 系统 DNS 解析器需要应用上下文。全局引用与进程同寿命。
-                static APP: OnceLock<jni::objects::Global<JObject<'static>>> = OnceLock::new();
+                static APP: std::sync::OnceLock<jni::objects::Global<JObject<'static>>> = std::sync::OnceLock::new();
                 let vm = env.get_java_vm()?;
                 let context = env.new_global_ref(&_app)?;
                 let native = env.new_global_ref(&_native)?;
@@ -109,29 +102,6 @@ fn open_source(vm: &jni::JavaVM, native: &jni::objects::Global<JObject<'static>>
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
-fn input(kind: i32, a: i32, b: i32) -> Option<InputEvent> {
-    Some(match kind {
-        1 => InputEvent::MouseMove {
-            x: a.try_into().ok()?,
-            y: b.try_into().ok()?,
-        },
-        2 => InputEvent::MouseButton {
-            button: MouseButton::from_u8(a.try_into().ok()?)?,
-            down: b != 0,
-        },
-        3 => InputEvent::Wheel {
-            dx: a.try_into().ok()?,
-            dy: b.try_into().ok()?,
-        },
-        4 => InputEvent::Key {
-            hid: a.try_into().ok()?,
-            down: b != 0,
-        },
-        5 => InputEvent::ReleaseAll,
-        _ => return None,
-    })
-}
-
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_ggyc_android_Native_input(
     _env: EnvUnowned,
@@ -195,19 +165,5 @@ pub extern "system" fn Java_io_ggyc_android_Native_read(
     match outcome {
         jni::Outcome::Ok(len) => len,
         _ => -1,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn input_uses_the_existing_wire_format() {
-        assert_eq!(input(1, 65535, 0).unwrap().encode(), [1, 255, 255, 0, 0]);
-        assert_eq!(input(3, -120, 120).unwrap().encode(), [3, 255, 136, 0, 120]);
-        assert_eq!(input(4, 0xe3, 1).unwrap().encode(), [4, 0, 0xe3, 1, 0]);
-        assert_eq!(input(5, 0, 0), Some(InputEvent::ReleaseAll));
-        assert_eq!(input(2, 5, 1), None);
-        assert_eq!(input(1, -1, 0), None);
     }
 }

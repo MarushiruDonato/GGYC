@@ -1,7 +1,12 @@
-//! Android 主控端。JNI 只负责参数和缓冲区，连接与输入仍走桌面端的协议栈。
+//! Android 和 iOS 主控端。JNI（`bridge`）和 C 接口（`c_bridge`）只负责参数和缓冲区，
+//! 连接与输入仍走桌面端的协议栈。iOS 由 `ios/scripts/build-rust.sh` 编成静态库。
 
 mod audio;
+#[cfg(not(target_os = "ios"))]
 mod bridge;
+#[cfg(not(target_os = "android"))]
+mod c_bridge;
+mod entry;
 mod files;
 mod media;
 mod network;
