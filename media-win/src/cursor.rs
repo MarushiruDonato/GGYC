@@ -16,12 +16,18 @@ use stream_host::{CursorPositionSender, CursorUpdate};
 use stream_proto::{CursorShape, SystemCursor};
 use tokio::sync::mpsc;
 use windows_sys::Win32::{
-    Foundation::POINT,
+    Foundation::{CloseHandle, POINT},
     Graphics::Gdi::{
         BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
         GetObjectW, HBITMAP, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, ReleaseDC,
     },
-    System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+    Security::{ImpersonateLoggedOnUser, RevertToSelf},
+    System::{
+        Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_DWORD, RegCloseKey, RegGetValueW, RegOpenCurrentUser,
+        },
+        RemoteDesktop::{ProcessIdToSessionId, WTSQueryUserToken},
+    },
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::{
@@ -136,13 +142,36 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// 系统设置里的"鼠标指针大小"：32 是默认大小，每调大一档加 16。
+/// 系统服务的代理自己的注册表里没有用户的设置，要读登录用户的。
 fn cursor_base_size() -> u32 {
+    unsafe {
+        let (mut session, mut token) = (0, std::ptr::null_mut());
+        // 只有 SYSTEM 身份取得到登录用户的令牌
+        if ProcessIdToSessionId(std::process::id(), &mut session) == 0 || WTSQueryUserToken(session, &mut token) == 0 {
+            return read_cursor_base_size(HKEY_CURRENT_USER);
+        }
+        let mut size = 32;
+        if ImpersonateLoggedOnUser(token) != 0 {
+            let mut user: HKEY = std::ptr::null_mut();
+            let opened = RegOpenCurrentUser(KEY_READ, &mut user) == 0;
+            RevertToSelf();
+            if opened {
+                size = read_cursor_base_size(user);
+                RegCloseKey(user);
+            }
+        }
+        CloseHandle(token);
+        size
+    }
+}
+
+fn read_cursor_base_size(root: HKEY) -> u32 {
     let (key, value) = (wide("Control Panel\\Cursors"), wide("CursorBaseSize"));
     let mut data: u32 = 0;
     let mut len = size_of::<u32>() as u32;
     let rc = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             key.as_ptr(),
             value.as_ptr(),
             RRF_RT_REG_DWORD,
