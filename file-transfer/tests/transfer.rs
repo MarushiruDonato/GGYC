@@ -370,6 +370,44 @@ async fn pausing_after_answering_does_not_mistake_the_old_file_for_the_new_one()
     }
 }
 
+/// 重启后，还没轮到的文件碰巧和目标位置的旧文件大小、时间都相同：内容不同就要问用户，不能当成传完了；
+/// 内容相同说明上次已经传完，不用再传。
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_only_identical_files_count_as_sent() {
+    for direction in [Direction::Upload, Direction::Download] {
+        for same in [false, true] {
+            let dir = Dir::new();
+            let (file, dst) = look_alike(&dir);
+            if same {
+                let time = file.metadata().unwrap().modified().unwrap();
+                std::fs::write(dst.join("a.bin"), data(6_000_000, 1)).unwrap();
+                std::fs::File::options().write(true).open(dst.join("a.bin")).unwrap().set_modified(time).unwrap();
+            }
+            // 还没连上就退出，一个文件也没开始传
+            let (q, saved) = queue();
+            q.add(direction, vec![item(&file)], dst.to_str().unwrap());
+            q.shutdown().await;
+            let json = serde_json::to_string(&*saved.lock()).unwrap();
+            let q = Queue::new(tokio::runtime::Handle::current(), serde_json::from_str(&json).unwrap(), |_| {});
+            let peer = Peer::new();
+            if same {
+                // 不够传一遍
+                peer.budget.store(1_000_000, Ordering::SeqCst);
+            }
+            q.set_remote(Some(peer.remote()));
+            q.resume_all();
+            if !same {
+                until("询问", || q.snapshot().conflict.is_some()).await;
+                assert_eq!(std::fs::read(dst.join("a.bin")).unwrap(), data(6_000_000, 2));
+                q.resolve(q.snapshot().conflict.unwrap().id, Decision::Overwrite, false);
+            }
+            assert!(!wait_state(&q, TaskState::Done).await.restarted, "{direction:?} {same}");
+            assert!(std::fs::read(dst.join("a.bin")).unwrap() == data(6_000_000, 1), "{direction:?} {same}");
+            assert_eq!(visible(&dst), ["a.bin"]);
+        }
+    }
+}
+
 /// 还没回答就暂停：继续时要再问，不能当成已经传完。
 #[tokio::test(flavor = "multi_thread")]
 async fn pausing_before_answering_asks_again() {

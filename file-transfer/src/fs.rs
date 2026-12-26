@@ -816,8 +816,8 @@ pub struct Partial {
 }
 
 pub enum Ready {
-    /// 上次其实已经传完，这是保存的名字
-    Done(String),
+    /// 上次可能已经传完：目标位置有大小和时间都相同的文件。`hash` 和发送方一致才算
+    Complete { name: String, hash: String },
     Receive(Partial),
 }
 
@@ -855,8 +855,14 @@ fn prepare_as_user(dir: &Path, target: &Target, offer: FileInfo, cancel: &Atomic
             }
         }
         if let Some(name) = done {
-            // 只核对了大小和时间，不能确定是自己传的，所以不改它的权限
-            return Ok(Ready::Done(name));
+            let read = open_source(&folder.join(&name)).and_then(|mut file| hash_prefix(&mut file, offer.size, cancel));
+            match read {
+                // 内容一致也可能是用户自己的文件，所以不改它的权限
+                Ok(hasher) => return Ok(Ready::Complete { name, hash: hasher.finalize().to_hex().to_string() }),
+                Err(e) if cancel.load(Ordering::Relaxed) => return Err(failure(&e, &path)),
+                // 读不了就没法确认，当作同名文件处理
+                Err(_) => {}
+            }
         }
     }
     if target.policy != Policy::KeepBoth
@@ -1245,7 +1251,7 @@ mod mac_tests {
                     }
                     partial.publish(offer, policy)
                 }
-                Ready::Done(name) => Ok(name),
+                Ready::Complete { name, .. } => Ok(name),
             }
         }
     }
