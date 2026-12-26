@@ -1,0 +1,5 @@
+GGYC_BUNDLE_ID = io.ggyc.ios
+// 签名团队和自己的包名写在 Local.xcconfig（不进仓库），例如：
+//   DEVELOPMENT_TEAM = ABCDE12345
+//   GGYC_BUNDLE_ID = com.example.ggyc
+#include? "Local.xcconfig"

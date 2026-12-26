@@ -1,0 +1,87 @@
+# xcodegen 的工程描述。GGYC.xcodeproj 由它生成，不进仓库，见 scripts/generate.sh。
+name: GGYC
+options:
+  bundleIdPrefix: io.ggyc
+  deploymentTarget:
+    iOS: "26.1"
+  developmentLanguage: zh-Hans
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+configFiles:
+  Debug: Config.xcconfig
+  Release: Config.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    GENERATE_INFOPLIST_FILE: NO
+    TARGETED_DEVICE_FAMILY: "1,2"
+    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: ${GGYC_VERSION}
+    # Rust 静态库只编 arm64
+    ARCHS: arm64
+targets:
+  GGYC:
+    type: application
+    platform: iOS
+    sources:
+      - path: GGYC
+    info:
+      path: GGYC/Info.plist
+      properties:
+        CFBundleDisplayName: GG远程
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        UILaunchScreen:
+          UIColorName: Canvas
+        # 播放远程电脑的声音、画中画时，切到其他应用仍保持会话
+        UIBackgroundModes: [audio]
+        UIApplicationSupportsIndirectInputEvents: true
+        CADisableMinimumFrameDurationOnPhone: true
+        NSLocalNetworkUsageDescription: 用来发现并直接连接同一局域网里的电脑。
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(GGYC_BUNDLE_ID)
+        PRODUCT_NAME: GGYC
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SWIFT_OBJC_BRIDGING_HEADER: GGYC/Native/ggyc.h
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/build/rust/$(PLATFORM_NAME)
+        OTHER_LDFLAGS: [-lggyc_android, -lresolv]
+        CODE_SIGN_STYLE: Automatic
+    dependencies:
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: Network.framework
+    preBuildScripts:
+      - name: 编译 Rust 主控核心
+        script: '"$SRCROOT/scripts/build-rust.sh"'
+        basedOnDependencyAnalysis: false
+        outputFiles: ["$(SRCROOT)/build/rust/$(PLATFORM_NAME)/libggyc_android.a"]
+    scheme:
+      testTargets: [GGYCTests]
+  # 只测逻辑，直接编入被测的源文件，不需要宿主应用
+  GGYCTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: GGYCTests
+      - path: GGYC
+        excludes: [GGYCApp.swift, Info.plist, AppIcon.icon, Assets.xcassets]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: $(GGYC_BUNDLE_ID).tests
+        SWIFT_OBJC_BRIDGING_HEADER: GGYC/Native/ggyc.h
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/build/rust/$(PLATFORM_NAME)
+        OTHER_LDFLAGS: [-lggyc_android, -lresolv]
+    dependencies:
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: Network.framework
