@@ -11,6 +11,8 @@ pub(super) struct PlaybackRecovery {
     resets: u8,
     tried: Vec<u32>,
     pub(super) prefer_d3d11: bool,
+    /// D3D12 解码直接上屏出过错，这次会话不再用
+    pub(super) direct_failed: bool,
     stable_since: Option<Instant>,
     waiting_since: Option<Instant>,
     last_frame: Option<Instant>,
@@ -51,6 +53,12 @@ impl PlaybackRecovery {
             self.tried.clear();
         }
         first
+    }
+
+    /// 直接上屏出错：同一块显卡改走经内存中转的老路。只会发生一次，不占重建次数。
+    pub(super) fn give_up_direct(&mut self) {
+        self.direct_failed = true;
+        self.waiting(Instant::now());
     }
 
     /// 第一次重建当前解码器并改用 D3D11 输出。再次失败，换用支持当前格式的其他 GPU。
@@ -110,6 +118,20 @@ mod tests {
         assert_eq!(a.retry(Some(2), gpus()), Some(Some(2)));
         assert_eq!(b.retry(Some(1), gpus()), Some(Some(1)));
         assert_eq!(b.retry(Some(1), gpus()), Some(None));
+    }
+
+    #[test]
+    fn giving_up_direct_output_does_not_use_up_retries() {
+        let mut r = PlaybackRecovery::start();
+        r.give_up_direct();
+        assert!(r.direct_failed && !r.prefer_d3d11);
+        for _ in 0..MAX_RESETS {
+            assert!(r.retry(None, [0, 1, 2].into_iter()).is_some());
+        }
+        assert!(r.retry(None, [0, 1, 2].into_iter()).is_none());
+        r.decoded(Instant::now());
+        r.decoded(Instant::now() + STABLE);
+        assert!(r.direct_failed, "稳定播放后也不该再试，不然会反复出错");
     }
 
     #[test]
@@ -177,7 +199,12 @@ mod tests {
         };
         let pipe = crate::WinPipelineFactory.create(&cfg, tx).unwrap();
         let mut frame_id = 0;
-        for phase in 0..=1 {
+        // 依次是：直接上屏、经内存中转、D3D11 输出
+        for (phase, (decoder, output)) in
+            [("d3d12h265dec", "d3d12videosink"), ("d3d11h265dec", "d3d12videosink"), ("d3d11h265dec", "d3d11videosink")]
+                .into_iter()
+                .enumerate()
+        {
             let mut decoded = 0;
             let mut rendered = 0;
             let deadline = Instant::now() + Duration::from_secs(12);
@@ -205,8 +232,11 @@ mod tests {
             assert!(decoded >= 15 && rendered >= 5);
             assert!(window.shared.is_streaming());
             assert_eq!(window.shared.hwnd() as usize, hwnd);
-            if phase == 0 {
-                let chain = sink.chain.as_ref().unwrap();
+            let chain = sink.chain.as_ref().unwrap();
+            let factory = |e: &gst::Element| e.factory().unwrap().name().to_string();
+            assert_eq!(factory(&chain.pipeline.by_name("decoder").unwrap()), decoder);
+            assert_eq!(factory(&chain.vsink), output);
+            if phase < 2 {
                 let err = gst::message::Error::builder(gst::ResourceError::Failed, "DXGI_ERROR_DEVICE_REMOVED")
                     .src(&chain.vsink)
                     .build();

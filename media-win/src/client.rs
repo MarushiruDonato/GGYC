@@ -2646,6 +2646,44 @@ fn sink_tail(prefer_d3d11: bool) -> &'static str {
     }
 }
 
+const D3D12_CAPS: &str = "video/x-raw(memory:D3D12Memory)";
+
+/// 解码器给的纹理比画面大：编码器按块对齐，1080p 实际有 1088 行，3440 宽的 HEVC 可能有 3456 宽。
+fn has_padding(meta: &gstreamer_video::VideoMeta) -> bool {
+    let rows = match (meta.offset().get(1), meta.stride().first()) {
+        (Some(&offset), Some(&stride)) if stride > 0 => offset / stride as usize,
+        _ => return false,
+    };
+    // 每行字节数按显卡要求对齐过，看不出宽度垫了多少，只能按 HEVC 最大的块（64）判断。
+    // 有的编码器对齐得少，这时只是多复制一次，画面不受影响
+    rows != meta.height() as usize || !meta.width().is_multiple_of(64)
+}
+
+/// 直接上屏时去掉解码纹理里的填充。`d3d12videosink` 遇到填充会少取半个像素，画面越往下（往右）错得越多，
+/// 文字会发虚。让 `trim` 按原尺寸逐点复制一份就没有填充了；
+/// 格式不变时它会直接放行、不复制，所以借 P010 让它动起来。
+fn trim_padding(trim: &gst::Element, trimmed: gst::Element) {
+    let Some(input) = trim.static_pad("sink") else { return };
+    let checked = AtomicBool::new(false);
+    // 要在 trim 的入口看：改输出格式和它处理画面在同一个线程上，不会改到一半
+    input.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        match &info.data {
+            // 换分辨率后重新看
+            Some(gst::PadProbeData::Event(ev)) if ev.type_() == gst::EventType::Caps => {
+                checked.store(false, Ordering::Relaxed);
+            }
+            Some(gst::PadProbeData::Buffer(buf)) if !checked.swap(true, Ordering::Relaxed) => {
+                let padded = buf.meta::<gstreamer_video::VideoMeta>().is_some_and(|m| has_padding(&m));
+                diag::log!("win-client: direct output, trim padding={padded}");
+                let format = if padded { ",format=P010_10LE" } else { "" };
+                trimmed.set_property_from_str("caps", &format!("{D3D12_CAPS}{format}"));
+            }
+            _ => {}
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
 const MAX_DECODE_BACKLOG: usize = 24;
 const MAX_DECODE_WAIT: Duration = Duration::from_millis(400);
 
@@ -2784,6 +2822,8 @@ impl Drop for AudioPlayback {
 
 #[cfg(test)]
 mod audio_tests;
+#[cfg(test)]
+mod direct_output_tests;
 mod video_pacer;
 mod playback_recovery;
 use playback_recovery::{PlaybackRecovery, RenderProgress};
@@ -2844,7 +2884,13 @@ impl WinVideoSink {
         let available = crate::gpus::available_decoders().iter().filter_map(|d| {
             gst::ElementFactory::find(&d.element(codec)?).map(|_| d.device)
         });
-        let Some(next) = self.recovery.retry(device, available) else {
+        let next = if self.direct_output(codec, &self.decoder_element(codec, device)?).is_some() {
+            self.recovery.give_up_direct();
+            Some(device)
+        } else {
+            self.recovery.retry(device, available)
+        };
+        let Some(next) = next else {
             diag::warn!("win-client: playback failed after retries: {reason}");
             bail!("本机解码或显示画面失败。请检查显卡驱动，或从托盘完全退出 GG远程 后重新打开。\n{reason}");
         };
@@ -2860,17 +2906,44 @@ impl WinVideoSink {
         Ok(())
     }
 
-    fn build_chain(&self, codec: Codec, decoder_device: Option<u32>) -> Result<Chain> {
-        let (media, parser, default_dec, dec_props) =
+    /// 选了别的显卡、而且那块显卡能解这个格式时用它，否则用默认的。
+    fn decoder_element(&self, codec: Codec, device: Option<u32>) -> Result<String> {
+        let (_, _, default_dec, _) =
             decode_elements(codec).with_context(|| format!("Windows 端不支持解码 {codec}"))?;
-        // 选了别的显卡、而且那块显卡能解这个格式时用它，否则用默认的
-        let dec = decoder_device
+        Ok(device
             .and_then(|device| {
                 crate::gpus::available_decoders().iter().find(|d| d.device == device)?.element(codec)
             })
             .filter(|name| gst::ElementFactory::find(name).is_some())
-            .unwrap_or_else(|| default_dec.to_string());
-        let tail = sink_tail(self.recovery.prefer_d3d11);
+            .unwrap_or_else(|| default_dec.to_string()))
+    }
+
+    /// 在 `d3d11_decoder` 那块显卡上用 D3D12 解码并直接上屏：画面一直留在显存里，不用拷回内存再传上去。
+    /// 返回解码器和它后面的部分；这次会话里出过错、或者没有对应的元素时为 None。
+    fn direct_output(&self, codec: Codec, d3d11_decoder: &str) -> Option<(String, String)> {
+        if self.recovery.direct_failed || gst::ElementFactory::find("d3d12videosink").is_none() {
+            return None;
+        }
+        let (decoder, adapter) = crate::gpus::d3d12_decoder(codec, d3d11_decoder)?;
+        // 后面的元素要指定同一块显卡，否则用默认的那块，画面又得跨显卡拷贝。
+        // 解码器开始时会问下游怎么分配画面，要等转换和输出都初始化完才有回答，核显上超过 200 ms，
+        // 期间积压的帧可能触发重建。它自己分配就行，所以不往下问
+        Some((decoder, format!(
+            "{D3D12_CAPS} ! identity drop-allocation=true ! \
+             queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
+             d3d12convert name=trim adapter={adapter} method=nearest-neighbour ! \
+             capsfilter name=trimmed caps={D3D12_CAPS} ! \
+             d3d12videosink name=vsink adapter={adapter} sync=false"
+        )))
+    }
+
+    fn build_chain(&self, codec: Codec, decoder_device: Option<u32>) -> Result<Chain> {
+        let (media, parser, _, dec_props) =
+            decode_elements(codec).with_context(|| format!("Windows 端不支持解码 {codec}"))?;
+        let d3d11_dec = self.decoder_element(codec, decoder_device)?;
+        let (dec, tail) = self
+            .direct_output(codec, &d3d11_dec)
+            .unwrap_or_else(|| (d3d11_dec, sink_tail(self.recovery.prefer_d3d11).to_string()));
         let desc = format!(
             "appsrc name=src is-live=true format=time \
              caps=\"{media},stream-format=byte-stream,alignment=au\" ! \
@@ -2898,6 +2971,9 @@ impl WinVideoSink {
 
         let decoder = pipeline.by_name("decoder").context("找不到解码器")?;
         let pad = decoder.static_pad("src").context("解码器没有输出口")?;
+        if let (Some(trim), Some(trimmed)) = (pipeline.by_name("trim"), pipeline.by_name("trimmed")) {
+            trim_padding(&trim, trimmed);
+        }
         let (pending, samples, shared) =
             (self.pending_push.clone(), self.decoded_samples.clone(), self.shared.clone());
         pad.add_probe(
