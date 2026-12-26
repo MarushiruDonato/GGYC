@@ -8,6 +8,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
+#[cfg(target_os = "macos")]
+use gpui_kit::component::{Sizable as _, tooltip::Tooltip};
 use stream_client::{RouteKind, window::ShortcutPrefix};
 
 use crate::{
@@ -307,6 +309,62 @@ fn host_card() -> Div {
     div().flex_1().min_w_0().p(px(18.0)).rounded(px(16.0)).bg(c_block()).flex().flex_col().gap(px(10.0))
 }
 
+/// 一项系统授权的状态。
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq)]
+enum PermissionState {
+    /// 功能没开，用不到这项授权
+    Off,
+    Missing,
+    Granted,
+}
+
+/// 授权行里的一格：左边点了去系统设置，右边是功能开关。
+#[cfg(target_os = "macos")]
+fn permission_item(
+    id: &'static str,
+    label: &'static str,
+    state: PermissionState,
+    tip: &'static str,
+    open: fn(),
+    switch: Option<Switch>,
+) -> Div {
+    let (dot, note, note_color) = match state {
+        PermissionState::Off => (c_ink_muted(), "未开启", c_ink_muted()),
+        PermissionState::Missing => (c_amber(), "去授权", c_amber_text()),
+        PermissionState::Granted => (c_green(), "已授权", c_green_text()),
+    };
+    div()
+        .flex_auto()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            div()
+                .id(id)
+                .flex_auto()
+                .min_w_0()
+                .h(px(32.0))
+                .px(px(8.0))
+                .rounded(px(8.0))
+                .hover(|s| s.bg(c_block_hover()))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .whitespace_nowrap()
+                .text_xs()
+                .child(pixel_dot(6.0, dot))
+                .child(div().flex_shrink_0().font_weight(FontWeight::MEDIUM).text_color(c_ink()).child(label))
+                .child(div().min_w_0().truncate().text_color(note_color).child(note))
+                .child(icon_el(IconName::ChevronRight, 12.0, c_ink_muted()))
+                .tooltip(move |window, cx| Tooltip::new(tip).max_w(px(300.0)).text_xs().build(window, cx))
+                .on_click(move |_, _, _| open()),
+        )
+        .children(switch.map(|s| div().flex_shrink_0().pr(px(6.0)).child(s.small().color(c_blue()))))
+}
+
 impl GgycApp {
     /// 各页共用的骨架：上下排开，宽屏时块与块之间更松。
     fn page(&self) -> Div {
@@ -359,56 +417,57 @@ impl GgycApp {
 
     // ─── 1. 本机被控页（glass_02_host） ──────────────────────────────────────
 
+    /// 三项授权排成一行。点名称打开系统设置里对应的那一页，说明放在悬停提示里。
     #[cfg(target_os = "macos")]
     fn mac_host_permissions(&self) -> Div {
         use crate::backend::MacInputState;
-        let backend = self.backend.clone();
-        let audio = self.backend.clone();
+        let input_backend = self.backend.clone();
+        let audio_backend = self.backend.clone();
         let input = self.snap.mac_input();
-        let capture_hint = if media_mac::host::screen_access() {
-            "已允许录屏。开启后已配对设备可直接连接，锁屏或退出应用会结束共享。"
-        } else {
-            "首次共享需允许录制屏幕。授权后如果系统提示，请重新打开 GG远程。"
-        };
+        let share_audio = self.snap.ui_state.settings.mac_share_audio;
+        let screen = media_mac::host::screen_access();
         let connected = matches!(self.snap.host_status, HostStatus::Controlled { .. });
-        let (input_hint, hint_color) = match input {
-            MacInputState::Off => (
-                if connected { "当前仅可观看。开启并授权后会断开连接，请从对方电脑重连。" }
-                else { "当前仅可观看。开启后还需允许 GG远程 使用辅助功能。" },
-                c_ink_muted(),
-            ),
-            MacInputState::NeedsPermission => (
-                "仅可观看。点“辅助功能”允许 GG远程，授权后请从对方电脑重连。",
-                c_amber_text(),
-            ),
-            MacInputState::Ready => (
-                if connected { "辅助功能已授权。关闭键鼠控制会断开当前连接。" }
-                else { "辅助功能已授权。请在对方电脑上选择“远程控制”。" },
-                c_green_text(),
-            ),
+
+        let screen_tip = if screen {
+            "已允许录屏。锁屏或退出应用会结束共享。点击打开系统的录屏授权页。"
+        } else {
+            "共享屏幕需要允许录屏。点击去授权，系统提示时请重新打开 GG远程。"
         };
-        div().flex().flex_col().gap(px(12.0))
-            .child(div().flex().items_center().gap(px(12.0))
-                .child(div().flex_1().text_xs().text_color(c_ink_muted()).child(capture_hint))
-                .child(small_white_btn("mac-screen-permission", IconName::Settings, "录屏权限", |_, _, _| {
-                    platform::open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
-                })))
-            .child(tonal_block().flex().items_center().gap(px(12.0))
-                .child(div().flex_1().flex().flex_col().gap(px(4.0))
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(c_ink()).child("允许远程操作键鼠"))
-                    .child(div().text_xs().text_color(hint_color).child(input_hint)))
-                .child(small_white_btn("mac-input-permission", IconName::Settings, "辅助功能", |_, _, _| {
-                    platform::open_accessibility_settings();
-                }))
-                .child(Switch::new("mac-host-input").checked(input != MacInputState::Off).color(c_blue())
-                    .on_click(move |value, _, _| backend.set_mac_input(*value))))
-            .child(tonal_block().flex().items_center().gap(px(12.0))
-                .child(div().flex_1().flex().flex_col().gap(px(4.0))
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(c_ink()).child("共享系统声音"))
-                    .child(div().text_xs().text_color(c_ink_muted())
-                        .child("对方打开声音后可听到这台 Mac 的系统音频，不含麦克风和 GG远程 播放的声音。")))
-                .child(Switch::new("mac-host-audio").checked(self.snap.ui_state.settings.mac_share_audio).color(c_blue())
-                    .on_click(move |value, _, _| audio.update_settings(|s| s.mac_share_audio = *value))))
+        let input_tip = match input {
+            MacInputState::Off if connected => "当前仅可观看。开启并授权后会断开连接，请从对方电脑重连。",
+            MacInputState::Off => "当前仅可观看。开启后还要在辅助功能里允许 GG远程。",
+            MacInputState::NeedsPermission => "仅可观看。点击去辅助功能里允许 GG远程，授权后请从对方电脑重连。",
+            MacInputState::Ready if connected => "辅助功能已授权。关闭开关会断开当前连接。",
+            MacInputState::Ready => "辅助功能已授权。请在对方电脑上选择“远程控制”。",
+        };
+        // 系统声音和画面一起由 ScreenCaptureKit 采集，用的是同一项录屏授权
+        let audio_tip = "让对方听到这台 Mac 的声音，不含麦克风和 GG远程 播放的声音。使用录屏权限，不用另外授权。";
+        let need = |missing: bool| if missing { PermissionState::Missing } else { PermissionState::Granted };
+
+        tonal_block().px(px(6.0)).py(px(6.0)).flex().items_center().gap(px(6.0))
+            .child(permission_item(
+                "mac-screen-permission", "录屏", need(!screen), screen_tip,
+                platform::open_screen_capture_settings, None,
+            ))
+            .child(meta_divider())
+            .child(permission_item(
+                "mac-input-permission", "键鼠控制",
+                match input {
+                    MacInputState::Off => PermissionState::Off,
+                    other => need(other == MacInputState::NeedsPermission),
+                },
+                input_tip, platform::open_accessibility_settings,
+                Some(Switch::new("mac-host-input").checked(input != MacInputState::Off)
+                    .on_click(move |value, _, _| input_backend.set_mac_input(*value))),
+            ))
+            .child(meta_divider())
+            .child(permission_item(
+                "mac-audio-permission", "系统声音",
+                if share_audio { need(!screen) } else { PermissionState::Off },
+                audio_tip, platform::open_screen_capture_settings,
+                Some(Switch::new("mac-host-audio").checked(share_audio)
+                    .on_click(move |value, _, _| audio_backend.update_settings(|s| s.mac_share_audio = *value))),
+            ))
     }
 
     pub(crate) fn render_local_host_page(&self, cx: &mut Context<Self>) -> impl IntoElement {

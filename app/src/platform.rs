@@ -1121,8 +1121,21 @@ pub fn raise(hwnd: isize) {
     }
 }
 
+/// 打开“录屏与系统录音”授权页。没授权时先申请，否则列表里可能还没有 GG远程。
+#[cfg(target_os = "macos")]
+pub fn open_screen_capture_settings() {
+    if !media_mac::host::screen_access() {
+        media_mac::host::request_screen_access();
+    }
+    open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
+}
+
+/// 打开“辅助功能”授权页，没授权时同样先申请。
 #[cfg(target_os = "macos")]
 pub fn open_accessibility_settings() {
+    if !media_mac::host::input_access() {
+        media_mac::host::request_input_access();
+    }
     open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
 }
 
