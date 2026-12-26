@@ -98,7 +98,14 @@ fn mtime(meta: &Metadata) -> i64 {
 }
 
 pub fn info(meta: &Metadata) -> FileInfo {
-    FileInfo { size: meta.len(), mtime: mtime(meta) }
+    #[cfg(unix)]
+    let exec = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o100 != 0
+    };
+    #[cfg(not(unix))]
+    let exec = false;
+    FileInfo { size: meta.len(), mtime: mtime(meta), exec }
 }
 
 /// 同一个文件：大小相同，修改时间相差不到 2 秒（FAT 的精度）。
@@ -357,6 +364,9 @@ fn walk_here(root: &Path, cancel: &AtomicBool) -> Reply<Tree> {
     let meta = std::fs::metadata(root).map_err(|e| failure(&e, root))?;
     let mut tree = Tree::default();
     if !meta.is_dir() {
+        if !meta.is_file() {
+            return Err(failure(&not_a_file(), root));
+        }
         let info = info(&meta);
         tree.entries.push(Entry {
             name: String::new(),
@@ -392,6 +402,12 @@ fn walk_here(root: &Path, cancel: &AtomicBool) -> Reply<Tree> {
                 continue;
             };
             let is_dir = e.dir;
+            // 管道、套接字和设备没有内容可传，打开管道还会一直等
+            #[cfg(unix)]
+            if !is_dir && std::fs::metadata(item.path()).is_ok_and(|m| !m.is_file()) {
+                tree.unreadable.push(rel);
+                continue;
+            }
             tree.entries.push(e);
             if is_dir && visit(&item.path(), &format!("{rel}/"), above, tree, cancel).is_err() {
                 tree.unreadable.push(rel);
@@ -505,16 +521,25 @@ fn rename_as_user(from: &Path, target: &Path, _name: &str, to: &str) -> Reply<()
     check_editable(from)?;
     #[cfg(windows)]
     let renamed = move_file(from, target, false);
+    // 只改大小写时，不区分大小写的磁盘会说目标已存在，其实就是它自己
     #[cfg(not(windows))]
-    let renamed = if std::fs::symlink_metadata(target).is_ok() && _name.to_lowercase() != to.to_lowercase() {
-        Err(io::ErrorKind::AlreadyExists.into())
-    } else {
+    let renamed = if _name.to_lowercase() == to.to_lowercase() && same_entry(from, target) {
         std::fs::rename(from, target)
+    } else {
+        move_file(from, target, false)
     };
     renamed.map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => Failure::new(Code::Exists, format!("已存在同名项目：{to}")),
         _ => write_failure(&e, from),
     })
+}
+
+/// 两个路径是不是磁盘上的同一项。
+#[cfg(not(windows))]
+fn same_entry(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| std::fs::symlink_metadata(p).map(|m| (m.dev(), m.ino())).ok();
+    id(a).is_some_and(|a| id(b) == Some(a))
 }
 
 /// 永久删除，不进回收站。
@@ -573,7 +598,7 @@ fn copy_one(from: &Path, name: &str, to: &Path, cancel: &AtomicI32) -> Reply<()>
     // 先列完再动手：复制到自己里面时不会没完没了
     let tree = walk(from, &AtomicBool::new(false))?;
     let total: u64 = tree.entries.iter().map(|e| e.size).sum();
-    if reading(to, || free_space(to)).is_some_and(|free| free < total) {
+    if reading(to, || lacks_space(to, total)) {
         return Err(Failure::new(Code::DiskFull, format!("{} 所在磁盘空间不足", to.display())));
     }
     let single = matches!(tree.entries.as_slice(), [only] if only.name.is_empty());
@@ -638,7 +663,7 @@ fn copy_names(name: &str, dir: bool) -> impl Iterator<Item = String> + '_ {
 /// 普通用户读得了源文件时交给系统复制，属性、下载标记等都会带上。
 /// 只有管理员读得了时要分开打开源和目标：CopyFileExW 会用同一个令牌打开两边。
 fn copy_entry(from: &Path, to: &Path, dir: bool, cancel: &AtomicI32) -> Reply<()> {
-    let source = if dir { None } else { Some(reading(from, || File::open(from)).map_err(|e| failure(&e, from))?) };
+    let source = if dir { None } else { Some(open_source(from).map_err(|e| failure(&e, from))?) };
     modify(to, || {
         let copied = match source {
             #[cfg(windows)]
@@ -653,7 +678,11 @@ fn copy_entry(from: &Path, to: &Path, dir: bool, cancel: &AtomicI32) -> Reply<()
     })
 }
 
-/// 打开要发送的文件。
+fn not_a_file() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "不是普通文件")
+}
+
+/// 打开要发送或复制的文件。
 pub(crate) fn open_source(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -663,7 +692,21 @@ pub(crate) fn open_source(path: &Path) -> io::Result<File> {
         // 别的程序还能改名、删除和写入。内容变没变最后再核对
         options.share_mode(7);
     }
-    reading(path, || options.open(path))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // 没有写入方的管道会让打开一直等下去。对普通文件没有影响
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = reading(path, || options.open(path))?;
+    #[cfg(unix)]
+    {
+        let meta = file.metadata()?;
+        if !meta.is_file() && !meta.is_dir() {
+            return Err(not_a_file());
+        }
+    }
+    Ok(file)
 }
 
 /// 目标已经存在时报错。中途停下时系统会删掉半截文件。
@@ -812,6 +855,7 @@ fn prepare_as_user(dir: &Path, target: &Target, offer: FileInfo, cancel: &Atomic
             }
         }
         if let Some(name) = done {
+            // 只核对了大小和时间，不能确定是自己传的，所以不改它的权限
             return Ok(Ready::Done(name));
         }
     }
@@ -837,7 +881,7 @@ fn prepare_as_user(dir: &Path, target: &Target, offer: FileInfo, cancel: &Atomic
         file.set_len(0).map_err(|e| write_failure(&e, &part))?;
         have = 0;
     }
-    if free_space(folder).is_some_and(|free| free < offer.size - have) {
+    if lacks_space(folder, offer.size - have) {
         if have == 0 {
             drop(file);
             let _ = std::fs::remove_file(&part);
@@ -918,6 +962,9 @@ impl Partial {
         }
         // 时间设不上不影响内容
         let _ = file.set_modified(time(offer.mtime));
+        // 上次收完没能放到最终位置时，留下的部分可能已经可以运行
+        #[cfg(unix)]
+        set_runnable(&file, offer.exec);
         drop(file);
         unhide(&part);
         if policy == Policy::Overwrite {
@@ -952,6 +999,19 @@ impl Partial {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+/// 可以运行时，能读这个文件的人也能运行它，和系统新建程序时的默认权限一致。
+#[cfg(unix)]
+fn set_runnable(file: &File, yes: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = file.metadata() {
+        let mode = meta.permissions().mode();
+        let wanted = if yes { mode | (mode & 0o444) >> 2 } else { mode & !0o111 };
+        if wanted != mode {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(wanted));
+        }
     }
 }
 
@@ -1012,8 +1072,40 @@ fn move_file(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
     if replace {
         return std::fs::rename(from, to);
     }
-    std::fs::hard_link(from, to)?;
-    std::fs::remove_file(from)
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+        let (a, b) = (c_path(from)?, c_path(to)?);
+        if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL)) {
+            return Err(err);
+        }
+    }
+    move_checked(from, to)
+}
+
+/// 磁盘不支持“不覆盖的改名”时（例如 U 盘常用的 exFAT 和 FAT），先占住位置，再盖掉自己的占位。
+/// 新建是原子的，别的程序同时新建同名文件时只有一方能成功。
+#[cfg(not(windows))]
+fn move_checked(from: &Path, to: &Path) -> io::Result<()> {
+    let dir = std::fs::symlink_metadata(from)?.is_dir();
+    if dir {
+        std::fs::create_dir(to)?;
+    } else {
+        OpenOptions::new().write(true).create_new(true).open(to)?;
+    }
+    std::fs::rename(from, to).inspect_err(|_| {
+        // 占位里已经有内容，说明被别的程序用上了，要留着
+        if dir {
+            let _ = std::fs::remove_dir(to);
+        } else if std::fs::symlink_metadata(to).is_ok_and(|m| m.is_file() && m.len() == 0) {
+            let _ = std::fs::remove_file(to);
+        }
+    })
 }
 
 #[cfg(windows)]
@@ -1036,9 +1128,70 @@ fn free_space(dir: &Path) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // statvfs 的块数只有 32 位，大磁盘会溢出
+    let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::statfs(path.as_ptr(), fs.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let fs = unsafe { fs.assume_init() };
+    // 有些网络位置不报告容量
+    (fs.f_blocks > 0).then(|| fs.f_bavail.saturating_mul(fs.f_bsize.into()))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn free_space(_: &Path) -> Option<u64> {
     None
+}
+
+/// 算上系统会自动清理的部分（本地快照、缓存等），访达显示的可用空间也是这样算的。查询较慢。
+#[cfg(target_os = "macos")]
+fn reclaimable_space(dir: &Path) -> Option<u64> {
+    use std::{ffi::c_void, os::unix::ffi::OsStrExt, ptr::null};
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFURLVolumeAvailableCapacityForImportantUsageKey: *const c_void;
+        fn CFURLCreateFromFileSystemRepresentation(alloc: *const c_void, path: *const u8, len: isize, dir: u8) -> *const c_void;
+        fn CFURLCopyResourcePropertyForKey(
+            url: *const c_void, key: *const c_void, value: *mut *const c_void, error: *mut *const c_void,
+        ) -> u8;
+        fn CFNumberGetValue(number: *const c_void, kind: isize, value: *mut c_void) -> u8;
+        fn CFRelease(object: *const c_void);
+    }
+    const SINT64: isize = 4;
+    let path = dir.as_os_str().as_bytes();
+    unsafe {
+        let url = CFURLCreateFromFileSystemRepresentation(null(), path.as_ptr(), path.len() as isize, 1);
+        if url.is_null() {
+            return None;
+        }
+        let (mut number, mut bytes) = (null(), 0i64);
+        let found = CFURLCopyResourcePropertyForKey(
+            url, kCFURLVolumeAvailableCapacityForImportantUsageKey, &mut number, std::ptr::null_mut(),
+        ) != 0;
+        CFRelease(url);
+        if !found || number.is_null() {
+            return None;
+        }
+        let read = CFNumberGetValue(number, SINT64, (&raw mut bytes).cast()) != 0;
+        CFRelease(number);
+        read.then(|| bytes.max(0) as u64)
+    }
+}
+
+/// 确定放不下 `need` 字节。查不到容量时不拦。
+fn lacks_space(dir: &Path, need: u64) -> bool {
+    if free_space(dir).is_none_or(|free| free >= need) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    if reclaimable_space(dir).is_some_and(|free| free >= need) {
+        return false;
+    }
+    true
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -1055,6 +1208,222 @@ mod mac_tests {
             assert!(p.places.iter().any(|x| x.path == s));
         }
         assert!(p.places.iter().any(|x| x.path == "/").then_some(()).is_some());
+    }
+
+    /// 放在 `TMPDIR` 里，指到别的磁盘就能测那种文件系统。
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("ggyc-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn fifo(&self, name: &str) -> bool {
+            let path = std::ffi::CString::new(self.0.join(name).to_str().unwrap()).unwrap();
+            unsafe { libc::mkfifo(path.as_ptr(), 0o600) == 0 }
+        }
+
+        fn receive(&self, rel: &str, offer: FileInfo, policy: Policy) -> Reply<String> {
+            self.receive_again(rel, offer, policy, false)
+        }
+
+        fn receive_again(&self, rel: &str, offer: FileInfo, policy: Policy, resumed: bool) -> Reply<String> {
+            let target = Target {
+                dir: self.0.to_str().unwrap().into(),
+                rel: rel.into(),
+                part: "00112233445566778899aabbccddeeff".into(),
+                policy,
+                resumed,
+            };
+            match prepare(&target, offer, &AtomicBool::new(false))? {
+                Ready::Receive(mut partial) => {
+                    if partial.have == 0 {
+                        std::io::Write::write_all(&mut partial.file, b"new").unwrap();
+                    }
+                    partial.publish(offer, policy)
+                }
+                Ready::Done(name) => Ok(name),
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const OFFER: FileInfo = FileInfo { size: 3, mtime: 1_700_000_000_000, exec: false };
+
+    #[test]
+    fn mac_received_files_are_saved_without_replacing_others() {
+        let dir = Scratch::new("publish");
+        assert_eq!(dir.receive("a.txt", OFFER, Policy::Ask).unwrap(), "a.txt");
+        assert_eq!(dir.receive("a.txt", OFFER, Policy::Ask).unwrap_err().code, Code::Exists);
+        std::fs::write(dir.0.join("a.txt"), "old").unwrap();
+        assert_eq!(dir.receive("a.txt", OFFER, Policy::KeepBoth).unwrap(), "a (1).txt");
+        assert_eq!(std::fs::read(dir.0.join("a.txt")).unwrap(), b"old");
+        assert_eq!(dir.receive("a.txt", OFFER, Policy::Overwrite).unwrap(), "a.txt");
+        assert_eq!(std::fs::read(dir.0.join("a.txt")).unwrap(), b"new");
+        assert!(!std::fs::read_dir(&dir.0).unwrap().flatten().any(|e| is_part(e.file_name().to_str().unwrap())));
+    }
+
+    #[test]
+    fn mac_moving_without_system_support_still_never_replaces() {
+        let dir = Scratch::new("move");
+        let (from, to) = (dir.0.join("from"), dir.0.join("to"));
+        std::fs::write(&from, "new").unwrap();
+        std::fs::write(&to, "old").unwrap();
+        assert_eq!(move_checked(&from, &to).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&to).unwrap(), b"old");
+        std::fs::remove_file(&to).unwrap();
+        move_checked(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        assert!(!from.exists());
+    }
+
+    #[test]
+    fn mac_rename_never_replaces_another_file() {
+        let dir = Scratch::new("rename");
+        std::fs::write(dir.0.join("readme.md"), "low").unwrap();
+        std::fs::create_dir(dir.0.join("folder")).unwrap();
+        std::fs::write(dir.0.join("other"), "other").unwrap();
+        assert_eq!(rename(&dir.0, "readme.md", "other").unwrap_err().code, Code::Exists);
+        rename(&dir.0, "folder", "Folder").unwrap();
+        rename(&dir.0, "Folder", "moved").unwrap();
+        let sensitive = !dir.0.join("README.md").exists();
+        if sensitive {
+            std::fs::write(dir.0.join("README.md"), "up").unwrap();
+            assert_eq!(rename(&dir.0, "readme.md", "README.md").unwrap_err().code, Code::Exists);
+            assert_eq!(std::fs::read(dir.0.join("README.md")).unwrap(), b"up");
+        } else {
+            rename(&dir.0, "readme.md", "README.md").unwrap();
+            assert!(list(&dir.0).unwrap().iter().any(|e| e.name == "README.md"));
+        }
+        eprintln!("case sensitive: {sensitive}");
+    }
+
+    #[test]
+    fn mac_full_disks_are_refused_up_front() {
+        let dir = Scratch::new("space");
+        assert!(free_space(&dir.0).is_some_and(|free| free > 0));
+        assert!(!lacks_space(&dir.0, 1));
+        assert!(lacks_space(&dir.0, 1 << 60));
+        let huge = FileInfo { size: 1 << 60, ..OFFER };
+        assert_eq!(dir.receive("huge", huge, Policy::Ask).unwrap_err().code, Code::DiskFull);
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+        eprintln!("free {:?}, reclaimable {:?}", free_space(&dir.0), reclaimable_space(&dir.0));
+    }
+
+    #[test]
+    fn mac_programs_stay_runnable() {
+        let dir = Scratch::new("exec");
+        let mode = |name: &str| std::fs::metadata(dir.0.join(name)).unwrap().permissions().mode() & 0o111;
+        dir.receive("tool", FileInfo { exec: true, ..OFFER }, Policy::Ask).unwrap();
+        assert_ne!(mode("tool") & 0o100, 0);
+        dir.receive("note", OFFER, Policy::Ask).unwrap();
+        // exFAT 上所有文件都带可执行权限
+        if info(&std::fs::metadata(dir.0.join("note")).unwrap()).exec {
+            return;
+        }
+        assert_eq!(mode("note"), 0);
+        // 旧版本不带这一项，也认不出这一项
+        assert_eq!(serde_json::to_string(&OFFER).unwrap(), r#"{"size":3,"mtime":1700000000000}"#);
+        assert_eq!(serde_json::from_str::<FileInfo>(r#"{"size":3,"mtime":1700000000000}"#).unwrap(), OFFER);
+    }
+
+    /// 传输中断期间，源文件的可执行权限变了。
+    #[test]
+    fn mac_resuming_follows_the_current_run_permission() {
+        let dir = Scratch::new("exec-resume");
+        let program = FileInfo { exec: true, ..OFFER };
+        let runnable = |name: &str| info(&std::fs::metadata(dir.0.join(name)).unwrap()).exec;
+
+        // 收完时冒出同名文件，留下的部分已经可以运行
+        let target = |policy| Target {
+            dir: dir.0.to_str().unwrap().into(),
+            rel: "tool".into(),
+            part: "00112233445566778899aabbccddeeff".into(),
+            policy,
+            resumed: false,
+        };
+        let Ready::Receive(mut partial) = prepare(&target(Policy::Ask), program, &AtomicBool::new(false)).unwrap() else {
+            panic!("expected a new part");
+        };
+        std::io::Write::write_all(&mut partial.file, b"new").unwrap();
+        std::fs::write(dir.0.join("tool"), "old").unwrap();
+        if runnable("tool") {
+            // exFAT 上所有文件都带可执行权限
+            return;
+        }
+        assert_eq!(partial.publish(program, Policy::Ask).unwrap_err().code, Code::Exists);
+        assert_eq!(dir.receive_again("tool", OFFER, Policy::Overwrite, true).unwrap(), "tool");
+        assert_eq!(std::fs::read(dir.0.join("tool")).unwrap(), b"new");
+        assert!(!runnable("tool"));
+
+        // 大小和时间都相同，当作早就传完了。它也可能是用户自己的文件，权限不能动
+        assert_eq!(dir.receive_again("tool", program, Policy::Ask, true).unwrap(), "tool");
+        assert!(!runnable("tool"));
+    }
+
+    /// 别的程序同时在同一位置新建文件，谁先谁得，都不能被盖掉。
+    #[test]
+    fn mac_moving_without_system_support_respects_other_programs() {
+        let dir = Scratch::new("move-race");
+        let from = dir.0.join("from");
+        let mut lost = 0;
+        for i in 0..300 {
+            let to = dir.0.join(format!("to{i}"));
+            std::fs::write(&from, "ours").unwrap();
+            let start = std::sync::Barrier::new(2);
+            let (moved, created) = std::thread::scope(|s| {
+                let other = s.spawn(|| {
+                    start.wait();
+                    let mut file = OpenOptions::new().write(true).create_new(true).open(&to)?;
+                    std::io::Write::write_all(&mut file, b"theirs")
+                });
+                start.wait();
+                (move_checked(&from, &to), other.join().unwrap())
+            });
+            lost += usize::from(moved.is_ok() == created.is_ok());
+            let kept = std::fs::read(&to).unwrap();
+            lost += usize::from(kept != if moved.is_ok() { &b"ours"[..] } else { b"theirs" });
+        }
+        assert_eq!(lost, 0);
+
+        // 文件夹也一样
+        let (from, to) = (dir.0.join("folder"), dir.0.join("taken"));
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join("x"), "x").unwrap();
+        std::fs::create_dir(&to).unwrap();
+        assert_eq!(move_checked(&from, &to).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        std::fs::remove_dir(&to).unwrap();
+        move_checked(&from, &to).unwrap();
+        assert_eq!(std::fs::read(to.join("x")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn mac_pipes_are_skipped_instead_of_waited_for() {
+        let dir = Scratch::new("fifo");
+        let source = dir.0.join("project");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("a"), "a").unwrap();
+        if !dir.fifo("project/pipe") {
+            return;
+        }
+        let tree = walk(&source, &AtomicBool::new(false)).unwrap();
+        assert_eq!(tree.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(tree.unreadable, ["pipe"]);
+        assert!(walk(&source.join("pipe"), &AtomicBool::new(false)).is_err());
+        assert!(open_source(&source.join("pipe")).is_err());
+        let to = dir.0.join("to");
+        std::fs::create_dir(&to).unwrap();
+        let out = copy(&dir.0, &["project".into()], &to, &AtomicI32::new(0)).unwrap();
+        assert_eq!((out.done, out.failed), (0, 1));
+        assert_eq!(std::fs::read(to.join("project/a")).unwrap(), b"a");
     }
 
     #[test]

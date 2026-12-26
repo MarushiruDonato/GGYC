@@ -103,7 +103,8 @@ async fn pump(rx: &mut (impl AsyncReadExt + Unpin), tx: &mut (impl AsyncWriteExt
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         if tx.write_all(&buf[..n]).await.is_err() {
-            return;
+            // 和被控端的转发一样：一侧先结束时，它留下的答复要转发完
+            std::future::pending::<()>().await;
         }
     }
 }

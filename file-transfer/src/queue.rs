@@ -874,7 +874,7 @@ impl Queue {
                 (Code::Exists, Some(existing)) if policy == Policy::Ask => {
                     // 等用户决定时让别的文件先传
                     drop(permit.take());
-                    let source = FileInfo { size: entry.size, mtime: entry.mtime };
+                    let source = FileInfo { size: entry.size, mtime: entry.mtime, exec: false };
                     match self.ask(id, core.direction, &rel, source, existing).await {
                         Decision::Skip => {
                             // 传输途中才冒出同名文件的话，已经收下的内容也不要了

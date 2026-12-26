@@ -2001,6 +2001,7 @@ dependencies = [
  "diag",
  "dirs 7.0.0",
  "getrandom 0.4.3",
+ "libc",
  "parking_lot",
  "serde",
  "serde_json",

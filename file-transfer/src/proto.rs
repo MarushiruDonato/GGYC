@@ -83,6 +83,9 @@ pub struct FileInfo {
     pub size: u64,
     /// 修改时间，Unix 毫秒
     pub mtime: i64,
+    /// 能直接运行（Unix 的可执行权限）。Windows 和旧版本不带
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exec: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
