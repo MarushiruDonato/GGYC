@@ -3,7 +3,8 @@ import SwiftUI
 
 /// 联调用的启动参数，只在调试版里有：
 /// `-page devices|connect|diagnostics|settings`、`-connect 地址`、`-mode pad|direct|watch`、
-/// `-panel toolbar|keyboard|keys|quality|mode|monitors|disconnect`、`-codec h264|hevc`、`-portrait YES`、`-pair 配对码`。
+/// `-panel toolbar|keyboard|keys|quality|mode|monitors|disconnect`、`-codec h264|hevc`、`-portrait YES`、`-pair 配对码`、`-type 要输入的文字`、
+/// `-device 1` 选中第一台已配对设备，`-open YES` 再直接连接它。
 enum DebugLaunch {
     private static func text(_ key: String) -> String? { UserDefaults.standard.string(forKey: key) }
 
@@ -15,6 +16,10 @@ enum DebugLaunch {
         default: break
         }
         if let code = text("pair") { model.startPair(code) }
+        if text("device") != nil, let device = model.devices.first {
+            model.selected = device.id
+            if UserDefaults.standard.bool(forKey: "open") { model.connect(Target(name: device.name, kind: .device(device.id))) }
+        }
         guard let addr = text("connect") else { return }
         if let codec = text("codec").flatMap(VideoCodec.init) {
             var next = model.settings
@@ -24,6 +29,23 @@ enum DebugLaunch {
         }
         model.connect(Target(name: "测试电脑", kind: .lan(addr: addr, expected: nil)))
         if UserDefaults.standard.bool(forKey: "portrait") { Orientation.lock(.portrait) }
+        if let value = text("type") {
+            Task {
+                try? await Task.sleep(for: .seconds(4))
+                let window = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+                guard let editor = window.flatMap({ Self.editor(in: $0) }) else { return model.journal.toast("没有找到输入框") }
+                // 依次走组词、上屏、换行、空框退格
+                editor.setMarkedText("ni hao", selectedRange: NSRange(location: 6, length: 0))
+                try? await Task.sleep(for: .milliseconds(300))
+                editor.insertText(value)
+                editor.insertText("\n")
+                editor.deleteBackward()
+            }
+        }
+    }
+
+    private static func editor(in view: UIView) -> RemoteEditor? {
+        view as? RemoteEditor ?? view.subviews.lazy.compactMap { editor(in: $0) }.first
     }
 
     static var panel: SessionPanel? {

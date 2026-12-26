@@ -28,6 +28,7 @@ final class StageLayerView: UIView {
         arrow.strokeColor = UIColor.black.cgColor
         arrow.lineWidth = 1.2
         layer.addSublayer(arrow)
+        router.moved = { [weak self] in self?.setNeedsLayout() }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -37,7 +38,6 @@ final class StageLayerView: UIView {
         setNeedsLayout()
     }
 
-    /// 读到的 router 属性由系统自动跟踪，变化后会再次布局。
     override func layoutSubviews() {
         super.layoutSubviews()
         let view = router.view

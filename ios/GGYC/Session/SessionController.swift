@@ -210,6 +210,7 @@ final class SessionController {
 
     private func stopVideo() {
         guard let running = video else { return }
+        app.record("暂停接收画面")
         running.stop()
         video = nil
         watchdog?.cancel()
@@ -270,6 +271,7 @@ final class SessionController {
         foreground = enabled
         hideTask?.cancel()
         guard let s = state else { return }
+        app.record(enabled ? "回到前台" : "进入后台")
         if !enabled { router.release() }
         Bridge.action(s.id, "foreground", ["enabled": enabled])
         if enabled {
@@ -298,11 +300,13 @@ final class SessionController {
     private func pipChanged(_ event: PictureInPicture.Event) {
         switch event {
         case .started:
+            app.record("画中画已打开")
             pipActive = true
             router.release()
             presented = false
             if video == nil { startVideo() }
         case .stopped:
+            app.record("画中画已关闭")
             pipActive = false
             if !visible { stopVideo() }
         case .restore:

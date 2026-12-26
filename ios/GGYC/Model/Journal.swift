@@ -1,5 +1,6 @@
 import Network
 import Observation
+import os
 import UIKit
 
 /// 本次运行的状态记录、轻提示和网络状态，各页面共用。
@@ -10,6 +11,7 @@ final class Journal {
     private(set) var generation = 0
     private(set) var networkLabel = "未联网"
     @ObservationIgnored private var log: [String] = []
+    @ObservationIgnored private let system = Logger(subsystem: "io.ggyc", category: "app")
     @ObservationIgnored private var hide: Task<Void, Never>?
     @ObservationIgnored private let monitor = NWPathMonitor()
     @ObservationIgnored private var signature: String?
@@ -42,6 +44,7 @@ final class Journal {
 
     /// 仅记录本次进程的状态变化，不记录短码、设备标识、地址、按键或画面。
     func record(_ event: String) {
+        system.notice("\(event, privacy: .public)")
         if log.count >= 120 { log.removeFirst() }
         log.append(Date.now.formatted(date: .omitted, time: .standard) + "  " + event)
     }

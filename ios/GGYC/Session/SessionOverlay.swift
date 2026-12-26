@@ -112,7 +112,7 @@ struct SessionOverlay: View {
 
     private func notice(_ text: String, hide: @escaping () -> Void) -> some View {
         HStack(spacing: 0) {
-            Text(text).padding(.leading, 14).padding(.vertical, 8)
+            Text(text).lineLimit(3).fixedSize(horizontal: false, vertical: true).padding(.leading, 14).padding(.vertical, 8)
             close(hide)
         }
         .font(.caption).foregroundStyle(Color.warning).glassEffect(.regular, in: .rect(cornerRadius: 18))
@@ -127,7 +127,7 @@ struct SessionOverlay: View {
     private func card(@ViewBuilder _ content: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 14, content: content)
             .padding(20).frame(maxWidth: 380)
-            .glassEffect(.regular, in: .rect(cornerRadius: 28))
+            .glassEffect(.panel, in: .rect(cornerRadius: 28))
             .padding(18)
             .transition(.scale(scale: 0.94).combined(with: .opacity))
     }
@@ -205,12 +205,17 @@ struct SessionOverlay: View {
             .font(.subheadline).padding(18)
         }
         .frame(maxWidth: split ? .infinity : 350, maxHeight: split ? 560 : .infinity)
-        .glassEffect(.regular, in: .rect(cornerRadius: 30))
+        .glassEffect(.panel, in: .rect(cornerRadius: 30))
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: split ? .bottom : .trailing)
         .transition(.move(edge: split ? .bottom : .trailing).combined(with: .opacity))
         .accessibilityIdentifier("quality-panel")
     }
+}
+
+private extension Glass {
+    /// 有大段文字的面板垫暗一些，压在鲜艳的画面上也看得清。
+    static var panel: Glass { .regular.tint(.black.opacity(0.55)) }
 }
 
 private extension JSON {

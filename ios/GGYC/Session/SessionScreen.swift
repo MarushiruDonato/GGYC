@@ -27,8 +27,10 @@ struct SessionScreen: View {
 
     var body: some View {
         ZStack {
-            (split ? Color(uiColor: UIColor(hex: 0x0F1117)) : .black).ignoresSafeArea()
+            // 先量再忽略安全区，量到的才是包含键盘的整个窗口
+            (split ? Color(uiColor: UIColor(hex: 0x0F1117)) : .black)
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { window = $0 }
+                .ignoresSafeArea()
             if !state.terminal {
                 VStack(spacing: 0) {
                     if split {

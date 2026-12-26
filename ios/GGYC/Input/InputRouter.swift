@@ -27,8 +27,10 @@ enum Latch { case once, locked }
 final class InputRouter {
     /// 指针在画面里的相对位置，0 到 1。
     private(set) var x: CGFloat = 0.5
-    private(set) var y: CGFloat = 0.5
-    var view = Viewport()
+    private(set) var y: CGFloat = 0.5 { didSet { moved() } }
+    var view = Viewport() { didSet { if view != oldValue { moved() } } }
+    /// 画面层直接听位置变化，指针移动不经过界面更新。
+    @ObservationIgnored var moved: () -> Void = {}
     /// 只有当前会话的主机明确支持文字输入时才设置，重连后重新协商。
     var textSender: ((String) -> Bool)?
     private(set) var modifiers: [Int: Latch] = [:]

@@ -24,8 +24,11 @@ struct DiagnosticsView: View {
                 }
                 Section {
                     Button { model.journal.copy(model.selfId) } label: {
-                        LabeledContent("本机设备 ID") {
-                            Label(model.selfId.shortId, systemImage: "doc.on.doc").font(.footnote.monospaced())
+                        HStack {
+                            Text("本机设备 ID")
+                            Spacer()
+                            Text(model.selfId.shortId).font(.footnote.monospaced())
+                            Image(systemName: "doc.on.doc").font(.footnote)
                         }
                     }
                     .foregroundStyle(.primary)

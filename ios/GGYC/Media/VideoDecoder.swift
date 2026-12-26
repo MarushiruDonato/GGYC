@@ -10,9 +10,14 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         case failed(String)
     }
 
-    /// 本机能解的格式。模拟器和支持 iOS 26 的设备都能解这两种。
-    static let supported: [String] = [("h264", kCMVideoCodecType_H264), ("hevc", kCMVideoCodecType_HEVC)]
-        .filter { $0.1 == kCMVideoCodecType_H264 || VTIsHardwareDecodeSupported($0.1) }.map(\.0)
+    /// 本机能解的格式。模拟器报告没有硬件解码，但软件能解，照样上报以便联调。
+    static let supported: [String] = {
+        #if targetEnvironment(simulator)
+        return ["h264", "hevc"]
+        #else
+        return VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) ? ["h264", "hevc"] : ["h264"]
+        #endif
+    }()
 
     private struct Progress {
         var active = true
