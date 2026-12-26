@@ -106,7 +106,8 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
         let pending = progress.withLock { $0.pending += 1; return $0.pending }
         if pending > 48 { return "解码器没有返回画面" }
 
-        let (frame, capture, current) = (meta[1], meta[2], epoch)
+        // 回调在解码器自己的线程上，只用这里取好的值
+        let (frame, capture, current, codec) = (meta[1], meta[2], epoch, isHevc ? "HEVC" : "H.264")
         let size = CMVideoFormatDescriptionGetPresentationDimensions(
             format, usePixelAspectRatio: false, useCleanAperture: true)
         let start = DispatchTime.now().uptimeNanoseconds
@@ -126,7 +127,7 @@ nonisolated final class VideoDecoder: @unchecked Sendable {
                 return !state.reported
             }
             if first {
-                post(.firstFrame(epoch: current, width: Int(size.width), height: Int(size.height), codec: hevc ? "HEVC" : "H.264"))
+                post(.firstFrame(epoch: current, width: Int(size.width), height: Int(size.height), codec: codec))
             }
         }
         if status != noErr {

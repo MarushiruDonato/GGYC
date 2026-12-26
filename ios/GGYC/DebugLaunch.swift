@@ -4,7 +4,7 @@ import SwiftUI
 /// 联调用的启动参数，只在调试版里有：
 /// `-page devices|connect|diagnostics|settings`、`-connect 地址`、`-mode pad|direct|watch`、
 /// `-panel toolbar|keyboard|keys|quality|mode|monitors|disconnect`、`-codec h264|hevc`、`-portrait YES`、`-pair 配对码`、`-type 要输入的文字`、
-/// `-device 1` 选中第一台已配对设备，`-open YES` 再直接连接它。
+/// `-device 1` 选中第一台已配对设备，`-open YES` 再直接连接它。`-pip YES` 连上几秒后打开画中画。
 enum DebugLaunch {
     private static func text(_ key: String) -> String? { UserDefaults.standard.string(forKey: key) }
 
@@ -27,8 +27,16 @@ enum DebugLaunch {
             next.mode = text("mode").flatMap(ControlMode.init) ?? .pad
             model.save(next)
         }
-        model.connect(Target(name: "测试电脑", kind: .lan(addr: addr, expected: nil)))
+        // 同时给了 -device 时按已配对设备连接，断线后会自动重连
+        let expected = text("device").flatMap { _ in model.devices.first?.id }
+        model.connect(Target(name: "测试电脑", kind: .lan(addr: addr, expected: expected)))
         if UserDefaults.standard.bool(forKey: "portrait") { Orientation.lock(.portrait) }
+        if UserDefaults.standard.bool(forKey: "pip") {
+            Task {
+                try? await Task.sleep(for: .seconds(4))
+                model.session.togglePip()
+            }
+        }
         if let value = text("type") {
             Task {
                 try? await Task.sleep(for: .seconds(4))

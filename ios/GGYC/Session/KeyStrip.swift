@@ -116,7 +116,7 @@ struct KeyStrip: View {
     }
 
     private func submit() {
-        if draft.count > RemoteEditor.maxLength {
+        if draft.utf16.count > RemoteEditor.maxLength {
             toast("草稿超过 \(RemoteEditor.maxLength) 个字符，请分段上屏")
         } else if router.textSender == nil || !router.modifiers.isEmpty || !router.type(draft) {
             toast("草稿未发送，请检查连接或分段输入")

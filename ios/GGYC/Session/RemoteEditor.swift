@@ -96,7 +96,7 @@ final class RemoteEditor: UITextView, UITextViewDelegate {
         let value = text ?? ""
         clear()
         guard !value.isEmpty, ready else { return }
-        if value.count > Self.maxLength {
+        if value.utf16.count > Self.maxLength {
             onProblem("这段文字太长，请分段输入")
         } else if !router.type(value) {
             onProblem(router.textSender == nil ? "请更新电脑端 GG远程，以便直接输入中文"

@@ -140,7 +140,7 @@ struct SessionOverlay: View {
         }) { ForEach(ControlMode.allCases, id: \.self) { Text($0.title).tag($0) } }
             .pickerStyle(.segmented)
         Text("单指连点两下打开，第二下按住移动可拖拽，松手放下。双指轻点为右键，双指滑动可滚动。直触时右键落在第一指位置，也可以长按。")
-            .font(.footnote).foregroundStyle(.secondary)
+            .font(.footnote).foregroundStyle(.white.opacity(0.8))
     }
 
     @ViewBuilder private var screens: some View {
@@ -157,7 +157,7 @@ struct SessionOverlay: View {
                     } label: {
                         VStack(spacing: 5) {
                             Image(systemName: "display").font(.largeTitle).overlay { Text("\(index + 1)").font(.caption.bold()).offset(y: -4) }
-                            Text("\(monitor.int("width"))×\(monitor.int("height"))").font(.caption2.monospacedDigit())
+                            Text(verbatim: "\(monitor.int("width"))×\(monitor.int("height"))").font(.caption2.monospacedDigit())
                         }
                         .foregroundStyle(selected ? Color.brandCyan : .white).padding(8)
                     }
