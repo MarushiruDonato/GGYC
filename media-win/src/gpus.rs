@@ -143,7 +143,7 @@ fn adapter_luid(factory_name: &str) -> Option<i64> {
     if let Some(luid) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(factory_name) {
         return Some(*luid);
     }
-    let element = gst::ElementFactory::make(factory_name).build().ok()?;
+    let element = gst::ElementFactory::find(factory_name)?.create().build().ok()?;
     element.find_property("adapter-luid")?;
     let luid = element.property_value("adapter-luid").get::<i64>().ok()?;
     cache.lock().unwrap_or_else(|e| e.into_inner()).insert(factory_name.into(), luid);
@@ -310,6 +310,23 @@ mod tests {
         assert!(encoders.iter().all(|e| e.codecs.contains(&Codec::H264)));
     }
 
+    /// 每块能选的显卡，D3D12 解码器都要落在同一块上。没有显卡的机器上什么也不检查。
+    #[test]
+    fn d3d12_decoders_stay_on_the_chosen_adapter() {
+        gst::init().unwrap();
+        for choice in available_decoders() {
+            for codec in [Codec::H264, Codec::Hevc] {
+                let d3d11 = choice.element(codec).unwrap();
+                let found = d3d12_decoder(codec, &d3d11);
+                println!("{} {d3d11} -> {found:?}", choice.adapter);
+                if let Some((d3d12, adapter)) = found {
+                    assert_eq!(adapter_luid(&d3d12), adapter_luid(&d3d11));
+                    assert_eq!(adapter_index(adapter_luid(&d3d11).unwrap()), Some(adapter));
+                }
+            }
+        }
+    }
+
     #[test]
     fn matching_uses_the_requested_codec_and_actual_adapter() {
         let make = |device, codecs| EncoderChoice { vendor: EncoderVendor::Qsv, device, adapter: String::new(), codecs };
@@ -341,6 +358,30 @@ impl DecoderChoice {
     /// 在这块显卡上解 `codec` 用的元素名。
     pub fn element(&self, codec: Codec) -> Option<String> {
         Some(format!("d3d11{}{}dec", codec_part(codec)?, device_part(self.device)))
+    }
+}
+
+/// 和 `d3d11_decoder` 在同一块显卡上的 D3D12 解码器，以及这块显卡的 DXGI 序号（`d3d12videosink` 的 `adapter`）。
+///
+/// 两套插件各自给显卡编号，混合显卡的机器上不一定对得上，所以按 LUID 找。
+pub(crate) fn d3d12_decoder(codec: Codec, d3d11_decoder: &str) -> Option<(String, u32)> {
+    let luid = adapter_luid(d3d11_decoder)?;
+    let codec = codec_part(codec)?;
+    let decoder = (0..MAX_DEVICES)
+        .map(|device| format!("d3d12{codec}{}dec", device_part(device)))
+        .find(|name| adapter_luid(name) == Some(luid))?;
+    Some((decoder, adapter_index(luid)?))
+}
+
+fn adapter_index(luid: i64) -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    // SAFETY: 只调用 DXGI 的枚举和查询接口，返回的 COM 对象离开作用域时自动释放
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        (0..).map_while(|i| factory.EnumAdapters1(i).ok().map(|a| (i, a))).find_map(|(i, adapter)| {
+            let id = adapter.GetDesc1().ok()?.AdapterLuid;
+            (((i64::from(id.HighPart) << 32) | i64::from(id.LowPart)) == luid).then_some(i)
+        })
     }
 }
 
