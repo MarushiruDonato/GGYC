@@ -5,6 +5,8 @@
 pub mod code;
 pub mod doctor;
 pub mod events;
+#[cfg(target_os = "ios")]
+mod ios_dns;
 pub mod lan_auth;
 pub mod net;
 pub mod node;

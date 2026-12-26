@@ -21,9 +21,12 @@ const MAX_FRAME: usize = 64 * 1024;
 
 /// 创建 iroh 端点。连接由 QUIC + TLS 1.3 端到端加密，双方用设备密钥互相认证。
 pub async fn bind(key: SecretKey, alpns: &[&[u8]]) -> Result<Endpoint> {
-    let endpoint = Endpoint::builder(presets::N0)
+    let builder = Endpoint::builder(presets::N0)
         .secret_key(key)
-        .alpns(alpns.iter().map(|a| a.to_vec()).collect())
+        .alpns(alpns.iter().map(|a| a.to_vec()).collect());
+    #[cfg(target_os = "ios")]
+    let builder = builder.dns_resolver(crate::ios_dns::resolver());
+    let endpoint = builder
         .bind()
         .await
         .context("无法创建网络端点")?;
