@@ -267,14 +267,37 @@ fn broadcast_targets() -> (Vec<Ipv4Addr>, Vec<Ipv4Addr>) {
             if !targets.contains(&broadcast) {
                 targets.push(broadcast);
             }
+            if cfg!(target_os = "ios") {
+                targets.extend(neighbors(ip, net.prefix_len()));
+            }
         }
     }
     (targets, local_ips)
 }
 
+/// 同网段里其他设备的地址，最多取本机所在的 /24。
+///
+/// iOS 真机发广播需要向 Apple 单独申请组播权限，没有权限时系统直接拒绝发送；逐个单播只需要用户允许
+/// “本地网络”。被控端收到单播询问一样会回答。
+fn neighbors(ip: Ipv4Addr, prefix: u8) -> impl Iterator<Item = Ipv4Addr> {
+    let size = 1u32 << (32 - prefix.clamp(24, 32));
+    let first = u32::from(ip) & !(size - 1);
+    (first + 1..(first + size).saturating_sub(1).max(first + 1)).map(Ipv4Addr::from).filter(move |other| *other != ip)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neighbors_cover_the_subnet_without_self_network_or_broadcast() {
+        let list = |ip: &str, prefix| neighbors(ip.parse().unwrap(), prefix).map(|ip| ip.to_string()).collect::<Vec<_>>();
+        assert_eq!(list("192.168.1.10", 29), ["192.168.1.9", "192.168.1.11", "192.168.1.12", "192.168.1.13", "192.168.1.14"]);
+        let wide = list("10.1.2.3", 8);
+        assert_eq!((wide.len(), wide[0].as_str(), wide[252].as_str()), (253, "10.1.2.1", "10.1.2.254"));
+        assert_eq!(list("172.20.10.2", 28).len(), 13);
+        assert!(list("192.168.1.10", 32).is_empty());
+    }
 
     #[test]
     fn automatic_hints_require_a_recent_matching_local_address() {
