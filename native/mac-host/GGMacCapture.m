@@ -254,7 +254,11 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
                 (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)attrs, NULL, NULL, NULL, &encoder);
     }
     if (status != noErr) return [NSString stringWithFormat:@"VideoToolbox 创建硬件编码器失败 (%d)", status];
-    VTSessionSetProperty(encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    // RealTime only promises to keep up with the frame rate: with a quiet desktop the encoder drops to a
+    // lower clock and every frame takes twice as long (M4, 4K HEVC at 7 fps: 22.6 ms instead of 10.5).
+    // Without it each frame is finished as fast as possible, at the same bitrate and quality.
+    // The low-latency rate control already runs at full speed.
+    VTSessionSetProperty(encoder, kVTCompressionPropertyKey_RealTime, lowLatency ? kCFBooleanTrue : kCFBooleanFalse);
     VTSessionSetProperty(encoder, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     VTSessionSetProperty(encoder, kVTCompressionPropertyKey_ProfileLevel,
                         params.hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel);
