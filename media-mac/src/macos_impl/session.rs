@@ -274,7 +274,7 @@ impl MacVideoSink {
         let data = json!({
             "route":route, "heading":format!("{route} · {header}"), "rows":rows, "history":h.rtt_history,
             "compact":format!("{header}   {latency} ms   {loss:.1}%"),
-            "summary":format!("{}  ·  {latency} ms  ·  {enc} Mbps",h.profile_label),
+            "summary":format!("{}  ·  {latency} ms  ·  {:.1} Mbps",h.profile_label,h.rx_mbps),
             "height":p.height, "fps":p.fps, "quality":p.quality as u8, "codec":p.codec as u8,
             "maxFps":h.host_max_fps, "codecs":h.available_codecs.iter().map(|c| *c as u8).collect::<Vec<_>>(),
             "follow":h.follow_host_resolution, "autoRes":h.auto_resolution, "monitor":h.active_monitor, "monitors":h.monitors,
