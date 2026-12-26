@@ -33,9 +33,14 @@ void gg_cursor_request_shape(GGCursorShapeCallback cb, void *ctx) {
                 return;
             }
             CGFloat backing = 2.0;
-            NSScreen *mainScreen = NSScreen.mainScreen;
-            if (mainScreen && mainScreen.backingScaleFactor > 0) {
-                backing = MIN(2.0, MAX(1.0, mainScreen.backingScaleFactor));
+            // The screen under the cursor. mainScreen is the one with keyboard focus.
+            NSScreen *screen = NSScreen.mainScreen;
+            NSPoint mouse = NSEvent.mouseLocation;
+            for (NSScreen *candidate in NSScreen.screens) {
+                if (NSMouseInRect(mouse, candidate.frame, NO)) { screen = candidate; break; }
+            }
+            if (screen && screen.backingScaleFactor > 0) {
+                backing = MIN(2.0, MAX(1.0, screen.backingScaleFactor));
             }
             double desiredW = MAX(1.0, round(image.size.width * backing));
             double desiredH = MAX(1.0, round(image.size.height * backing));

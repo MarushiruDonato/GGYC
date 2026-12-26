@@ -75,8 +75,10 @@ unsafe extern "C" fn on_shape(
             system: None,
         };
         if shape.is_valid() {
-            *last = Some(hash);
-            let _ = state.tx.try_send(CursorUpdate::Shape(shape));
+            // 通道满时不记，下一轮再发
+            if state.tx.try_send(CursorUpdate::Shape(shape)).is_ok() {
+                *last = Some(hash);
+            }
         }
     }));
     state.in_flight.store(false, Ordering::Release);
@@ -120,9 +122,8 @@ pub(super) fn watch_cursor(
                 let (mut x, mut y, mut visible) = (0.0f64, 0.0f64, 1 as c_int);
                 if unsafe { gg_cursor_position(&mut x, &mut y, &mut visible) } != 0 {
                     let vis = visible != 0;
-                    if last_visible != Some(vis) {
+                    if last_visible != Some(vis) && tx.try_send(CursorUpdate::Visible(vis)).is_ok() {
                         last_visible = Some(vis);
-                        let _ = tx.try_send(CursorUpdate::Visible(vis));
                     }
                     if let Some(pos_tx) = &position {
                         let mapped = map_cursor_point(&displays(), x, y);
@@ -150,6 +151,33 @@ pub(super) fn watch_cursor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shape_dropped_by_a_full_channel_is_sent_again() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let state = Arc::new(ShapeState {
+            tx,
+            alive: Arc::new(AtomicBool::new(true)),
+            in_flight: AtomicBool::new(true),
+            last_hash: std::sync::Mutex::new(None),
+        });
+        let poll = |pixel: u8| {
+            let rgba = [pixel; 16];
+            let ctx = Arc::into_raw(state.clone()).cast_mut().cast();
+            unsafe { on_shape(ctx, rgba.as_ptr(), rgba.len(), 2, 2, 0, 0, 100) };
+        };
+        let mut received = || match rx.try_recv() {
+            Ok(CursorUpdate::Shape(s)) => Some(s.rgba[0]),
+            _ => None,
+        };
+        poll(1);
+        poll(2);
+        assert_eq!(received(), Some(1));
+        poll(2);
+        assert_eq!(received(), Some(2));
+        poll(2);
+        assert_eq!(received(), None);
+    }
 
     #[test]
     fn shape_hash_tracks_pixels_and_hotspot() {
