@@ -553,6 +553,11 @@ typedef struct {
     if (!matched) {
         return NO;
     }
+    // 先按住普通键、再按前缀时只有连发：它的按下已经发给主机，抬起也要照常发。
+    // 没在控制时直接吃掉，否则会反复触发菜单里的同名快捷键
+    if (event.isARepeat && event.keyCode != p->suppressed_chord_key) {
+        return ![self ggycControlling];
+    }
     switch (event.keyCode) {
     case 0x32:  // ` / ~
         if (!event.isARepeat) {
@@ -609,6 +614,20 @@ typedef struct {
         return NO;
     }
 }
+// 快捷键已经用掉的那个键：先松开修饰键时，它的连发不能发给主机，否则抬起被吞掉后主机端会卡键。
+// 重新按下说明上次的抬起没有送到（例如被弹出的菜单收走），从这次起照常转发。
+- (BOOL)swallowSuppressedKey:(NSEvent *)event
+{
+    PwpPresenter *p = self.presenter;
+    if (!p || event.keyCode != p->suppressed_chord_key) {
+        return NO;
+    }
+    if (event.isARepeat) {
+        return YES;
+    }
+    p->suppressed_chord_key = -1;
+    return NO;
+}
 - (void)forwardKeyDown:(NSEvent *)event
 {
     PwpPresenter *p = self.presenter;
@@ -623,7 +642,7 @@ typedef struct {
     if (event.type != NSEventTypeKeyDown || self.window.firstResponder != self) {
         return [super performKeyEquivalent:event];
     }
-    if ([self handleLocalChord:event]) {
+    if ([self handleLocalChord:event] || [self swallowSuppressedKey:event]) {
         return YES;
     }
     if ([self ggycControlling]) {
@@ -634,7 +653,7 @@ typedef struct {
 }
 - (void)keyDown:(NSEvent *)event
 {
-    if ([self handleLocalChord:event]) {
+    if ([self handleLocalChord:event] || [self swallowSuppressedKey:event]) {
         return;
     }
     if ([self ggycControlling]) {
