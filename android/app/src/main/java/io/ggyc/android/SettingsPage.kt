@@ -1,7 +1,5 @@
 package io.ggyc.android
 
-import android.content.Intent
-import androidx.core.net.toUri
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -14,28 +12,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import java.net.HttpURLConnection
-import java.net.URL
-
-private const val repo = "https://github.com/MarushiruDonato/GGYC"
 
 @Composable
 internal fun SettingsPage(vm: MainModel) {
     val context = LocalContext.current
     val s = vm.settings
-    val scope = rememberCoroutineScope()
     var expanded by remember { mutableStateOf(false) }
-    var version by remember { mutableStateOf("") }
-    var checking by remember { mutableStateOf(false) }
-
-    fun open(url: String) {
-        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri())) }
-            .onFailure { context.toast("请安装浏览器后重试") }
-    }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp, 10.dp, 16.dp, 28.dp),
@@ -122,33 +104,17 @@ internal fun SettingsPage(vm: MainModel) {
         }
         Label("关于与日志", 15, bold = true)
         Block {
-            SettingLink(Glyph.Refresh, if (checking) "正在检查…" else "检查更新", "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})") {
-                if (!checking) scope.launch {
-                    checking = true
-                    attempt({ version = "检查失败，请稍后重试" }) {
-                        val latest = checkApkRelease()
-                        version = when {
-                            latest == null -> "暂未发布 Android 安装包"
-                            latest.removePrefix("v") == BuildConfig.VERSION_NAME -> "已是当前版本"
-                            else -> "最近发布的 Android 版本 · $latest"
-                        }
-                    }
-                    checking = false
-                }
-            }
-            if (version.isNotEmpty()) {
-                Label(version, 12, palette.sub, lines = 3)
-                Action("查看发布页", background = palette.selected, compact = true) { open("$repo/releases") }
-            }
+            UpdateSettings(vm.ggyc.updates, s.updates) { vm.save(s.copy(updates = it)) }
+            HorizontalDivider(color = palette.line)
             SettingLink(Glyph.Export, "分享本次诊断日志") { vm.ggyc.exportLog(context) }
-            SettingLink(Glyph.Shield, "开源许可", "GPL-3.0-or-later") { open("$repo/blob/master/LICENSE") }
-            SettingLink(Glyph.Link, "项目源码") { open(repo) }
+            SettingLink(Glyph.Shield, "开源许可", "GPL-3.0-or-later") { context.browse("$REPO/blob/master/LICENSE") }
+            SettingLink(Glyph.Link, "项目源码") { context.browse(REPO) }
         }
     }
 }
 
 @Composable
-private fun SettingLink(icon: Glyph, text: String, value: String = "", onclick: () -> Unit) {
+internal fun SettingLink(icon: Glyph, text: String, value: String = "", onclick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().clip(ButtonShape).clickable(onClick = onclick).heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -157,22 +123,5 @@ private fun SettingLink(icon: Glyph, text: String, value: String = "", onclick: 
         Label(text, modifier = Modifier.weight(1f))
         Label(value, 12, palette.muted)
         Symbol(Glyph.Next, size = 15.dp)
-    }
-}
-
-// 桌面安装包和构建依赖也在同一项目发布，仅对用户主动检查的 Android 包给出结果。
-private suspend fun checkApkRelease(): String? = withContext(Dispatchers.IO) {
-    val connection = URL("https://api.github.com/repos/MarushiruDonato/GGYC/releases?per_page=20")
-        .openConnection() as HttpURLConnection
-    try {
-        connection.connectTimeout = 8000
-        connection.readTimeout = 8000
-        val releases = JSONArray(connection.inputStream.bufferedReader().use { it.readText() })
-        releases.objects().firstOrNull { release ->
-            !release.optBoolean("draft") && !release.optBoolean("prerelease") &&
-                release.optJSONArray("assets").objects().any { it.text("name").endsWith(".apk", true) }
-        }?.text("tag_name")
-    } finally {
-        connection.disconnect()
     }
 }

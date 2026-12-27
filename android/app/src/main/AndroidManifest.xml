@@ -10,7 +10,7 @@
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
-    <!-- 用默认应用打开收到的安装包时，由系统安装器询问用户。 -->
+    <!-- 应用内更新，以及用默认应用打开收到的安装包。都由系统安装器询问用户。 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-feature android:name="android.software.picture_in_picture" android:required="false" />
 
@@ -44,6 +44,7 @@
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/shared_files" />
         </provider>
         <service android:name=".FilesService" android:exported="false" android:foregroundServiceType="dataSync" />
+        <service android:name=".UpdateService" android:exported="false" android:foregroundServiceType="dataSync" />
         <service android:name=".SessionService" android:exported="false"
             android:foregroundServiceType="mediaPlayback" android:stopWithTask="true" />
     </application>

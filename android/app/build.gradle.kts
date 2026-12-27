@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -9,6 +11,15 @@ val workspaceVersion = Regex("""(?m)^version\s*=\s*"([^"]+)"""")
 val nativeAbis = providers.gradleProperty("ggyc.abis")
     .orElse("arm64-v8a,x86_64").get().split(",").distinct()
 require(nativeAbis.all { it in listOf("arm64-v8a", "x86_64") })
+
+// 正式签名从环境变量或 android/keystore.properties 读取，都没有时发布包不签名。
+// 密钥库是 PKCS12，里面的密钥与密钥库共用一个密码，别名固定为 ggyc。
+val keystore = Properties().apply {
+    rootDir.resolve("keystore.properties").takeIf { it.exists() }?.inputStream()?.use(::load)
+}
+fun signingValue(variable: String, property: String): String? =
+    providers.environmentVariable(variable).orNull?.takeIf { it.isNotEmpty() } ?: keystore.getProperty(property)
+val keystoreFile = signingValue("GGYC_KEYSTORE", "storeFile")
 
 android {
     namespace = "io.ggyc.android"
@@ -22,7 +33,16 @@ android {
         versionCode = 7
         versionName = workspaceVersion
         ndk { abiFilters += nativeAbis }
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunner = "io.ggyc.android.TestRunner"
+    }
+    if (keystoreFile != null) {
+        signingConfigs.create("release") {
+            storeFile = rootDir.resolve(keystoreFile)
+            storePassword = requireNotNull(signingValue("GGYC_KEYSTORE_PASSWORD", "storePassword")) { "缺少密钥库密码" }
+            keyAlias = "ggyc"
+            keyPassword = storePassword
+        }
+        buildTypes.getByName("release").signingConfig = signingConfigs.getByName("release")
     }
     buildFeatures {
         compose = true

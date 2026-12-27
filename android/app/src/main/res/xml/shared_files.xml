@@ -2,4 +2,6 @@
 <!-- 手机存储和存储卡都在 /storage 下。只有用户选中要打开或分享的文件才会临时授权给别的应用。 -->
 <paths xmlns:tools="http://schemas.android.com/tools">
     <root-path name="storage" path="storage/" tools:ignore="ExposedRootPath" />
+    <!-- 应用内更新下载的安装包，交给系统安装器。 -->
+    <cache-path name="updates" path="updates/" />
 </paths>
