@@ -139,7 +139,9 @@ struct SessionOverlay: View {
             open(.none)
         }) { ForEach(ControlMode.allCases, id: \.self) { Text($0.title).tag($0) } }
             .pickerStyle(.segmented)
-        Text("单指连点两下打开，第二下按住移动可拖拽，松手放下。双指轻点为右键，双指滑动可滚动。直触时右键落在第一指位置，也可以长按。")
+        Text(state.mode == .direct
+            ? "像平板一样操作：轻点单击，单指滑动滚动页面，长按松手为右键，长按后拖动可拖拽或选中文字。双指捏合缩放，放大后双指滑动平移。"
+            : "单指连点两下打开，第二下按住移动可拖拽，松手放下。双指轻点为右键，双指上下或左右滑动可滚动。")
             .font(.footnote).foregroundStyle(.white.opacity(0.8))
     }
 

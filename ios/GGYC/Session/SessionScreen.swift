@@ -85,7 +85,8 @@ struct SessionScreen: View {
             ZStack {
                 StageView(
                     router: router, output: controller.output, cursor: state.cursor,
-                    showsCursor: state.connected && state.cursorVisible && state.mode != .watch)
+                    showsCursor: state.connected && state.cursorVisible
+                        && (state.mode == .pad || (state.mode == .direct && router.pointing)))
                 PadView(
                     router: router, settings: controller.settings, mode: state.mode,
                     controlling: state.connected && controller.presented && [.none, .toolbar, .keys, .keyboard].contains(panel),

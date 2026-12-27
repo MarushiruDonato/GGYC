@@ -21,7 +21,8 @@ struct TwoFingerGesture {
     }
 
     mutating func classify(
-        _ center: CGPoint, span: CGFloat, at time: TimeInterval, control: Bool, pinch: Bool, cropped: Bool
+        _ center: CGPoint, span: CGFloat, at time: TimeInterval, control: Bool, pinch: Bool, cropped: Bool,
+        panAtOnce: Bool = false
     ) -> Motion {
         if motion != .pending { return motion }
         let dx = abs(center.x - start.x), dy = abs(center.y - start.y)
@@ -36,7 +37,8 @@ struct TwoFingerGesture {
             motion = pinch ? .pinch : .ignore
         } else if separating || travel < Self.slop {
             motion = .pending
-        } else if !control || (pinch && cropped && held) {
+        } else if !control || (cropped && (panAtOnce || (pinch && held))) {
+            // 直触已经用单指滚动，放大后双指滑动直接平移，不用先停一下
             motion = .pan
         } else {
             motion = dx > dy * 1.25 ? .wheelX : .wheelY

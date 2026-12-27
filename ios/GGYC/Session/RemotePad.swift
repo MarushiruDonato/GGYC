@@ -11,6 +11,8 @@ final class RemotePad: UIView, UIGestureRecognizerDelegate, UIPointerInteraction
     private let keys: HardwareKeys
     private let haptic = UIImpactFeedbackGenerator(style: .medium)
     private var wheel = CGPoint.zero
+    private lazy var spots = TouchSpots(on: layer)
+    private var showsSpots: Bool { gestures.direct && gestures.controlling }
     /// 外接键鼠直通。
     var hardware = true { didSet { if oldValue, !hardware { releaseHardware() } } }
     var vibrate = true
@@ -24,7 +26,11 @@ final class RemotePad: UIView, UIGestureRecognizerDelegate, UIPointerInteraction
         super.init(frame: .zero)
         isMultipleTouchEnabled = true
         backgroundColor = .clear
-        gestures.onLongPress = { [weak self] in if self?.vibrate == true { self?.haptic.impactOccurred() } }
+        gestures.onLongPress = { [weak self] in
+            guard let self else { return }
+            spots.hold()
+            if vibrate { haptic.impactOccurred() }
+        }
         addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hover)))
         let scroll = UIPanGestureRecognizer(target: self, action: #selector(wheel(_:)))
         scroll.allowedScrollTypesMask = .all
@@ -52,12 +58,14 @@ final class RemotePad: UIView, UIGestureRecognizerDelegate, UIPointerInteraction
                 continue
             }
             fingers.append(touch)
+            if showsSpots { spots.began(touch, at: touch.location(in: self)) }
             gestures.began(points(event), at: touch.timestamp)
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         if let mouse, touches.contains(mouse) { pointer(mouse, event) }
+        for touch in touches { spots.moved(touch, to: touch.location(in: self)) }
         guard let touch = touches.first(where: { $0.type != .indirectPointer }) else { return }
         gestures.moved(points(event), at: touch.timestamp)
     }
@@ -71,11 +79,13 @@ final class RemotePad: UIView, UIGestureRecognizerDelegate, UIPointerInteraction
         guard let time = lifted.first?.timestamp else { return }
         let before = points(event)
         fingers.removeAll(where: touches.contains)
+        lifted.forEach(spots.ended)
         gestures.ended(before, left: fingers.count, at: time)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         fingers.removeAll(where: touches.contains)
+        spots.endAll()
         mouse = nil
         buttons = 0
         gestures.cancel()
@@ -87,7 +97,9 @@ final class RemotePad: UIView, UIGestureRecognizerDelegate, UIPointerInteraction
 
     /// 上方全屏时指针位置就是画面位置；竖屏触控板上没有对应关系，只用按键和滚轮。
     private func point(_ location: CGPoint) {
-        if usesMouse, !gestures.padOnly { router.direct(location) }
+        guard usesMouse else { return }
+        router.pointing = true
+        if !gestures.padOnly { router.direct(location) }
     }
 
     private func pointer(_ touch: UITouch, _ event: UIEvent?) {
@@ -110,6 +122,7 @@ final class RemotePad: UIView, UIGestureRecognizerDelegate, UIPointerInteraction
 
     @objc private func wheel(_ recognizer: UIPanGestureRecognizer) {
         guard usesMouse else { return }
+        router.pointing = true
         if recognizer.state == .began { wheel = .zero }
         let total = recognizer.translation(in: self)
         // 系统已按“自然滚动”设置给出方向
@@ -134,6 +147,7 @@ final class RemotePad: UIView, UIGestureRecognizerDelegate, UIPointerInteraction
         super.didMoveToWindow()
         if window == nil {
             fingers = []
+            spots.endAll()
             gestures.reset()
             keys.releaseAll()
         }

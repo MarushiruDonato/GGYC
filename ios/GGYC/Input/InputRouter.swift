@@ -33,6 +33,8 @@ final class InputRouter {
     @ObservationIgnored var moved: () -> Void = {}
     /// 只有当前会话的主机明确支持文字输入时才设置，重连后重新协商。
     var textSender: ((String) -> Bool)?
+    /// 直触时不画光标，除非最后用的是外接鼠标或竖屏下方的触控板。
+    var pointing = false
     private(set) var modifiers: [Int: Latch] = [:]
 
     @ObservationIgnored var sensitivity: Double

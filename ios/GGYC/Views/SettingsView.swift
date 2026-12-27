@@ -46,8 +46,8 @@ struct SettingsView: View {
                     Toggle("外接键鼠直通", isOn: bind(\.hardwareInput))
                     Picking("把手停靠边", bind(\.dock))
                 } header: { Text("操控与手势") } footer: {
-                    Text(s.pinchZoom ? "双指同向滑动可滚动页面，张开或合拢可缩放。放大后双指按住再拖动可平移，三指双击复原。"
-                        : "双指滑动只滚动页面。关闭缩放后，画面恢复到原来的比例。")
+                    Text(s.pinchZoom ? "双指同向滑动可滚动页面，张开或合拢可缩放。放大后双指按住再拖动可平移（直触时直接拖动），三指双击复原。"
+                        : "远程控制时双指滑动只滚动页面。关闭缩放后，画面恢复到原来的比例。")
                 }
                 Section("画面与声音") {
                     NavigationLink {
