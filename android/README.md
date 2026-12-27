@@ -67,6 +67,14 @@
 - **后台**：切到别的应用或锁屏后由前台服务继续传，通知里显示进度，可以全部暂停。Android 15 起系统限制这类服务每天在后台最多 6 小时，到时间会自动暂停。
 - **暂停与继续**：离开页面前会提醒，没传完的暂停并保存。连接中断或应用被关闭后，重新打开点「继续」接着传。
 
+## 应用内更新
+
+- 打开应用后检查 GitHub 发布，默认每天一次，可以在「设置 → 关于与日志」改成每周或仅手动。只在主界面打开时检查，不在后台唤醒手机。自动检查失败时不提示，一小时后再试。
+- 发现新版本先弹窗询问，不会自动下载。「稍后」到下次检查时再提醒，「跳过此版本」不再自动提醒这一版，手动检查仍会显示。
+- 下载可以转到后台，通知栏显示进度，切走或锁屏后继续。应用会核对发布附带的 SHA-256、包名、构建号和签名，再打开系统安装器。第一次更新时，系统会要求允许 GG远程 安装未知应用。
+- 安装会结束应用，装完需要手动打开。正在远程控制或传文件时，弹窗会提醒。
+- 调试包和正式包的签名不同，不能互相覆盖。要从调试包换到正式包，需要先卸载，之后重新配对。
+
 ## 构建
 
 从完整 GGYC 仓库打开 `android/` 作为 Android Studio 工程，或使用自带的 Gradle Wrapper。Android 构建只需共享 Rust 协议库，不依赖 Windows 桌面端的 GStreamer 及其插件。
@@ -92,7 +100,8 @@ Set-Location android
 
 - 调试包生成在 `android/app/build/outputs/apk/debug/app-debug.apk`。在 `android/` 下可用 `adb -s 设备序列号 install -r app/build/outputs/apk/debug/app-debug.apk` 安装到指定测试设备。
 - 只编译一种架构可以追加 `"-Pggyc.abis=arm64-v8a"` 或 `"-Pggyc.abis=x86_64"`。在 macOS / Linux 上用 `sh ./gradlew` 替代 `.\gradlew.bat`。
-- `:app:assembleRelease` 生成未签名发布包。对外发布前需要维护者的正式签名和版本号管理。不要把密钥、密码或本机 SDK 路径放进仓库。
+- `:app:assembleRelease` 生成发布包。签名从环境变量 `GGYC_KEYSTORE`（密钥库路径）、`GGYC_KEYSTORE_PASSWORD`，或 `android/keystore.properties` 的 `storeFile`、`storePassword` 读取，都没有时生成未签名包。文件里的路径用正斜杠。密钥库为 PKCS12，密钥别名固定为 `ggyc`。不要把密钥、密码或本机 SDK 路径放进仓库。
+- 推送版本标签时，发布流程会把签名的 `GGYC-Android-X.Y.Z.apk`（仅 `arm64-v8a`）和 `.sha256` 与 Windows 安装包一起放进草稿 Release。应用内更新只认同时带这两个文件的正式版。
 - Gradle 从仓库工作区读取版本号。构建原生库时使用 `cargo ndk -P 26` 与锁定的 Cargo 依赖，并从 Cargo.lock 读取 Android 系统证书校验组件的版本。无需手动复制动态库。
 
 ## 代码与安全边界
@@ -104,6 +113,7 @@ Set-Location android
 | `RemotePad.kt`、`TwoFingerGesture.kt`、`SideBackGesture.kt` | 触摸事件、滚轮与捏合判断、沉浸模式侧滑返回 |
 | `Input.kt`、`RemoteKeyboard.kt`、`RemoteEditor.kt` | 坐标与画面变换、手机输入法、外接键鼠、虚拟按键和组合键、振动反馈 |
 | `VideoDecoder.kt`、`AnnexB.kt`、`OpusAudio.kt` | 视频参数集、颜色标记、低延迟解码、Surface 输出、声音播放及音频焦点。音视频分别在独立线程消费。声音丢包时等多久、怎么补在原生层 `audio.rs` |
+| `Updates.kt`、`UpdateService.kt`、`UpdateDialog.kt` | 应用内更新的检查、下载、核对，下载时的后台保活，更新弹窗和设置 |
 | `NetworkSim.kt` | 模拟网络的选项与界面，模拟本身由共享的 `netsim` 库完成 |
 | `FilesActivity.kt`、`FilesPage.kt`、`FilesBrowser.kt`、`FilesQueue.kt` | 文件传输页面、系统选择器与授权、文件列表、队列抽屉 |
 | `FilesController.kt`、`FilesService.kt`、`FileModels.kt`、`Storage.kt` | 文件传输状态、后台保活、路径与队列的显示规则、手机存储访问 |
@@ -111,7 +121,7 @@ Set-Location android
 | `native/src/network.rs`、`media.rs`、`report.rs` | 复用 peerlink、stream-client 与 stream-proto，负责认证、直连、限长媒体队列与诊断 |
 | `native/src/files.rs` | 文件传输的命令与状态。会话、断线重连和队列与桌面端共用 `file-session`、`file-transfer` |
 
-Android 仅充当主控端。应用使用网络、网络状态、媒体播放与数据同步前台服务、唤醒锁和通知权限。存储权限只在用户主动授权时使用。「安装未知应用」权限只在用默认应用打开收到的安装包时用到，由系统安装器向用户确认。没有手机录屏、无障碍服务、摄像头或麦克风权限。身份文件位于应用私有的 `noBackupFilesDir`，卸载后需要重新配对。已发现的设备必须通过预期身份核验，身份错误不会回退到手填地址。
+Android 仅充当主控端。应用使用网络、网络状态、媒体播放与数据同步前台服务、唤醒锁和通知权限。存储权限只在用户主动授权时使用。「安装未知应用」权限用于应用内更新，以及用默认应用打开收到的安装包，都由系统安装器向用户确认。没有手机录屏、无障碍服务、摄像头或麦克风权限。身份文件位于应用私有的 `noBackupFilesDir`，卸载后需要重新配对。已发现的设备必须通过预期身份核验，身份错误不会回退到手填地址。
 
 进入后台、失焦、关闭键盘和重建画面时会释放按键。仅观看和首帧显示前的输入会在 Kotlin 和 Rust 两侧拦截。诊断页默认隐藏部分地址，「复制完整诊断」包含网络地址。本次日志只有状态摘要，需用户主动通过系统分享面板导出。临时连接码、按键和画面不写入分享日志。
 
