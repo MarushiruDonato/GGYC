@@ -37,6 +37,8 @@ const CONTROLLER_TIMEOUT: Duration = Duration::from_secs(10);
 const LAYOUT_CHECK_INTERVAL: Duration = Duration::from_millis(300);
 const LAYOUT_SETTLE_DELAY: Duration = Duration::from_secs(1);
 const STALL_TIMEOUT: Duration = Duration::from_secs(3);
+/// 丢包时重复发的声音包，每份隔这么久：隔开才不会和原包在同一阵里一起丢。控制端会等缺的包，再长就等不到了。
+const AUDIO_COPY_GAP: Duration = Duration::from_millis(10);
 const STATS_INTERVAL: Duration = Duration::from_millis(500);
 const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(100);
 /// 两次强制关键帧相隔不到这么久，就算"连续请求"，冷却时间逐次加倍。
@@ -1023,6 +1025,8 @@ pub async fn run_host_session_with(
     let mut audio_capture = None;
     let mut audio_rx = mpsc::channel::<bytes::Bytes>(1).1;
     let mut audio_seq = 0u32;
+    // 丢包时要重复发的声音包：(什么时候发, 内容, 还要发几份)
+    let mut audio_copies = std::collections::VecDeque::<(Instant, bytes::Bytes, u32)>::new();
 
     let mut summary = HostSessionSummary::default();
     // 自动调码率：上限是档位码率，按控制端的接收报告往下调
@@ -1867,8 +1871,30 @@ pub async fn run_host_session_with(
                 if audio_capture.is_some() {
                     let pkt = AudioPacket { seq: audio_seq, payload: frame };
                     audio_seq = audio_seq.wrapping_add(1);
-                    if conn.send_datagram(pkt.encode()).is_ok() {
+                    let data = pkt.encode();
+                    let now = Instant::now();
+                    let copies = redundancy.audio_copies(now);
+                    if copies > 0 {
+                        audio_copies.push_back((now + AUDIO_COPY_GAP, data.clone(), copies));
+                    }
+                    if conn.send_datagram(data).is_ok() {
                         summary.audio_packets_sent += 1;
+                    }
+                }
+            }
+
+            _ = tokio::time::sleep_until(audio_copies.front().map_or_else(Instant::now, |c| c.0).into()), if !audio_copies.is_empty() => {
+                if let Some((due, data, left)) = audio_copies.pop_front()
+                    && streaming && audio_capture.is_some()
+                {
+                    if left > 1 {
+                        let next = due + AUDIO_COPY_GAP;
+                        let at = audio_copies.partition_point(|c| c.0 <= next);
+                        audio_copies.insert(at, (next, data.clone(), left - 1));
+                    }
+                    // 循环被别的事耽搁太久，控制端早已放弃这一包
+                    if due.elapsed() < AUDIO_COPY_GAP * 3 {
+                        let _ = conn.send_datagram(data);
                     }
                 }
             }
@@ -3513,6 +3539,31 @@ mod tests {
         c.conn.close(0u32.into(), b"bye");
         let summary = host.await.unwrap();
         assert!(summary.audio_packets_sent >= seqs.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn audio_is_repeated_once_loss_is_reported() {
+        let (mut c, host) = start_streaming(true).await;
+        write_control(&mut c.tx, &ControlMessage::SetAudio { enabled: true }).await.unwrap();
+        let count = async |conn: &quinn::Connection| {
+            let mut seen = std::collections::BTreeMap::<u32, u32>::new();
+            let end = tokio::time::Instant::now() + Duration::from_millis(500);
+            while let Ok(Ok(data)) = tokio::time::timeout_at(end, conn.read_datagram()).await {
+                if let Ok(Datagram::Audio(p)) = Datagram::decode(&data) {
+                    *seen.entry(p.seq).or_default() += 1;
+                }
+            }
+            seen
+        };
+        let clean = count(&c.conn).await;
+        assert!(clean.len() > 10 && clean.values().all(|n| *n == 1), "{clean:?}");
+        report_loss(&mut c).await;
+        let lossy = count(&c.conn).await;
+        // 开头是报告之前发的，最后几包的重复还没到
+        let repeated = lossy.values().rev().skip(4).take(10).filter(|n| **n == 3).count();
+        assert!(lossy.len() > 20 && repeated >= 8 && lossy.values().all(|n| *n <= 3), "{lossy:?}");
+        c.conn.close(0u32.into(), b"bye");
+        host.await.unwrap();
     }
 
     /// 会话任务被中止（上层取消）后，后台任务（数据报接收、节拍器、控制流读取）也要跟着停，

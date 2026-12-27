@@ -19,6 +19,9 @@ const GROUPS: [(f64, u8); 2] = [(0.01, 5), (0.04, 3)];
 const HEAVY_GROUP: u8 = 2;
 /// 丢包率低于这个值算干净线路，用默认冗余量。
 pub(crate) const CLEAN: f64 = 0.003;
+/// 丢包率到这么多，声音重复发两份，低一些时发一份。一阵丢包常有几十毫秒，只多一份还会一起丢：
+/// 按模拟网络的 5% 丢包算，不重复缺 5.2%，一份缺 1.2%，两份缺 0.4%。
+const AUDIO_TWO_COPIES: f64 = 0.015;
 /// 测出容量后，头两个报告里还有降码率之前发的包，不看。
 const SETTLE_REPORTS: u32 = 2;
 /// 之后看最近这么多个报告，至少 [`MIN_JUDGED`] 个里有四分之三还在丢包，就恢复冗余。
@@ -114,6 +117,15 @@ impl Redundancy {
         let group_size = GROUPS.iter().find(|(below, _)| loss < *below).map_or(HEAVY_GROUP, |(_, group)| *group);
         FecPlan { group_size, whole_frame }
     }
+
+    /// 每个声音包另外重复发几份。每份连包头约 0.18 Mbps，线路塞满时最多一份。
+    pub fn audio_copies(&self, now: Instant) -> u32 {
+        match self.loss.get(now) {
+            loss if loss < CLEAN => 0,
+            loss if loss < AUDIO_TWO_COPIES || matches!(self.capacity, Capacity::Limited { .. }) => 1,
+            _ => 2,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -137,6 +149,16 @@ mod tests {
             let mut r = Redundancy::default();
             report(&mut r, now, lost, false);
             assert_eq!(r.plan(now, false, true, LatencyMode::LowLatency), FecPlan { group_size: size, whole_frame: true }, "{lost}");
+        }
+    }
+
+    #[test]
+    fn audio_is_repeated_only_on_lossy_links() {
+        let now = Instant::now();
+        for (lost, limited, copies) in [(0, false, 0), (2, false, 0), (5, false, 1), (50, false, 2), (50, true, 1), (0, true, 0)] {
+            let mut r = Redundancy::default();
+            report(&mut r, now, lost, limited);
+            assert_eq!(r.audio_copies(now), copies, "{lost} {limited}");
         }
     }
 
