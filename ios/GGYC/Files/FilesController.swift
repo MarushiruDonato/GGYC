@@ -271,7 +271,11 @@ final class FilesController {
     func setForeground(_ on: Bool) {
         visible = on
         guard device != nil else { return }
-        if on { keeper?.returned() } else { return keeper?.leaving() ?? () }
+        guard on else {
+            keeper?.leaving()
+            return
+        }
+        keeper?.returned()
         // 在「文件」里可能改过；后台被冻结期间连接可能已经断了
         refresh(.local)
         if link.lost { reconnect() }

@@ -55,8 +55,8 @@ final class FilesKeeper {
     private func begin(_ task: BGContinuedProcessingTask) {
         self.task = task
         endSpare()
-        // 系统收回了时间，或者用户在锁屏上点了停止
-        task.expirationHandler = { [weak self] in
+        // 系统收回了时间，或者用户在锁屏上点了停止。回调不一定在主线程
+        task.expirationHandler = { @Sendable [weak self] in
             Task { @MainActor in self?.expired() }
         }
         update()
