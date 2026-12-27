@@ -1,38 +1,61 @@
 import os
 
-/// 解码线程写、声卡线程读的双声道缓冲。攒够一点再开始放，断供后重新攒并加深一档，积压太多时丢掉旧的。
+/// 解码线程写、声卡线程读的双声道缓冲，兼管声卡里的余量。
+///
+/// 电脑端每 20 ms 一起发两包，余量要撑得过这段时间，还要留出等重发的时间。空了以后先垫一段静音把余量补回来，
+/// 否则之后每个包都压着点，会一直断断续续。丢包的处理见原生层 `audio.rs`。
 nonisolated final class AudioRing: @unchecked Sendable {
     static let rate = 48_000
-    private static let step = rate / 100
-    private static let deepest = 8 * step
-    /// 比目标多出这么多才丢，正常的到达抖动不会触发。
-    private static let slack = 6 * step
+    static let framesPerMs = rate / 1000
+    /// 电脑端每隔这么久一起发两包。
+    private static let pairMs = 20
 
     private struct State {
         var samples = [Float](repeating: 0, count: 2 * AudioRing.rate)
         var read = 0
         var count = 0
-        var target = 2 * AudioRing.step
-        var playing = false
+        /// 声卡每次取走多少，锁屏或换设备后会变。
+        var burst = 5 * AudioRing.framesPerMs
+        var extraMs = 0
+        /// 还没开始，或者断过：下次写入前要垫静音。
+        var broke = true
+
+        /// 声卡取走一块以后至少还要留够下一块。
+        var reserveMs: Int { max(8, (burst + AudioRing.framesPerMs - 1) / AudioRing.framesPerMs + 4) }
+        var target: Int { (AudioRing.pairMs + reserveMs + 12 + extraMs) * AudioRing.framesPerMs }
+
+        mutating func append(_ frames: Int, _ sample: (Int) -> (Float, Float)) {
+            let capacity = samples.count / 2
+            for i in 0..<min(frames, capacity - count) {
+                let at = 2 * ((read + count) % capacity)
+                (samples[at], samples[at + 1]) = sample(i)
+                count += 1
+            }
+        }
     }
     private let state = OSAllocatedUnfairLock(uncheckedState: State())
 
     var buffered: Int { state.withLockUnchecked { $0.count } }
+    var target: Int { state.withLockUnchecked { $0.target } }
 
-    func write(_ left: UnsafePointer<Float>, _ right: UnsafePointer<Float>, frames: Int) {
+    /// 还能等多少毫秒，再等声音就断了。
+    var spareMs: Int {
+        state.withLockUnchecked { min(max($0.count / Self.framesPerMs - $0.reserveMs, 0), 100) }
+    }
+
+    /// 余量比平时多留多少毫秒，由原生层按丢包情况决定。
+    func deepen(_ ms: Int) { state.withLockUnchecked { $0.extraMs = ms } }
+
+    /// 放不下时返回 false，什么也不写，稍后再试。
+    func write(_ left: UnsafePointer<Float>, _ right: UnsafePointer<Float>, frames: Int) -> Bool {
         state.withLockUnchecked { s in
-            let capacity = s.samples.count / 2
-            for i in 0..<min(frames, capacity) {
-                let at = (s.read + s.count) % capacity
-                s.samples[2 * at] = left[i]
-                s.samples[2 * at + 1] = right[i]
-                if s.count < capacity { s.count += 1 } else { s.read = (s.read + 1) % capacity }
+            if s.broke, s.count < 5 * Self.framesPerMs {
+                s.append(s.target - frames - s.count) { _ in (0, 0) }
             }
-            let extra = s.count - s.target
-            if extra > Self.slack {
-                s.read = (s.read + extra) % capacity
-                s.count = s.target
-            }
+            s.broke = false
+            guard s.count == 0 || s.count + frames <= s.target else { return false }
+            s.append(frames) { (left[$0], right[$0]) }
+            return true
         }
     }
 
@@ -40,12 +63,11 @@ nonisolated final class AudioRing: @unchecked Sendable {
     func read(_ left: UnsafeMutablePointer<Float>, _ right: UnsafeMutablePointer<Float>, frames: Int) {
         state.withLockUnchecked { s in
             let capacity = s.samples.count / 2
-            if !s.playing, s.count >= max(s.target, frames) { s.playing = true }
-            let ready = s.playing ? min(frames, s.count) : 0
+            let ready = min(frames, s.count)
             for i in 0..<ready {
-                let at = (s.read + i) % capacity
-                left[i] = s.samples[2 * at]
-                right[i] = s.samples[2 * at + 1]
+                let at = 2 * ((s.read + i) % capacity)
+                left[i] = s.samples[at]
+                right[i] = s.samples[at + 1]
             }
             for i in ready..<max(ready, frames) {
                 left[i] = 0
@@ -53,10 +75,9 @@ nonisolated final class AudioRing: @unchecked Sendable {
             }
             s.read = (s.read + ready) % capacity
             s.count -= ready
-            if s.playing, ready < frames {
-                s.playing = false
-                s.target = min(s.target + Self.step, Self.deepest)
-            }
+            if ready < frames { s.broke = true }
+            // 变大时马上跟上，变小时慢慢减，偶尔一次小块不算
+            s.burst = min(max(frames, s.burst - s.burst / 64), 50 * Self.framesPerMs)
         }
     }
 }

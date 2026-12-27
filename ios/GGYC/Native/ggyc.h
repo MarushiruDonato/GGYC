@@ -18,7 +18,9 @@ bool ggyc_input(int64_t id, int32_t kind, int32_t a, int32_t b);
 void ggyc_decoded(int64_t id, int64_t frame, int64_t capture_us, int64_t elapsed_us);
 
 // 返回字节数；0 超时，-1 会话已关闭，-2 缓冲区太小（这一包已丢弃）。
-// meta 共 6 项：编码（0 AVC / 1 HEVC / 2 Opus）、序号、采集时间、关键帧、画面代次、档位高度。
+// 画面的 meta 共 6 项：编码（0 AVC / 1 HEVC）、序号、采集时间、关键帧、画面代次、档位高度。
+// 声音按序给出，timeout_ms 填声卡还能撑多久，到时缺的包换成一段让解码器补的声音。
+// 声音的 meta：2（Opus）、序号、声卡余量要比平时多留的毫秒数、是不是补的。
 int32_t ggyc_read(int64_t id, bool audio, uint8_t *_Nonnull buffer, size_t capacity, int64_t *_Nonnull meta, int32_t timeout_ms);
 
 #endif

@@ -24,13 +24,13 @@ nonisolated final class OpusAudio: @unchecked Sendable {
         let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
         var meta = [Int64](repeating: 0, count: 6)
         var decoder: OpusDecoder?
-        var next: UInt32?
         defer {
             buffer.deallocate()
             if decoder != nil { shutdown() }
         }
         while running {
-            let size = Int(ggyc_read(id, true, buffer, 4096, &meta, 15))
+            // 原生层按序给出声音。缺的包一直等到声卡快空了才放弃，换成一段让解码器补的声音。
+            let size = Int(ggyc_read(id, true, buffer, 4096, &meta, decoder == nil ? 15 : Int32(ring.spareMs)))
             if size == -1 { return }
             guard size > 0, running else { continue }
             do {
@@ -39,14 +39,10 @@ nonisolated final class OpusAudio: @unchecked Sendable {
                     // 对方真的有声音才占用声卡，不打断本机正在放的其他声音
                     try control.sync { try start() }
                 }
-                let seq = UInt32(truncatingIfNeeded: meta[1])
-                if let expected = next {
-                    let gap = Int32(bitPattern: seq &- expected)
-                    if gap < 0 { continue }
-                    if gap > 0 { decoder?.conceal(Int(min(gap, 5)), into: ring) }
-                }
-                next = seq &+ 1
-                decoder?.decode(UnsafeRawBufferPointer(start: buffer, count: size), into: ring)
+                ring.deepen(Int(meta[2]))
+                guard let pcm = decoder?.decode(UnsafeRawBufferPointer(start: buffer, count: size)),
+                      let channels = pcm.floatChannelData, pcm.frameLength > 0 else { continue }
+                while running, !ring.write(channels[0], channels[1], frames: Int(pcm.frameLength)) { usleep(2_000) }
             } catch {
                 let reason = error.localizedDescription
                 DispatchQueue.main.async { [self] in
@@ -106,7 +102,7 @@ nonisolated final class OpusAudio: @unchecked Sendable {
     }
 }
 
-/// 用系统自带的 Opus 解码器，一次一包。
+/// 用系统自带的 Opus 解码器，一次一包。只有 1 个字节的包表示这一段丢了，解码器会接着前面的声音补上。
 nonisolated final class OpusDecoder {
     static let frames: AVAudioFrameCount = 480
     private let converter: AVAudioConverter
@@ -128,41 +124,21 @@ nonisolated final class OpusDecoder {
         packet = AVAudioCompressedBuffer(format: input, packetCapacity: 1, maximumPacketSize: 4096)
     }
 
-    @discardableResult
-    func decode(_ data: UnsafeRawBufferPointer, into ring: AudioRing) -> Int {
-        guard let source = data.baseAddress, data.count <= 4096 else { return 0 }
+    func decode(_ data: UnsafeRawBufferPointer) -> AVAudioPCMBuffer {
+        pcm.frameLength = 0
+        guard let source = data.baseAddress, data.count <= 4096 else { return pcm }
         packet.data.copyMemory(from: source, byteCount: data.count)
         packet.byteLength = UInt32(data.count)
         packet.packetCount = 1
         packet.packetDescriptions?.pointee = AudioStreamPacketDescription(
             mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(data.count))
         var fed = false
-        pcm.frameLength = 0
         var error: NSError?
         converter.convert(to: pcm, error: &error) { [packet] _, status in
             status.pointee = fed ? .noDataNow : .haveData
             defer { fed = true }
             return fed ? nil : packet
         }
-        push(into: ring)
-        return Int(pcm.frameLength)
-    }
-
-    /// 没等到的包用上一段声音淡出代替，保持后面声音的时间不变。
-    func conceal(_ packets: Int, into ring: AudioRing) {
-        guard let channels = pcm.floatChannelData, pcm.frameLength > 0 else { return }
-        for _ in 0..<packets {
-            for channel in 0..<2 {
-                for i in 0..<Int(pcm.frameLength) {
-                    channels[channel][i] *= 0.6 * (1 - Float(i) / Float(pcm.frameLength))
-                }
-            }
-            push(into: ring)
-        }
-    }
-
-    private func push(into ring: AudioRing) {
-        guard let channels = pcm.floatChannelData, pcm.frameLength > 0 else { return }
-        ring.write(channels[0], channels[1], frames: Int(pcm.frameLength))
+        return pcm
     }
 }
