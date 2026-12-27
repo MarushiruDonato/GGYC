@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/main.png" width="820" alt="GG远程主窗口">
+  <img src="assets/screenshots/overview.webp" width="100%" alt="GG远程的 Windows 主窗口与 Android 设备页">
 </p>
 
 ## 特点
@@ -52,6 +52,10 @@ Windows 安装包目前没有代码签名，SmartScreen 可能会弹出提示。
 - **光标与剪贴板**：新版桌面端单独同步远端光标；已配对设备可同步文本和图片剪贴板，复制时只传元数据，粘贴时才传正文。
 - **文件传输**：Windows 电脑之间、Android 与 Windows 之间可双向传输文件和文件夹，无需打开远程画面；支持任务队列、暂停、断点续传、完整性校验和 zstd 自适应压缩；与远程画面同时传输时，文件流量会主动给画面让路。
 - **无人值守**：Windows 可安装为系统服务，在开机未登录、锁屏和 UAC 确认框下也能查看和操作；显卡驱动变化导致采集或编码失败时，会尝试自动恢复并重连已配对设备。
+
+<p align="center">
+  <img src="assets/screenshots/file-transfer.webp" width="100%" alt="Windows 与 Android 上的文件传输界面">
+</p>
 
 ## 低延迟与弱网设计
 

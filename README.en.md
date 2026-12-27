@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/main.png" width="820" alt="GG Remote main window">
+  <img src="assets/screenshots/overview.webp" width="100%" alt="GG Remote main window on Windows and device page on Android">
 </p>
 
 ## Features
@@ -52,6 +52,10 @@ The Windows installer is not code-signed yet, so SmartScreen may show a warning.
 - **Cursor and clipboard**: recent desktop builds sync the remote cursor separately. Paired devices sync text and image clipboard; only metadata is sent on copy, the content is fetched on paste.
 - **File transfer**: two-way file and folder transfer between Windows PCs and between Android and Windows, without opening the remote screen. Task queue, pause, resume, integrity checking and adaptive zstd compression; when a remote session is running at the same time, file traffic yields to the video.
 - **Unattended access**: on Windows it installs as a system service and works before login, on the lock screen, and at UAC prompts. If capture or encoding breaks after a GPU driver change, it tries to recover and reconnect paired devices automatically.
+
+<p align="center">
+  <img src="assets/screenshots/file-transfer.webp" width="100%" alt="File transfer on Windows and Android">
+</p>
 
 ## Low latency and weak-network design
 
