@@ -103,6 +103,7 @@ internal fun SettingsPage(vm: MainModel) {
             Toggle("会话中保持常亮", s.stayAwake) { vm.save(s.copy(stayAwake = it)) }
             Toggle("MediaCodec 优先硬件解码", s.hardwareVideo) { vm.save(s.copy(hardwareVideo = it)) }
         }
+        Block { NetworkSimPanel(vm.ggyc.session.networkSim, vm.ggyc.session::simulate) }
         Label("安全与信任", 15, bold = true)
         Block {
             Label("无操作自动断开", 12, palette.sub)

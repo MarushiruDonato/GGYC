@@ -92,6 +92,9 @@ internal class SessionController(private val app: GgycApp) {
     var settings by mutableStateOf(app.prefs.settings())
         private set
 
+    /** 测试用，不保存：重启应用后恢复为不模拟。 */
+    var networkSim by mutableStateOf(NetworkSim())
+        private set
     // 同步即时操控偏好。后台会话保留自己的方向、画面模式及连接预设。
     fun updateGestures(value: Settings) {
         if (state == null) return
@@ -174,7 +177,7 @@ internal class SessionController(private val app: GgycApp) {
                 val task = obj(
                     "kind" to "connect", "target" to current.target.toJson(), "name" to settings.name,
                     "control" to (current.mode != ControlMode.Watch), "preset" to current.preset.toJson(),
-                    "codecs" to JSONArray(codecs),
+                    "codecs" to JSONArray(codecs), "sim" to networkSim.toJson(),
                 )
                 val outcome = Bridge.run(task, started = { id ->
                     state = state?.copy(id = id)
@@ -215,7 +218,8 @@ internal class SessionController(private val app: GgycApp) {
             "hud" -> {
                 state = s.copy(hud = e)
                 val p = e.optJSONObject("profile")
-                if (s.connected && p != null && pairedId != null) {
+                // “上次线路”会存下来，不能把模拟的延迟当成真的
+                if (s.connected && p != null && pairedId != null && NetworkSim.describe(e) == null) {
                     lastLink = LastLink(e.text("route"), e.number("rtt"), s.rounds, p.optInt("height"), p.optInt("fps"))
                 }
             }
@@ -379,6 +383,14 @@ internal class SessionController(private val app: GgycApp) {
     fun change(preset: Preset, picked: Boolean = false) {
         val s = state ?: return
         state = s.copy(preset = preset)
+    /** 会话中立即生效，没有会话时留给之后的连接。 */
+    fun simulate(sim: NetworkSim) {
+        networkSim = sim
+        state?.takeUnless { it.terminal }?.let {
+            if (!Bridge.action(it.id, "network_sim", "sim" to sim.toJson()) && it.id != 0L) app.record("模拟网络没有生效")
+        }
+    }
+
         if (picked || preset.copy(hud = s.preset.hud) != s.preset) {
             Bridge.action(s.id, "preset", "preset" to preset.toJson(), "picked" to picked)
         }

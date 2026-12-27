@@ -93,6 +93,7 @@ impl VideoPipelineFactory for TestHost {
 fn connect(target: Value, control: bool) -> Request {
     serde_json::from_value(json!({"op":"start","id":11,"task":{
         "kind":"connect","name":"Android","target":target,"control":control,"codecs":["h264"],
+        "sim":{"kind":0,"delay":20,"loss":0,"limit":null,"queues":false},
         "preset":{"height":1080,"fps":60,"quality":"standard","follow":false,"auto_resolution":true,"latency":"low_latency","audio":false,"offset":0}
     }})).unwrap()
 }
@@ -271,6 +272,26 @@ fn stream_on_loopback(automatic: bool) -> Result<()> {
         epoch: packet.meta[4],
     })?);
     assert!(!session.send(key), "重建前的过期回调不能恢复输入");
+    // 会话里改模拟网络，从性能角标的数据里看到它生效
+    let hud = |what: &str, ready: &dyn Fn(&Value) -> bool| {
+        let events = core.jobs.lock()[&11].events.clone();
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < end {
+            if events.next().is_some_and(|e| e["kind"] == "hud" && ready(&e)) {
+                return;
+            }
+        }
+        panic!("{what}");
+    };
+    hud("连接时选的模拟网络", &|h| h["sim"] == "20 ms 0%" && h["limit"].is_null());
+    let options = core.request(Request::NetworkSims)?;
+    let mobile = &options["presets"][3];
+    let sim = json!({"kind":3,"delay":mobile["delay"],"loss":mobile["loss"],"limit":options["limits"][1],"queues":true});
+    core.request(serde_json::from_value(json!({"op":"action","id":11,"action":{"kind":"network_sim","sim":sim}}))?)?;
+    hud("会话中改的模拟网络", &|h| h["sim"] == mobile["label"] && h["limit"] == 50_000 && h["rtt"].as_f64() > Some(40.));
+    core.request(serde_json::from_value(json!({"op":"action","id":11,"action":{"kind":"network_sim","sim":
+        {"kind":0,"delay":0,"loss":0,"limit":null,"queues":false}}}))?)?;
+    hud("关掉模拟网络", &|h| h["sim"].is_null() && h["limit"].is_null());
     let probe = Request::Start {
         id: 22,
         task: crate::network::Task::Probe {

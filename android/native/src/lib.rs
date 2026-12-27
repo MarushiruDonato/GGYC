@@ -55,6 +55,8 @@ struct ControllerEndpoint {
 enum Request {
     Info,
     NetworkChange,
+    /// 模拟网络有哪些选项，和电脑端同一份
+    NetworkSims,
     Rename { device: String, name: String },
     Forget { device: String },
     Files { device: String, command: files::Command },
@@ -156,6 +158,7 @@ impl Core {
         let store = &self.network.store;
         match request {
             Request::Info => {
+            Request::NetworkSims => return Ok(network::sim_options()),
                 let devices: Vec<_> = store
                     .devices()?
                     .into_iter()

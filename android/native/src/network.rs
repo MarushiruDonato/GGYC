@@ -14,7 +14,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use stream_client::{ClientOptions, RouteKind, run_client_session};
 use stream_proto::{
-    Capabilities, ChainHop, Codec, LatencyMode, Quality, VideoProfile, discovery, probe, stream_transport_config,
+    Capabilities, ChainHop, Codec, LatencyMode, Quality, VideoProfile, discovery, netsim::NetworkSim, probe,
+    stream_transport_config,
 };
 use tokio::task::JoinSet;
 
@@ -53,6 +54,8 @@ pub(crate) enum Task {
         control: bool,
         preset: Preset,
         codecs: Vec<Codec>,
+        #[serde(default)]
+        sim: Sim,
     },
 }
 
@@ -82,6 +85,38 @@ pub(crate) struct Preset {
     pub latency: LatencyMode,
     pub audio: bool,
     pub offset: i32,
+}
+
+/// 测试用的模拟网络，见 [`NetworkSim`]。
+#[derive(Deserialize, Clone, Copy, Default)]
+pub(crate) struct Sim {
+    /// 线路的脾气取自第几种现成网络，0 是自己选的延迟和丢包
+    kind: usize,
+    delay: u32,
+    loss: u32,
+    limit: Option<u32>,
+    queues: bool,
+}
+
+impl From<Sim> for NetworkSim {
+    fn from(s: Sim) -> Self {
+        Self {
+            delay_ms: s.delay,
+            loss_permille: s.loss,
+            limit_kbps: s.limit,
+            limit_queues: s.queues,
+            ..Self::default().with_preset(s.kind)
+        }
+    }
+}
+
+pub(crate) fn sim_options() -> Value {
+    json!({
+        "presets": NetworkSim::PRESETS.map(|(label, p)| json!({"label":label,"delay":p.delay_ms,"loss":p.loss_permille})),
+        "delays": NetworkSim::DELAYS_MS,
+        "losses": NetworkSim::LOSSES_PERMILLE,
+        "limits": stream_client::window::BANDWIDTH_LIMITS.map(|(kbps, _)| kbps),
+    })
 }
 
 impl Preset {
@@ -439,6 +474,7 @@ impl Network {
                 target,
                 preset,
                 codecs,
+                sim,
                 ..
             } => {
                 ensure!(
@@ -455,6 +491,7 @@ impl Network {
                     auto_resolution: preset.auto_resolution,
                     latency_mode: preset.latency,
                     audio: preset.audio,
+                    network_sim: sim.into(),
                     audio_offset_ms: stream_client::clamp_audio_offset(preset.offset),
                     chain: self.chain(&name)?,
                     // 手机不能被控制：让电脑把它正在播放的远程声音也传过来（手机 → A → B）。

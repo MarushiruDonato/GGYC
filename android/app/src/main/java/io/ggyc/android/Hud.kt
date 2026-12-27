@@ -25,6 +25,9 @@ internal fun Hud(s: SessionState, controller: SessionController, settings: () ->
     val rtt = data.number("rtt").metric(" ms")
     val loss = data.number("finalLoss").metric("%", 2)
     val profile = data.optJSONObject("profile")
+    // 正在模拟网络时要标明，免得把模拟的延迟、丢包当成真的
+    val simulated = NetworkSim.describe(data)
+    val mark = if (simulated == null) "" else "（模拟）"
     val label = if (profile == null) s.preset.label else
         "${profile.optInt("height").resolution()} ${profile.optInt("fps")} fps ${profile.text("codec").uppercase()}"
     BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding().padding(10.dp)) {
@@ -66,7 +69,7 @@ internal fun Hud(s: SessionState, controller: SessionController, settings: () ->
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             if (style == HudStyle.Compact) {
-                Label("$label · $rtt · $loss", 10, ink, mono = true)
+                Label((if (simulated == null) "" else "模拟 · ") + "$label · $rtt · $loss", 10, ink, mono = true)
             } else {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Dot(palette.green, 5.dp)
@@ -74,10 +77,11 @@ internal fun Hud(s: SessionState, controller: SessionController, settings: () ->
                 }
                 HudLine("时长", data.optLong("time").durationText())
                 HudLine("采集至解码", data.number("endToEnd").metric(" ms"))
-                HudLine("RTT", rtt)
+                simulated?.let { HudLine("模拟网络", it, palette.amber) }
+                HudLine("RTT$mark", rtt)
                 HudLine("采 / 编 / 解", listOf("capture", "encode", "decode").joinToString(" / ") { data.number(it).metric() } + " ms")
                 HudLine("接收 / 帧率", data.number("rx").metric(" Mbps") + " / " + data.number("fps").metric(" fps", 0))
-                HudLine("丢包 / 补发后", data.number("loss").metric("%", 2) + " / $loss", ink)
+                HudLine("丢包 / 补发后$mark", data.number("loss").metric("%", 2) + " / $loss", ink)
                 RttHistory(data)
             }
         }

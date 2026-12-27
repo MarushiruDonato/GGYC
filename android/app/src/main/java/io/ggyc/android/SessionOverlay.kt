@@ -152,6 +152,7 @@ internal fun SessionOverlay(
                     }
                     Label("性能角标", 12, palette.sub)
                     Segments(HudStyle.entries, s.preset.hud, title = { it.title }) { vm.change(s.preset.copy(hud = it)) }
+                    NetworkSimPanel(vm.networkSim, vm::simulate)
                     if (controls) Action("释放全部按键", Modifier.fillMaxWidth(), Glyph.Release, background = palette.track) {
                         feedback()
                         input.release()
