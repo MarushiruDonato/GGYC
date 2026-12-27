@@ -33,7 +33,7 @@ android {
         versionCode = 7
         versionName = workspaceVersion
         ndk { abiFilters += nativeAbis }
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunner = "io.ggyc.android.TestRunner"
     }
     if (keystoreFile != null) {
         signingConfigs.create("release") {

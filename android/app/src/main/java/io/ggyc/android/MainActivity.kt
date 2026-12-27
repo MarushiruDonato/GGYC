@@ -129,6 +129,9 @@ private fun Home(vm: MainModel) {
             }
         }
     }
+    LaunchedEffect(lifecycle, vm.settings.updates) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { vm.ggyc.updates.watch(vm.settings.updates) }
+    }
     val selected = vm.devices.find { it.id == vm.selected }
     val showDetail = vm.tab == Tab.Devices && selected != null
     BackHandler(enabled = showDetail || vm.tab != Tab.Devices) {
@@ -191,6 +194,12 @@ private fun Home(vm: MainModel) {
         )
     }
     vm.probe?.let { NetworkTest(vm, it) }
+    // 别的弹窗开着时先不打扰
+    if (vm.ggyc.updates.showing && vm.pair == null && vm.probe == null && vm.rename == null && vm.unpair == null) UpdateDialog(vm.ggyc.updates, interrupts = when {
+        vm.ggyc.session.state?.terminal == false -> "正在进行的远程会话"
+        vm.ggyc.files.busy -> "正在传输的文件"
+        else -> null
+    })
 }
 
 @Composable
