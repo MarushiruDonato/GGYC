@@ -2,14 +2,15 @@ import SwiftUI
 import UIKit
 
 extension UIColor {
-    convenience init(hex: UInt32) {
+    nonisolated convenience init(hex: UInt32) {
         self.init(red: CGFloat(hex >> 16 & 255) / 255, green: CGFloat(hex >> 8 & 255) / 255, blue: CGFloat(hex & 255) / 255, alpha: 1)
     }
 }
 
 extension Color {
     init(_ light: UInt32, dark: UInt32) {
-        self.init(uiColor: UIColor { UIColor(hex: $0.userInterfaceStyle == .dark ? dark : light) })
+        // SwiftUI 会在自己的渲染线程上调用这个闭包，不能要求主线程
+        self.init(uiColor: UIColor { @Sendable in UIColor(hex: $0.userInterfaceStyle == .dark ? dark : light) })
     }
     static let brandCyan = Color(0x22D3EE, dark: 0x22D3EE)
     static let brandViolet = Color(0x8B5CF6, dark: 0x8B5CF6)
