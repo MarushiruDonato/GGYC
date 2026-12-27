@@ -26,6 +26,8 @@ class GgycApp : Application() {
     internal val prefs by lazy { Preferences(this) }
     internal val session by lazy { SessionController(this) }
     internal val files by lazy { FilesController(this) }
+    /** 测试时换成不访问网络的。 */
+    internal lateinit var updates: Updates
     internal var networkGeneration by mutableIntStateOf(0)
         private set
     private var current: Network? = null
@@ -33,6 +35,7 @@ class GgycApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        updates = Updates(this)
         val manager = getSystemService(ConnectivityManager::class.java)
         current = manager.activeNetwork
         manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {

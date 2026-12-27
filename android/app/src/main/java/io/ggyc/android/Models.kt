@@ -156,6 +156,7 @@ internal data class Settings(
     val stayAwake: Boolean = true,
     val hardwareVideo: Boolean = true,
     val idleMinutes: Int = 0,
+    val updates: UpdateEvery = UpdateEvery.Day,
 )
 
 /** 写法与 peerlink::Platform 一致；不认识的系统当作未知。 */

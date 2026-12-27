@@ -31,6 +31,7 @@ internal class Preferences(app: Context) {
         stayAwake = data.getBoolean("stayAwake", true),
         hardwareVideo = data.getBoolean("hardwareVideo", true),
         idleMinutes = data.getInt("idle", 0),
+        updates = enum("updates", UpdateEvery.Day),
     )
 
     fun save(settings: Settings) = with(settings) {
@@ -42,9 +43,24 @@ internal class Preferences(app: Context) {
                 .putString("dock", dock.name).putString("volume", volume.name)
                 .putBoolean("hardwareInput", hardwareInput).putString("scale", scale.name)
                 .putBoolean("stayAwake", stayAwake).putBoolean("hardwareVideo", hardwareVideo)
-                .putInt("idle", idleMinutes)
+                .putInt("idle", idleMinutes).putString("updates", updates.name)
         }
     }
+
+    /** 上次成功检查更新的时间。 */
+    var updateChecked: Long
+        get() = data.getLong("updateChecked", 0)
+        set(value) = data.edit { putLong("updateChecked", value) }
+
+    /** 用户已经同意更新、还没装完的版本。 */
+    var updatePending: String?
+        get() = data.getString("updatePending", null)
+        set(value) = data.edit { putString("updatePending", value) }
+
+    /** 用户选择跳过的版本，不再自动提醒。 */
+    var updateSkipped: String?
+        get() = data.getString("updateSkipped", null)
+        set(value) = data.edit { putString("updateSkipped", value) }
 
     fun preset(id: String?) = json(if (id == null) "preset" else "preset/$id")?.let(Preset::parse)
 
