@@ -215,8 +215,8 @@ class RemotePadTest {
         firstTap()
         twoFingers(listOf(400 to 600, 600 to 600))
         assertEquals(Triple(2, 0, 0), sent.first())
-        assertEquals(3, sent.last().first)
-        assertEquals(2, sent.size)
+        // 滚轮作用在光标处，直触先把光标放到手指下
+        assertEquals(listOf(2, 1, 3), sent.map { it.first })
         firstTap()
         touch(MotionEvent.ACTION_DOWN, 402 to 400)
         touch(MotionEvent.ACTION_MOVE, 790 to 450)
@@ -281,7 +281,7 @@ class RemotePadTest {
         touch(MotionEvent.ACTION_UP, 400 to 600)
         pad.controlling = false
         twoFingers()
-        assertEquals(listOf(5, 3), sent.map { it.first })
+        assertEquals(listOf(5, 1, 3), sent.map { it.first })
     }
 
     @Test fun eitherEdgeGoesBackWithoutMovingClickingOrDraggingTheDesktop() = usePad {
@@ -332,8 +332,136 @@ class RemotePadTest {
         assertEquals(1, backs)
     }
 
-    @Test fun directScrollAlreadyZoomedAndDivergingStillSendsOnlyVerticalWheel() = usePad {
+    @Test fun directSwipeScrollsWhatIsUnderTheFingerAlongOneAxis() = usePad {
         pad.direct = true
+        touch(MotionEvent.ACTION_DOWN, 400 to 225)
+        touch(MotionEvent.ACTION_MOVE, 405 to 325)
+        // 选定方向后，斜着走也只滚这一个方向
+        touch(MotionEvent.ACTION_MOVE, 600 to 425)
+        touch(MotionEvent.ACTION_UP, 600 to 425)
+        assertEquals(Triple(1, 16384, 16384), sent.first())
+        val wheel = sent.drop(1)
+        assertTrue(wheel.all { (kind, x, y) -> kind == 3 && x == 0 && y > 0 })
+        // 手指走了画面高度的 200 / 900
+        assertEquals(200 * 1300 / 900, wheel.sumOf { it.third })
+        sent.clear()
+        // 手指向左，内容跟着向左，即向右滚。最后一段只在抬手事件里也不会变成点击
+        touch(MotionEvent.ACTION_DOWN, 800 to 450)
+        touch(MotionEvent.ACTION_UP, 500 to 460)
+        assertEquals(listOf(1, 3), sent.map { it.first })
+        assertTrue(sent.last().second > 0 && sent.last().third == 0)
+        // 跟手的方向和触控板的“自然滚动”设置无关
+        sent.clear()
+        pad.settings = pad.settings.copy(natural = false)
+        touch(MotionEvent.ACTION_DOWN, 400 to 225)
+        touch(MotionEvent.ACTION_MOVE, 400 to 325)
+        touch(MotionEvent.ACTION_CANCEL, 400 to 325)
+        assertTrue(sent[1].third > 0)
+    }
+
+    @Test fun directLongPressRightClicksOnReleaseOrDragsWhenMoved() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            fun hold(end: () -> Unit) {
+                scenario.onActivity {
+                    sent.clear()
+                    now = SystemClock.uptimeMillis()
+                    touch(MotionEvent.ACTION_DOWN, 400 to 225)
+                }
+                val pressed = CountDownLatch(1)
+                scenario.onActivity { pad.postDelayed({ pressed.countDown() }, 500) }
+                assertTrue(pressed.await(3, TimeUnit.SECONDS))
+                scenario.onActivity {
+                    assertTrue("还没松手时不按键", sent.none { it.first == 2 })
+                    now = SystemClock.uptimeMillis()
+                    end()
+                }
+            }
+            scenario.onActivity { activity ->
+                pad = RemotePad(activity, input, Settings("测试", vibrate = false)).apply { controlling = true; direct = true }
+                activity.setContentView(pad)
+            }
+            hold {
+                touch(MotionEvent.ACTION_UP, 402 to 226)
+                assertEquals(listOf(Triple(2, 1, 1), Triple(2, 1, 0)), sent.filter { it.first == 2 })
+                assertTrue(sent.filter { it.first == 1 }.all { it == Triple(1, 16384, 16384) })
+            }
+            hold {
+                touch(MotionEvent.ACTION_MOVE, 600 to 340)
+                touch(MotionEvent.ACTION_UP, 800 to 450)
+                assertEquals(listOf(Triple(2, 0, 1), Triple(2, 0, 0)), sent.filter { it.first == 2 })
+                val pressed = sent.indexOf(Triple(2, 0, 1))
+                assertEquals("从按下的地方开始拖", Triple(1, 16384, 16384), sent[pressed - 1])
+                assertEquals(Triple(1, 32768, 32768), sent[sent.lastIndex - 1])
+                assertTrue(sent.none { it.first == 3 })
+            }
+            // 拖到一半被打断要松开左键
+            hold {
+                touch(MotionEvent.ACTION_MOVE, 600 to 340)
+                pad.controlling = false
+                assertEquals(listOf(1, 0), sent.filter { it.first == 2 }.map { it.third })
+            }
+        }
+    }
+
+    @Test fun directFlickKeepsScrollingUntilTouched() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                pad = RemotePad(activity, input, Settings("测试")).apply { controlling = true; direct = true }
+                activity.setContentView(pad)
+            }
+            var lifted = 0
+            fun flick() = scenario.onActivity {
+                sent.clear()
+                now = SystemClock.uptimeMillis()
+                touch(MotionEvent.ACTION_DOWN, 400 to 800)
+                for (y in 700 downTo 200 step 100) touch(MotionEvent.ACTION_MOVE, 400 to y)
+                touch(MotionEvent.ACTION_UP, 400 to 200)
+                lifted = sent.size
+            }
+            fun wait(ms: Long) {
+                val done = CountDownLatch(1)
+                scenario.onActivity { pad.postDelayed({ done.countDown() }, ms) }
+                assertTrue(done.await(5, TimeUnit.SECONDS))
+            }
+            flick()
+            wait(300)
+            var stopped = 0
+            scenario.onActivity {
+                assertTrue("松手后继续滚", sent.size > lifted)
+                assertTrue(sent.drop(1).all { (kind, x, y) -> kind == 3 && x == 0 && y < 0 })
+                now = SystemClock.uptimeMillis()
+                // 按停惯性的这一下不是点击
+                touch(MotionEvent.ACTION_DOWN, 400 to 400)
+                touch(MotionEvent.ACTION_UP, 400 to 400)
+                stopped = sent.size
+            }
+            wait(200)
+            scenario.onActivity {
+                assertEquals(stopped, sent.size)
+                assertTrue(sent.none { it.first == 2 })
+            }
+            flick()
+            wait(100)
+            scenario.onActivity { pad.controlling = false; stopped = sent.size }
+            wait(200)
+            scenario.onActivity { assertEquals(stopped, sent.size) }
+        }
+    }
+
+    @Test fun directTwoFingersPanAtOnceWhenZoomedAndScrollOtherwise() = usePad {
+        pad.direct = true
+        input.view = input.view.copy(zoom = 2f)
+        twoFingers(listOf(480 to 460, 680 to 460))
+        assertEquals(80f, input.view.panX)
+        assertEquals(60f, input.view.panY)
+        assertTrue(sent.isEmpty())
+        input.view = input.view.resetZoom()
+        twoFingers(listOf(600 to 400, 800 to 400))
+        assertEquals(listOf(1, 3), sent.map { it.first })
+        assertTrue(sent.last().second != 0 && sent.last().third == 0)
+    }
+
+    @Test fun padScrollAlreadyZoomedAndDivergingStillSendsOnlyVerticalWheel() = usePad {
         val original = input.view.copy(zoom = 2f)
         input.view = original
         touch(MotionEvent.ACTION_DOWN, 400 to 400)
@@ -412,5 +540,31 @@ class RemotePadTest {
         assertEquals(82.5f, input.view.panX)
         assertEquals(60f, input.view.panY)
         assertTrue(sent.isEmpty())
+    }
+
+    @Test fun touchSpotsFollowEachFingerAndFadeAfterLifting() = usePad {
+        touch(MotionEvent.ACTION_DOWN, 400 to 400)
+        assertTrue("触控板模式没有圆片", pad.spots.touching.isEmpty())
+        touch(MotionEvent.ACTION_UP, 400 to 400)
+
+        pad.direct = true
+        assertFalse(input.pointing)
+        touch(MotionEvent.ACTION_DOWN, 400 to 400)
+        touch(MotionEvent.ACTION_POINTER_DOWN or (1 shl 8), 400 to 400, 600 to 400)
+        touch(MotionEvent.ACTION_MOVE, 420 to 430, 610 to 440)
+        val (first, second) = pad.spots.touching
+        assertEquals(listOf(420f, 430f, 610f, 440f), listOf(first.x, first.y, second.x, second.y))
+        assertEquals(0f, first.alpha(first.born))
+        assertEquals(1f, first.alpha(first.born + TouchSpots.FADE_IN))
+
+        touch(MotionEvent.ACTION_POINTER_UP or (1 shl 8), 420 to 430, 610 to 440)
+        assertEquals(listOf(first), pad.spots.touching)
+        val lifted = requireNotNull(second.lifted)
+        assertEquals(0f, second.alpha(lifted + TouchSpots.FADE_OUT))
+
+        // 被系统手势打断也要淡出
+        touch(MotionEvent.ACTION_CANCEL, 420 to 430)
+        assertTrue(pad.spots.touching.isEmpty())
+        assertFalse(input.pointing)
     }
 }

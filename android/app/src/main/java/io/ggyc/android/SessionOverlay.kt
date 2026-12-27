@@ -31,7 +31,7 @@ private val bar = Color(0xD618181B)
 @Composable
 internal fun SessionOverlay(
     vm: SessionController, input: InputRouter, s: SessionState, panel: Panel,
-    open: (Panel) -> Unit, rotate: () -> Unit, pip: () -> Unit, portrait: Boolean,
+    open: (Panel) -> Unit, rotate: () -> Unit, pip: () -> Unit, files: () -> Unit, portrait: Boolean,
 ) {
     val active = s.preset.negotiated(s.hud)
     val lower = active.lower()
@@ -73,6 +73,7 @@ internal fun SessionOverlay(
                     Tool(Glyph.Gauge, "性能角标 · ${s.preset.hud.title}", compact = true) {
                         vm.change(s.preset.copy(hud = s.preset.hud.next()))
                     }
+                    if (s.files) Tool(Glyph.Folder, "文件传输", compact = true) { open(Panel.None); files() }
                     Tool(Glyph.Pip, "画中画", compact = true) { open(Panel.None); pip() }
                     Tool(Glyph.Rotate, if (portrait) "切换到横屏" else "切换到竖屏", compact = true) {
                         feedback()
@@ -151,6 +152,7 @@ internal fun SessionOverlay(
                     }
                     Label("性能角标", 12, palette.sub)
                     Segments(HudStyle.entries, s.preset.hud, title = { it.title }) { vm.change(s.preset.copy(hud = it)) }
+                    NetworkSimPanel(vm.networkSim, vm::simulate)
                     if (controls) Action("释放全部按键", Modifier.fillMaxWidth(), Glyph.Release, background = palette.track) {
                         feedback()
                         input.release()
@@ -163,7 +165,11 @@ internal fun SessionOverlay(
                     vm.mode(it)
                     open(Panel.None)
                 }
-                Label("单指连点两下打开，第二下按住移动可拖拽，松手放下。双指轻点为右键，双指滑动可滚动。直触时右键落在第一指位置，也可以长按。", 12, palette.sub, lines = 4)
+                Label(
+                    if (s.mode == ControlMode.Direct) "像平板一样操作：轻点单击，单指滑动滚动页面，长按松手为右键，长按后拖动可拖拽或选中文字。双指捏合缩放，放大后双指滑动平移。"
+                    else "单指连点两下打开，第二下按住移动可拖拽，松手放下。双指轻点为右键，双指上下或左右滑动可滚动。",
+                    12, palette.sub, lines = 4,
+                )
             }
             Panel.Monitors -> Block(Modifier.align(Alignment.TopCenter).padding(16.dp).widthIn(max = 440.dp)) {
                 Label("选择显示器", bold = true)

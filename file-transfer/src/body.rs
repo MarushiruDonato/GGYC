@@ -156,7 +156,7 @@ where
 }
 
 fn changed(path: &Path) -> Failure {
-    Failure::new(Code::SourceChanged, format!("{} 在传输过程中被修改了", path.display()))
+    Failure::new(Code::SourceChanged, format!("{} 在传输过程中被修改了", fs::shown(path)))
 }
 
 /// 收一个文件到 `target`。失败时把原因告诉对方，也返回给调用方；已收到的部分留着续传。

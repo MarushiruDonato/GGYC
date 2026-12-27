@@ -14,7 +14,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use stream_client::{ClientOptions, RouteKind, run_client_session};
 use stream_proto::{
-    Capabilities, ChainHop, Codec, LatencyMode, Quality, VideoProfile, discovery, probe, stream_transport_config,
+    Capabilities, ChainHop, Codec, LatencyMode, Quality, VideoProfile, discovery, netsim::NetworkSim, probe,
+    stream_transport_config,
 };
 use tokio::task::JoinSet;
 
@@ -38,6 +39,11 @@ pub(crate) enum Task {
         force: bool,
     },
     Doctor,
+    /// 浏览文件夹，`device` 为空时是本机
+    Files {
+        device: Option<String>,
+        browse: crate::files::Browse,
+    },
     Probe {
         name: String,
         device: String,
@@ -48,6 +54,8 @@ pub(crate) enum Task {
         control: bool,
         preset: Preset,
         codecs: Vec<Codec>,
+        #[serde(default)]
+        sim: Sim,
     },
 }
 
@@ -77,6 +85,38 @@ pub(crate) struct Preset {
     pub latency: LatencyMode,
     pub audio: bool,
     pub offset: i32,
+}
+
+/// 测试用的模拟网络，见 [`NetworkSim`]。
+#[derive(Deserialize, Clone, Copy, Default)]
+pub(crate) struct Sim {
+    /// 线路的脾气取自第几种现成网络，0 是自己选的延迟和丢包
+    kind: usize,
+    delay: u32,
+    loss: u32,
+    limit: Option<u32>,
+    queues: bool,
+}
+
+impl From<Sim> for NetworkSim {
+    fn from(s: Sim) -> Self {
+        Self {
+            delay_ms: s.delay,
+            loss_permille: s.loss,
+            limit_kbps: s.limit,
+            limit_queues: s.queues,
+            ..Self::default().with_preset(s.kind)
+        }
+    }
+}
+
+pub(crate) fn sim_options() -> Value {
+    json!({
+        "presets": NetworkSim::PRESETS.map(|(label, p)| json!({"label":label,"delay":p.delay_ms,"loss":p.loss_permille})),
+        "delays": NetworkSim::DELAYS_MS,
+        "losses": NetworkSim::LOSSES_PERMILLE,
+        "limits": stream_client::window::BANDWIDTH_LIMITS.map(|(kbps, _)| kbps),
+    })
 }
 
 impl Preset {
@@ -176,7 +216,7 @@ impl Network {
         self.presence.lock().cancel(&job.tickets.lock());
     }
 
-    async fn endpoint(&self) -> Result<&tunnel::Endpoint> {
+    pub(crate) async fn endpoint(&self) -> Result<&tunnel::Endpoint> {
         let client = self.endpoint.get_or_try_init(|| async {
             // 只允许新版在线查询，复用主控身份。既不协商串流，也不开局域网被控端。
             let endpoint = peerlink::net::bind(self.store.secret_key()?, &[tunnel::ALPN_PRESENCE_INFO, tunnel::ALPN_PRESENCE]).await?;
@@ -230,6 +270,21 @@ impl Network {
         .await
     }
 
+    /// 告诉会话界面能不能传文件。看画面期间不做在线检测，对方可能刚更新过，所以连上后再问一次。
+    async fn offer_files(&self, peer: Option<peerlink::EndpointId>, events: &Events) -> std::convert::Infallible {
+        if let Some(device) = peer.and_then(|id| self.store.paired_host(id).ok()) {
+            events.send(json!({"kind":"files","supported":device.files}));
+            if let Ok(endpoint) = self.endpoint().await
+                && let Some(files) = tunnel::probe_device(endpoint, device.id).await.1.files
+                && files != device.files
+            {
+                let _ = self.store.set_files(device.id, files);
+                events.send(json!({"kind":"files","supported":files}));
+            }
+        }
+        std::future::pending().await
+    }
+
     async fn connect(
         &self,
         target: Target,
@@ -268,7 +323,7 @@ impl Network {
                 self.presence.lock().forget(id);
                 job.events.progress(1, "正在检查局域网直连…");
                 let hint = self.lan_hints.lock().get(&device).copied();
-                let tunnel = tunnel::connect_prefer_lan(
+                let dial = tunnel::connect_prefer_lan(
                     &self.store,
                     id,
                     name,
@@ -276,8 +331,9 @@ impl Network {
                     async { Ok(self.endpoint().await?.clone()) },
                     stream_transport_config(),
                     &sink,
-                )
-                .await?;
+                );
+                // 正在传文件的话线路已经通了，直接用
+                let tunnel = self.paths.connect(id, peerlink::path::Use::Stream, stream_transport_config(), dial).await?;
                 (tunnel, true, None)
             }
             Target::Temp { code } => {
@@ -328,18 +384,19 @@ impl Network {
                 let checks = self.schedule(job, &devices, active.as_deref(), selected.as_deref(), force);
                 let mut platforms: std::collections::HashMap<_, _> = devices.iter()
                     .filter_map(|d| Some((d.id.to_string(), d.platform?))).collect();
-                let snapshot = |platforms: &std::collections::HashMap<String, peerlink::Platform>| {
+                let mut files: std::collections::HashMap<_, _> = devices.iter().map(|d| (d.id.to_string(), d.files)).collect();
+                let snapshot = |platforms: &std::collections::HashMap<String, peerlink::Platform>, files: &std::collections::HashMap<String, bool>| {
                     let mut states = self.presence.lock().statuses(Instant::now());
                     // The UI owns the session phase and first-frame signal.
                     if let Some(id) = &active { states.remove(id); }
-                    json!({"kind":"presence","states":states,"platforms":platforms})
+                    json!({"kind":"presence","states":states,"platforms":platforms,"files":files})
                 };
                 // 删除最后一台电脑后，重新打开设备页仍能向它确认配对已被取消。
                 if force && devices.is_empty() && self.endpoint.get().is_none() && self.store.has_revocations()? {
                     let _ = tokio::time::timeout(Duration::from_secs(8), self.endpoint()).await;
                 }
                 if !checks.tickets.is_empty() {
-                    events.send(snapshot(&platforms));
+                    events.send(snapshot(&platforms, &files));
                     let ep = tokio::time::timeout(Duration::from_secs(8), self.endpoint())
                         .await.ok().and_then(Result::ok);
                     let mut jobs = JoinSet::new();
@@ -350,23 +407,28 @@ impl Network {
                                 Some(ep) => tunnel::probe_device(&ep, ticket.id).await,
                                 None => (tunnel::ProbeResult::LocalUnavailable, tunnel::PeerInfo::default()),
                             };
-                            (ticket, result, info.platform)
+                            (ticket, result, info)
                         });
                     }
                     while let Some(check) = jobs.join_next().await {
-                        let (ticket, result, platform) = check?;
-                        if let Some(platform) = platform
+                        let (ticket, result, info) = check?;
+                        if let Some(supported) = info.files
+                            && files.insert(ticket.id.to_string(), supported) != Some(supported)
+                        {
+                            let _ = self.store.set_files(ticket.id, supported);
+                        }
+                        if let Some(platform) = info.platform
                             && platforms.insert(ticket.id.to_string(), platform) != Some(platform)
                         {
                             // 存不下只影响下次启动时的显示
                             let _ = self.store.set_platform(ticket.id, platform);
                         }
                         if self.presence.lock().finish(ticket, result, Instant::now()) && !jobs.is_empty() {
-                            events.send(snapshot(&platforms));
+                            events.send(snapshot(&platforms, &files));
                         }
                     }
                 }
-                Ok(snapshot(&platforms))
+                Ok(snapshot(&platforms, &files))
             }
             Task::Listen { name } => {
                 let saved = pair::listen(&self.store, None, &name, &events.sink(rounds)).await?;
@@ -384,6 +446,7 @@ impl Network {
                 .await?;
                 Ok(json!({"name":saved}))
             }
+            Task::Files { device, browse } => self.browse(device.as_deref(), browse).await,
             Task::Doctor => Ok(report::doctor(
                 doctor::run_with(self.endpoint().await?).await,
             )),
@@ -411,6 +474,7 @@ impl Network {
                 target,
                 preset,
                 codecs,
+                sim,
                 ..
             } => {
                 ensure!(
@@ -427,16 +491,26 @@ impl Network {
                     auto_resolution: preset.auto_resolution,
                     latency_mode: preset.latency,
                     audio: preset.audio,
+                    network_sim: sim.into(),
                     audio_offset_ms: stream_client::clamp_audio_offset(preset.offset),
                     chain: self.chain(&name)?,
                     // 手机不能被控制：让电脑把它正在播放的远程声音也传过来（手机 → A → B）。
                     capabilities: Capabilities { controller_only: true, ..Default::default() },
                     ..Default::default()
                 };
+                // 只有核对过身份的已配对电脑才提供文件传输
+                let peer = match &target {
+                    Target::Device { device } | Target::Lan { expected: Some(device), .. } => parse_id(device).ok(),
+                    _ => None,
+                };
                 let tunnel = self.connect(target, &name, job, rounds.clone()).await?;
                 let media = job.media.as_ref().context("会话未就绪")?;
                 let sink = AndroidSink::new(media.clone(), events.clone(), codecs, preset);
-                let result = run_client_session(&tunnel.endpoint, tunnel.conn.clone(), Box::new(sink), options).await;
+                let session = run_client_session(&tunnel.endpoint, tunnel.conn.clone(), Box::new(sink), options);
+                let result = tokio::select! {
+                    result = session => result,
+                    never = self.offer_files(peer, events) => match never {},
+                };
                 let ended = matches!(tunnel.conn.close_reason(),Some(quinn::ConnectionError::ApplicationClosed(ref close)) if stream_proto::host_ended_on_purpose(&close.reason));
                 tunnel.close().await;
                 if ended || result.as_ref().is_ok_and(|s| s.host_ended) {

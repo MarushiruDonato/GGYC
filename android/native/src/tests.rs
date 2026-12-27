@@ -93,6 +93,7 @@ impl VideoPipelineFactory for TestHost {
 fn connect(target: Value, control: bool) -> Request {
     serde_json::from_value(json!({"op":"start","id":11,"task":{
         "kind":"connect","name":"Android","target":target,"control":control,"codecs":["h264"],
+        "sim":{"kind":0,"delay":20,"loss":0,"limit":null,"queues":false},
         "preset":{"height":1080,"fps":60,"quality":"standard","follow":false,"auto_resolution":true,"latency":"low_latency","audio":false,"offset":0}
     }})).unwrap()
 }
@@ -271,6 +272,26 @@ fn stream_on_loopback(automatic: bool) -> Result<()> {
         epoch: packet.meta[4],
     })?);
     assert!(!session.send(key), "重建前的过期回调不能恢复输入");
+    // 会话里改模拟网络，从性能角标的数据里看到它生效
+    let hud = |what: &str, ready: &dyn Fn(&Value) -> bool| {
+        let events = core.jobs.lock()[&11].events.clone();
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < end {
+            if events.next().is_some_and(|e| e["kind"] == "hud" && ready(&e)) {
+                return;
+            }
+        }
+        panic!("{what}");
+    };
+    hud("连接时选的模拟网络", &|h| h["sim"] == "20 ms 0%" && h["limit"].is_null());
+    let options = core.request(Request::NetworkSims)?;
+    let mobile = &options["presets"][3];
+    let sim = json!({"kind":3,"delay":mobile["delay"],"loss":mobile["loss"],"limit":options["limits"][1],"queues":true});
+    core.request(serde_json::from_value(json!({"op":"action","id":11,"action":{"kind":"network_sim","sim":sim}}))?)?;
+    hud("会话中改的模拟网络", &|h| h["sim"] == mobile["label"] && h["limit"] == 50_000 && h["rtt"].as_f64() > Some(40.));
+    core.request(serde_json::from_value(json!({"op":"action","id":11,"action":{"kind":"network_sim","sim":
+        {"kind":0,"delay":0,"loss":0,"limit":null,"queues":false}}}))?)?;
+    hud("关掉模拟网络", &|h| h["sim"].is_null() && h["limit"].is_null());
     let probe = Request::Start {
         id: 22,
         task: crate::network::Task::Probe {
@@ -284,6 +305,139 @@ fn stream_on_loopback(automatic: bool) -> Result<()> {
         .runtime
         .block_on(async { tokio::time::timeout(Duration::from_secs(4), host_task).await })???;
     assert!(sent > 0);
+    Ok(())
+}
+
+/// 界面用到的全部文件传输命令走一遍：浏览、上传、同名询问、下载、关闭后保留记录。
+#[test]
+fn files_go_both_ways_through_the_json_commands() -> Result<()> {
+    use stream_proto::discovery::{FoundHost, LanHint};
+    let dir = tempfile::tempdir()?;
+    let host = Store::at(dir.path().join("host"))?;
+    let core = Core::open(dir.path().join("client"))?;
+    let device = host.secret_key()?.public().to_string();
+    core.network.store.add_device("Test", host.secret_key()?.public())?;
+    host.add_device("Android", core.network.store.secret_key()?.public())?;
+    let server = core.runtime.block_on(async { LanServer::bind("127.0.0.1:0".parse()?) })?;
+    let found = FoundHost { name: "Test".into(), device_id: device.clone(), addrs: vec![server.local_addr()], platform: String::new() };
+    let hint = LanHint::find(&[found], &device, std::time::Instant::now()).unwrap();
+    core.network.lan_hints.lock().insert(device.clone(), hint);
+    core.runtime.spawn(async move {
+        let files = Arc::new(file_transfer::FileServer::default());
+        while let Some(incoming) = server.accept().await {
+            let conn = incoming.await?;
+            assert!(stream_proto::quic::is_files(&conn));
+            lan_auth::identify(&conn, &host, "Test").await?.finish(true, "").await?;
+            while let Ok((tx, mut rx)) = conn.accept_bi().await {
+                let files = files.clone();
+                tokio::spawn(async move {
+                    if tokio::io::AsyncReadExt::read_u8(&mut rx).await.is_ok_and(|kind| kind == file_transfer::proto::STREAM_OP) {
+                        let _ = files.serve_stream(rx, tx).await;
+                    }
+                });
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let run = |command: Value| core.request(serde_json::from_value(json!({"op":"files","device":device,"command":command}))?);
+    let until = |what: &str, ready: &dyn Fn(&Value) -> bool| -> Result<Value> {
+        let end = std::time::Instant::now() + Duration::from_secs(15);
+        let mut last = json!({});
+        while std::time::Instant::now() < end {
+            last = run(json!({"do":"state","version":0}))?;
+            if ready(&last) {
+                return Ok(last);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        anyhow::bail!("timed out: {what}: {last}")
+    };
+    let browse = |id: i64, device: Value, browse: Value| -> Result<Value> {
+        core.request(serde_json::from_value(json!({"op":"start","id":id,"task":{"kind":"files","device":device,"browse":browse}}))?)?;
+        let events = core.jobs.lock()[&id].events.clone();
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        let event = loop {
+            if let Some(event) = events.next() {
+                break event;
+            }
+            anyhow::ensure!(std::time::Instant::now() < end, "browse timed out");
+        };
+        core.request(Request::Close { id })?;
+        Ok(event)
+    };
+
+    assert!(run(json!({"do":"state","version":0})).is_err(), "还没打开");
+    run(json!({"do":"open","name":"Android"}))?;
+    let state = until("connected", &|s| s["link"]["state"] == "connected")?;
+    assert!(!state["places"]["places"].as_array().unwrap().is_empty());
+    assert_eq!(run(json!({"do":"state","version":state["version"]}))?, json!({}), "没有变化时不重发");
+
+    let (near, far) = (dir.path().join("near"), dir.path().join("far"));
+    std::fs::create_dir_all(&near)?;
+    std::fs::create_dir_all(&far)?;
+    std::fs::write(near.join("照片.jpg"), vec![7; 700_000])?;
+    let made = browse(31, json!(device), json!({"do":"mkdir","parent":far,"name":"相册"}))?;
+    let album = made["result"]["path"].as_str().unwrap().to_owned();
+    let failed = browse(32, json!(device), json!({"do":"mkdir","parent":far,"name":"相册"}))?;
+    assert_eq!(failed["kind"], "error");
+    let item = |folder: &str| json!([{"path": std::path::Path::new(folder).join("照片.jpg"), "name":"照片.jpg", "size":700_000}]);
+
+    run(json!({"do":"add","upload":true,"items":item(near.to_str().unwrap()),"dest":album}))?;
+    until("uploaded", &|s| s["tasks"][0]["state"] == "done")?;
+    let listed = browse(33, json!(device), json!({"do":"list","path":album}))?["result"].clone();
+    assert_eq!((&listed["entries"][0]["name"], &listed["entries"][0]["size"], &listed["files"]), (&json!("照片.jpg"), &json!(700_000), &json!(true)));
+
+    // 下载回原处：先问同名，选保留两者
+    run(json!({"do":"add","upload":false,"items":item(&album),"dest":near}))?;
+    let asked = until("asked", &|s| s["conflict"].is_object())?["conflict"].clone();
+    assert_eq!((&asked["upload"], &asked["existing"]["size"]), (&json!(false), &json!(700_000)));
+    run(json!({"do":"resolve","conflict":asked["id"],"decision":"keep_both","always":false}))?;
+    let done = until("downloaded", &|s| s["tasks"][1]["state"] == "done")?;
+    assert_eq!(done["tasks"][1]["local"], json!(near.join("照片 (1).jpg")));
+    let local = browse(34, json!(null), json!({"do":"list","path":near}))?;
+    assert_eq!(local["result"]["entries"].as_array().unwrap().len(), 2);
+
+    // 两侧各自管理文件：复制出副本、改名、整个文件夹删除
+    std::fs::create_dir(near.join("旅行"))?;
+    std::fs::write(near.join("旅行/一.txt"), "1")?;
+    std::fs::create_dir(far.join("旅行"))?;
+    std::fs::write(far.join("旅行/一.txt"), "1")?;
+    for (id, target, root) in [(40, json!(null), &near), (50, json!(device), &far)] {
+        let copied = browse(id, target.clone(), json!({"do":"copy","dir":root,"names":["旅行","没有"],"to":root}))?;
+        assert_eq!((&copied["result"]["done"], &copied["result"]["failed"]), (&json!(1), &json!(1)), "{copied}");
+        assert!(copied["result"]["reason"].is_string());
+        assert_eq!(std::fs::read(root.join("旅行 - 副本/一.txt"))?, b"1");
+
+        let renamed = browse(id + 1, target.clone(), json!({"do":"rename","dir":root,"name":"旅行 - 副本","to":"夏天"}))?;
+        assert_eq!(renamed["kind"], "done", "{renamed}");
+        let taken = browse(id + 2, target.clone(), json!({"do":"rename","dir":root,"name":"夏天","to":"旅行"}))?;
+        assert_eq!(taken["kind"], "error");
+
+        let removed = browse(id + 3, target.clone(), json!({"do":"remove","dir":root,"names":["夏天"]}))?;
+        assert_eq!(removed["result"], json!({"done":1,"failed":0,"reason":null}));
+        assert!(!root.join("夏天").exists() && root.join("旅行/一.txt").exists());
+        // 名字里不能带路径
+        let escaped = browse(id + 4, target, json!({"do":"remove","dir":root.join("旅行"),"names":["../旅行"]}))?;
+        assert_eq!(escaped["result"]["failed"], 1);
+        assert!(root.join("旅行/一.txt").exists());
+    }
+
+    run(json!({"do":"close"}))?;
+    assert!(run(json!({"do":"pause","id":null})).is_err());
+    run(json!({"do":"open","name":"Android"}))?;
+    let past = until("history", &|s| s["tasks"].as_array().is_some_and(|t| t.len() == 2))?;
+    assert_eq!(past["tasks"][0]["past"], true);
+    // 取消配对时一起清掉
+    core.request(Request::Forget { device: device.clone() })?;
+    let saved = dir.path().join("client/files").join(format!("{device}.json"));
+    for _ in 0..100 {
+        if !saved.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!saved.exists());
     Ok(())
 }
 

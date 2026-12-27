@@ -126,11 +126,11 @@ impl FileHost {
         let courtesy = Courtesy::of(conn);
         let asked = Arc::new(AtomicBool::new(false));
         let mut streams = tokio::task::JoinSet::new();
-        let mut tick = tokio::time::interval(super::TRAFFIC_CHECK);
+        let mut tick = tokio::time::interval(file_session::TRAFFIC_CHECK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut paired_check = tokio::time::interval(Duration::from_secs(2));
         let mut pacing = Mode::Free;
-        let mut traffic = super::TrafficLog::new();
+        let mut traffic = file_session::TrafficLog::new();
         loop {
             tokio::select! {
                 _ = self.cancel.cancelled() => return,

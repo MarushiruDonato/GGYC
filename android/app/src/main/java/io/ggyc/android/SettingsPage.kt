@@ -70,7 +70,7 @@ internal fun SettingsPage(vm: MainModel) {
             Toggle("自然滚动", s.natural) { vm.save(s.copy(natural = it)) }
             Toggle("双指缩放", s.pinchZoom) { vm.save(s.copy(pinchZoom = it)) }
             Label(
-                if (s.pinchZoom) "双指同向滑动可滚动页面，张开或合拢可缩放。放大后双指按住再拖动可平移，三指双击复原。"
+                if (s.pinchZoom) "双指同向滑动可滚动页面，张开或合拢可缩放。放大后双指按住再拖动可平移（直触时直接拖动），三指双击复原。"
                 else "远程控制时双指滑动只滚动页面。关闭缩放后，画面恢复到原来的比例。",
                 12, palette.muted, lines = 4,
             )
@@ -103,6 +103,7 @@ internal fun SettingsPage(vm: MainModel) {
             Toggle("会话中保持常亮", s.stayAwake) { vm.save(s.copy(stayAwake = it)) }
             Toggle("MediaCodec 优先硬件解码", s.hardwareVideo) { vm.save(s.copy(hardwareVideo = it)) }
         }
+        Block { NetworkSimPanel(vm.ggyc.session.networkSim, vm.ggyc.session::simulate) }
         Label("安全与信任", 15, bold = true)
         Block {
             Label("无操作自动断开", 12, palette.sub)

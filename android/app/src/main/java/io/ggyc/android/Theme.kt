@@ -2,6 +2,7 @@ package io.ggyc.android
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
@@ -80,14 +81,14 @@ internal fun Label(
 @Composable
 internal fun Tool(
     icon: Glyph, description: String, modifier: Modifier = Modifier, background: Color = palette.block,
-    tint: Color = palette.sub, compact: Boolean = false, onClick: () -> Unit,
+    tint: Color = palette.sub, compact: Boolean = false, enabled: Boolean = true, onClick: () -> Unit,
 ) {
     Box(
         modifier.size(if (compact) 40.dp else 48.dp).clip(ButtonShape)
-            .clickable(role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center,
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center,
     ) {
         Box(Modifier.size(36.dp).background(background, ButtonShape), contentAlignment = Alignment.Center) {
-            Symbol(icon, tint, 18.dp, description)
+            Symbol(icon, if (enabled) tint else tint.copy(.35f), 18.dp, description)
         }
     }
 }
@@ -97,12 +98,12 @@ internal fun Action(
     text: String, modifier: Modifier = Modifier, icon: Glyph? = null, primary: Boolean = false,
     color: Color = if (primary) Color.White else palette.ink,
     background: Color = if (primary) palette.blue else palette.block,
-    enabled: Boolean = true, compact: Boolean = false, onClick: () -> Unit,
+    enabled: Boolean = true, compact: Boolean = false, onLongClick: (() -> Unit)? = null, onClick: () -> Unit,
 ) {
     Row(
         modifier.heightIn(min = if (compact) 40.dp else 48.dp).clip(ButtonShape)
             .background(if (enabled) background else palette.track)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .combinedClickable(enabled = enabled, role = Role.Button, onLongClick = onLongClick, onClick = onClick)
             .padding(horizontal = if (compact) 9.dp else 12.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
@@ -116,7 +117,7 @@ internal fun Action(
 @Composable
 internal fun <T> Segments(
     values: List<T>, selected: T, modifier: Modifier = Modifier, title: (T) -> String = { it.toString() },
-    select: (T) -> Unit,
+    dot: ((T) -> Color)? = null, select: (T) -> Unit,
 ) {
     Row(modifier.fillMaxWidth().selectableGroup().background(palette.track, ButtonShape).padding(3.dp)) {
         values.forEach { value ->
@@ -127,7 +128,12 @@ internal fun <T> Segments(
                     .selectable(active, role = Role.RadioButton) { select(value) }
                     .padding(vertical = 6.dp, horizontal = 2.dp),
                 contentAlignment = Alignment.Center,
-            ) { Label(title(value), 12, if (active) palette.ink else palette.sub, active) }
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                    dot?.let { Dot(it(value)) }
+                    Label(title(value), 12, if (active) palette.ink else palette.sub, active)
+                }
+            }
         }
     }
 }

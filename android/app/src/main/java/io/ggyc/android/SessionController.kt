@@ -2,7 +2,6 @@ package io.ggyc.android
 
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.SurfaceTexture
 import android.os.SystemClock
 import android.util.Base64
 import android.view.Surface
@@ -11,6 +10,8 @@ import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 
 internal enum class Phase(val title: String) {
     Connecting("连接中"), Playing("会话中"), Recovering("恢复画面中"),
@@ -36,6 +37,8 @@ internal data class SessionState(
     val hud: JSONObject? = null,
     val cursor: RemoteCursor? = null,
     val cursorVisible: Boolean = true,
+    /** 这台电脑已配对并支持文件传输。 */
+    val files: Boolean = false,
 ) {
     val connected get() = phase == Phase.Playing
     val terminal get() = phase == Phase.Failed || phase == Phase.Ended
@@ -57,6 +60,8 @@ internal class SessionController(private val app: GgycApp) {
     private var idleCheck: Job? = null
     private var watchdog: Job? = null
     private var surface: Surface? by mutableStateOf(null)
+    /** 各个 Surface 上最近一次的解码。退出后马上重进时，新页面的画面会先接上，旧的才收回。 */
+    private val decoding = mutableMapOf<Surface, Future<*>>()
     val inBackground get() = surface == null && state?.linked == true
     lateinit var handle: HandlePosition
         private set
@@ -86,6 +91,9 @@ internal class SessionController(private val app: GgycApp) {
     @Volatile private var audioToken = 0L
 
     var state by mutableStateOf<SessionState?>(null)
+        private set
+    /** 测试用，不保存：重启应用后恢复为不模拟。 */
+    var networkSim by mutableStateOf(NetworkSim())
         private set
     var settings by mutableStateOf(app.prefs.settings())
         private set
@@ -172,7 +180,7 @@ internal class SessionController(private val app: GgycApp) {
                 val task = obj(
                     "kind" to "connect", "target" to current.target.toJson(), "name" to settings.name,
                     "control" to (current.mode != ControlMode.Watch), "preset" to current.preset.toJson(),
-                    "codecs" to JSONArray(codecs),
+                    "codecs" to JSONArray(codecs), "sim" to networkSim.toJson(),
                 )
                 val outcome = Bridge.run(task, started = { id ->
                     state = state?.copy(id = id)
@@ -213,10 +221,12 @@ internal class SessionController(private val app: GgycApp) {
             "hud" -> {
                 state = s.copy(hud = e)
                 val p = e.optJSONObject("profile")
-                if (s.connected && p != null && pairedId != null) {
+                // “上次线路”会存下来，不能把模拟的延迟当成真的
+                if (s.connected && p != null && pairedId != null && NetworkSim.describe(e) == null) {
                     lastLink = LastLink(e.text("route"), e.number("rtt"), s.rounds, p.optInt("height"), p.optInt("fps"))
                 }
             }
+            "files" -> state = s.copy(files = e.optBoolean("supported"))
             "visible" -> state = s.copy(cursorVisible = e.optBoolean("visible"))
             "cursor" -> {
                 val w = e.getInt("w")
@@ -268,7 +278,7 @@ internal class SessionController(private val app: GgycApp) {
         val token = ++videoToken
         Bridge.action(s.id, "surface", "enabled" to true)
         waitForFrame()
-        videoThread.execute {
+        decoding[out] = videoThread.submit {
             try {
                 VideoDecoder(s.id, out, settings.hardwareVideo, { token == videoToken }, preparing = {
                     val now = state
@@ -324,7 +334,8 @@ internal class SessionController(private val app: GgycApp) {
         startVideo()
     }
 
-    fun detach(out: Surface, texture: SurfaceTexture) {
+    /** 返回后系统就收回 [out]，所以要等用它的解码器停下。解码线程不会反过来等主线程，设上限只防厂商解码器卡住。 */
+    fun detach(out: Surface) {
         if (surface === out) {
             surface = null
             videoToken++
@@ -334,7 +345,7 @@ internal class SessionController(private val app: GgycApp) {
                 if (it.connected) state = it.copy(phase = Phase.Recovering, message = "正在恢复画面…")
             }
         }
-        videoThread.execute { out.release(); texture.release() }
+        decoding.remove(out)?.let { runCatching { it.get(300, TimeUnit.MILLISECONDS) } }
     }
 
     fun setForeground(enabled: Boolean) {
@@ -370,6 +381,14 @@ internal class SessionController(private val app: GgycApp) {
         val s = state ?: return
         input(5)
         Bridge.action(s.id, "monitor", "index" to index)
+    }
+
+    /** 会话中立即生效，没有会话时留给之后的连接。 */
+    fun simulate(sim: NetworkSim) {
+        networkSim = sim
+        state?.takeUnless { it.terminal }?.let {
+            if (!Bridge.action(it.id, "network_sim", "sim" to sim.toJson()) && it.id != 0L) app.record("模拟网络没有生效")
+        }
     }
 
     /** picked：用户点的是分辨率，和记着的一样也要告诉原生端，因为实际可能正临时降了档。 */

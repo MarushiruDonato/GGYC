@@ -1,11 +1,8 @@
 package io.ggyc.android
 
-import android.graphics.Matrix
 import android.graphics.Rect
-import android.graphics.RectF
-import android.graphics.SurfaceTexture
-import android.view.Surface
-import android.view.TextureView
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -44,7 +41,7 @@ internal enum class Panel { None, Toolbar, Keys, Keyboard, Quality, Mode, Discon
 @Composable
 internal fun SessionScreen(
     controller: SessionController, state: SessionState, input: InputRouter,
-    pip: Boolean, showPip: () -> Unit, rotate: () -> Unit, diagnose: () -> Unit,
+    pip: Boolean, showPip: () -> Unit, rotate: () -> Unit, diagnose: () -> Unit, openFiles: () -> Unit,
     videoBounds: (Rect) -> Unit,
 ) {
     var panel by remember(state.id) { mutableStateOf(Panel.None) }
@@ -57,8 +54,9 @@ internal fun SessionScreen(
     }
     LaunchedEffect(state.phase, pip) {
         // 同一会话短暂重建画面时保持输入框挂载。新会话、画中画和结束会话仍收起键盘。
-        val recoveringWithIme = state.phase == Phase.Recovering && keyboard
-        if (pip || (!state.connected && !recoveringWithIme)) open(Panel.None)
+        // 改分辨率、编码时也会重建画面，画质面板留着，由用户自己收起。
+        val keep = state.phase == Phase.Recovering && (keyboard || panel == Panel.Quality)
+        if (pip || (!state.connected && !keep)) open(Panel.None)
     }
     BackHandler(enabled = panel != Panel.None) { open(Panel.None) }
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
@@ -96,13 +94,17 @@ internal fun SessionScreen(
             }
         }
         if (!pip) {
+            val adjusting = panel == Panel.Quality
+            // 两种状态共用这一处，面板的滚动位置才不会丢
+            if ((state.phase == Phase.Playing && !keyboard) || (state.phase == Phase.Recovering && adjusting)) {
+                SessionOverlay(controller, input, state, panel, ::open, rotate, showPip, openFiles, portrait)
+            }
             when (state.phase) {
-                Phase.Playing -> if (!keyboard) {
-                    SessionOverlay(controller, input, state, panel, ::open, rotate, showPip, portrait)
-                }
-                Phase.Recovering -> Box(Modifier.align(Alignment.Center).padding(24.dp)) {
-                    Note(state.message, palette.amber)
-                }
+                Phase.Playing -> Unit
+                // 面板在竖屏占下半边，提示让到上面
+                Phase.Recovering -> Box(
+                    Modifier.align(if (adjusting) Alignment.TopCenter else Alignment.Center).safeDrawingPadding().padding(24.dp),
+                ) { Note(state.message, palette.amber) }
                 else -> ConnectionPage(controller, state, diagnose)
             }
         }
@@ -130,30 +132,25 @@ private fun VideoPane(
         if (!state.terminal) {
             AndroidView(
                 factory = { ctx ->
-                    TextureView(ctx).apply {
-                        isOpaque = false
-                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            private lateinit var output: Surface
-                            override fun onSurfaceTextureAvailable(texture: SurfaceTexture, w: Int, h: Int) {
-                                output = Surface(texture)
-                                controller.attach(output)
-                            }
-                            override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, w: Int, h: Int) = Unit
-                            override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
-                            override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
-                                controller.detach(output, texture)
-                                return false
-                            }
-                        }
+                    // 画面直接交给系统合成。TextureView 要先画进应用窗口，会多等一次刷新
+                    SurfaceView(ctx).apply {
+                        pivotX = 0f
+                        pivotY = 0f
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) = controller.attach(holder.surface)
+                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) = Unit
+                            override fun surfaceDestroyed(holder: SurfaceHolder) = controller.detach(holder.surface)
+                        })
                     }
                 },
                 modifier = Modifier.fillMaxSize(),
                 update = { view ->
                     val v = if (pip) input.view.copy(mode = ScaleMode.Fit, zoom = 1f, panX = 0f, panY = 0f, minimumFitWidth = 0f)
                         else input.view
-                    val from = RectF(0f, 0f, v.screenW, v.screenH)
-                    val to = RectF(v.left, v.top, v.left + v.width, v.top + v.height)
-                    view.setTransform(Matrix().apply { setRectToRect(from, to, Matrix.ScaleToFit.FILL) })
+                    view.scaleX = v.width / v.screenW
+                    view.scaleY = v.height / v.screenH
+                    view.translationX = v.left
+                    view.translationY = v.top
                 },
             )
         }
@@ -173,7 +170,8 @@ private fun VideoPane(
             }
             right?.let { point -> ClickRing(point) { right = null } }
         }
-        if (state.connected && !pip && state.cursorVisible && state.mode != ControlMode.Watch) Cursor(input, state.cursor)
+        val pointer = state.mode == ControlMode.Pad || (state.mode == ControlMode.Direct && input.pointing)
+        if (state.connected && !pip && state.cursorVisible && pointer) Cursor(input, state.cursor)
     }
 }
 

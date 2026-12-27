@@ -835,3 +835,44 @@ mod audio_jitter_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::*;
+
+    /// 主机发现丢包后，每包隔 10、20 ms 各重复一份。缓冲要自己加深到等得到重复的包。
+    #[test]
+    fn repeated_packets_replace_most_concealment() {
+        for (copies, most) in [(0, 0.06), (2, 0.005)] {
+            let mut seed = 7u64;
+            let mut random = move || {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 33) as f64 / (1u64 << 31) as f64
+            };
+            const COUNT: u64 = 60_000;
+            let mut arrivals: Vec<_> = (0..COUNT)
+                .flat_map(|i| (0..=copies).map(move |c| (i / 2 * 20 + c * 10, i as u32)))
+                .filter(|_| random() >= 0.05)
+                .collect();
+            arrivals.sort_unstable();
+            let mut arrivals = arrivals.into_iter().peekable();
+            let mut jitter = AudioJitter::new(AudioLimits::WASAPI);
+            let dur = Duration::from_millis(10);
+            let mut played = 0;
+            for t in 0..COUNT * 10 {
+                let now = Duration::from_millis(t);
+                while let Some((_, seq)) = arrivals.next_if(|(at, _)| *at <= t) {
+                    played += jitter.push(seq, b"x", dur, now).len();
+                }
+                if t % 10 == 5 {
+                    played += jitter.poll(now).len();
+                }
+            }
+            let stats = jitter.stats();
+            println!("copies={copies} played={played} {stats:?}");
+            let missed = played as u64 - stats.pushed + stats.rebased_late;
+            assert!((missed as f64) < COUNT as f64 * most, "{copies}: {missed}");
+            assert!(stats.max_target_ms <= 60, "{stats:?}");
+        }
+    }
+}

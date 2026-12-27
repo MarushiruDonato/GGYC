@@ -1,6 +1,7 @@
 package io.ggyc.android
 
 import android.app.Application
+import androidx.annotation.Keep
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -17,7 +18,18 @@ import java.util.concurrent.atomic.AtomicLong
 
 internal object Native {
     init { System.loadLibrary("ggyc_android") }
-    external fun init(app: Application, path: String): String
+    private var app: Application? = null
+
+    fun start(app: Application, path: String): String {
+        this.app = app
+        return init(app, path)
+    }
+
+    /** 原生层读取系统选择器给的文件时回调，见 [Storage.open]。 */
+    @Keep
+    fun openSource(uri: String): Int = app?.let { Storage.open(it, uri) } ?: -1
+
+    private external fun init(app: Application, path: String): String
     external fun call(request: String): String
     external fun next(id: Long): String
     external fun input(id: Long, kind: Int, a: Int, b: Int): Boolean
@@ -33,7 +45,7 @@ internal object Bridge {
     }
 
     suspend fun init(app: Application) = withContext(Dispatchers.IO) {
-        result(Native.init(app, app.noBackupFilesDir.resolve("identity").absolutePath))
+        result(Native.start(app, app.noBackupFilesDir.resolve("identity").absolutePath))
     }
 
     suspend fun request(json: JSONObject) = withContext(Dispatchers.IO) {

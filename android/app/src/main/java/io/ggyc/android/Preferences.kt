@@ -3,6 +3,7 @@ package io.ggyc.android
 import android.content.Context
 import android.os.Build
 import androidx.core.content.edit
+import org.json.JSONArray
 import org.json.JSONObject
 
 internal class Preferences(app: Context) {
@@ -59,5 +60,20 @@ internal class Preferences(app: Context) {
         data.edit { putString("last/$id", json.toString()) }
     }
 
-    fun clear(id: String) = data.edit { remove("preset/$id").remove("last/$id") }
+    /** 收藏的文件夹。[id] 为空时是手机上的。 */
+    fun favorites(id: String?) = strings(if (id == null) "favorites" else "favorites/$id")
+
+    fun saveFavorites(id: String?, paths: List<String>) =
+        data.edit { putString(if (id == null) "favorites" else "favorites/$id", JSONArray(paths).toString()) }
+
+    /** 平板上文件列表的日期、大小两列宽度。 */
+    fun columns(side: Side) = strings("columns/${side.name}").mapNotNull { it.toFloatOrNull() }.takeIf { it.size == 2 }
+
+    fun saveColumns(side: Side, widths: List<Float>) =
+        data.edit { putString("columns/${side.name}", JSONArray(widths.map { it.toString() }).toString()) }
+
+    private fun strings(key: String) =
+        data.getString(key, null)?.let { runCatching { JSONArray(it).strings() }.getOrNull() }.orEmpty()
+
+    fun clear(id: String) = data.edit { remove("preset/$id").remove("last/$id").remove("favorites/$id") }
 }

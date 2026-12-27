@@ -9,7 +9,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicI32, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -72,8 +72,32 @@ pub(crate) fn write_failure(err: &io::Error, path: &Path) -> Failure {
 const PART_PREFIX: &str = ".ggyc-";
 const PART_SUFFIX: &str = ".part";
 
+/// 系统选择器给的文件只有这种地址，没有路径（安卓）。只能当上传的来源，对方发来的路径过不了 [`abs_path`]。
+const PROVIDED: &str = "content://";
+
+type SourceOpener = Box<dyn Fn(&str) -> io::Result<File> + Send + Sync>;
+static SOURCE_OPENER: OnceLock<SourceOpener> = OnceLock::new();
+
+/// 设置怎么打开 `content://` 地址，每次都要返回新打开的文件。只有第一次设置有效。
+pub fn set_source_opener(open: impl Fn(&str) -> io::Result<File> + Send + Sync + 'static) {
+    let _ = SOURCE_OPENER.set(Box::new(open));
+}
+
+fn open_provided(path: &Path) -> Option<io::Result<File>> {
+    let raw = path.to_str().filter(|raw| raw.starts_with(PROVIDED))?;
+    let file = SOURCE_OPENER.get()?(raw);
+    // 有的应用边下载边给，长度不知道，也不能从中间接着读
+    Some(file.and_then(|file| if file.metadata()?.is_file() { Ok(file) } else { Err(io::ErrorKind::NotSeekable.into()) }))
+}
+
+/// 提示里怎么称呼这个文件。
+pub(crate) fn shown(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if path.starts_with(PROVIDED) { "所选的文件".into() } else { path.into_owned() }
+}
+
 pub fn failure(err: &io::Error, path: &Path) -> Failure {
-    let name = path.display();
+    let name = shown(path);
     // Windows：32/33 被占用，39/112 磁盘满
     let (code, what) = match (err.kind(), err.raw_os_error()) {
         (_, Some(32 | 33)) if cfg!(windows) => (Code::Busy, "正被其他程序占用"),
@@ -81,6 +105,7 @@ pub fn failure(err: &io::Error, path: &Path) -> Failure {
         (_, Some(39 | 112)) if cfg!(windows) => (Code::DiskFull, "所在磁盘空间不足"),
         (io::ErrorKind::NotFound | io::ErrorKind::NotADirectory, _) => (Code::NotFound, "不存在"),
         (io::ErrorKind::PermissionDenied, _) => (Code::Denied, "没有访问权限"),
+        (io::ErrorKind::NotSeekable, _) => (Code::Other, "不能直接发送，请先保存到本机"),
         _ => return Failure::new(Code::Other, format!("{name}：{err}")),
     };
     Failure::new(code, format!("{name} {what}"))
@@ -292,7 +317,11 @@ pub fn walk(root: &Path, cancel: &AtomicBool) -> Reply<Tree> {
 }
 
 fn walk_here(root: &Path, cancel: &AtomicBool) -> Reply<Tree> {
-    let meta = std::fs::metadata(root).map_err(|e| failure(&e, root))?;
+    let meta = match open_provided(root) {
+        Some(file) => file.and_then(|f| f.metadata()),
+        None => std::fs::metadata(root),
+    }
+    .map_err(|e| failure(&e, root))?;
     let mut tree = Tree::default();
     if !meta.is_dir() {
         let info = info(&meta);
@@ -577,6 +606,9 @@ fn copy_entry(from: &Path, to: &Path, dir: bool, cancel: &AtomicI32) -> Reply<()
 
 /// 打开要发送的文件。
 pub(crate) fn open_source(path: &Path) -> io::Result<File> {
+    if let Some(file) = open_provided(path) {
+        return file;
+    }
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -622,7 +654,10 @@ fn copy_file(mut source: File, to: &Path, cancel: &AtomicI32) -> io::Result<()> 
     }
     let meta = source.metadata()?;
     let _ = target.set_modified(meta.modified()?);
-    #[cfg(not(windows))]
+    // 安卓的共享存储不支持改权限
+    #[cfg(target_os = "android")]
+    let _ = target.set_permissions(meta.permissions());
+    #[cfg(not(any(windows, target_os = "android")))]
     target.set_permissions(meta.permissions())?;
     Ok(())
 }
@@ -934,8 +969,13 @@ fn move_file(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
     if replace {
         return std::fs::rename(from, to);
     }
-    std::fs::hard_link(from, to)?;
-    std::fs::remove_file(from)
+    match std::fs::hard_link(from, to) {
+        Ok(()) => return std::fs::remove_file(from),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+        // 安卓的共享存储、exFAT 没有硬链接：先用空文件占住名字，再换成收好的内容
+        Err(_) => drop(File::create_new(to)?),
+    }
+    std::fs::rename(from, to).inspect_err(|_| drop(std::fs::remove_file(to)))
 }
 
 #[cfg(windows)]
@@ -958,9 +998,13 @@ fn free_space(dir: &Path) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
-#[cfg(not(windows))]
-fn free_space(_: &Path) -> Option<u64> {
-    None
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // 字段宽度各系统不同
+fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(dir.as_ptr(), &mut stat) } == 0).then(|| stat.f_bavail as u64 * stat.f_frsize as u64)
 }
 
 #[cfg(all(test, windows))]

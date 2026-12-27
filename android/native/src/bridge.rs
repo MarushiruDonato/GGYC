@@ -29,7 +29,7 @@ fn reply(mut env: EnvUnowned, run: impl FnOnce(&mut Env) -> Result<Value>) -> js
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_ggyc_android_Native_init(
     env: EnvUnowned,
-    _this: JObject,
+    _native: JObject,
     _app: JObject,
     path: JString,
 ) -> jstring {
@@ -45,6 +45,9 @@ pub extern "system" fn Java_io_ggyc_android_Native_init(
                 static APP: OnceLock<jni::objects::Global<JObject<'static>>> = OnceLock::new();
                 let vm = env.get_java_vm()?;
                 let context = env.new_global_ref(&_app)?;
+                let native = env.new_global_ref(&_native)?;
+                let opener = vm.clone();
+                file_transfer::fs::set_source_opener(move |uri| open_source(&opener, &native, uri));
                 rustls_platform_verifier::android::init_with_env(env, _app)?;
                 if APP.set(context).is_ok() {
                     // SAFETY: JavaVM 和保存在 APP 中的 Application 都在进程结束前有效。
@@ -89,6 +92,21 @@ pub extern "system" fn Java_io_ggyc_android_Native_next(
             .context("任务已结束")?;
         Ok(job.events.next().unwrap_or_else(|| json!({})))
     })
+}
+
+/// 请系统打开选择器给的文件。只在读写文件的后台线程上调用，不经过界面线程。
+#[cfg(target_os = "android")]
+fn open_source(vm: &jni::JavaVM, native: &jni::objects::Global<JObject<'static>>, uri: &str) -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    let fd = vm
+        .attach_current_thread(|env| -> jni::errors::Result<i32> {
+            let uri = env.new_string(uri)?;
+            env.call_method(native, jni::jni_str!("openSource"), jni::jni_sig!("(Ljava/lang/String;)I"), &[(&uri).into()])?.i()
+        })
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let fd = crate::files::opened(fd)?;
+    // SAFETY: Kotlin 侧已经 detachFd，这个描述符归这里所有。
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
 fn input(kind: i32, a: i32, b: i32) -> Option<InputEvent> {

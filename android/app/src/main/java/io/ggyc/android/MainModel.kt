@@ -97,7 +97,7 @@ internal class MainModel(app: Application) : AndroidViewModel(app) {
     private fun load(info: JSONObject) {
         selfId = info.getString("id")
         devices = info.optJSONArray("devices").objects().map {
-            Device(it.getString("id"), it.getString("name"), Platform.fromWire(it.text("platform")))
+            Device(it.getString("id"), it.getString("name"), Platform.fromWire(it.text("platform")), it.optBoolean("files"))
         }
         presets.clear()
         links.clear()
@@ -138,6 +138,9 @@ internal class MainModel(app: Application) : AndroidViewModel(app) {
                         val snapshot = data.optJSONObject("states") ?: return
                         data.optJSONObject("platforms")?.let { known ->
                             devices = devices.map { it.copy(platform = Platform.fromWire(known.text(it.id)) ?: it.platform) }
+                        }
+                        data.optJSONObject("files")?.let { known ->
+                            devices = devices.map { it.copy(files = known.optBoolean(it.id, it.files)) }
                         }
                         states = devices.associate { it.id to DevicePresence.fromWire(snapshot.text(it.id)) }
                     }
@@ -276,6 +279,7 @@ internal class MainModel(app: Application) : AndroidViewModel(app) {
 
     fun forget(device: Device) {
         if (ggyc.session.state?.target?.device == device.id) ggyc.session.disconnect()
+        ggyc.files.forget(device.id)
         editDevice(obj("op" to "forget", "device" to device.id)) { prefs.clear(device.id) }
     }
 

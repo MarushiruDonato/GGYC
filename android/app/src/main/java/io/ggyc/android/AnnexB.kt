@@ -35,6 +35,40 @@ internal object AnnexB {
         return if (hevc) listOf(sorted.reduce { bytes, unit -> bytes + unit }) else sorted
     }
 
+    /**
+     * 把参数里标的 BT.709 传输曲线原地改成 sRGB。电脑桌面本来就是 sRGB，编码器却一律标成 BT.709，
+     * 手机会照着多换算一次，暗处变亮、整个画面发灰。
+     *
+     * 只认“有颜色说明”标记后面连着的三个 1（基色、传输曲线、矩阵都是 BT.709）。这 25 位里没有两个
+     * 连续的零字节，不会夹着防竞争字节；13 只比 1 多两个置 1 的位，改完也不会冒出起始码。
+     */
+    fun markSrgb(frame: ByteBuffer, hevc: Boolean) {
+        var zeroes = 0
+        var sps = false
+        var window = 0
+        for (i in frame.position() until frame.limit()) {
+            val byte = frame.get(i).toInt() and 255
+            if (byte == 1 && zeroes >= 2) {
+                // 参数集都在图像前面，出了 SPS 还没找到就是没标
+                if (sps || i + 1 == frame.limit()) return
+                val next = frame.get(i + 1).toInt()
+                sps = if (hevc) (next ushr 1) and 63 == 33 else next and 31 == 7
+            }
+            zeroes = if (byte == 0) zeroes + 1 else 0
+            if (!sps) continue
+            for (bit in 7 downTo 0) {
+                window = (window shl 1) or ((byte ushr bit) and 1)
+                if (window and 0x1FFFFFF != 0x1010101) continue
+                // 传输曲线的最低位在当前位往前 8 位，要置 1 的两位再往前 2、3 位
+                for (back in 10..11) {
+                    val at = i * 8 + 7 - bit - back
+                    frame.put(at / 8, (frame.get(at / 8).toInt() or (128 ushr at % 8)).toByte())
+                }
+                return
+            }
+        }
+    }
+
     /** 从 [config] 取出的参数里读画面的实际宽高（已去掉裁剪的边）。读不出来返回 null。 */
     fun size(config: List<ByteArray>, hevc: Boolean): Pair<Int, Int>? = runCatching {
         val sps = config.firstNotNullOf { sps(it, hevc) }

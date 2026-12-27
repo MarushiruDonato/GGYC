@@ -26,7 +26,6 @@ import androidx.compose.runtime.*
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
 import androidx.compose.ui.platform.LocalDensity
-import androidx.core.content.edit
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -42,6 +41,23 @@ class SessionActivity : ComponentActivity() {
     private var videoRect by mutableStateOf<Rect?>(null)
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
+    /** 屏幕刷新得越快，解好的画面等得越短，偶尔挤在一起的两帧也能很快错开。 */
+    private fun preferHighRefresh() {
+        window.attributes = window.attributes.apply {
+            @Suppress("DEPRECATION") val display = windowManager.defaultDisplay
+            val now = display.mode
+            preferredDisplayModeId = display.supportedModes
+                .filter { it.physicalWidth == now.physicalWidth && it.physicalHeight == now.physicalHeight }
+                .maxByOrNull { it.refreshRate }?.modeId ?: 0
+        }
+    }
+
+    /** 折叠屏展开后是另一块屏幕，刷新率要重新选。 */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        preferHighRefresh()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (session.state == null) {
@@ -49,6 +65,7 @@ class SessionActivity : ComponentActivity() {
             return
         }
         enableEdgeToEdge()
+        preferHighRefresh()
         input = session.router
         pip = isInPictureInPictureMode
         setContent {
@@ -94,16 +111,10 @@ class SessionActivity : ComponentActivity() {
                 }
             }
             GgycTheme(dark = s.connected || s.phase == Phase.Recovering) {
-                SessionScreen(session, s, input, pip, ::showPip, ::rotate, ::diagnose) { videoRect = it }
+                SessionScreen(session, s, input, pip, ::showPip, ::rotate, ::diagnose, ::openFiles) { videoRect = it }
             }
         }
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            val prefs = getSharedPreferences("ggyc", MODE_PRIVATE)
-            if (!prefs.getBoolean("askedNotifications", false)) {
-                prefs.edit { putBoolean("askedNotifications", true) }
-                notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
+        askNotifications(notifications)
     }
 
     private fun bars() = WindowCompat.getInsetsController(window, window.decorView)
@@ -153,6 +164,12 @@ class SessionActivity : ComponentActivity() {
     private fun diagnose() {
         session.disconnect()
         returnHome(SHOW_DOCTOR)
+    }
+
+    /** 画面转到后台继续，传完按返回回到这里。 */
+    private fun openFiles() {
+        val target = session.state?.target ?: return
+        startActivity((application as GgycApp).filesIntent(Device(target.device ?: return, target.name)))
     }
 
     private fun returnHome(action: String) {

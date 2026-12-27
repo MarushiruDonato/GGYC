@@ -201,6 +201,7 @@ internal fun DeviceDetail(vm: MainModel, d: Device, wide: Boolean) {
                 Action("测速", Modifier.weight(.9f), Glyph.Activity.takeIf { roomy }) { vm.startTest(d) }
             }
         }
+        if (d.files) Action("文件传输", Modifier.fillMaxWidth(), Glyph.Folder) { context.startActivity(vm.ggyc.filesIntent(d)) }
         Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
             Block(Modifier.weight(1f), gap = 6.dp, padding = 12.dp) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

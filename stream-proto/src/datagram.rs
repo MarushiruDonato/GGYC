@@ -74,7 +74,7 @@ pub struct ClockPong {
     pub host_tx_us: u64,
 }
 
-/// 一个 Opus 音频帧（48 kHz 立体声，10 ms）。丢了就丢了，不重传：晚到的声音没有意义。
+/// 一个 Opus 音频帧（48 kHz 立体声，10 ms）。不请求补发：来回一趟多半就晚了，由主机在丢包时重复发。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioPacket {
     /// 连续递增的帧序号，接收端据此发现丢包
