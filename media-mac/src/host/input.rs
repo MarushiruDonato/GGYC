@@ -1,6 +1,6 @@
 //! 仅在本机勾选键鼠控制、系统已授权、真实桌面首帧已提交时允许操作。
 //! 所有按下状态属于这次会话，切换显示器和断连时都要释放。
-use super::{Display, desktop_active};
+use super::{Display, session_active};
 use std::{
     collections::BTreeSet,
     ffi::c_int,
@@ -241,7 +241,7 @@ impl InputInjector for Input {
 
     fn inject(&mut self, event: InputEvent, target: InputTarget) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.dispatch(event, target, || desktop_active() && input_access(), post);
+        state.dispatch(event, target, || session_active() && input_access(), post);
     }
 
     fn release_all(&mut self) {

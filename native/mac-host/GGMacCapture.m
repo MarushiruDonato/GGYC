@@ -5,6 +5,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 
 size_t gg_displays(GGDisplay *out, size_t capacity) {
     CGDirectDisplayID ids[32];
@@ -36,13 +37,37 @@ int gg_screen_access(int request) {
     return CGPreflightScreenCaptureAccess() || (request && CGRequestScreenCaptureAccess());
 }
 
+static BOOL onConsole(NSDictionary *session) {
+    return [session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue]
+        && [session[(__bridge NSString *)kCGSessionLoginDoneKey] boolValue];
+}
+
+// The lock screen belongs to the logged-in user's own session, so it can be captured and
+// unlocked from here. The login window after logout and other users' sessions cannot.
+int gg_session_active(void) {
+    @autoreleasepool {
+        return onConsole(CFBridgingRelease(CGSessionCopyCurrentDictionary()));
+    }
+}
+
 int gg_desktop_active(void) {
     @autoreleasepool {
         NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
-        return [session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue]
-            && [session[(__bridge NSString *)kCGSessionLoginDoneKey] boolValue]
-            && ![session[@"CGSSessionScreenIsLocked"] boolValue];
+        return onConsole(session) && ![session[@"CGSSessionScreenIsLocked"] boolValue];
     }
+}
+
+void gg_wake_display(void) {
+    // The assertion expires by itself, following the user's display sleep setting.
+    IOPMAssertionID assertion = kIOPMNullAssertionID;
+    IOPMAssertionDeclareUserActivity(CFSTR("GG remote session"), kIOPMUserActiveLocal, &assertion);
+}
+
+// A sleeping display delivers no frames, and a monitor can take seconds to come back.
+static void waitForDisplay(CGDirectDisplayID display) {
+    if (!CGDisplayIsAsleep(display)) return;
+    gg_wake_display();
+    for (int i = 0; i < 60 && CGDisplayIsAsleep(display); i++) usleep(50 * 1000);
 }
 
 static uint32_t micros(double seconds) {
@@ -586,6 +611,21 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     [self submit:image captured:CACurrentMediaTime()];
 }
 
+// While locked, the display must stay on long enough to type the password:
+// once it sleeps the capture stops and the session ends.
+- (void)updateAwake {
+    BOOL hold = params.keep_awake || !gg_desktop_active();
+    if (hold == (activity != nil)) return;
+    if (hold) {
+        activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:NSActivityUserInitiated | NSActivityIdleDisplaySleepDisabled
+                              reason:@"GG远程正在共享屏幕"];
+    } else {
+        [[NSProcessInfo processInfo] endActivity:activity];
+        activity = nil;
+    }
+}
+
 - (void)prepareDesktopClock {
     __weak GGMacCapture *weakSelf = self;
     videoDeadline = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
@@ -601,13 +641,14 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
 }
 
 - (NSString *)start {
-    if (!params.test && !gg_desktop_active()) return @"请解锁 Mac 后再共享屏幕";
+    if (!params.test && !gg_session_active()) return @"请先登录这台 Mac 再共享屏幕";
     if (!params.test && !gg_screen_access(0)) return @"请在系统设置中允许 GG远程 录制屏幕";
     NSString *error = [self makeEncoder];
     if (error) return error;
     __weak GGMacCapture *weakSelf = self;
     statsSince = CACurrentMediaTime();
     if (!params.test) {
+        waitForDisplay(params.display);
         [self prepareDesktopClock];
         dispatch_semaphore_t wait = dispatch_semaphore_create(0);
         __block SCShareableContent *content;
@@ -674,11 +715,7 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
         if (dispatch_semaphore_wait(wait, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)))
             return @"启动屏幕采集超时";
         if (failure) return failure.localizedDescription;
-        if (params.keep_awake) {
-            activity = [[NSProcessInfo processInfo]
-                beginActivityWithOptions:NSActivityUserInitiated | NSActivityIdleDisplaySleepDisabled
-                                  reason:@"GG远程正在共享屏幕"];
-        }
+        [self updateAwake];
     }
     // ScreenCaptureKit is event driven. Refresh an unchanged desktop periodically
     // so keyframe requests and the host's stall detector still work.
@@ -692,10 +729,11 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
             double now = CACurrentMediaTime();
             if (!capture->params.test && now - capture->lastAccessCheck >= 0.5) {
                 capture->lastAccessCheck = now;
-                if (!gg_desktop_active() || !gg_screen_access(0)) {
-                    [capture fail:@"桌面已锁定或录屏权限已撤销"];
+                if (!gg_session_active() || !gg_screen_access(0)) {
+                    [capture fail:@"已退出登录、切换用户或录屏权限已撤销"];
                     return;
                 }
+                [capture updateAwake];
             }
             if (capture->params.test) {
                 [capture pattern];
