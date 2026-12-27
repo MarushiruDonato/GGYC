@@ -3,9 +3,14 @@
 //!
 //! 用法：`test_host <素材目录> [端口] [--pair]`。素材由 `ios/scripts/test-host.sh` 生成。
 //! 身份默认是临时的，设了 `GGYC_TEST_IDENTITY` 就存在那个目录，重启后仍是同一台设备。
+//! 已配对的设备还可以传文件。能看到什么由 `HOME` 决定，测试时换成一个临时目录，不要碰真实文件。
 //! 标准输出每行一条 JSON。`--pair` 会经公网信令生成配对码，并等已配对的设备打洞连入。
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use file_transfer::{
+    FileServer,
+    proto::{LinkSignal, STREAM_LINK, STREAM_OP, read_frame},
+};
 use peerlink::{Event, Sink, Store, lan_auth, pair, tunnel};
 use serde_json::{Value, json};
 use std::{
@@ -21,7 +26,7 @@ use stream_host::{
     PipelineEvent, VideoPipeline, VideoPipelineFactory, run_host_session,
 };
 use stream_proto::{Codec, CursorShape, InputEvent, LanServer, MonitorInfo, VideoProfile, clock::MonotonicClock};
-use tokio::sync::mpsc;
+use tokio::{io::AsyncReadExt, sync::mpsc};
 
 fn say(value: Value) {
     println!("{value}");
@@ -215,6 +220,23 @@ async fn session(conn: quinn::Connection, host: Host) {
     }}));
 }
 
+/// 传文件的连接，每条流是一个操作。
+async fn files(conn: quinn::Connection, server: Arc<FileServer>) {
+    say(json!({"event":"files"}));
+    while let Ok((tx, mut rx)) = conn.accept_bi().await {
+        let server = server.clone();
+        tokio::spawn(async move {
+            match rx.read_u8().await {
+                // 对方取走结果就会断开这条流，不算出错
+                Ok(STREAM_OP) => drop(server.serve_stream(rx, tx).await),
+                Ok(STREAM_LINK) => while read_frame::<_, LinkSignal>(&mut rx).await.is_ok() {},
+                _ => {}
+            }
+        });
+    }
+    say(json!({"event":"files_closed"}));
+}
+
 async fn paired(store: Store, host: Host) -> Result<()> {
     let sink: Sink = Arc::new(|event| {
         if let Event::PairCode { code, .. } = event {
@@ -254,14 +276,21 @@ async fn main() -> Result<()> {
             }
         });
     }
+    let shared = Arc::new(FileServer::default());
     let server = LanServer::bind(([127, 0, 0, 1], port).into())?;
     say(json!({"event":"ready","addr":server.local_addr().to_string(),
         "frames":[host.0.h264.0.len(), host.0.hevc.0.len()],"audio":host.0.audio.len()}));
     while let Some(incoming) = server.accept().await {
-        let (store, host) = (store.clone(), host.clone());
+        let (store, host, shared) = (store.clone(), host.clone(), shared.clone());
         tokio::spawn(async move {
             let Ok(conn) = incoming.await else { return };
             match lan_auth::identify(&conn, &store, "测试电脑").await {
+                Ok(guest) if stream_proto::quic::is_files(&conn) => {
+                    let known = matches!(guest.peer, lan_auth::LanPeer::Paired(_));
+                    if guest.finish(known, "没有配对").await.is_ok() && known {
+                        files(conn, shared).await;
+                    }
+                }
                 Ok(guest) => match guest.finish(true, "").await {
                     Ok(()) => session(conn, host).await,
                     Err(error) => say(json!({"event":"auth_error","error":format!("{error:#}")})),
