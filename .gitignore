@@ -17,5 +17,8 @@
 /android/**/*.jks
 /android/**/*.keystore
 /android/**/keystore.properties
+# 签名密钥
+*.p12
+*.pfx
 # NAT 打洞实验室：只在本机用，不进仓库
 /tools/natlab/
