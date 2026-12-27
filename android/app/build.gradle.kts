@@ -8,6 +8,11 @@ plugins {
 val workspace = rootDir.parentFile
 val workspaceVersion = Regex("""(?m)^version\s*=\s*"([^"]+)"""")
     .find(workspace.resolve("Cargo.toml").readText())!!.groupValues[1]
+// 构建号由版本号算出，0.2.0 是 200。次版本号和修订号都不能超过 99，否则新版的构建号可能不比旧版大。
+val workspaceVersionCode = workspaceVersion.split(".").map(String::toInt).let { (major, minor, patch) ->
+    require(minor < 100 && patch < 100) { "版本号 $workspaceVersion 的次版本号或修订号超过 99" }
+    major * 10000 + minor * 100 + patch
+}
 val nativeAbis = providers.gradleProperty("ggyc.abis")
     .orElse("arm64-v8a,x86_64").get().split(",").distinct()
 require(nativeAbis.all { it in listOf("arm64-v8a", "x86_64") })
@@ -30,7 +35,7 @@ android {
         applicationId = "io.ggyc.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
+        versionCode = workspaceVersionCode
         versionName = workspaceVersion
         ndk { abiFilters += nativeAbis }
         testInstrumentationRunner = "io.ggyc.android.TestRunner"

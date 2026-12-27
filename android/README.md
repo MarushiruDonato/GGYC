@@ -1,6 +1,6 @@
 # GG远程 Android 主控端
 
-手机、平板和折叠屏可以通过 GG远程连接 Windows 电脑。当前是开发预览版，包名为 `io.ggyc.android`。最低 Android 8.0（API 26），默认打包 `arm64-v8a` 和 `x86_64`。主界面跟随系统明暗模式，启动图标为柔光瓷白方案 A。
+手机、平板和折叠屏可以通过 GG远程连接电脑。当前是预览版，包名为 `io.ggyc.android`。最低 Android 8.0（API 26）。[Releases](../../../releases) 里的安装包只含 `arm64-v8a`，自己编译默认打包 `arm64-v8a` 和 `x86_64`。主界面跟随系统明暗模式，启动图标为柔光瓷白方案 A。
 
 ## 连接电脑
 
@@ -102,7 +102,7 @@ Set-Location android
 - 只编译一种架构可以追加 `"-Pggyc.abis=arm64-v8a"` 或 `"-Pggyc.abis=x86_64"`。在 macOS / Linux 上用 `sh ./gradlew` 替代 `.\gradlew.bat`。
 - `:app:assembleRelease` 生成发布包。签名从环境变量 `GGYC_KEYSTORE`（密钥库路径）、`GGYC_KEYSTORE_PASSWORD`，或 `android/keystore.properties` 的 `storeFile`、`storePassword` 读取，都没有时生成未签名包。文件里的路径用正斜杠。密钥库为 PKCS12，密钥别名固定为 `ggyc`。不要把密钥、密码或本机 SDK 路径放进仓库。
 - 推送版本标签时，发布流程会把签名的 `GGYC-Android-X.Y.Z.apk`（仅 `arm64-v8a`）和 `.sha256` 与 Windows 安装包一起放进草稿 Release。应用内更新只认同时带这两个文件的正式版。
-- Gradle 从仓库工作区读取版本号。构建原生库时使用 `cargo ndk -P 26` 与锁定的 Cargo 依赖，并从 Cargo.lock 读取 Android 系统证书校验组件的版本。无需手动复制动态库。
+- Gradle 从仓库工作区读取版本号，构建号由它算出，0.2.0 对应 200。构建原生库时使用 `cargo ndk -P 26` 与锁定的 Cargo 依赖，并从 Cargo.lock 读取 Android 系统证书校验组件的版本。无需手动复制动态库。
 
 ## 代码与安全边界
 
