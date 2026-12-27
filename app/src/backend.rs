@@ -1237,6 +1237,11 @@ impl Backend {
                     // 对方主动断开（比如它那边停了被控）时，说明比“连接已关闭”更有用
                     let reason = match tunnel.conn.close_reason() {
                         Some(quinn::ConnectionError::ApplicationClosed(close))
+                            if close.reason[..] == stream_proto::host_ended_reason("unpaired")[..] =>
+                        {
+                            "对方已取消与本机的配对".to_string()
+                        }
+                        Some(quinn::ConnectionError::ApplicationClosed(close))
                             if stream_proto::host_ended_on_purpose(&close.reason) =>
                         {
                             "对方结束了测试（可能关掉了被控，或正在被控制，测速要等没人控制时才能做）".to_string()
