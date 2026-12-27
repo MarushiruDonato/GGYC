@@ -1,6 +1,7 @@
 package io.ggyc.android
 
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.compose.runtime.getValue
@@ -15,6 +16,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -69,12 +71,7 @@ class FilesActivityTest {
 
     /** 本机一侧不需要连上电脑。文件都放在下载目录里新建的文件夹中。 */
     @Test fun phoneFilesCanBeCopiedRenamedAndDeleted() {
-        app.getSharedPreferences("ggyc", Context.MODE_PRIVATE).edit(commit = true) { putBoolean("askedNotifications", true) }
-        if (Build.VERSION.SDK_INT < 30) listOf("READ", "WRITE").forEach {
-            val grant = "pm grant ${app.packageName} android.permission.${it}_EXTERNAL_STORAGE"
-            val output = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(grant)
-            ParcelFileDescriptor.AutoCloseInputStream(output).use { stream -> stream.readBytes() }
-        }
+        prepareStorage()
         val root = File(Storage.downloads, "ggyc-test-${System.nanoTime()}")
         try {
             File(root, "相册").mkdirs()
@@ -150,6 +147,60 @@ class FilesActivityTest {
             }
         } finally {
             root.deleteRecursively()
+        }
+    }
+
+    /** 手机横过来又宽又矮，文件列表要占住大部分高度。 */
+    @Test fun phoneHeldSidewaysStillShowsFilesAndTheirActions() {
+        assumeTrue("平板横放时不用紧凑布局", app.resources.configuration.smallestScreenWidthDp < 600)
+        prepareStorage()
+        val root = File(Storage.downloads, "ggyc-test-${System.nanoTime()}")
+        try {
+            root.mkdirs()
+            repeat(12) { File(root, "文件${'a' + it}.txt").writeText("$it") }
+            ActivityScenario.launch<FilesActivity>(app.filesIntent(Device("0".repeat(64), "测试电脑"))).use { scenario ->
+                val files = app.files
+                compose.waitUntil(15_000) { files.local.path != null }
+                compose.runOnIdle { files.go(Side.Local, root.path) }
+                scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+                waitFor("队列")
+                waitFor("文件a.txt")
+                fun visible() = ('a'..'l').count { compose.onAllNodesWithText("文件$it.txt").fetchSemanticsNodes()
+                    .any { node -> node.boundsInRoot.height > 0 } && runCatching { compose.onNodeWithText("文件$it.txt").assertIsDisplayed() }.isSuccess }
+                compose.waitUntil(5_000) { visible() >= 4 }
+
+                // 勾选后操作替换工具栏，最多少看到一行
+                val before = visible()
+                compose.onNodeWithContentDescription("选择 文件a.txt").performClick()
+                compose.onNodeWithText("已选 1 项 · 1 B").assertIsDisplayed()
+                compose.onNodeWithText("发送").assertIsDisplayed()
+                assertTrue(visible() >= before - 1)
+                compose.onNodeWithText("取消").performClick()
+
+                hold("文件c.txt")
+                compose.onNodeWithText("重命名").assertIsDisplayed()
+                compose.runOnIdle { files.local.menu = null }
+                compose.onNodeWithContentDescription("本机的更多操作").performClick()
+                compose.onNodeWithText("相册选图/视频").assertIsDisplayed()
+                compose.onNodeWithText("按大小排序").performScrollTo().performClick()
+                compose.runOnIdle { assertEquals(SortKey.Size, files.local.sort.key); files.local.sort = Sort() }
+
+                compose.onNodeWithText("队列").performClick()
+                compose.onNodeWithText("清除完结").assertIsDisplayed()
+                compose.runOnIdle { files.expanded = false }
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    private fun prepareStorage() {
+        // 通知授权的弹窗会挡住页面
+        app.getSharedPreferences("ggyc", Context.MODE_PRIVATE).edit(commit = true) { putBoolean("askedNotifications", true) }
+        if (Build.VERSION.SDK_INT < 30) listOf("READ", "WRITE").forEach {
+            val grant = "pm grant ${app.packageName} android.permission.${it}_EXTERNAL_STORAGE"
+            val output = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(grant)
+            ParcelFileDescriptor.AutoCloseInputStream(output).use { stream -> stream.readBytes() }
         }
     }
 

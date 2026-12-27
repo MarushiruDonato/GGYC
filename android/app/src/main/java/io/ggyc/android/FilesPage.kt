@@ -1,6 +1,7 @@
 package io.ggyc.android
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -8,9 +9,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.*
@@ -18,6 +21,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.Role
@@ -27,10 +33,17 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 
 internal val Side.accent get() = if (this == Side.Remote) Violet else Cyan
 
-/** 手机上左右切换两端，宽度够时并排。队列始终贴在底边。 */
+/** 横放的手机。宽度够并排，高度却只放得下几行文件，其余部分都要省着用。竖屏分屏时又矮又窄，不算。 */
+private val SHORT = 480.dp
+private val SHORT_WIDTH = 520.dp
+
+/** 手机上左右切换两端，宽度够时并排。队列贴在底边，手机横放时收进顶栏。 */
 @Composable
 internal fun FilesPage(files: FilesController, pickers: Pickers, leave: () -> Unit) {
     val device = files.device?.name.orEmpty()
@@ -38,15 +51,25 @@ internal fun FilesPage(files: FilesController, pickers: Pickers, leave: () -> Un
         Modifier.fillMaxSize().background(palette.canvas)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
     ) {
-        val wide = maxWidth >= 600.dp
+        val phone = LocalConfiguration.current.smallestScreenWidthDp < 600
+        val short = phone && maxHeight < SHORT && maxWidth >= SHORT_WIDTH
+        val wide = maxWidth >= 600.dp || short
         val choosing = !wide && files.pane(files.side).chosen.isNotEmpty()
         val working = files.work?.takeIf { !wide && !choosing }
-        val storage = if (wide) "平板存储" else "手机存储"
+        val storage = Storage.deviceLabel(LocalContext.current)
+        if (short) HideStatusBar()
         BackHandler { if (!files.stepBack(wide)) leave() }
         Box(Modifier.align(Alignment.BottomEnd).padding(end = 24.dp, bottom = 110.dp)) { PixelLogo(58.dp, .11f) }
         Column(Modifier.fillMaxSize()) {
-            TopBar(files, device, wide, leave)
-            if (wide) {
+            TopBar(files, device, storage.removeSuffix("存储"), wide, short, leave)
+            if (short) {
+                Row(
+                    Modifier.weight(1f).imePadding().navigationBarsPadding().padding(8.dp, 6.dp, 8.dp, 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(Side.Local, Side.Remote).forEach { ShortPanel(files, it, pickers, Modifier.weight(1f)) }
+                }
+            } else if (wide) {
                 Row(
                     Modifier.weight(1f).imePadding().padding(12.dp, 12.dp, 12.dp, 0.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -70,9 +93,9 @@ internal fun FilesPage(files: FilesController, pickers: Pickers, leave: () -> Un
             }
         }
         // 多选时手机底部让给操作坞
-        QueueDrawer(files, wide, peek = !choosing)
+        QueueDrawer(files, wide, peek = !choosing && !short)
         Message(files.message, Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
-            .padding(16.dp, 0.dp, 16.dp, if (choosing) 108.dp else if (working != null) 138.dp else 78.dp))
+            .padding(16.dp, 0.dp, 16.dp, if (short) 14.dp else if (choosing) 108.dp else if (working != null) 138.dp else 78.dp))
     }
     files.queue.conflict?.let { ConflictDialog(files, it) }
     when (val ask = files.ask) {
@@ -83,9 +106,37 @@ internal fun FilesPage(files: FilesController, pickers: Pickers, leave: () -> Un
 }
 
 @Composable
-private fun TopBar(files: FilesController, device: String, wide: Boolean, leave: () -> Unit) {
+private fun HideStatusBar() {
+    val view = LocalView.current
+    val window = LocalActivity.current?.window ?: return
+    DisposableEffect(window) {
+        val bars = WindowCompat.getInsetsController(window, view)
+        bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        bars.hide(WindowInsetsCompat.Type.statusBars())
+        onDispose { bars.show(WindowInsetsCompat.Type.statusBars()) }
+    }
+}
+
+@Composable
+private fun TopBar(files: FilesController, device: String, own: String, wide: Boolean, short: Boolean, leave: () -> Unit) {
     Column(Modifier.background(palette.glass).statusBarsPadding()) {
-        Box(Modifier.fillMaxWidth().height(50.dp).padding(start = 4.dp, end = 12.dp)) {
+        if (short) Row(
+            Modifier.fillMaxWidth().height(42.dp).padding(start = 4.dp, end = 12.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Tool(Glyph.Back, "返回", background = Color.Transparent, tint = palette.ink, compact = true, onClick = leave)
+            Label("文件传输", 15, bold = true)
+            Row(
+                Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            ) {
+                Label(own, 13, bold = true)
+                BridgePixels()
+                Label(device, 13, bold = true, modifier = Modifier.weight(1f, false))
+                LinkPill(files)
+            }
+            QueuePill(files)
+        } else Box(Modifier.fillMaxWidth().height(50.dp).padding(start = 4.dp, end = 12.dp)) {
             Row(Modifier.align(Alignment.CenterStart), verticalAlignment = Alignment.CenterVertically) {
                 Tool(Glyph.Back, "返回", background = Color.Transparent, tint = palette.ink, onClick = leave)
                 Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
@@ -97,7 +148,7 @@ private fun TopBar(files: FilesController, device: String, wide: Boolean, leave:
                 Modifier.align(Alignment.Center).padding(horizontal = 120.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Label("平板", 13, bold = true)
+                Label(own, 13, bold = true)
                 BridgePixels()
                 Label(device, 13, bold = true, modifier = Modifier.weight(1f, false))
                 LinkPill(files)
@@ -145,15 +196,16 @@ private fun Message(text: String, modifier: Modifier) {
 }
 
 @Composable
-internal fun SelectionDock(files: FilesController, side: Side, modifier: Modifier = Modifier) {
+internal fun SelectionDock(files: FilesController, side: Side, modifier: Modifier = Modifier, short: Boolean = false) {
     val pane = files.pane(side)
     val chosen = pane.chosen
     val target = files.other(side)
     val size = chosen.filter { !it.dir }.sumOf { it.size }
     val place = target.path?.let { files.paths(target.side).leaf(it) }
     Row(
-        modifier.fillMaxWidth().background(palette.canvas, CardShape).border(1.5.dp, palette.blue, CardShape)
-            .padding(start = 14.dp, end = 10.dp, top = 6.dp, bottom = 6.dp),
+        modifier.fillMaxWidth().then(if (short) Modifier.heightIn(min = 42.dp) else Modifier)
+            .background(palette.canvas, CardShape).border(1.5.dp, palette.blue, CardShape)
+            .padding(start = 14.dp, end = if (short) 3.dp else 10.dp, top = if (short) 0.dp else 6.dp, bottom = if (short) 0.dp else 6.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Column(Modifier.weight(1f)) {
@@ -208,7 +260,7 @@ private fun Card(dismiss: () -> Unit, content: @Composable ColumnScope.() -> Uni
     Dialog(onDismissRequest = dismiss) {
         Column(
             Modifier.widthIn(max = 420.dp).background(palette.canvas, RoundedCornerShape(20.dp))
-                .border(1.dp, palette.line, RoundedCornerShape(20.dp)).padding(18.dp),
+                .border(1.dp, palette.line, RoundedCornerShape(20.dp)).verticalScroll(rememberScrollState()).padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp), content = content,
         )
     }

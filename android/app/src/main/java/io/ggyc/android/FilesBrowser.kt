@@ -114,6 +114,73 @@ internal fun FilePanel(files: FilesController, side: Side, title: String, picker
     }
 }
 
+/** 手机横放时的一栏。只留一行工具，选中文件或输入时换成对应的一行，列表尽量高。 */
+@Composable
+internal fun ShortPanel(files: FilesController, side: Side, pickers: Pickers, modifier: Modifier) {
+    val pane = files.pane(side)
+    Column(modifier.fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        val typing = pane.naming || pane.filter != null
+        if (typing) PaneInputs(files, pane)
+        if (pane.chosen.isNotEmpty()) SelectionDock(files, side, short = true)
+        else if (!typing) Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.padding(end = 4.dp).size(3.dp, 18.dp).background(side.accent))
+            Tool(Glyph.ArrowUp, "上级文件夹", background = Color.Transparent, compact = true, enabled = pane.path?.let { files.paths(side).parent(it) } != null) { files.up(side) }
+            AddressBar(files, side, Modifier.weight(1f))
+            Tool(Glyph.Search, "筛选", background = Color.Transparent, compact = true, enabled = pane.path != null) { pane.filter = "" }
+            MoreMenu(files, pane, pickers)
+        }
+        Column(Modifier.weight(1f).clip(ButtonShape).background(palette.canvas).border(1.dp, palette.line, ButtonShape)) {
+            Contents(files, side, pickers, Modifier.weight(1f)) { item -> FileRow(files, pane, item, dense = true) }
+        }
+        files.work?.takeIf { it.side == side }?.let { WorkBar(files, it) }
+    }
+}
+
+@Composable
+private fun MoreMenu(files: FilesController, pane: Pane, pickers: Pickers) {
+    var open by remember { mutableStateOf(false) }
+    val side = pane.side
+    Box {
+        Tool(Glyph.More, if (side == Side.Local) "本机的更多操作" else "远端的更多操作", background = Color.Transparent, compact = true) { open = true }
+        DropdownMenu(open, { open = false }, containerColor = palette.canvas) {
+            val row: @Composable (Glyph, String, Boolean, () -> Unit) -> Unit = { icon, label, enabled, act ->
+                MenuRow(icon, label, enabled) { open = false; act() }
+            }
+            if (side == Side.Local) {
+                row(Glyph.Image, "相册选图/视频", true, pickers.media)
+                row(Glyph.Page, "系统文件选择", true, pickers.documents)
+                HorizontalDivider(Modifier.padding(vertical = 4.dp), color = palette.line)
+            }
+            row(Glyph.ArrowLeft, "返回上一个文件夹", pane.history.isNotEmpty()) { files.back(side) }
+            row(Glyph.FolderPlus, "新建文件夹", pane.path != null && pane.folder.folders) { pane.naming = true }
+            row(Glyph.Refresh, "刷新", true) { files.refresh(side) }
+            val items = pane.shown.filter { it.path == null }
+            row(Glyph.Check, "全选", items.isNotEmpty()) { pane.selected = items.map { it.name }.toSet() }
+            HorizontalDivider(Modifier.padding(vertical = 4.dp), color = palette.line)
+            SortKey.entries.forEach { key ->
+                val active = pane.sort.key == key
+                MenuRow(
+                    if (active) Glyph.Check else null,
+                    "按${key.title}排序" + if (!active) "" else if (pane.sort.ascending) " ↑" else " ↓",
+                    color = if (active) palette.blue else palette.ink,
+                ) { open = false; pane.sort = pane.sort.pick(key) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MenuRow(icon: Glyph?, label: String, enabled: Boolean = true, color: Color = palette.ink, act: () -> Unit) {
+    Row(
+        Modifier.width(198.dp).heightIn(min = 44.dp).clickable(enabled = enabled, role = Role.Button, onClick = act).padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        val ink = if (enabled) color else palette.muted.copy(.5f)
+        if (icon != null) Symbol(icon, ink, 16.dp) else Spacer(Modifier.width(16.dp))
+        Label(label, 14, ink)
+    }
+}
+
 private fun Pane.count() =
     if (filter.isNullOrBlank()) "共 ${folder.items.size} 项" else "筛选到 ${shown.size} / ${folder.items.size} 项"
 
@@ -364,15 +431,7 @@ private fun ContextMenu(files: FilesController, pane: Pane, at: Offset) {
     Box(Modifier.offset { IntOffset(at.x.roundToInt(), at.y.roundToInt()) }) {
         DropdownMenu(menu != null, close, containerColor = palette.canvas) {
             val row: @Composable (Glyph, String, Boolean, Color, () -> Unit) -> Unit = { icon, label, enabled, color, act ->
-                Row(
-                    Modifier.width(198.dp).heightIn(min = 44.dp)
-                        .clickable(enabled = enabled, role = Role.Button) { close(); act() }.padding(horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    val ink = if (enabled) color else palette.muted.copy(.5f)
-                    Symbol(icon, ink, 16.dp)
-                    Label(label, 14, ink)
-                }
+                MenuRow(icon, label, enabled, color) { close(); act() }
             }
             if (targets.isNotEmpty()) row(Glyph.Copy, "复制", true, palette.ink) { files.copy(side, targets) }
             // “此电脑”本身放不了东西，盘符里可以
@@ -451,16 +510,16 @@ private fun Modifier.rowClicks(files: FilesController, pane: Pane, item: FileIte
 ) { if (item.dir) files.enter(pane.side, item) else pane.toggle(item) }
 
 @Composable
-private fun FileRow(files: FilesController, pane: Pane, item: FileItem) {
+private fun FileRow(files: FilesController, pane: Pane, item: FileItem, dense: Boolean = false) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 60.dp).background(pane.rowColor(item))
+        Modifier.fillMaxWidth().heightIn(min = if (dense) 48.dp else 60.dp).background(pane.rowColor(item))
             .rowClicks(files, pane, item)
-            .padding(start = 4.dp, end = 12.dp, top = 5.dp, bottom = 5.dp),
+            .padding(start = 4.dp, end = if (dense) 6.dp else 12.dp, top = if (dense) 2.dp else 5.dp, bottom = if (dense) 2.dp else 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (item.path != null) Spacer(Modifier.width(40.dp))
         else Check(item.name in pane.selected, "选择 ${item.name}") { pane.toggle(item) }
-        Box(Modifier.size(36.dp).background(palette.block, ButtonShape), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(if (dense) 30.dp else 36.dp).background(palette.block, ButtonShape), contentAlignment = Alignment.Center) {
             KindIcon(item.kind(), faded = item.dim)
         }
         Column(Modifier.weight(1f).padding(horizontal = 11.dp)) {

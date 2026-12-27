@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.*
@@ -103,6 +104,22 @@ private fun Peek(files: FilesController, wide: Boolean, modifier: Modifier) {
     }
 }
 
+/** 手机横放时底边让给文件列表，概要放进顶栏。 */
+@Composable
+internal fun QueuePill(files: FilesController) {
+    val (tone, text) = files.queue.summary
+    Row(
+        Modifier.height(30.dp).clip(CircleShape).background(tone.accent.copy(.1f))
+            .clickable(onClickLabel = "展开传输队列", role = Role.Button) { files.expanded = true }.padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Dot(tone.accent)
+        Label("队列", 12, bold = true)
+        Label(text, 12, tone.accent)
+        Symbol(Glyph.Up, palette.muted, 12.dp)
+    }
+}
+
 private enum class Show { All, Open, Finished }
 
 @Composable
@@ -113,7 +130,7 @@ private fun QueueSheet(files: FilesController, wide: Boolean) {
     val shape = RoundedCornerShape(radius, radius)
     BoxWithConstraints(Modifier.then(if (wide) Modifier.width(440.dp) else Modifier.fillMaxWidth()).statusBarsPadding()) {
         Column(
-            Modifier.fillMaxWidth().heightIn(max = maxHeight * .82f).clip(shape).background(palette.canvas).border(1.dp, palette.line, shape)
+            Modifier.fillMaxWidth().heightIn(max = maxHeight * if (maxHeight < 480.dp) .96f else .82f).clip(shape).background(palette.canvas).border(1.dp, palette.line, shape)
                 // 面板里的空白处不能点到后面的遮罩
                 .pointerInput(Unit) { detectTapGestures { } },
         ) {
