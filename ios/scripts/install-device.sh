@@ -12,7 +12,7 @@ if [ -z "$device" ]; then
 fi
 
 mkdir -p build
-[ -d GGYC.xcodeproj ] || scripts/generate.sh
+scripts/generate.sh
 echo "正在编译并签名，完整日志在 $PWD/build/device-log.txt"
 if ! xcodebuild -project GGYC.xcodeproj -scheme GGYC -configuration Release -destination "id=$device" \
     -derivedDataPath build/device -allowProvisioningUpdates build > build/device-log.txt 2>&1; then

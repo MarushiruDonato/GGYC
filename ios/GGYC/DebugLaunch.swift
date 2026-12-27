@@ -65,7 +65,7 @@ enum DebugLaunch {
 
     /// 每步写成 `动作:参数`，做完等一秒，末尾加 `!` 就不等：`cd`、`get`、`pick`、`rename`、`delete` 作用在远端，
     /// `lcd`、`send`、`lpick`、`lrename`、`ldelete` 作用在本机，参数是名称；`up`、`lup` 回上级；
-    /// `local` 切到本机栏，`queue`、`hide` 展开和收起队列，`answer:keep_both` 回答同名文件，
+    /// `yes` 确认删除，`yes:新名称` 确认改名；`local` 切到本机栏，`queue`、`hide` 展开和收起队列，`answer:keep_both` 回答同名文件，
     /// `copy:名称`、`paste`、`lpaste`、`mkdir:名称`、`pause`、`resume`、`wait:秒`、`close`，
     /// `outgoing:名称` 造一个文件当作选择器给的，`land` 转到横屏。
     private static func run(_ steps: [String], _ files: FilesController) async {
@@ -81,6 +81,12 @@ enum DebugLaunch {
             case "pick", "lpick": item.map(pane.toggle)
             case "rename", "lrename": item.map { files.askRename(side, $0) }
             case "delete", "ldelete": item.map { files.askDelete(side, [$0]) }
+            case "yes":
+                switch files.ask {
+                case .rename(let side, let dir, let item): files.rename(side, dir, item, to: name)
+                case .delete(let side, let dir, let items): files.delete(side, dir, items)
+                case nil: files.say("没有要确认的操作")
+                }
             case "local": files.side = .local
             case "queue": files.expanded = true
             case "hide": files.expanded = false
