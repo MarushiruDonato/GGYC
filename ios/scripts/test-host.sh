@@ -15,4 +15,7 @@ run() { nice ffmpeg -y -loglevel error "$@"; }
   -b:a 96k -frame_duration 10 -application lowdelay "$media/a.opus"
 cd "$root"
 cargo build --quiet --locked -p ggyc-android --example test_host
+# 传文件时只读写这个临时的主目录，不碰真实文件
+mkdir -p "$media/home/Desktop" "$media/home/Documents" "$media/home/Downloads"
+export HOME="$media/home"
 exec target/debug/examples/test_host "$media" "$@"
