@@ -1,5 +1,6 @@
 #!/bin/sh
-# 只恢复升级前已启用屏幕共享的登录用户。不得以 root 身份读取设置或运行应用。
+# 新版就位后才重启 GG远程：远程更新时，从输密码到替换完成都不断线。
+# 只恢复升级前正在运行、或已启用屏幕共享的登录用户。不得以 root 身份读取设置或运行应用。
 set -eu
 [ "${3:-}" = / ] || exit 0
 uid=$(/usr/bin/stat -f %u /dev/console) || exit 0
@@ -9,12 +10,34 @@ uid=$(/usr/bin/stat -f %u /dev/console) || exit 0
 # asuser 选择图形会话，sudo 切换到该用户。失败时不把已完成的替换报为安装失败。
 /bin/launchctl asuser "$uid" /usr/bin/sudo -n -H -u "#$uid" -- /bin/sh -c '
     [ "$(/usr/bin/id -u)" = "$1" ] || exit 1
-    state="$HOME/Library/Application Support/ggyc/ui-state.json"
-    [ -f "$state" ] || exit 0
-    enabled=$(/usr/bin/plutil -extract settings.mac_allow_host raw -expect bool -o - "$state" 2>/dev/null) || exit 0
-    [ "$enabled" = true ] || exit 0
     app="/Applications/GG远程.app"
+    # 只匹配不带参数的窗口程序，命令行里跑的 ggyc host 等不受影响
+    running() { /usr/bin/pgrep -U "$1" -f "^/Applications/GG远程\.app/Contents/MacOS/ggyc\$"; }
+    old=$(running "$1") || old=
+    if [ -z "$old" ]; then
+        state="$HOME/Library/Application Support/ggyc/ui-state.json"
+        [ -f "$state" ] || exit 0
+        enabled=$(/usr/bin/plutil -extract settings.mac_allow_host raw -expect bool -o - "$state" 2>/dev/null) || exit 0
+        [ "$enabled" = true ] || exit 0
+    fi
+    # 新版有问题就留着旧进程，远程连接还在
     [ ! -L "$app" ] && /usr/bin/codesign --verify --deep --strict "$app" || exit 1
-    /usr/bin/open -g "$app"
+    if [ -n "$old" ]; then
+        # 直接结束，不走“退出”：对方看到的是意外断线，会自动重连
+        /bin/kill -TERM $old 2>/dev/null || :
+        n=0
+        while running "$1" >/dev/null; do
+            n=$((n + 1))
+            [ "$n" -ne 25 ] || /bin/kill -KILL $old 2>/dev/null || :
+            [ "$n" -lt 50 ] || exit 1
+            /bin/sleep 0.2
+        done
+    fi
+    # 旧进程刚退出时，系统可能还没清掉它的登记，open 会失败
+    for _ in 1 2 3 4 5; do
+        /usr/bin/open -g "$app" && exit 0
+        /bin/sleep 1
+    done
+    exit 1
 ' ggyc-resume "$uid" || echo "请手动打开 GG远程并检查屏幕共享状态" >&2
 exit 0

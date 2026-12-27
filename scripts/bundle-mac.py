@@ -207,9 +207,8 @@ def build_installer(work, version, package):
     ET.SubElement(root, "domains", enable_anywhere="false", enable_currentUserHome="false",
                   enable_localSystem="true")
     ET.SubElement(root, "welcome", file="Welcome.html", **{"mime-type": "text/html"})
-    # 交互式升级由系统提示用户关闭旧窗口，不强杀正在传输的会话。
-    close = ET.SubElement(root.find("pkg-ref"), "must-close")
-    ET.SubElement(close, "app", id=APP_ID)
+    # 不加 must-close：它会在输密码之前就关掉应用，远程更新到这一步就断线了。
+    # 旧进程由 postinstall 在新版就位后重启。
     xml.write(distribution, encoding="utf-8", xml_declaration=True)
     options = ["--sign", INSTALLER_SIGN, "--timestamp"] if INSTALLER_SIGN else []
     run("productbuild", "--distribution", distribution, "--package-path", work,
@@ -232,11 +231,11 @@ def verify_installer(work, package, version, test):
             or any(meta.find(f"{key}/bundle[@id='{APP_ID}']") is None
                    for key in ("upgrade-bundle", "strict-identifier", "bundle-version"))):
         raise RuntimeError("安装包内的应用、版本或原位升级规则不正确")
-    if (distribution.find(f"pkg-ref/must-close/app[@id='{APP_ID}']") is None
+    if (distribution.find(".//must-close") is not None
             or distribution.find(f"options[@hostArchitectures='{ARCH}']") is None
             or distribution.find("domains[@enable_localSystem='true'][@enable_anywhere='false']"
                                  "[@enable_currentUserHome='false']") is None):
-        raise RuntimeError("安装目标、架构或更新前退出规则不正确")
+        raise RuntimeError("安装目标或架构不正确，或安装器会提前关闭应用")
     for name in ("preinstall", "postinstall"):
         script = component / "Scripts" / name
         if (not os.access(script, os.X_OK) or meta.find(f"scripts/{name}") is None
