@@ -9,6 +9,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 /** 一侧正在浏览的目录。 */
 internal class Pane(val side: Side, sort: Sort = Sort()) {
@@ -94,6 +95,8 @@ internal class FilesController(private val app: GgycApp) {
     val attached get() = page != null
     val remote = Pane(Side.Remote)
     val local = Pane(Side.Local)
+    /** 刚交给别的应用打开的文件，回来时可能已经改过。 */
+    var opened: File? = null
     var remotePlaces by mutableStateOf(emptyList<Place>())
         private set
     var localPlaces by mutableStateOf(emptyList<Place>())
@@ -251,6 +254,15 @@ internal class FilesController(private val app: GgycApp) {
         // 权限可能是在系统设置里改的；后台被冻结期间连接可能已经断了
         storageChanged()
         if (link is FileLink.Lost) reconnect()
+    }
+
+    /** 回到页面，可能是从刚打开文件的应用回来的。 */
+    fun returned() {
+        val file = opened ?: return
+        opened = null
+        if (device == null) return
+        refresh(Side.Local)
+        scope.launch(Dispatchers.IO) { Storage.scan(app, listOf(file.path)) }
     }
 
     fun storageChanged() {

@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts.*
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import java.io.File
 
 class FilesActivity : ComponentActivity() {
     private val files get() = (application as GgycApp).files
@@ -35,6 +36,7 @@ class FilesActivity : ComponentActivity() {
             media = { pick { media.launch(PickVisualMediaRequest(PickVisualMedia.ImageAndVideo)) } },
             documents = { pick { documents.launch(arrayOf("*/*")) } },
             access = ::requestAccess,
+            open = ::openFile, share = ::shareFiles,
         )
         setContent {
             GgycTheme {
@@ -61,6 +63,11 @@ class FilesActivity : ComponentActivity() {
         files.show(true)
     }
 
+    override fun onResume() {
+        super.onResume()
+        files.returned()
+    }
+
     override fun onStop() {
         files.show(false)
         super.onStop()
@@ -75,6 +82,37 @@ class FilesActivity : ComponentActivity() {
         launch()
     } catch (_: ActivityNotFoundException) {
         files.say("这台设备没有可用的文件选择器")
+    }
+
+    private fun openFile(file: File) = hand(listOf(file), "打开") {
+        try {
+            startActivity(Storage.viewIntent(this, file))
+        } catch (_: ActivityNotFoundException) {
+            // 没有应用认这个类型，让用户从所有应用里挑
+            startActivity(Storage.viewIntent(this, file, "*/*"))
+        }
+        files.opened = file
+    }
+
+    private fun shareFiles(list: List<File>) {
+        if (list.size > MAX_SHARED) return files.say("一次最多分享 $MAX_SHARED 个文件")
+        hand(list, "分享") { startActivity(Storage.shareIntent(this, list)) }
+    }
+
+    /** 把文件交给别的应用。 */
+    private fun hand(list: List<File>, verb: String, act: () -> Unit) {
+        val missing = list.firstOrNull { !it.isFile }
+        if (missing != null) {
+            files.refresh(Side.Local)
+            return files.say("找不到“${missing.name}”，可能已被移动或删除")
+        }
+        try {
+            act()
+        } catch (_: ActivityNotFoundException) {
+            files.say("没有可以${verb}这种文件的应用")
+        } catch (_: RuntimeException) {
+            files.say(if (list.size > 1) "无法分享这些文件，请分几次试试" else "无法${verb}这个文件")
+        }
     }
 
     private fun requestAccess() {
@@ -102,8 +140,13 @@ class FilesActivity : ComponentActivity() {
     companion object {
         const val ID = "device"
         const val NAME = "name"
+        /** 地址要整个传给系统，太多会超出上限。 */
+        private const val MAX_SHARED = 200
     }
 }
 
 /** 需要系统界面配合的操作。 */
-internal class Pickers(val media: () -> Unit, val documents: () -> Unit, val access: () -> Unit)
+internal class Pickers(
+    val media: () -> Unit, val documents: () -> Unit, val access: () -> Unit,
+    val open: (File) -> Unit, val share: (List<File>) -> Unit,
+)

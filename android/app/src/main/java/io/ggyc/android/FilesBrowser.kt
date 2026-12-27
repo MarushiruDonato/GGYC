@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
+import java.io.File
 
 private val StarColor = Color(0xFFF59E0B)
 
@@ -373,7 +374,7 @@ private fun Contents(
             }
         })
     }) {
-        ContextMenu(files, pane, pressed)
+        ContextMenu(files, pane, pickers, pressed)
         if (pane.path == null) {
             val lost = (link as? FileLink.Lost)?.takeIf { side == Side.Remote }
             when {
@@ -415,9 +416,9 @@ private fun Contents(
     }
 }
 
-/** 长按弹出的菜单，内容和电脑端的右键菜单一致。 */
+/** 长按弹出的菜单。内容和电脑端的右键菜单一致，手机上的文件另外可以打开和分享。 */
 @Composable
-private fun ContextMenu(files: FilesController, pane: Pane, at: Offset) {
+private fun ContextMenu(files: FilesController, pane: Pane, pickers: Pickers, at: Offset) {
     val menu = pane.menu
     // 收起的动画里仍显示原来的内容
     var last by remember { mutableStateOf(menu) }
@@ -432,6 +433,15 @@ private fun ContextMenu(files: FilesController, pane: Pane, at: Offset) {
         DropdownMenu(menu != null, close, containerColor = palette.canvas) {
             val row: @Composable (Glyph, String, Boolean, Color, () -> Unit) -> Unit = { icon, label, enabled, color, act ->
                 MenuRow(icon, label, enabled, color) { close(); act() }
+            }
+            val dir = pane.path
+            if (side == Side.Local && dir != null && targets.any { !it.dir }) {
+                fun chosen() = targets.map { File(dir, it.name) }
+                if (targets.size == 1) row(Glyph.Open, "用默认应用打开", true, palette.ink) { pickers.open(chosen().single()) }
+                // 别的应用收不了文件夹
+                val label = if (targets.size > 1) "分享 (${targets.size})" else "分享"
+                row(Glyph.Export, label, targets.none { it.dir }, palette.ink) { pickers.share(chosen()) }
+                HorizontalDivider(Modifier.padding(vertical = 4.dp), color = palette.line)
             }
             if (targets.isNotEmpty()) row(Glyph.Copy, "复制", true, palette.ink) { files.copy(side, targets) }
             // “此电脑”本身放不了东西，盘符里可以

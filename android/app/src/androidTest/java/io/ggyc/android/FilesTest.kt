@@ -1,7 +1,10 @@
 package io.ggyc.android
 
+import android.app.Instrumentation
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.compose.runtime.getValue
@@ -9,9 +12,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.test.*
+import androidx.core.content.IntentCompat
 import androidx.core.content.edit
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -21,6 +26,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 private val app get() = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as GgycApp
 
@@ -192,6 +199,94 @@ class FilesActivityTest {
         } finally {
             root.deleteRecursively()
         }
+    }
+
+    /** 只核对交给系统的内容，不真的打开别的应用。 */
+    @Test fun phoneFilesCanBeOpenedAndShared() {
+        prepareStorage()
+        val root = File(Storage.downloads, "ggyc-test-${System.nanoTime()}")
+        val sent = LinkedBlockingQueue<Intent>()
+        val monitor = object : Instrumentation.ActivityMonitor() {
+            override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                if (intent.action != Intent.ACTION_VIEW && intent.action != Intent.ACTION_CHOOSER) return null
+                sent += intent
+                return Instrumentation.ActivityResult(0, null)
+            }
+        }
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        fun read(uri: Uri) = app.contentResolver.openInputStream(uri)!!.use { it.readBytes().decodeToString() }
+        fun next() = checkNotNull(sent.poll(5, TimeUnit.SECONDS)) { "没有交给系统" }
+        try {
+            File(root, "相册").mkdirs()
+            File(root, "合影 1.JPG").writeText("图")
+            File(root, "说明.txt").writeText("文")
+            ActivityScenario.launch<FilesActivity>(app.filesIntent(Device("0".repeat(64), "测试电脑"))).use {
+                val files = app.files
+                compose.waitUntil(15_000) { files.local.path != null }
+                compose.runOnIdle { files.side = Side.Local; files.go(Side.Local, root.path) }
+                waitFor("说明.txt")
+                instrumentation.addMonitor(monitor)
+
+                hold("合影 1.JPG")
+                compose.onNodeWithText("用默认应用打开").performClick()
+                val view = next()
+                assertEquals("image/jpeg", view.type)
+                assertEquals("图", read(view.data!!))
+                val both = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                assertEquals("能打开，也能存回去", both, view.flags and both)
+                val apart = Intent.FLAG_ACTIVITY_NEW_DOCUMENT or Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+                assertEquals("不压在文件页上面，也不切回上次的旧内容", apart, view.flags and apart)
+                // 在那边改完回来，列表要跟着变
+                File(root, "合影 1.JPG").writeText("改过的图")
+                it.moveToState(Lifecycle.State.CREATED).moveToState(Lifecycle.State.RESUMED)
+                compose.waitUntil(5_000) { files.local.folder.items.any { item -> item.name == "合影 1.JPG" && item.size == 12L } }
+
+                hold("说明.txt")
+                compose.onNodeWithText("分享").performClick()
+                val chooser = next()
+                assertTrue(chooser.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0 && chooser.clipData != null)
+                val one = IntentCompat.getParcelableExtra(chooser, Intent.EXTRA_INTENT, Intent::class.java)!!
+                assertTrue(one.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+                assertEquals(Intent.ACTION_SEND to "text/plain", one.action to one.type)
+                assertEquals("文", read(IntentCompat.getParcelableExtra(one, Intent.EXTRA_STREAM, Uri::class.java)!!))
+
+                compose.onNodeWithContentDescription("选择 合影 1.JPG").performClick()
+                compose.onNodeWithContentDescription("选择 说明.txt").performClick()
+                hold("说明.txt")
+                compose.onNodeWithText("用默认应用打开").assertDoesNotExist()
+                compose.onNodeWithText("分享 (2)").performClick()
+                val two = IntentCompat.getParcelableExtra(next(), Intent.EXTRA_INTENT, Intent::class.java)!!
+                assertEquals(Intent.ACTION_SEND_MULTIPLE to "*/*", two.action to two.type)
+                assertEquals(2, two.clipData!!.itemCount)
+
+                // 文件夹不能打开或分享，和文件一起选中时也不行
+                hold("相册")
+                compose.onNodeWithText("复制").assertIsDisplayed()
+                compose.onAllNodesWithText("分享", substring = true).assertCountEquals(0)
+                compose.runOnIdle { files.local.menu = null }
+                compose.onNodeWithContentDescription("选择 相册").performClick()
+                hold("说明.txt")
+                compose.onNodeWithText("分享 (3)").assertIsNotEnabled()
+                compose.runOnIdle { files.local.menu = null; files.local.selected = emptySet() }
+
+                // 列出来以后又没了的，只提示
+                File(root, "说明.txt").delete()
+                hold("说明.txt")
+                compose.onNodeWithText("用默认应用打开").performClick()
+                waitFor("找不到“说明.txt”，可能已被移动或删除")
+                assertTrue(sent.isEmpty())
+            }
+        } finally {
+            instrumentation.removeMonitor(monitor)
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun fileTypesFallBackToSomethingAppsAccept() {
+        assertEquals("application/pdf", Storage.mime("合同.PDF"))
+        assertEquals("application/vnd.android.package-archive", Storage.mime("a.apk"))
+        assertEquals("text/plain", Storage.mime("运行.log").let { if (it.startsWith("text/")) "text/plain" else it })
+        listOf("没有扩展名", "x.ggyc未知", ".").forEach { assertEquals("*/*", Storage.mime(it)) }
     }
 
     private fun prepareStorage() {

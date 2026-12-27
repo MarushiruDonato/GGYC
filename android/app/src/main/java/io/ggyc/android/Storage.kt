@@ -11,9 +11,13 @@ import android.os.Environment
 import android.os.storage.StorageManager
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.webkit.MimeTypeMap
+import androidx.core.app.ShareCompat
+import androidx.core.content.FileProvider
 import androidx.core.net.toUri
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 
 /**
  * 手机存储的访问。没有“所有文件”权限时，新系统仍允许往下载目录存文件，只是看不到别的应用的文件，
@@ -92,6 +96,38 @@ internal object Storage {
     /** 重新登记这些文件，已经不在的会从媒体库里去掉。 */
     fun scan(context: Context, files: List<String>) {
         if (files.isNotEmpty()) MediaScannerConnection.scanFile(context, files.toTypedArray(), null, null)
+    }
+
+    /** 别的应用按类型决定能不能打开。系统认不出的按大类给，仍不知道就是任意类型。 */
+    fun mime(name: String): String {
+        val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: when (fileKind(name)) {
+            FileKind.Image -> "image/*"
+            FileKind.Video -> "video/*"
+            FileKind.Audio -> "audio/*"
+            FileKind.Text -> "text/plain"
+            else -> "*/*"
+        }
+    }
+
+    private fun shareable(context: Context, file: File) = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
+
+    /**
+     * 用默认应用打开。允许写回，在文档应用里改完能直接保存。
+     * 对方在自己的任务里运行，不压在文件页上面，否则点传输通知会叠出第二个文件页。
+     * 每次都开新的一份，否则会切回上次的页面，看到的是旧内容，保存时还会盖掉新文件。系统的分享面板也这样做。
+     */
+    fun viewIntent(context: Context, file: File, type: String = mime(file.name)): Intent = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(shareable(context, file), type)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+
+    /** 系统的分享面板。几种文件一起分享时，类型取它们共同的部分。 */
+    fun shareIntent(context: Context, files: List<File>): Intent {
+        val types = files.map { mime(it.name) }.distinct()
+        val type = types.singleOrNull() ?: types.map { it.substringBefore('/') }.distinct().singleOrNull()?.let { "$it/*" } ?: "*/*"
+        return ShareCompat.IntentBuilder(context).setType(type)
+            .apply { files.forEach { addStream(shareable(context, it)) } }.createChooserIntent()
     }
 
     fun names(dir: String) = File(dir).list().orEmpty().toSet()
