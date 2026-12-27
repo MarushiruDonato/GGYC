@@ -5,7 +5,15 @@ set -eu
 [ "${3:-}" = / ] || exit 0
 uid=$(/usr/bin/stat -f %u /dev/console) || exit 0
 [ "$uid" -ge 501 ] || exit 0
-[ -d "$(/usr/bin/dirname "$0")/.upgrade-$uid" ] || exit 0
+mark="$(/usr/bin/dirname "$0")/.upgrade-$uid"
+[ -d "$mark" ] || exit 0
+
+# 新版不满足旧版的签名要求（例如临时签名）时，系统会把它当成另一个应用，录屏和键鼠要重新授权
+rule=$(/bin/cat "$mark/requirement" 2>/dev/null) || rule=
+same=no
+if [ -n "$rule" ] && /usr/bin/codesign --verify --strict "-R=$rule" "/Applications/GG远程.app"; then
+    same=yes
+fi
 
 # asuser 选择图形会话，sudo 切换到该用户。失败时不把已完成的替换报为安装失败。
 /bin/launchctl asuser "$uid" /usr/bin/sudo -n -H -u "#$uid" -- /bin/sh -c '
@@ -20,17 +28,26 @@ uid=$(/usr/bin/stat -f %u /dev/console) || exit 0
         enabled=$(/usr/bin/plutil -extract settings.mac_allow_host raw -expect bool -o - "$state" 2>/dev/null) || exit 0
         [ "$enabled" = true ] || exit 0
     fi
+    alive() { running "$1" | /usr/bin/grep -qx "$2"; }
+    # 授权不能沿用时重启，远程就连不回来了：留着旧进程，等人到 Mac 前再重启
+    if [ -n "$old" ] && [ "$2" != yes ]; then
+        /usr/bin/osascript -e "display alert \"GG远程 新版已装好，还没有启用\" message \"新版的签名和旧版不同，需要重新授权录屏和键鼠控制。请在这台 Mac 前退出并重新打开 GG远程，再按提示授权。\"" >/dev/null 2>&1 </dev/null &
+        exit 0
+    fi
     # 新版有问题就留着旧进程，远程连接还在
     [ ! -L "$app" ] && /usr/bin/codesign --verify --deep --strict "$app" || exit 1
     if [ -n "$old" ]; then
         # 直接结束，不走“退出”：对方看到的是意外断线，会自动重连
         /bin/kill -TERM $old 2>/dev/null || :
-        n=0
-        while running "$1" >/dev/null; do
-            n=$((n + 1))
-            [ "$n" -ne 25 ] || /bin/kill -KILL $old 2>/dev/null || :
-            [ "$n" -lt 50 ] || exit 1
-            /bin/sleep 0.2
+        # 只等、只杀记下的那几个：期间用户自己打开的已经是新版
+        for pid in $old; do
+            n=0
+            while alive "$1" "$pid"; do
+                n=$((n + 1))
+                [ "$n" -ne 25 ] || /bin/kill -KILL "$pid" 2>/dev/null || :
+                [ "$n" -lt 50 ] || exit 1
+                /bin/sleep 0.2
+            done
         done
     fi
     # 旧进程刚退出时，系统可能还没清掉它的登记，open 会失败
@@ -39,5 +56,5 @@ uid=$(/usr/bin/stat -f %u /dev/console) || exit 0
         /bin/sleep 1
     done
     exit 1
-' ggyc-resume "$uid" || echo "请手动打开 GG远程并检查屏幕共享状态" >&2
+' ggyc-resume "$uid" "$same" || echo "请手动打开 GG远程并检查屏幕共享状态" >&2
 exit 0
