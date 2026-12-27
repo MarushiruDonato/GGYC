@@ -9,7 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Events, network::Preset};
+use crate::{
+    Events,
+    audio::AudioQueue,
+    network::{Preset, Sim},
+};
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -40,11 +44,13 @@ pub(crate) enum Action {
         picked: bool,
     },
     Monitor { index: i32 },
+    NetworkSim { sim: Sim },
 }
 
 pub(crate) struct Packet {
     pub data: Bytes,
     /// 编码（0 AVC/1 HEVC/2 Opus）、序号、采集时间、关键帧、画面代次、档位高度。
+    /// 声音的第三、四项是声卡余量要加深多少毫秒、是不是补的。
     pub meta: [i64; 6],
     due: Instant,
 }
@@ -69,6 +75,37 @@ impl Queue {
             }
             let due = packets.front().map_or(deadline, |p| p.due.min(deadline));
             self.ready.wait_until(&mut packets, due);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Audio {
+    queue: Mutex<AudioQueue>,
+    ready: Condvar,
+}
+
+impl Audio {
+    /// `timeout` 是声卡还能撑多久，到时还缺包就补一段。
+    fn take(&self, timeout: Duration) -> Option<Packet> {
+        let start = Instant::now();
+        let mut queue = self.queue.lock();
+        loop {
+            let now = Instant::now();
+            // 没在播时声卡是空的，等多久都行，不能让调用方空转
+            let deadline = start + if queue.idle() { timeout.max(AUDIO_IDLE_WAIT) } else { timeout };
+            if let Some(sound) = queue.next(now, now >= deadline) {
+                return Some(Packet {
+                    meta: [2, sound.seq.into(), sound.extra_ms.into(), sound.concealed.into(), 0, 0],
+                    data: sound.data,
+                    due: now,
+                });
+            }
+            if now >= deadline {
+                return None;
+            }
+            let wake = queue.wake_at(now).map_or(deadline, |at| at.min(deadline));
+            self.ready.wait_until(&mut queue, wake);
         }
     }
 }
@@ -145,7 +182,7 @@ pub(crate) struct Media {
     samples: Mutex<Vec<DecodeSample>>,
     keyframe: AtomicBool,
     video: Queue,
-    audio: Queue,
+    audio: Audio,
 }
 
 impl Media {
@@ -170,7 +207,7 @@ impl Media {
             samples: Mutex::default(),
             keyframe: AtomicBool::new(false),
             video: Queue::default(),
-            audio: Queue::default(),
+            audio: Audio::default(),
         }
     }
 
@@ -230,7 +267,7 @@ impl Media {
 
     pub fn stop(&self) {
         self.reset(Some(false), None);
-        self.audio.packets.lock().clear();
+        self.audio.queue.lock().clear();
         let mut actions = self.actions.lock();
         actions.clear();
         actions.push_back(UiAction::Quit);
@@ -272,6 +309,7 @@ impl Media {
                 self.actions.lock().push_back(UiAction::SetMonitor(index));
                 self.reset(None, None);
             }
+            Action::NetworkSim { sim } => self.actions.lock().push_back(UiAction::SetNetworkSim(sim.into())),
             Action::Preset { preset: p, picked } => {
                 p.profile()?;
                 let mut previous = self.preset.lock();
@@ -305,7 +343,7 @@ impl Media {
                 }
                 if previous.audio != p.audio {
                     actions.push_back(UiAction::SetAudio(p.audio));
-                    self.audio.packets.lock().clear();
+                    self.audio.queue.lock().clear();
                 }
                 *previous = p;
             }
@@ -321,10 +359,12 @@ pub(crate) struct AndroidSink {
     height: u16,
     offset: i32,
     delay: Duration,
-    next_audio: Option<u32>,
     recovering: bool,
     backlog: Option<Backlog>,
 }
+
+/// 没有声音可播时，每次最多等这么久。
+const AUDIO_IDLE_WAIT: Duration = Duration::from_millis(15);
 
 /// 画面积压时的观察。
 struct Backlog {
@@ -354,7 +394,6 @@ impl AndroidSink {
             height: preset.height,
             offset: 0,
             delay: Duration::ZERO,
-            next_audio: None,
             recovering: false,
             backlog: None,
         }
@@ -365,44 +404,10 @@ impl AndroidSink {
         if !preset.audio {
             return;
         }
-        let mut queue = self.media.audio.packets.lock();
+        let mut queue = self.media.audio.queue.lock();
         drop(preset);
-        // 一包 10 ms，除有意播放延迟外最多积压 60 ms。降低延迟后也一次裁掉多余旧包。
         let hold = self.delay + Duration::from_millis(self.offset.max(0) as u64);
-        let capacity = 6 + (hold.as_millis() / 10).min(58) as usize;
-        let gap = self
-            .next_audio
-            .map_or(0, |next| seq.wrapping_sub(next) as i32);
-        if gap < 0 && (queue.is_empty() || gap.unsigned_abs() > capacity as u32) {
-            return;
-        }
-        // 队列只跨几十个序号，用回绕差排序。重复包不占用容量，也不挤掉有效的队首。
-        let at = queue.partition_point(|p| seq.wrapping_sub(p.meta[1] as u32) as i32 > 0);
-        if queue.get(at).is_some_and(|p| p.meta[1] == i64::from(seq)) {
-            return;
-        }
-        if gap >= 0 {
-            self.next_audio = Some(seq.wrapping_add(1));
-        }
-        // 只有跳号时才为迟到的相邻包留出 3 ms，正常低延迟路径不额外等待。
-        let wait = if gap > 0 {
-            hold.max(Duration::from_millis(3))
-        } else {
-            hold
-        };
-        let due = now + wait;
-        let due = queue.get(at).map_or(due, |next| due.min(next.due));
-        queue.insert(
-            at,
-            Packet {
-                data: Bytes::copy_from_slice(payload),
-                due,
-                meta: [2, seq.into(), 0, 0, 0, 0],
-            },
-        );
-        while queue.len() > capacity {
-            queue.pop_front();
-        }
+        queue.push(seq, payload, hold, now);
         self.media.audio.ready.notify_one();
     }
 }
@@ -527,7 +532,8 @@ impl VideoSink for AndroidSink {
             "fps":h.fps,"rx":h.rx_mbps,"kbps":h.encoder_kbps,"limited":h.bandwidth_limited,"time":h.elapsed_secs,
             "rtt":h.rtt_ms,"history":h.rtt_history,"loss":h.net_loss_pct,"finalLoss":h.final_loss_pct,
             "capture":h.capture_ms,"encode":h.encode_ms,"decode":h.decode_ms,"endToEnd":h.capture_to_decode_ms,
-            "playout":h.playout_ms,"offset":h.audio_offset_ms,"audio":h.audio_enabled,"latency":h.latency_mode}));
+            "playout":h.playout_ms,"offset":h.audio_offset_ms,"audio":h.audio_enabled,"latency":h.latency_mode,
+            "sim":h.network_sim.link_label(),"limit":h.network_sim.limit_kbps}));
     }
 }
 
@@ -553,6 +559,22 @@ mod tests {
         let mut sink = AndroidSink::new(media.clone(), events, vec![Codec::H264], preset);
         assert_eq!(sink.poll_ui_action(), Some(UiAction::SetControl(true)));
         (media, sink)
+    }
+
+    #[test]
+    fn audio_is_handed_over_with_its_numbers_and_idle_reads_do_not_spin() {
+        let (media, mut sink) = sink();
+        let start = Instant::now();
+        assert!(media.audio.take(Duration::ZERO).is_none());
+        assert!(start.elapsed() >= AUDIO_IDLE_WAIT);
+        for seq in [7, 9] {
+            sink.push_audio_at(seq, &[0xf7, seq as u8], Instant::now());
+        }
+        let first = media.audio.take(Duration::ZERO).unwrap();
+        assert_eq!((first.meta, &first.data[..]), ([2, 7, 0, 0, 0, 0], &[0xf7, 7][..]));
+        let missing = media.audio.take(Duration::ZERO).unwrap();
+        assert_eq!((missing.meta, &missing.data[..]), ([2, 8, 0, 1, 0, 0], &[0xf4][..]));
+        assert_eq!(media.audio.take(Duration::ZERO).unwrap().meta[1], 9);
     }
 
     fn frame(key: bool) -> CompletedFrame {
@@ -843,69 +865,5 @@ mod tests {
         assert!(sink.take_keyframe_request());
         assert!(media.take(false, Duration::ZERO).is_none());
         Ok(())
-    }
-
-    #[test]
-    fn low_latency_audio_has_six_slots_and_corrects_adjacent_reordering() {
-        let (media, mut sink) = sink();
-        let now = Instant::now();
-        for seq in 0..1000 {
-            sink.push_audio_at(seq, b"audio", now);
-        }
-        sink.push_audio_at(1001, b"after", now);
-        sink.push_audio_at(1000, b"missing", now + Duration::from_millis(1));
-        sink.push_audio_at(1000, b"duplicate", now + Duration::from_millis(2));
-        sink.push_audio_at(600, b"obsolete", now);
-        let queue = media.audio.packets.lock();
-        assert_eq!(queue.len(), 6);
-        assert_eq!(
-            queue.iter().map(|p| p.meta[1]).collect::<Vec<_>>(),
-            (996..=1001).collect::<Vec<_>>()
-        );
-        assert_eq!(queue[4].data, &b"missing"[..]);
-        assert_eq!(queue[0].due, now);
-        assert_eq!(queue[4].due, now + Duration::from_millis(1));
-        assert_eq!(queue[5].due, now + Duration::from_millis(3));
-    }
-
-    #[test]
-    fn audio_reordering_crosses_wrap_and_reduces_buffer_after_offset_change() {
-        let (media, mut sink) = sink();
-        sink.set_playout_delay(Some(Duration::from_millis(30)));
-        sink.set_audio_offset(55);
-        for seq in u32::MAX - 20..u32::MAX {
-            sink.push_audio(seq, b"normal");
-        }
-        sink.push_audio(0, b"after");
-        sink.push_audio(u32::MAX, b"before");
-        sink.push_audio(0, b"duplicate");
-        {
-            let queue = media.audio.packets.lock();
-            assert_eq!(queue.len(), 14);
-            assert_eq!(queue[12].meta[1], i64::from(u32::MAX));
-            assert_eq!(queue[13].meta[1], 0);
-            assert_eq!(queue[13].data, &b"after"[..]);
-        }
-        sink.set_playout_delay(None);
-        sink.set_audio_offset(-100);
-        sink.push_audio(1, b"fresh");
-        let queue = media.audio.packets.lock();
-        assert_eq!(queue.len(), 6);
-        assert_eq!(queue.back().unwrap().meta[1], 1);
-    }
-
-    #[test]
-    fn bounded_audio_keeps_latest_packets_and_respects_delay() {
-        let (media, mut sink) = sink();
-        sink.set_audio_offset(100);
-        for i in 0..80 {
-            sink.push_audio(i, b"audio");
-        }
-        assert_eq!(media.audio.packets.lock().len(), 16);
-        assert_eq!(media.audio.packets.lock().front().unwrap().meta[1], 64);
-        assert!(media.take(true, Duration::ZERO).is_none());
-        assert!(media.take(true, Duration::from_millis(350)).is_some());
-        media.stop();
-        assert!(media.audio.packets.lock().is_empty());
     }
 }

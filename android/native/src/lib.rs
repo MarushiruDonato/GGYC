@@ -1,5 +1,6 @@
 //! Android 主控端。JNI 只负责参数和缓冲区，连接与输入仍走桌面端的协议栈。
 
+mod audio;
 mod bridge;
 mod files;
 mod media;
@@ -54,9 +55,9 @@ struct ControllerEndpoint {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
     Info,
-    NetworkChange,
     /// 模拟网络有哪些选项，和电脑端同一份
     NetworkSims,
+    NetworkChange,
     Rename { device: String, name: String },
     Forget { device: String },
     Files { device: String, command: files::Command },
@@ -157,8 +158,8 @@ impl Core {
     fn request(&self, request: Request) -> Result<Value> {
         let store = &self.network.store;
         match request {
-            Request::Info => {
             Request::NetworkSims => return Ok(network::sim_options()),
+            Request::Info => {
                 let devices: Vec<_> = store
                     .devices()?
                     .into_iter()
