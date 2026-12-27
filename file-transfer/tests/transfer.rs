@@ -103,7 +103,8 @@ async fn pump(rx: &mut (impl AsyncReadExt + Unpin), tx: &mut (impl AsyncWriteExt
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         if tx.write_all(&buf[..n]).await.is_err() {
-            return;
+            // 和被控端的转发一样：一侧先结束时，它留下的答复要转发完
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -399,6 +400,44 @@ async fn pausing_after_answering_does_not_mistake_the_old_file_for_the_new_one()
     }
 }
 
+/// 重启后，还没轮到的文件碰巧和目标位置的旧文件大小、时间都相同：内容不同就要问用户，不能当成传完了；
+/// 内容相同说明上次已经传完，不用再传。
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_only_identical_files_count_as_sent() {
+    for direction in [Direction::Upload, Direction::Download] {
+        for same in [false, true] {
+            let dir = Dir::new();
+            let (file, dst) = look_alike(&dir);
+            if same {
+                let time = file.metadata().unwrap().modified().unwrap();
+                std::fs::write(dst.join("a.bin"), data(6_000_000, 1)).unwrap();
+                std::fs::File::options().write(true).open(dst.join("a.bin")).unwrap().set_modified(time).unwrap();
+            }
+            // 还没连上就退出，一个文件也没开始传
+            let (q, saved) = queue();
+            q.add(direction, vec![item(&file)], dst.to_str().unwrap());
+            q.shutdown().await;
+            let json = serde_json::to_string(&*saved.lock()).unwrap();
+            let q = Queue::new(tokio::runtime::Handle::current(), serde_json::from_str(&json).unwrap(), |_| {});
+            let peer = Peer::new();
+            if same {
+                // 不够传一遍
+                peer.budget.store(1_000_000, Ordering::SeqCst);
+            }
+            q.set_remote(Some(peer.remote()));
+            q.resume_all();
+            if !same {
+                until("询问", || q.snapshot().conflict.is_some()).await;
+                assert_eq!(std::fs::read(dst.join("a.bin")).unwrap(), data(6_000_000, 2));
+                q.resolve(q.snapshot().conflict.unwrap().id, Decision::Overwrite, false);
+            }
+            assert!(!wait_state(&q, TaskState::Done).await.restarted, "{direction:?} {same}");
+            assert!(std::fs::read(dst.join("a.bin")).unwrap() == data(6_000_000, 1), "{direction:?} {same}");
+            assert_eq!(visible(&dst), ["a.bin"]);
+        }
+    }
+}
+
 /// 还没回答就暂停：继续时要再问，不能当成已经传完。
 #[tokio::test(flavor = "multi_thread")]
 async fn pausing_before_answering_asks_again() {
@@ -517,9 +556,11 @@ async fn a_task_cannot_leave_its_registered_root() {
     let remote = Peer::new().remote();
     remote.begin("t", TaskRoot::Read { path: src.join("a.bin").to_str().unwrap().into() }).await.unwrap();
     assert!(remote.walk("t", src.join("a.bin").to_str().unwrap()).await.is_ok());
-    for outside in [src.join("secret"), src.join("a.bin/../secret"), src.clone()] {
+    for outside in [src.join("secret"), src.clone()] {
         assert_eq!(remote.walk("t", outside.to_str().unwrap()).await.unwrap_err().code, Code::Denied);
     }
+    let parent_code = remote.walk("t", src.join("a.bin/../secret").to_str().unwrap()).await.unwrap_err().code;
+    assert_eq!(parent_code, if cfg!(windows) { Code::Denied } else { Code::Invalid });
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -730,7 +771,9 @@ async fn removing_stays_inside_what_was_named() {
 
 #[test]
 fn names_and_paths_from_the_peer_are_checked() {
-    use file_transfer::fs::{abs_path, check_name, join_rel};
+    #[cfg(windows)]
+    use file_transfer::fs::abs_path;
+    use file_transfer::fs::{check_name, join_rel};
     for bad in ["", ".", "..", "a/b", "a\\b", "c:", "a:stream", "NUL", "con.txt", "COM1", "lpt9.log", "x.", "x ", "a\0b", "a*"] {
         assert!(check_name(bad).is_err(), "{bad:?}");
     }

@@ -13,7 +13,7 @@ pub enum PromptKind {
     #[cfg(target_os = "windows")]
     RestartService,
     /// 还有 `count` 个文件传输任务没传完，就要退出程序（`update` 为真时是为了安装更新）。
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     LeaveTransfers { count: usize, update: bool },
     /// 有人用临时连接码请求控制本机。`timeout_secs` 秒内不选按拒绝处理。
     AllowIncoming { peer: String, timeout_secs: u32, view_only: bool, system_audio: bool },

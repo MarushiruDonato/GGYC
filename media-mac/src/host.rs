@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 mod audio;
 #[cfg(test)]
 mod audio_loopback;
+mod cursor;
 mod input;
 pub use input::{input_access, request_input_access};
 use stream_host::{InputInjector, InputTarget};
@@ -56,11 +57,13 @@ struct Params {
     keep_awake: c_int,
     compact_refresh: c_int,
     relay_playback: c_int,
+    cursor_embedded: c_int,
 }
 
 type FrameHandler =
     unsafe extern "C" fn(*const c_void, *const u8, usize, c_int, u32, u32, *const c_char) -> c_int;
 type AudioHandler = unsafe extern "C" fn(*const c_void, u64, *const u8, usize) -> u64;
+type GateWait = unsafe extern "C" fn(*const c_void);
 
 unsafe extern "C" {
     fn gg_displays(out: *mut Display, capacity: usize) -> usize;
@@ -72,12 +75,14 @@ unsafe extern "C" {
         handler: FrameHandler,
         audio: Option<AudioHandler>,
         diagnostic: unsafe extern "C" fn(*const c_char),
+        gate_wait: Option<GateWait>,
         context: *const c_void,
         error: *mut c_char,
         size: usize,
     ) -> *mut c_void;
     fn gg_capture_keyframe(handle: *mut c_void);
     fn gg_capture_bitrate(handle: *mut c_void, kbps: u32) -> c_int;
+    fn gg_capture_set_cursor_embedded(handle: *mut c_void, embedded: c_int);
     fn gg_capture_stop(handle: *mut c_void);
 }
 
@@ -93,6 +98,43 @@ pub fn request_screen_access() -> bool {
 
 pub fn desktop_active() -> bool {
     unsafe { gg_desktop_active() != 0 }
+}
+
+const SYNTHETIC_STRIDE: i32 = 65_536;
+
+/// 为每个显示器分配互不重叠的合成物理像素框，保持 `right - left == width`、`bottom - top == height`，
+/// 并把几何变化哈希进 `tag`，以便在混合 DPI（Retina + 普通屏）下仍能无损换算光标坐标与检测布局变化。
+fn layout_fingerprint(list: &[Display]) -> Vec<(isize, i32, i32, i32, i32)> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    list.iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let mut h = DefaultHasher::new();
+            (d.id, d.x, d.y, d.points_w, d.points_h, d.width, d.height).hash(&mut h);
+            let left = (i as i32) * SYNTHETIC_STRIDE;
+            (h.finish() as isize, left, 0, left + d.width as i32, d.height as i32)
+        })
+        .collect()
+}
+
+fn map_cursor_point(list: &[Display], gx: f64, gy: f64) -> Option<(i32, i32)> {
+    for (i, d) in list.iter().enumerate() {
+        let (dx, dy) = (f64::from(d.x), f64::from(d.y));
+        let (pw, ph) = (f64::from(d.points_w), f64::from(d.points_h));
+        if pw <= 0.0 || ph <= 0.0 || d.width == 0 || d.height == 0 {
+            continue;
+        }
+        if gx >= dx && gx < dx + pw && gy >= dy && gy < dy + ph {
+            let px = ((gx - dx) * f64::from(d.width) / pw)
+                .floor()
+                .clamp(0.0, f64::from(d.width - 1)) as i32;
+            let py = ((gy - dy) * f64::from(d.height) / ph)
+                .floor()
+                .clamp(0.0, f64::from(d.height - 1)) as i32;
+            return Some(((i as i32) * SYNTHETIC_STRIDE + px, py));
+        }
+    }
+    None
 }
 
 fn displays() -> Vec<Display> {
@@ -143,6 +185,14 @@ struct Callback {
     need_key: AtomicBool,
     control: Option<(input::Input, Display, InputTarget)>,
     audio: Option<audio::Audio>,
+    gate: Arc<stream_host::FrameGate>,
+}
+
+unsafe extern "C" fn on_gate_wait(context: *const c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        let cb = unsafe { &*context.cast::<Callback>() };
+        let _ = cb.gate.pass();
+    });
 }
 
 unsafe extern "C" fn on_diagnostic(message: *const c_char) {
@@ -254,6 +304,7 @@ unsafe impl Sync for Pipeline {}
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
+        self.callback.gate.close();
         unsafe { gg_capture_stop(self.handle.as_ptr()) }
         if let Some((input, ..)) = &self.callback.control {
             input.stop();
@@ -299,6 +350,15 @@ impl VideoPipeline for Pipeline {
     fn encoder_id(&self) -> Option<String> {
         Some(ENCODER_ID.into())
     }
+
+    fn frame_gate(&self) -> Option<Arc<stream_host::FrameGate>> {
+        Some(self.callback.gate.clone())
+    }
+
+    fn set_cursor_embedded(&self, embedded: bool) -> Result<()> {
+        unsafe { gg_capture_set_cursor_embedded(self.handle.as_ptr(), embedded.into()) };
+        Ok(())
+    }
 }
 
 /// 每次会话独立创建，默认仅观看。模拟画面不会激活键鼠注入器。
@@ -307,6 +367,7 @@ pub struct MacPipelineFactory {
     input: Option<input::Input>,
     keep_awake: bool,
     audio: Option<audio::Audio>,
+    clipboard: bool,
 }
 
 impl MacPipelineFactory {
@@ -320,6 +381,7 @@ impl MacPipelineFactory {
             input,
             keep_awake,
             audio: None,
+            clipboard: true,
         }
     }
 
@@ -369,10 +431,24 @@ impl VideoPipelineFactory for MacPipelineFactory {
     }
 
     fn display_layout_fingerprint(&self) -> Vec<(isize, i32, i32, i32, i32)> {
-        displays()
-            .into_iter()
-            .map(|d| (d.id as isize, d.x, d.y, d.width as i32, d.height as i32))
-            .collect()
+        layout_fingerprint(&displays())
+    }
+
+    fn supports_cursor_position(&self) -> bool {
+        true
+    }
+
+    fn watch_cursor(
+        &self,
+        tx: mpsc::Sender<stream_host::CursorUpdate>,
+        position: Option<stream_host::CursorPositionSender>,
+    ) -> Option<Box<dyn Send>> {
+        cursor::watch_cursor(tx, position).map(|w| Box::new(w) as Box<dyn Send>)
+    }
+
+    fn create_clipboard_session(&self) -> Option<Box<dyn stream_host::HostClipboardSession>> {
+        self.clipboard
+            .then(|| Box::new(crate::clipboard::MacHostClipboardSession::new()) as Box<dyn stream_host::HostClipboardSession>)
     }
 
     fn supported_codecs(&self) -> Vec<Codec> {
@@ -429,6 +505,7 @@ impl VideoPipelineFactory for MacPipelineFactory {
             keep_awake: self.keep_awake.into(),
             compact_refresh: config.wan_initial_kbps.is_some().into(),
             relay_playback: config.relay_playback.into(),
+            cursor_embedded: config.cursor_embedded.into(),
         };
         let cb = Arc::new(Callback {
             audio: self.audio.clone().filter(|_| !test),
@@ -445,6 +522,7 @@ impl VideoPipelineFactory for MacPipelineFactory {
             }),
             tx,
             need_key: AtomicBool::new(true),
+            gate: Arc::default(),
         });
         let mut error = [0; 1024];
         let handle = unsafe {
@@ -453,6 +531,7 @@ impl VideoPipelineFactory for MacPipelineFactory {
                 on_frame,
                 cb.audio.as_ref().map(|_| on_audio as AudioHandler),
                 on_diagnostic,
+                Some(on_gate_wait),
                 Arc::as_ptr(&cb).cast(),
                 error.as_mut_ptr(),
                 error.len(),
@@ -487,6 +566,48 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn mixed_dpi_layout_and_cursor_mapping_match_physical_pixels() {
+        let monitors = [
+            Display {
+                id: 1,
+                width: 1920,
+                height: 1080,
+                x: 0,
+                y: 0,
+                points_w: 1920,
+                points_h: 1080,
+            },
+            Display {
+                id: 2,
+                width: 3024,
+                height: 1964,
+                x: -1512,
+                y: -200,
+                points_w: 1512,
+                points_h: 982,
+            },
+        ];
+        let fp = layout_fingerprint(&monitors);
+        assert_eq!(fp[0].3 - fp[0].1, 1920);
+        assert_eq!(fp[0].4 - fp[0].2, 1080);
+        assert_eq!(fp[1].3 - fp[1].1, 3024);
+        assert_eq!(fp[1].4 - fp[1].2, 1964);
+        assert!(fp[0].3 < fp[1].1);
+
+        // Moving Retina display changes fingerprint even when dimensions stay identical.
+        let moved = [monitors[0], Display { y: -150, ..monitors[1] }];
+        assert_ne!(fp, layout_fingerprint(&moved));
+
+        // 1x primary screen
+        assert_eq!(map_cursor_point(&monitors, 100.0, 200.0), Some((100, 200)));
+        // 2x Retina left display with negative origin: midpoint maps to exact physical center.
+        let (mx, my) = map_cursor_point(&monitors, -1512.0 + 756.0, -200.0 + 491.0).unwrap();
+        assert_eq!((mx - fp[1].1, my - fp[1].2), (1512, 982));
+        // Outside all displays returns None.
+        assert_eq!(map_cursor_point(&monitors, 2000.0, 100.0), None);
+    }
+
+    #[test]
     fn wan_refresh_precedes_the_hevc_encoder_limit_only() {
         let factory = MacPipelineFactory::default();
         assert_eq!(factory.wan_refresh_after_frames(Codec::H264), None);
@@ -501,6 +622,7 @@ mod tests {
             control: None,
             tx,
             need_key: AtomicBool::new(true),
+            gate: Arc::default(),
         };
         assert!(!cb.frame(&[1], false, 1, 2));
         assert!(cb.frame(&[2], true, 1, 2));
@@ -563,6 +685,155 @@ mod tests {
                 start.elapsed() < Duration::from_secs(4),
                 "capture timed out"
             );
+        }
+    }
+
+    /// 闸门关着时，调码率和请求关键帧都不能跟着等；放行后先出来的就是请求的关键帧。
+    #[test]
+    #[ignore = "需要硬件编码器"]
+    fn a_held_frame_does_not_block_the_session() {
+        for &codec in hardware_codecs() {
+            let cfg = CaptureConfig {
+                source: CaptureSource::Test,
+                profile: VideoProfile { codec, height: 1080, ..Default::default() },
+                wan_initial_kbps: Some(3_200),
+                ..Default::default()
+            };
+            let (tx, mut rx) = mpsc::channel(64);
+            let pipeline = MacPipelineFactory::default().create(&cfg, tx).unwrap();
+            assert!(next_frame(&mut rx, false).is_keyframe);
+            let gate = pipeline.frame_gate().unwrap();
+            let start = Instant::now();
+            while !gate.set_hold(true) {
+                assert!(start.elapsed() < Duration::from_secs(2), "no frame reached the gate");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let start = Instant::now();
+            pipeline.set_bitrate_kbps(2_000).unwrap();
+            pipeline.force_keyframe().unwrap();
+            pipeline.set_bitrate_kbps(1_800).unwrap();
+            let took = start.elapsed();
+            assert!(took < Duration::from_millis(300), "session blocked for {took:?}");
+            std::thread::sleep(Duration::from_millis(100));
+            while rx.try_recv().is_ok() {}
+            gate.set_hold(false);
+            assert!(next_frame(&mut rx, false).is_keyframe);
+            let keys = (0..20).filter(|_| next_frame(&mut rx, false).is_keyframe).count();
+            assert_eq!(keys, 0, "{codec:?}: extra keyframes after the requested one");
+            // 关着闸时也能停下
+            while !gate.set_hold(true) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let start = Instant::now();
+            drop(pipeline);
+            assert!(start.elapsed() < Duration::from_millis(500));
+        }
+    }
+
+    /// 线路一直堵着、对方又反复请求关键帧时，仍要每秒放出一帧，否则会话会被当成采集停顿而断开。
+    #[test]
+    #[ignore = "需要硬件编码器"]
+    fn a_congested_link_still_gets_a_frame_every_second() {
+        for (height, request_ms) in [(1080, 150), (1080, 900), (2160, 400)] {
+            let cfg = CaptureConfig {
+                source: CaptureSource::Test,
+                profile: VideoProfile { codec: Codec::H264, height, ..Default::default() },
+                wan_initial_kbps: Some(3_200),
+                ..Default::default()
+            };
+            let (tx, mut rx) = mpsc::channel(64);
+            let pipeline = MacPipelineFactory::default().create(&cfg, tx).unwrap();
+            next_frame(&mut rx, false);
+            let gate = pipeline.frame_gate().unwrap();
+            gate.set_hold(true);
+            let start = Instant::now();
+            let (mut last, mut requested) = (start, start);
+            let (mut frames, mut longest) = (0, Duration::ZERO);
+            while start.elapsed() < Duration::from_millis(4_500) {
+                if requested.elapsed() >= Duration::from_millis(request_ms) {
+                    requested = Instant::now();
+                    pipeline.force_keyframe().unwrap();
+                }
+                while let Ok(PipelineEvent::Frame(_)) = rx.try_recv() {
+                    longest = longest.max(last.elapsed());
+                    last = Instant::now();
+                    frames += 1;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            longest = longest.max(last.elapsed());
+            eprintln!("{height}p request every {request_ms} ms: frames={frames} longest gap={longest:?}");
+            assert!(longest < Duration::from_millis(1_500), "no frame for {longest:?}");
+            // 闸门仍然要起作用
+            assert!(frames <= 9, "{frames} frames passed a closed gate");
+        }
+    }
+
+    /// 闸门一直没开、画面等到超时才放行：请求一次关键帧也只能出一张，排在后面的旧画面不能再补一张。
+    #[test]
+    #[ignore = "需要硬件编码器"]
+    fn a_request_on_a_congested_link_makes_one_keyframe() {
+        for &codec in hardware_codecs() {
+            let cfg = CaptureConfig {
+                source: CaptureSource::Test,
+                profile: VideoProfile { codec, height: 1080, ..Default::default() },
+                wan_initial_kbps: Some(3_200),
+                ..Default::default()
+            };
+            let (tx, mut rx) = mpsc::channel(64);
+            let pipeline = MacPipelineFactory::default().create(&cfg, tx).unwrap();
+            assert!(next_frame(&mut rx, false).is_keyframe);
+            let gate = pipeline.frame_gate().unwrap();
+            let start = Instant::now();
+            while !gate.set_hold(true) {
+                assert!(start.elapsed() < Duration::from_secs(2), "no frame reached the gate");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // 只有一帧在等时请求，关键帧才会排在它后面
+            pipeline.force_keyframe().unwrap();
+            let start = Instant::now();
+            let (mut frames, mut keys) = (0, 0);
+            while start.elapsed() < Duration::from_millis(3_500) {
+                while let Ok(PipelineEvent::Frame(frame)) = rx.try_recv() {
+                    frames += 1;
+                    keys += usize::from(frame.is_keyframe);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(frames >= 3, "{codec:?}: only {frames} frames");
+            assert_eq!(keys, 1, "{codec:?}: keyframes in {frames} frames");
+        }
+    }
+
+    /// 等待期间请求了两次关键帧，放行后也只出一张。
+    #[test]
+    #[ignore = "需要硬件编码器"]
+    fn a_repeated_request_while_held_makes_one_keyframe() {
+        for &codec in hardware_codecs() {
+            let cfg = CaptureConfig {
+                source: CaptureSource::Test,
+                profile: VideoProfile { codec, height: 1080, ..Default::default() },
+                wan_initial_kbps: Some(3_200),
+                ..Default::default()
+            };
+            let (tx, mut rx) = mpsc::channel(64);
+            let pipeline = MacPipelineFactory::default().create(&cfg, tx).unwrap();
+            assert!(next_frame(&mut rx, false).is_keyframe);
+            let gate = pipeline.frame_gate().unwrap();
+            let start = Instant::now();
+            while !gate.set_hold(true) {
+                assert!(start.elapsed() < Duration::from_secs(2), "no frame reached the gate");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for _ in 0..2 {
+                pipeline.force_keyframe().unwrap();
+                // 等被请求的帧排进闸门
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            while rx.try_recv().is_ok() {}
+            gate.set_hold(false);
+            let keys = (0..30).filter(|_| next_frame(&mut rx, false).is_keyframe).count();
+            assert_eq!(keys, 1, "{codec:?}");
         }
     }
 

@@ -83,6 +83,9 @@ pub struct FileInfo {
     pub size: u64,
     /// 修改时间，Unix 毫秒
     pub mtime: i64,
+    /// 能直接运行（Unix 的可执行权限）。Windows 和旧版本不带
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exec: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -178,7 +181,8 @@ pub struct Target {
     pub part: String,
     #[serde(default)]
     pub policy: Policy,
-    /// 上次可能已经传完、只是没收到答复：没有未完成部分、目标位置又有大小和修改时间都相同的文件时，当作传完了
+    /// 上次可能已经传完、只是没收到答复：没有未完成部分、目标位置又有大小和修改时间都相同的文件时，
+    /// 和发送方核对内容，一致就当作传完了
     #[serde(default)]
     pub resumed: bool,
 }
@@ -271,9 +275,12 @@ pub struct Answer {
     pub offset: u64,
     /// 已有部分的 BLAKE3
     pub hash: String,
-    /// 上次其实已经传完，这是保存的名字
+    /// 旧版本只凭大小和时间认定上次已经传完，这是保存的名字
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done: Option<String>,
+    /// 核对的是目标位置的完整文件，不是未完成部分。对不上只说明那是别的文件，不算续传失败
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

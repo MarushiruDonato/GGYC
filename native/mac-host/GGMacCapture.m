@@ -110,16 +110,18 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
 
 @interface GGMacCapture : NSObject <SCStreamDelegate, SCStreamOutput> {
 @public
-    dispatch_queue_t queue, encodeQueue;
+    // gateQueue only waits for the network gate, so encodeQueue is never held up by it.
+    dispatch_queue_t queue, gateQueue, encodeQueue;
     GGStreamParams params;
     GGFrameHandler handler;
     GGAudioHandler audioHandler;
     GGDiagnosticHandler diagnostic;
+    GGGateWait gateWait;
     GGMacAudio *audio;
     SCStreamConfiguration *configuration;
-    BOOL audioChanging, audioEnabled;
-    uint64_t audioGeneration;
-    double nextAudioCheck;
+    BOOL configUpdating, audioEnabled, appliedCursor, wantedCursor;
+    uint64_t audioGeneration, wantedAudio;
+    double nextAudioCheck, nextConfigCheck;
     void *context;
     VTCompressionSessionRef encoder;
     SCStream *stream;
@@ -127,6 +129,11 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     dispatch_source_t timer, videoDeadline;
     CVPixelBufferRef latest;
     uint64_t frameNumber;
+    // Number of encoder rebuilds. Written on encodeQueue while queue waits, read on both.
+    uint32_t encoderEpoch;
+    // Submissions are numbered on queue. The rest describes the last encoded frame, on encodeQueue.
+    uint64_t submitted, encodedOrder, encodedKeyOrder;
+    uint32_t encodedEpoch;
     double latestTime, lastSubmitted, lastAccessCheck, lastKey;
     double nextVideoTime, statsSince;
     uint32_t fresh, idle, coalesced, busy, refreshes, encoded, vtDrops, keyframes;
@@ -151,35 +158,54 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     handler(context, NULL, 0, 0, 0, 0, error.UTF8String);
 }
 
-// SetAudio is independent of video creation and may arrive during a rebuild.
-// The same SCStream owns both outputs. Never start a second screen capture.
-- (void)updateAudio:(double)now {
-    if (!audio || audioChanging || now < nextAudioCheck) return;
-    nextAudioCheck = now + 0.04;
-    uint64_t wanted = audioHandler(context, 0, NULL, 0);
-    if (audioEnabled == (wanted != 0)) {
-        audioGeneration = wanted;
+// SetAudio and cursor visibility share the same SCStream configuration update path.
+// Never start a second screen capture.
+- (void)syncConfiguration {
+    if (closed || failed || configUpdating || !stream || !configuration) return;
+    double now = CACurrentMediaTime();
+    if (now < nextConfigCheck) return;
+    BOOL wantAudio = audio && wantedAudio != 0;
+    BOOL needAudio = audio && (audioEnabled != wantAudio);
+    BOOL needCursor = appliedCursor != wantedCursor;
+    if (!needAudio && !needCursor) {
+        if (audio) audioGeneration = wantedAudio;
         return;
     }
-    audioGeneration = 0;
-    audioChanging = YES;
-    configuration.capturesAudio = wanted != 0;
+    if (needAudio) audioGeneration = 0;
+    configUpdating = YES;
+    uint64_t targetAudioGen = wantedAudio;
+    BOOL targetCursor = wantedCursor;
+    if (audio) configuration.capturesAudio = wantAudio;
+    configuration.showsCursor = targetCursor;
     [stream updateConfiguration:configuration completionHandler:^(NSError *error) {
         dispatch_async(self->queue, ^{
             if (self->closed || self->failed) return;
-            self->audioChanging = NO;
+            self->configUpdating = NO;
             if (error) {
-                self->nextAudioCheck = CACurrentMediaTime() + 2;
+                self->nextConfigCheck = CACurrentMediaTime() + (needAudio ? 2.0 : 0.5);
                 if (self->diagnostic) self->diagnostic([NSString stringWithFormat:
-                    @"audio: ScreenCaptureKit configuration failed (%ld)", (long)error.code].UTF8String);
+                    @"mac-host: ScreenCaptureKit configuration failed (%ld)", (long)error.code].UTF8String);
                 return;
             }
-            self->audioEnabled = wanted != 0;
-            self->audioGeneration = wanted;
-            if (self->diagnostic) self->diagnostic(wanted ? "audio: system output enabled, excluding GGYC" :
-                                                           "audio: system output muted");
+            self->appliedCursor = targetCursor;
+            if (needAudio) {
+                self->audioEnabled = targetAudioGen != 0;
+                self->audioGeneration = targetAudioGen;
+                if (self->diagnostic) self->diagnostic(targetAudioGen ?
+                    "audio: system output enabled, excluding GGYC" : "audio: system output muted");
+            } else if (self->audio) {
+                self->audioGeneration = self->wantedAudio;
+            }
+            [self syncConfiguration];
         });
     }];
+}
+
+- (void)updateAudio:(double)now {
+    if (!audio || now < nextAudioCheck) return;
+    nextAudioCheck = now + 0.04;
+    wantedAudio = audioHandler(context, 0, NULL, 0);
+    [self syncConfiguration];
 }
 
 - (void)report:(double)now {
@@ -234,7 +260,11 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
                 (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)attrs, NULL, NULL, NULL, &encoder);
     }
     if (status != noErr) return [NSString stringWithFormat:@"VideoToolbox 创建硬件编码器失败 (%d)", status];
-    VTSessionSetProperty(encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    // RealTime only promises to keep up with the frame rate: with a quiet desktop the encoder drops to a
+    // lower clock and every frame takes twice as long (M4, 4K HEVC at 7 fps: 22.6 ms instead of 10.5).
+    // Without it each frame is finished as fast as possible, at the same bitrate and quality.
+    // The low-latency rate control already runs at full speed.
+    VTSessionSetProperty(encoder, kVTCompressionPropertyKey_RealTime, lowLatency ? kCFBooleanTrue : kCFBooleanFalse);
     VTSessionSetProperty(encoder, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     VTSessionSetProperty(encoder, kVTCompressionPropertyKey_ProfileLevel,
                         params.hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel);
@@ -297,6 +327,7 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
             if (self->diagnostic) self->diagnostic("compact refresh unavailable, using regular IDR");
             return;
         }
+        self->encoderEpoch++;
         VTCompressionSessionInvalidate(previous);
         CFRelease(previous);
     });
@@ -333,10 +364,13 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
         // A requested refresh still has to reach the receiver.
         if (requestedKey) forceKey = YES;
     }
-    if (pending && latest) {
-        if (params.test) [self submit:latest captured:latestTime];
-        else [self drainDesktop];
-    }
+    [self submitPending];
+}
+
+- (void)submitPending {
+    if (!pending || !latest) return;
+    if (params.test) [self submit:latest captured:latestTime];
+    else [self drainDesktop];
 }
 
 // A display at 144 Hz does not divide evenly into 60 Hz. Keep only the newest
@@ -369,6 +403,10 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
 // EncodeFrame. Keep that call off the SCStream queue and replace waiting
 // frames with the most recent surface instead of accumulating latency.
 - (void)submit:(CVPixelBufferRef)image captured:(double)captured {
+    [self submit:image captured:captured gated:YES];
+}
+
+- (void)submit:(CVPixelBufferRef)image captured:(double)captured gated:(BOOL)gated {
     if (closed || failed) return;
     if (inFlight >= (lowLatency ? 1 : 2)) {
         pending = YES;
@@ -384,8 +422,47 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
     forceKey = NO;
     ++inFlight;
     CVPixelBufferRetain(image);
+    uint32_t epoch = encoderEpoch;
+    uint64_t order = ++submitted;
+    if (!gated) {
+        [self encode:image captured:captured options:options requestedKey:requestedKey epoch:epoch order:order];
+        return;
+    }
+    dispatch_async(gateQueue, ^{
+        if (self->gateWait) self->gateWait(self->context);
+        [self encode:image captured:captured options:options requestedKey:requestedKey epoch:epoch order:order];
+    });
+}
+
+- (void)encode:(CVPixelBufferRef)image captured:(double)captured options:(NSDictionary *)options
+  requestedKey:(BOOL)requestedKey epoch:(uint32_t)epoch order:(uint64_t)order {
     dispatch_async(encodeQueue, ^{
         @autoreleasepool {
+            // A frame that waited at the gate while the encoder was rebuilt is stale. Encoding it
+            // would add an extra IDR right before the requested one, so send the newest instead.
+            // This slot has already waited: the replacement must not queue at the gate again, or
+            // repeated requests on a congested link would hold back every frame until the session
+            // is considered stalled.
+            // The replacement overtakes a frame still waiting at the gate. That one is stale too:
+            // its picture is older, and the keyframe it asked for has usually been sent already.
+            BOOL stale = epoch != self->encoderEpoch || order < self->encodedOrder;
+            // After a rebuild the next frame is a keyframe anyway.
+            BOOL keyLost = requestedKey && epoch == self->encoderEpoch && order > self->encodedKeyOrder;
+            if (stale || self->closed || self->failed) {
+                CVPixelBufferRelease(image);
+                dispatch_async(self->queue, ^{
+                    --self->inFlight;
+                    if (stale && keyLost) self->forceKey = YES;
+                    if (stale && self->latest) {
+                        [self submit:self->latest captured:MAX(captured, self->latestTime) gated:NO];
+                    }
+                });
+                return;
+            }
+            // The first frame of a new encoder is always a keyframe.
+            if (requestedKey || epoch != self->encodedEpoch) self->encodedKeyOrder = order;
+            self->encodedOrder = order;
+            self->encodedEpoch = epoch;
             double sent = CACurrentMediaTime();
             uint32_t captureUs = micros(sent - captured);
             CMTime pts = CMTimeMakeWithSeconds(sent, 1000000);
@@ -561,7 +638,9 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         cfg.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
         cfg.queueDepth = 5;
-        cfg.showsCursor = YES;
+        appliedCursor = params.cursor_embedded != 0;
+        wantedCursor = appliedCursor;
+        cfg.showsCursor = appliedCursor;
         cfg.scalesToFit = YES;
         cfg.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
         if (@available(macOS 14.0, *)) cfg.preservesAspectRatio = YES;
@@ -574,8 +653,8 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
             cfg.sampleRate = 48000;
             cfg.channelCount = 2;
             cfg.excludesCurrentProcessAudio = !params.relay_playback;
-            configuration = cfg;
         }
+        configuration = cfg;
         stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:self];
         NSError *addError = nil;
         if (![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&addError])
@@ -622,6 +701,7 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
                 [capture pattern];
             } else {
                 [capture updateAudio:now];
+                [capture syncConfiguration];
                 [capture report:now];
                 if (capture->latest && !capture->pending &&
                     (capture->forceKey || now - capture->lastSubmitted >= 0.25)) {
@@ -650,6 +730,8 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
         }
         if (self->latest) { CVPixelBufferRelease(self->latest); self->latest = NULL; }
     });
+    // The caller has already opened the gate. Frames leaving it still go to encodeQueue.
+    dispatch_sync(gateQueue, ^{});
     // No new submissions after closed. Drain existing submissions before
     // invalidation. Late callbacks only observe closed on the first queue.
     dispatch_sync(encodeQueue, ^{
@@ -676,11 +758,13 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc, BOOL *key) {
 @end
 
 void *gg_capture_create(const GGStreamParams *params, GGFrameHandler handler, GGAudioHandler audio,
-                        GGDiagnosticHandler diagnostic, void *context,
+                        GGDiagnosticHandler diagnostic, GGGateWait gateWait, void *context,
                         char *error, size_t errorSize) {
     @autoreleasepool {
         GGMacCapture *capture = [GGMacCapture new];
         capture->queue = dispatch_queue_create("ggyc.capture", dispatch_queue_attr_make_with_qos_class(
+                                             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        capture->gateQueue = dispatch_queue_create("ggyc.gate", dispatch_queue_attr_make_with_qos_class(
                                              DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         capture->encodeQueue = dispatch_queue_create("ggyc.encode", dispatch_queue_attr_make_with_qos_class(
                                              DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
@@ -688,6 +772,7 @@ void *gg_capture_create(const GGStreamParams *params, GGFrameHandler handler, GG
         capture->handler = handler;
         capture->audioHandler = params->test ? NULL : audio;
         capture->diagnostic = diagnostic;
+        capture->gateWait = gateWait;
         capture->context = context;
         NSString *failure = [capture start];
         if (failure) {
@@ -713,6 +798,15 @@ int gg_capture_bitrate(void *handle, uint32_t kbps) {
 void gg_capture_keyframe(void *handle) {
     GGMacCapture *capture = (__bridge GGMacCapture *)handle;
     dispatch_async(capture->queue, ^{ [capture requestKeyframe]; });
+}
+
+void gg_capture_set_cursor_embedded(void *handle, int embedded) {
+    GGMacCapture *capture = (__bridge GGMacCapture *)handle;
+    dispatch_async(capture->queue, ^{
+        capture->wantedCursor = embedded != 0;
+        capture->nextConfigCheck = 0;
+        [capture syncConfiguration];
+    });
 }
 
 void gg_capture_stop(void *handle) {

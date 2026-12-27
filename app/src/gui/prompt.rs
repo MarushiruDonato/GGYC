@@ -33,7 +33,7 @@ fn dialog_height(kind: &PromptKind) -> f32 {
     match kind {
         #[cfg(target_os = "windows")]
         PromptKind::RestartService => 276.0,
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         PromptKind::LeaveTransfers { .. } => 260.0,
         PromptKind::AllowIncoming { .. } => 296.0,
         PromptKind::Loop { found, .. } => 304.0 + 22.0 * found.path.len().min(5) as f32,
@@ -60,7 +60,7 @@ pub(crate) fn open_prompt_window(req: PromptRequest, display: Option<DisplayId>,
     let title = match &req.kind {
         #[cfg(target_os = "windows")]
         PromptKind::RestartService => "重启被控服务",
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         PromptKind::LeaveTransfers { .. } => "文件还没传完",
         PromptKind::AllowIncoming { view_only: true, .. } => "屏幕共享请求",
         PromptKind::AllowIncoming { .. } => "远程控制请求",
@@ -94,7 +94,7 @@ impl PromptDialog {
         let deadline = match &req.kind {
             #[cfg(target_os = "windows")]
             PromptKind::RestartService => None,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             PromptKind::LeaveTransfers { .. } => None,
             PromptKind::AllowIncoming { timeout_secs, .. } => {
                 Some(Instant::now() + Duration::from_secs(u64::from(*timeout_secs)))
@@ -174,7 +174,7 @@ impl Render for PromptDialog {
                 "取消",
                 "确认重启".into(),
             ),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             PromptKind::LeaveTransfers { count, update } => (
                 IconName::ArrowRightLeft,
                 c_amber(),

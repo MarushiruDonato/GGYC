@@ -1,6 +1,8 @@
 //! Mac 媒体后端：ScreenCaptureKit 采集、VideoToolbox 硬件编解码、Metal 显示与原生中文 HUD。
 
 #[cfg(target_os = "macos")]
+mod clipboard;
+#[cfg(target_os = "macos")]
 pub mod host;
 
 #[cfg(any(test, target_os = "macos"))]
@@ -15,8 +17,6 @@ mod macos_impl {
         time::{Duration, Instant},
     };
 
-    /// 解码队列（appsrc）积压超过这么多帧就丢帧并请求关键帧，防止内存无限增长和延迟累积
-    const MAX_DECODE_QUEUE: u64 = 30;
     /// 等待解码完成记录的帧数上限
     const MAX_PENDING_PUSH: usize = 240;
 
@@ -24,8 +24,7 @@ mod macos_impl {
     use audio::AudioPlayback;
 
     use anyhow::{Context, Result, bail};
-    use gstreamer::{self as gst, glib::object::ObjectType, prelude::*};
-    use gstreamer_app as gst_app;
+    use gstreamer as gst;
     use stream_client::{DecodeSample, HudSnapshot, PresentSample, UiAction, VideoSink};
     use stream_proto::{
         Codec, CompletedFrame, CursorShape, InputEvent, MouseButton, Quality, VideoProfile,
@@ -62,8 +61,7 @@ mod macos_impl {
     /// 打包自检。单独验证音频插件，避免会话已开始才发现无声。
     pub fn check_plugins() -> Result<()> {
         gst::init().context("GStreamer 初始化失败")?;
-        for name in ["appsrc", "appsink", "h264parse", "vtdec_hw", "capsfilter",
-                     "opusdec", "audioconvert", "audioresample", "osxaudiosink"] {
+        for name in ["appsrc", "capsfilter", "opusdec", "audioconvert", "audioresample", "osxaudiosink"] {
             gst::ElementFactory::make(name).build().with_context(|| format!("加载媒体组件 {name} 失败"))?;
         }
         Ok(())
@@ -101,17 +99,18 @@ mod macos_impl {
         fn pwp_app_pump(timeout_sec: c_double);
         fn pwp_last_error() -> *const c_char;
         fn pwp_create(display_sync: c_int, drawables: c_int, title: *const c_char, w:u32, h:u32, control:c_int) -> *mut c_void;
-        fn pwp_attach_sink(handle: *mut c_void, appsink: *mut c_void, codec: c_int) -> c_int;
+        fn pwp_begin_stream(handle: *mut c_void) -> c_int;
         fn pwp_set_active(handle: *mut c_void, codec: c_int);
         fn pwp_hevc_supported() -> c_int;
-        fn pwp_hevc_decode(
+        fn pwp_decode(
             handle: *mut c_void,
+            codec: c_int,
             data: *const u8,
             len: usize,
             pts: u64,
             is_keyframe: c_int,
         ) -> c_int;
-        fn pwp_stop_sources(handle: *mut c_void);
+        fn pwp_end_stream(handle: *mut c_void);
         fn pwp_destroy(handle: *mut c_void);
         fn pwp_poll_event(handle: *mut c_void) -> c_int;
         fn pwp_drain_stats(handle: *mut c_void, out: *mut PwpStat, max: c_int) -> c_int;
@@ -126,6 +125,11 @@ mod macos_impl {
             cb: Option<unsafe extern "C" fn(*mut c_void, i32, i32, i32)>,
             ctx: *mut c_void,
         );
+        fn pwp_set_focus_callback(
+            handle: *mut c_void,
+            cb: Option<unsafe extern "C" fn(*mut c_void, i32)>,
+            ctx: *mut c_void,
+        );
         fn pwp_set_remote_cursor(
             handle: *mut c_void,
             rgba: *const u8,
@@ -137,6 +141,14 @@ mod macos_impl {
             source_width_px: c_int,
         );
         fn pwp_set_remote_cursor_visible(handle: *mut c_void, visible: c_int);
+        fn pwp_set_remote_cursor_position(
+            handle: *mut c_void,
+            visible: c_int,
+            x: u32,
+            y: u32,
+            source_width: u32,
+            source_height: u32,
+        );
     }
 
     fn last_pwp_error() -> String {
@@ -148,6 +160,11 @@ mod macos_impl {
                 CStr::from_ptr(ptr).to_string_lossy().into_owned()
             }
         }
+    }
+
+    unsafe extern "C" fn focus_trampoline(ctx: *mut c_void, focused: i32) {
+        let handle = unsafe { &*(ctx as *const super::clipboard::MacClientClipboardHandle) };
+        handle.notify_focus(focused != 0);
     }
 
     /// 展示器在主线程上报键鼠事件（含义见 ggyc_mac_presenter.m 的 GgycInputCallback）。
@@ -193,48 +210,7 @@ mod macos_impl {
             .map_err(|_| anyhow::anyhow!("macOS 工作线程意外崩溃"))?
     }
 
-    /// H.264 的解码管线（GStreamer 的 vtdec_hw），输出端挂在展示器上。
-    ///
-    /// HEVC 不走这里：vtdec 给 HEVC 固定排一个 16 帧的重排队列（1080p60 下约 270 ms），
-    /// 没有开关可关，所以 HEVC 由展示器直接调用 VideoToolbox 解码（`pwp_hevc_decode`）。
-    struct H264Chain {
-        pipeline: gst::Pipeline,
-        appsrc: gst_app::AppSrc,
-    }
-
-    impl H264Chain {
-        fn start(presenter: *mut c_void) -> Result<Self> {
-            let pipe_str = "appsrc name=src is-live=true format=time \
-                 caps=\"video/x-h264,stream-format=byte-stream,alignment=au\" ! \
-                 h264parse ! vtdec_hw name=decoder ! video/x-raw,format=NV12 ! \
-                 appsink name=out sync=false async=false max-buffers=1 drop=true emit-signals=false";
-            let element = gst::parse::launch(pipe_str)
-                .with_context(|| format!("创建 Mac VideoToolbox 解码管线失败: {pipe_str}"))?;
-            let pipeline = element
-                .downcast::<gst::Pipeline>()
-                .map_err(|_| anyhow::anyhow!("管线不是 GstPipeline"))?;
-            let appsrc = pipeline
-                .by_name("src")
-                .context("找不到 appsrc")?
-                .downcast::<gst_app::AppSrc>()
-                .map_err(|_| anyhow::anyhow!("src 不是 AppSrc"))?;
-            let out = pipeline.by_name("out").context("找不到解码输出 appsink")?;
-
-            // 先启动再挂到展示器：展示器的拉取线程要求 appsink 已经在运行
-            if let Err(err) = pipeline.set_state(gst::State::Playing) {
-                let _ = pipeline.set_state(gst::State::Null);
-                bail!("启动 H.264 解码管线失败: {err:?}");
-            }
-            if unsafe { pwp_attach_sink(presenter, out.as_ptr() as *mut c_void, PWP_CODEC_H264) } != 0 {
-                let _ = pipeline.set_state(gst::State::Null);
-                bail!("挂载 H.264 解码输出到 Metal 窗口失败");
-            }
-            Ok(Self { pipeline, appsrc })
-        }
-    }
-
     pub struct MacVideoSink {
-        h264: H264Chain,
         /// 本机有 HEVC 硬件解码
         hevc_supported: bool,
         /// 当前在解的编码格式，跟着收到的帧切换
@@ -247,19 +223,20 @@ mod macos_impl {
         window: std::sync::Arc<session::Presenter>,
         encoders: Vec<String>,
         queued_action: Option<UiAction>,
+        last_sim: stream_proto::netsim::NetworkSim,
         waiting_for_frame: bool,
         host_recovering: bool,
         /// pts → (frame_id, capture_ts_us, 推入解码器的时刻 [pwp_now 纳秒])
         pending_push: BTreeMap<u64, (u32, u64, u64)>,
         decode_samples: VecDeque<DecodeSample>,
         present_samples: VecDeque<PresentSample>,
-        /// 解码队列积压丢过帧：在关键帧到来前丢弃后续 P 帧
-        dropping_until_keyframe: bool,
         keyframe_needed: bool,
         finished: bool,
         /// 交给展示器回调用的发送端（`Box::into_raw`），Drop 时注销回调后释放
         input_tx: *mut stream_client::LocalInputSender,
         input_rx: Option<stream_client::LocalInputReceiver>,
+        focus_ctx: *mut super::clipboard::MacClientClipboardHandle,
+        clip_session: Option<Box<dyn stream_client::ClientClipboardSession>>,
         /// 收到第一个音频帧时才创建；创建或播放失败后不再重试（只是没有声音）
         audio: Option<AudioPlayback>,
         audio_failed: bool,
@@ -277,14 +254,19 @@ mod macos_impl {
 
         fn attach(window: std::sync::Arc<session::Presenter>) -> Result<Self> {
             let presenter = window.raw;
-            let h264 = H264Chain::start(presenter)?;
+            if unsafe { pwp_begin_stream(presenter) } != 0 {
+                bail!("会话窗口已关闭");
+            }
             unsafe { pwp_set_active(presenter, PWP_CODEC_H264) };
             let hevc_supported = unsafe { pwp_hevc_supported() } != 0;
 
             let (tx, rx) = stream_client::input_channel();
             let input_tx = Box::into_raw(Box::new(tx));
+            let (focus_handle, clip_session) = super::clipboard::MacClientClipboardSession::new_pair(&window.peer.lock().unwrap());
+            let focus_ctx = Box::into_raw(Box::new(focus_handle));
             unsafe {
                 pwp_set_input_callback(presenter, Some(input_trampoline), input_tx as *mut c_void);
+                pwp_set_focus_callback(presenter, Some(focus_trampoline), focus_ctx as *mut c_void);
             }
 
             Ok(Self {
@@ -292,7 +274,8 @@ mod macos_impl {
                 audio_failed: false,
                 input_tx,
                 input_rx: Some(rx),
-                h264,
+                focus_ctx,
+                clip_session: Some(clip_session),
                 hevc_supported,
                 active: Codec::H264,
                 timing: Timing::default(),
@@ -303,32 +286,18 @@ mod macos_impl {
                 window,
                 encoders: Vec::new(),
                 queued_action: None,
+                last_sim: stream_proto::netsim::NetworkSim::default(),
                 waiting_for_frame: true,
                 host_recovering: false,
                 pending_push: BTreeMap::new(),
                 decode_samples: VecDeque::new(),
                 present_samples: VecDeque::new(),
-                dropping_until_keyframe: false,
                 keyframe_needed: false,
                 finished: false,
             })
         }
 
-        /// 解码器出错时（例如 VideoToolbox 会话失效）返回错误，而不是静默冻结。
-        fn check_bus(&self) -> Result<()> {
-            let Some(bus) = self.h264.pipeline.bus() else {
-                return Ok(());
-            };
-            while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
-                if let gst::MessageView::Error(e) = msg.view() {
-                    let src = e.src().map(|s| s.name().to_string()).unwrap_or_default();
-                    bail!("Mac 解码管线错误 [{src}]: {} ({:?})", e.error(), e.debug());
-                }
-            }
-            Ok(())
-        }
-
-        /// 解码完成记录来自拉取线程（解码输出时刻），上屏记录只用于"解码 → 上屏"统计。
+        /// 解码完成记录来自解码回调（解码输出时刻），上屏记录只用于"解码 → 上屏"统计。
         fn poll_presenter_stats(&mut self) {
             let mut pts = [0u64; 256];
             let mut done = [0u64; 256];
@@ -383,7 +352,6 @@ mod macos_impl {
 
     impl VideoSink for MacVideoSink {
         fn check_video_health(&mut self, host_recovering: bool) -> Result<()> {
-            self.check_bus()?;
             if host_recovering && !self.host_recovering {
                 self.show_recovery();
             }
@@ -400,15 +368,13 @@ mod macos_impl {
         }
 
         fn push_encoded(&mut self, frame: &CompletedFrame) -> Result<()> {
-            self.check_bus()?;
-
-            // 主机换了编码格式：从关键帧开始切到对应的解码管线
+            let pwp_codec = match frame.codec {
+                Codec::H264 => PWP_CODEC_H264,
+                Codec::Hevc if self.hevc_supported => PWP_CODEC_HEVC,
+                other => bail!("收到本机不支持解码的 {other} 视频"),
+            };
+            // 主机换了编码格式：从关键帧开始切换
             if self.active != frame.codec {
-                let pwp_codec = match frame.codec {
-                    Codec::H264 => PWP_CODEC_H264,
-                    Codec::Hevc if self.hevc_supported => PWP_CODEC_HEVC,
-                    other => bail!("收到本机不支持解码的 {other} 视频"),
-                };
                 if !frame.is_keyframe {
                     self.keyframe_needed = true;
                     return Ok(());
@@ -416,56 +382,7 @@ mod macos_impl {
                 self.poll_presenter_stats();
                 self.pending_push.clear();
                 self.active = frame.codec;
-                self.dropping_until_keyframe = false;
                 unsafe { pwp_set_active(self.presenter, pwp_codec) };
-            }
-
-            if self.active == Codec::Hevc {
-                let pts_ns = u64::from(frame.frame_id) * 1_000_000;
-                while self.pending_push.len() >= MAX_PENDING_PUSH {
-                    self.pending_push.pop_first();
-                }
-                self.pending_push
-                    .insert(pts_ns, (frame.frame_id, frame.capture_ts_us, unsafe { pwp_now() }));
-                let rc = unsafe {
-                    pwp_hevc_decode(
-                        self.presenter,
-                        frame.payload.as_ptr(),
-                        frame.payload.len(),
-                        pts_ns,
-                        c_int::from(frame.is_keyframe),
-                    )
-                };
-                match rc {
-                    0 => {}
-                    // 解码器要从关键帧重新开始（会话失效或上一帧解码出错）
-                    1 => {
-                        self.pending_push.remove(&pts_ns);
-                        self.keyframe_needed = true;
-                    }
-                    2 => { self.pending_push.remove(&pts_ns); } // 仅参数集，无输出
-                    _ => {
-                        self.pending_push.remove(&pts_ns);
-                        bail!("VideoToolbox HEVC 解码失败: {}", last_pwp_error());
-                    }
-                }
-                return Ok(());
-            }
-            let appsrc = &self.h264.appsrc;
-
-            if self.dropping_until_keyframe {
-                if !frame.is_keyframe {
-                    return Ok(());
-                }
-                self.dropping_until_keyframe = false;
-            }
-            // 解码队列积压：丢掉这一帧，之后的 P 帧也不能再解，等关键帧
-            let queued: u64 = appsrc.property("current-level-buffers");
-            if queued > MAX_DECODE_QUEUE && !frame.is_keyframe {
-                eprintln!("mac: 解码队列积压 {queued} 帧，丢帧并请求关键帧");
-                self.dropping_until_keyframe = true;
-                self.keyframe_needed = true;
-                return Ok(());
             }
 
             let pts_ns = u64::from(frame.frame_id) * 1_000_000;
@@ -475,16 +392,24 @@ mod macos_impl {
             }
             self.pending_push
                 .insert(pts_ns, (frame.frame_id, frame.capture_ts_us, unsafe { pwp_now() }));
-
-            let mut buf = gst::Buffer::from_mut_slice(frame.payload.to_vec());
-            {
-                let buf_ref = buf.get_mut().unwrap();
-                buf_ref.set_pts(gst::ClockTime::from_nseconds(pts_ns));
-                buf_ref.set_flags(gst::BufferFlags::MARKER);
-            }
-            if let Err(err) = self.h264.appsrc.push_buffer(buf) {
+            let rc = unsafe {
+                pwp_decode(
+                    self.presenter,
+                    pwp_codec,
+                    frame.payload.as_ptr(),
+                    frame.payload.len(),
+                    pts_ns,
+                    c_int::from(frame.is_keyframe),
+                )
+            };
+            if rc != 0 {
                 self.pending_push.remove(&pts_ns);
-                bail!("appsrc push_buffer 失败: {err:?}");
+            }
+            match rc {
+                0 | 2 => {} // 2：仅参数集，无输出
+                // 解码器要从关键帧重新开始（会话失效或上一帧解码出错）
+                1 => self.keyframe_needed = true,
+                _ => bail!("VideoToolbox {} 解码失败: {}", frame.codec, last_pwp_error()),
             }
             Ok(())
         }
@@ -572,6 +497,14 @@ mod macos_impl {
             self.input_rx.take()
         }
 
+        fn supports_clipboard(&self) -> bool {
+            true
+        }
+
+        fn take_clipboard_session(&mut self) -> Option<Box<dyn stream_client::ClientClipboardSession>> {
+            self.clip_session.take()
+        }
+
         fn push_audio(&mut self, seq: u32, payload: &[u8]) {
             if self.audio_failed || self.finished {
                 return;
@@ -631,6 +564,26 @@ mod macos_impl {
             unsafe { pwp_set_remote_cursor_visible(self.presenter, c_int::from(visible)) };
         }
 
+        fn supports_cursor_position(&self) -> bool {
+            true
+        }
+
+        fn set_remote_cursor_position(&mut self, position: Option<stream_client::RemoteCursorPosition>) {
+            unsafe {
+                match position {
+                    Some(p) => pwp_set_remote_cursor_position(
+                        self.presenter,
+                        1,
+                        p.x,
+                        p.y,
+                        p.source_width,
+                        p.source_height,
+                    ),
+                    None => pwp_set_remote_cursor_position(self.presenter, 0, 0, 0, 0, 0),
+                }
+            }
+        }
+
         fn finish(&mut self) -> Result<()> {
             if self.finished {
                 return Ok(());
@@ -639,11 +592,9 @@ mod macos_impl {
             self.scheduled.clear();
             self.scheduled_bytes = 0;
             self.audio = None;
-            let _ = self.h264.appsrc.end_of_stream();
-            unsafe { pwp_stop_sources(self.presenter) };
+            unsafe { pwp_end_stream(self.presenter) };
             self.poll_presenter_stats();
             self.pending_push.clear();
-            let _ = self.h264.pipeline.set_state(gst::State::Null);
             Ok(())
         }
     }
@@ -653,12 +604,128 @@ mod macos_impl {
             let _ = self.finish();
             if !self.presenter.is_null() {
                 // 先注销回调（返回后保证没有回调在执行），再释放发送端
-                unsafe { pwp_set_input_callback(self.presenter, None, std::ptr::null_mut()) };
+                unsafe {
+                    pwp_set_input_callback(self.presenter, None, std::ptr::null_mut());
+                    pwp_set_focus_callback(self.presenter, None, std::ptr::null_mut());
+                }
                 self.presenter = std::ptr::null_mut();
             }
             if !self.input_tx.is_null() {
                 drop(unsafe { Box::from_raw(self.input_tx) });
                 self.input_tx = std::ptr::null_mut();
+            }
+            if !self.focus_ctx.is_null() {
+                drop(unsafe { Box::from_raw(self.focus_ctx) });
+                self.focus_ctx = std::ptr::null_mut();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use stream_host::{CaptureConfig, CaptureSource, PipelineEvent, VideoPipelineFactory};
+
+        unsafe extern "C" {
+            fn pwp_create_offscreen() -> *mut c_void;
+        }
+
+        struct Decoder(*mut c_void);
+
+        impl Decoder {
+            fn new() -> Self {
+                let raw = unsafe { pwp_create_offscreen() };
+                assert!(!raw.is_null(), "{}", last_pwp_error());
+                Self(raw)
+            }
+
+            fn decode(&self, codec: c_int, data: &[u8], pts: u64, key: bool) -> c_int {
+                unsafe {
+                    pwp_set_active(self.0, codec);
+                    pwp_decode(self.0, codec, data.as_ptr(), data.len(), pts, key.into())
+                }
+            }
+
+            /// 等下一帧解码完成，返回它的时间戳
+            fn next(&self, wait: Duration) -> Option<u64> {
+                let start = Instant::now();
+                let (mut pts, mut done) = (0, 0);
+                while start.elapsed() < wait {
+                    if unsafe { pwp_drain_decoded(self.0, &mut pts, &mut done, 1) } == 1 {
+                        return Some(pts);
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                None
+            }
+        }
+
+        impl Drop for Decoder {
+            fn drop(&mut self) {
+                unsafe { pwp_destroy(self.0) };
+            }
+        }
+
+        fn encode(codec: Codec, height: u16, count: usize) -> Vec<(Vec<u8>, bool)> {
+            let cfg = CaptureConfig {
+                source: CaptureSource::Test,
+                profile: VideoProfile { codec, height, ..Default::default() },
+                ..Default::default()
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+            let pipeline = crate::host::MacPipelineFactory::default().create(&cfg, tx).unwrap();
+            let mut frames = Vec::new();
+            while frames.len() < count {
+                match rx.blocking_recv() {
+                    Some(PipelineEvent::Frame(f)) => frames.push((f.data.to_vec(), f.is_keyframe)),
+                    _ => panic!("encoder stopped"),
+                }
+            }
+            drop(pipeline);
+            frames
+        }
+
+        /// 每一帧送进去就要马上解出来，不能等后面的帧到了才输出。
+        #[test]
+        #[ignore = "需要硬件编解码器"]
+        fn every_frame_is_decoded_without_waiting_for_later_ones() {
+            let decoder = Decoder::new();
+            for (codec, id, height) in [
+                (Codec::H264, PWP_CODEC_H264, 1080),
+                (Codec::Hevc, PWP_CODEC_HEVC, 1080),
+                (Codec::H264, PWP_CODEC_H264, 2160),
+            ] {
+                let mut slowest = Duration::ZERO;
+                let mut total = Duration::ZERO;
+                let frames = encode(codec, height, 40);
+                for (i, (data, key)) in frames.iter().enumerate() {
+                    let start = Instant::now();
+                    assert_eq!(decoder.decode(id, data, i as u64, *key), 0, "{}", last_pwp_error());
+                    assert_eq!(decoder.next(Duration::from_millis(500)), Some(i as u64), "{codec} frame {i} was held back");
+                    if i > 0 {
+                        slowest = slowest.max(start.elapsed());
+                        total += start.elapsed();
+                    }
+                }
+                eprintln!("{codec} {height}p: average {:?}, slowest {slowest:?}", total / (frames.len() as u32 - 1));
+            }
+        }
+
+        /// 数据损坏后要求关键帧，收到关键帧就能恢复。
+        #[test]
+        #[ignore = "需要硬件编解码器"]
+        fn decoding_resumes_at_a_keyframe() {
+            for (codec, id) in [(Codec::H264, PWP_CODEC_H264), (Codec::Hevc, PWP_CODEC_HEVC)] {
+                let decoder = Decoder::new();
+                let frames = encode(codec, 1080, 3);
+                assert_eq!(decoder.decode(id, &frames[1].0, 1, false), 1, "no parameter sets yet");
+                assert_eq!(decoder.decode(id, &frames[0].0, 2, true), 0);
+                assert_eq!(decoder.next(Duration::from_secs(1)), Some(2));
+                assert_eq!(decoder.decode(id, &[0, 0, 0, 1], 3, false), -1);
+                assert_eq!(decoder.decode(id, &frames[0].0, 4, true), 0);
+                assert_eq!(decoder.next(Duration::from_secs(1)), Some(4));
+                assert_eq!(decoder.decode(id, &frames[1].0, 5, false), 0);
+                assert_eq!(decoder.next(Duration::from_secs(1)), Some(5));
             }
         }
     }

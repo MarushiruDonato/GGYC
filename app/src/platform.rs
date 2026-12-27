@@ -1001,6 +1001,14 @@ pub fn reveal(path: &Path) -> bool {
     imp::reveal(path)
 }
 
+#[cfg(target_os = "macos")]
+pub fn reveal(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    std::process::Command::new("open").arg("-R").arg(path).spawn().is_ok()
+}
+
 /// 同一个数据目录只允许一个主程序（比如按住 Shift 点任务栏图标会再启动一个）。
 /// 已经有一个在运行时返回 false，调用方应直接退出；`activate` 时顺便把它的主窗口叫到前台
 /// （开机自启时不叫，免得弹窗）。
@@ -1113,8 +1121,21 @@ pub fn raise(hwnd: isize) {
     }
 }
 
+/// 打开“录屏与系统录音”授权页。没授权时先申请，否则列表里可能还没有 GG远程。
+#[cfg(target_os = "macos")]
+pub fn open_screen_capture_settings() {
+    if !media_mac::host::screen_access() {
+        media_mac::host::request_screen_access();
+    }
+    open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
+}
+
+/// 打开“辅助功能”授权页，没授权时同样先申请。
 #[cfg(target_os = "macos")]
 pub fn open_accessibility_settings() {
+    if !media_mac::host::input_access() {
+        media_mac::host::request_input_access();
+    }
     open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
 }
 

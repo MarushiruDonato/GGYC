@@ -8,6 +8,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
+#[cfg(target_os = "macos")]
+use gpui_kit::component::{Sizable as _, tooltip::Tooltip};
 use stream_client::{RouteKind, window::ShortcutPrefix};
 
 use crate::{
@@ -307,6 +309,62 @@ fn host_card() -> Div {
     div().flex_1().min_w_0().p(px(18.0)).rounded(px(16.0)).bg(c_block()).flex().flex_col().gap(px(10.0))
 }
 
+/// 一项系统授权的状态。
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq)]
+enum PermissionState {
+    /// 功能没开，用不到这项授权
+    Off,
+    Missing,
+    Granted,
+}
+
+/// 授权行里的一格：左边点了去系统设置，右边是功能开关。
+#[cfg(target_os = "macos")]
+fn permission_item(
+    id: &'static str,
+    label: &'static str,
+    state: PermissionState,
+    tip: &'static str,
+    open: fn(),
+    switch: Option<Switch>,
+) -> Div {
+    let (dot, note, note_color) = match state {
+        PermissionState::Off => (c_ink_muted(), "未开启", c_ink_muted()),
+        PermissionState::Missing => (c_amber(), "去授权", c_amber_text()),
+        PermissionState::Granted => (c_green(), "已授权", c_green_text()),
+    };
+    div()
+        .flex_auto()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            div()
+                .id(id)
+                .flex_auto()
+                .min_w_0()
+                .h(px(32.0))
+                .px(px(8.0))
+                .rounded(px(8.0))
+                .hover(|s| s.bg(c_block_hover()))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .whitespace_nowrap()
+                .text_xs()
+                .child(pixel_dot(6.0, dot))
+                .child(div().flex_shrink_0().font_weight(FontWeight::MEDIUM).text_color(c_ink()).child(label))
+                .child(div().min_w_0().truncate().text_color(note_color).child(note))
+                .child(icon_el(IconName::ChevronRight, 12.0, c_ink_muted()))
+                .tooltip(move |window, cx| Tooltip::new(tip).max_w(px(300.0)).text_xs().build(window, cx))
+                .on_click(move |_, _, _| open()),
+        )
+        .children(switch.map(|s| div().flex_shrink_0().pr(px(6.0)).child(s.small().color(c_blue()))))
+}
+
 impl GgycApp {
     /// 各页共用的骨架：上下排开，宽屏时块与块之间更松。
     fn page(&self) -> Div {
@@ -359,56 +417,57 @@ impl GgycApp {
 
     // ─── 1. 本机被控页（glass_02_host） ──────────────────────────────────────
 
+    /// 三项授权排成一行。点名称打开系统设置里对应的那一页，说明放在悬停提示里。
     #[cfg(target_os = "macos")]
     fn mac_host_permissions(&self) -> Div {
         use crate::backend::MacInputState;
-        let backend = self.backend.clone();
-        let audio = self.backend.clone();
+        let input_backend = self.backend.clone();
+        let audio_backend = self.backend.clone();
         let input = self.snap.mac_input();
-        let capture_hint = if media_mac::host::screen_access() {
-            "已允许录屏。开启后已配对设备可直接连接，锁屏或退出应用会结束共享。"
-        } else {
-            "首次共享需允许录制屏幕。授权后如果系统提示，请重新打开 GG远程。"
-        };
+        let share_audio = self.snap.ui_state.settings.mac_share_audio;
+        let screen = media_mac::host::screen_access();
         let connected = matches!(self.snap.host_status, HostStatus::Controlled { .. });
-        let (input_hint, hint_color) = match input {
-            MacInputState::Off => (
-                if connected { "当前仅可观看。开启并授权后会断开连接，请从对方电脑重连。" }
-                else { "当前仅可观看。开启后还需允许 GG远程 使用辅助功能。" },
-                c_ink_muted(),
-            ),
-            MacInputState::NeedsPermission => (
-                "仅可观看。点“辅助功能”允许 GG远程，授权后请从对方电脑重连。",
-                c_amber_text(),
-            ),
-            MacInputState::Ready => (
-                if connected { "辅助功能已授权。关闭键鼠控制会断开当前连接。" }
-                else { "辅助功能已授权。请在对方电脑上选择“远程控制”。" },
-                c_green_text(),
-            ),
+
+        let screen_tip = if screen {
+            "已允许录屏。锁屏或退出应用会结束共享。点击打开系统的录屏授权页。"
+        } else {
+            "共享屏幕需要允许录屏。点击去授权，系统提示时请重新打开 GG远程。"
         };
-        div().flex().flex_col().gap(px(12.0))
-            .child(div().flex().items_center().gap(px(12.0))
-                .child(div().flex_1().text_xs().text_color(c_ink_muted()).child(capture_hint))
-                .child(small_white_btn("mac-screen-permission", IconName::Settings, "录屏权限", |_, _, _| {
-                    platform::open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
-                })))
-            .child(tonal_block().flex().items_center().gap(px(12.0))
-                .child(div().flex_1().flex().flex_col().gap(px(4.0))
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(c_ink()).child("允许远程操作键鼠"))
-                    .child(div().text_xs().text_color(hint_color).child(input_hint)))
-                .child(small_white_btn("mac-input-permission", IconName::Settings, "辅助功能", |_, _, _| {
-                    platform::open_accessibility_settings();
-                }))
-                .child(Switch::new("mac-host-input").checked(input != MacInputState::Off).color(c_blue())
-                    .on_click(move |value, _, _| backend.set_mac_input(*value))))
-            .child(tonal_block().flex().items_center().gap(px(12.0))
-                .child(div().flex_1().flex().flex_col().gap(px(4.0))
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(c_ink()).child("共享系统声音"))
-                    .child(div().text_xs().text_color(c_ink_muted())
-                        .child("对方打开声音后可听到这台 Mac 的系统音频，不含麦克风和 GG远程 播放的声音。")))
-                .child(Switch::new("mac-host-audio").checked(self.snap.ui_state.settings.mac_share_audio).color(c_blue())
-                    .on_click(move |value, _, _| audio.update_settings(|s| s.mac_share_audio = *value))))
+        let input_tip = match input {
+            MacInputState::Off if connected => "当前仅可观看。开启并授权后会断开连接，请从对方电脑重连。",
+            MacInputState::Off => "当前仅可观看。开启后还要在辅助功能里允许 GG远程。",
+            MacInputState::NeedsPermission => "仅可观看。点击去辅助功能里允许 GG远程，授权后请从对方电脑重连。",
+            MacInputState::Ready if connected => "辅助功能已授权。关闭开关会断开当前连接。",
+            MacInputState::Ready => "辅助功能已授权。请在对方电脑上选择“远程控制”。",
+        };
+        // 系统声音和画面一起由 ScreenCaptureKit 采集，用的是同一项录屏授权
+        let audio_tip = "让对方听到这台 Mac 的声音，不含麦克风和 GG远程 播放的声音。使用录屏权限，不用另外授权。";
+        let need = |missing: bool| if missing { PermissionState::Missing } else { PermissionState::Granted };
+
+        tonal_block().px(px(6.0)).py(px(6.0)).flex().items_center().gap(px(6.0))
+            .child(permission_item(
+                "mac-screen-permission", "录屏", need(!screen), screen_tip,
+                platform::open_screen_capture_settings, None,
+            ))
+            .child(meta_divider())
+            .child(permission_item(
+                "mac-input-permission", "键鼠控制",
+                match input {
+                    MacInputState::Off => PermissionState::Off,
+                    other => need(other == MacInputState::NeedsPermission),
+                },
+                input_tip, platform::open_accessibility_settings,
+                Some(Switch::new("mac-host-input").checked(input != MacInputState::Off)
+                    .on_click(move |value, _, _| input_backend.set_mac_input(*value))),
+            ))
+            .child(meta_divider())
+            .child(permission_item(
+                "mac-audio-permission", "系统声音",
+                if share_audio { need(!screen) } else { PermissionState::Off },
+                audio_tip, platform::open_screen_capture_settings,
+                Some(Switch::new("mac-host-audio").checked(share_audio)
+                    .on_click(move |value, _, _| audio_backend.update_settings(|s| s.mac_share_audio = *value))),
+            ))
     }
 
     pub(crate) fn render_local_host_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1112,7 +1171,7 @@ impl GgycApp {
                                                 removed.name
                                             ));
                                             this.nav = NavPage::LocalHost;
-                                            #[cfg(target_os = "windows")]
+                                            #[cfg(any(target_os = "windows", target_os = "macos"))]
                                             super::files::close_window(&removed.id.to_string(), cx);
                                         }
                                         this.confirm_unpair = None;
@@ -1956,7 +2015,7 @@ impl GgycApp {
     /// 设备页上的“文件传输”按钮。对方报告过支持传文件才显示。
     /// 设备离线也能打开，看得到暂停着的任务。
     fn render_files_button(&self, device: &peerlink::Device, cx: &mut Context<Self>) -> Option<AnyElement> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if device.files {
             let id = device.id.to_string();
             return Some(
@@ -2340,7 +2399,12 @@ impl GgycApp {
 
     fn render_settings_keyboard(&self) -> impl IntoElement {
         let prefix = self.snap.ui_state.settings.shortcut_prefix;
-        if cfg!(target_os = "windows") {
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            let hint = if cfg!(target_os = "macos") {
+                "一次只启用一组；默认留出右 Option 输入特殊字符，与远端编辑器冲突时可切回旧组合"
+            } else {
+                "一次只启用一组；默认留出右 Alt 给 AltGr，与远端编辑器冲突时可切回旧组合"
+            };
             div()
                 .flex()
                 .flex_col()
@@ -2379,7 +2443,7 @@ impl GgycApp {
                                             let b = self.backend.clone();
                                             seg_item(
                                                 format!("shortcut-prefix-{}", p.to_u8()),
-                                                p.label(),
+                                                p.platform_label(),
                                                 prefix == p,
                                                 move || {
                                                     b.update_settings(|st| st.shortcut_prefix = p);
@@ -2388,12 +2452,7 @@ impl GgycApp {
                                         }),
                                 )),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(c_ink_muted())
-                                .child("一次只启用一组；默认留出右 Alt 给 AltGr，与远端编辑器冲突时可切回旧组合"),
-                        ),
+                        .child(div().text_xs().text_color(c_ink_muted()).child(hint)),
                 )
                 .child(render_shortcuts_block(prefix))
                 .into_any_element()
@@ -2590,7 +2649,7 @@ impl GgycApp {
                                                         "已移除：{}",
                                                         r.name
                                                     ));
-                                                    #[cfg(target_os = "windows")]
+                                                    #[cfg(any(target_os = "windows", target_os = "macos"))]
                                                     super::files::close_window(&r.id.to_string(), cx);
                                                 }
                                                 cx.notify();
@@ -2979,13 +3038,15 @@ fn setting_toggle_row(
 
 fn render_shortcuts_block(prefix: ShortcutPrefix) -> impl IntoElement {
     let keys_for = |tail: &'static str| -> Vec<&'static str> {
-        let mut keys = prefix.mod_keys().to_vec();
+        let mut keys = prefix.platform_mod_keys().to_vec();
         keys.push(tail);
         keys
     };
     let cycle_keys = keys_for("~");
     let slot_keys = keys_for("1～4");
     let control_keys = keys_for("Z");
+    let settings_keys = keys_for("S");
+    let pin_keys = keys_for("T");
     let full_keys = keys_for("F");
     let quit_keys = keys_for("Q");
     tonal_block()
@@ -3014,69 +3075,50 @@ fn render_shortcuts_block(prefix: ShortcutPrefix) -> impl IntoElement {
                                 .child("会话快捷键"),
                         ),
                 )
-                .when(!cfg!(target_os = "macos"), |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(c_ink_muted())
-                            .child("~ 为 Esc 下方键（无需按 Shift）· 1～4 为主键盘数字键"),
-                    )
-                }),
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c_ink_muted())
+                        .child("~ 为 Esc 下方键（无需按 Shift）· 1～4 为主键盘数字键"),
+                ),
         )
-        .when(!cfg!(target_os = "macos"), |el| {
-            el.child(shortcut_row(
-                IconName::Monitor,
-                "循环切换远端屏幕",
-                &cycle_keys,
-            ))
-            .child(shortcut_row(
-                IconName::Monitor,
-                "直达远端屏 1～4",
-                &slot_keys,
-            ))
-            .child(shortcut_row(
-                IconName::ArrowLeftRight,
-                "切换控制 / 仅观看",
-                &control_keys,
-            ))
-            .child(shortcut_row(
-                IconName::Maximize2,
-                "进入 / 退出全屏",
-                &full_keys,
-            ))
-            .child(shortcut_row(
-                IconName::Unlink,
-                "断开会话",
-                &quit_keys,
-            ))
-        })
+        .child(shortcut_row(
+            IconName::Monitor,
+            "循环切换远端屏幕",
+            &cycle_keys,
+        ))
+        .child(shortcut_row(
+            IconName::Monitor,
+            "直达远端屏 1～4",
+            &slot_keys,
+        ))
+        .child(shortcut_row(
+            IconName::ArrowLeftRight,
+            "切换控制 / 仅观看",
+            &control_keys,
+        ))
         .when(cfg!(target_os = "macos"), |el| {
             el.child(shortcut_row(
-                IconName::ArrowLeftRight,
-                "切换控制 / 仅观看",
-                &["Ctrl", "Option", "Shift", "Z"],
-            ))
-            .child(shortcut_row(
                 IconName::Settings,
                 "串流设置",
-                &["Ctrl", "Option", "Shift", "S"],
+                &settings_keys,
             ))
             .child(shortcut_row(
                 IconName::PanelTopOpen,
                 "固定 / 取消固定工具条",
-                &["Ctrl", "Option", "Shift", "T"],
-            ))
-            .child(shortcut_row(
-                IconName::Maximize2,
-                "进入 / 退出全屏",
-                &["Ctrl", "Option", "Shift", "F"],
-            ))
-            .child(shortcut_row(
-                IconName::Unlink,
-                "断开会话",
-                &["Ctrl", "Option", "Shift", "Q"],
+                &pin_keys,
             ))
         })
+        .child(shortcut_row(
+            IconName::Maximize2,
+            "进入 / 退出全屏",
+            &full_keys,
+        ))
+        .child(shortcut_row(
+            IconName::Unlink,
+            "断开会话",
+            &quit_keys,
+        ))
 }
 
 fn shortcut_row(icon: IconName, label: &'static str, keys: &[&'static str]) -> impl IntoElement {

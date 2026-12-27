@@ -30,8 +30,8 @@ const REPLACED: &[u8] = b"replaced";
 pub(crate) enum Files {
     #[cfg(target_os = "windows")]
     Worker(super::worker::Worker),
-    /// 在本进程里直接处理，测试用
-    #[cfg(test)]
+    /// 在本进程里直接处理（macOS 与测试用）
+    #[cfg(any(test, target_os = "macos"))]
     Local(Arc<file_transfer::FileServer>),
     /// 这个系统暂不支持
     #[allow(dead_code)]
@@ -42,7 +42,9 @@ impl Default for Files {
     fn default() -> Self {
         #[cfg(target_os = "windows")]
         return Self::Worker(Default::default());
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        return Self::Local(Arc::new(file_transfer::FileServer::default()));
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         Self::Unsupported
     }
 }
@@ -179,7 +181,7 @@ impl FileHost {
                         Ok(pipe) => return bridge(tx, rx, pipe).await,
                         Err(failure) => failure,
                     },
-                    #[cfg(test)]
+                    #[cfg(any(test, target_os = "macos"))]
                     Files::Local(server) => {
                         let (near, far) = tokio::io::duplex(256 * 1024);
                         let server = server.clone();
@@ -203,13 +205,20 @@ impl FileHost {
 }
 
 /// 在网络流和文件进程之间转发。对方结束它那一侧表示取消，直接丢掉管道，文件进程随之停下。
+/// 文件进程先结束时（例如收到一半报错），它留下的答复要转发完，否则对方只知道断了，不知道原因。
 async fn bridge(
     mut tx: quinn::SendStream, mut rx: quinn::RecvStream,
     io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite,
 ) {
     let (mut from, mut to) = tokio::io::split(io);
     let inbound = async {
-        let _ = tokio::io::copy(&mut rx, &mut to).await;
+        let mut buf = vec![0u8; 128 * 1024];
+        while let Ok(Some(n)) = rx.read(&mut buf).await {
+            if to.write_all(&buf[..n]).await.is_err() {
+                // 文件进程已经结束，由 outbound 收尾
+                std::future::pending::<()>().await;
+            }
+        }
     };
     let outbound = async {
         let mut buf = vec![0u8; 128 * 1024];
@@ -224,5 +233,40 @@ async fn bridge(
     tokio::select! {
         _ = &mut inbound => {}
         _ = &mut outbound => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 文件进程答复后立刻结束，这时对方还在发内容：答复要完整送到。
+    #[tokio::test]
+    async fn a_reply_sent_before_quitting_reaches_a_peer_still_sending() {
+        let server = stream_proto::LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr();
+        let (accepted, connected) = tokio::join!(
+            async { server.accept().await.unwrap().accept().unwrap().await.unwrap() },
+            stream_proto::connect_lan(addr),
+        );
+        let (_endpoint, conn) = connected.unwrap();
+        for round in 0..20 {
+            let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+            tx.write_all(b"go").await.unwrap();
+            let (host_tx, host_rx) = accepted.accept_bi().await.unwrap();
+            let (near, mut far) = tokio::io::duplex(256 * 1024);
+            let relay = tokio::spawn(bridge(host_tx, host_rx, near));
+            tokio::spawn(async move {
+                far.read_u8().await.unwrap();
+                // 等对方发来的内容塞满管道
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                far.write_all(&[7; 200_000]).await.unwrap();
+            });
+            let sending = tokio::spawn(async move { while tx.write_all(&[0; 65_536]).await.is_ok() {} });
+            let reply = tokio::time::timeout(Duration::from_secs(10), rx.read_to_end(1 << 20)).await.expect("reply never ended");
+            assert_eq!(reply.map(|r| r.len()).ok(), Some(200_000), "round {round}");
+            relay.await.unwrap();
+            sending.await.unwrap();
+        }
     }
 }

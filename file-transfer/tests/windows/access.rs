@@ -144,7 +144,7 @@ fn revoking_access_before_publish_prevents_overwrite_and_privileged_cleanup() {
     let dir = Dir::new();
     let home = dir.sub("目标");
     std::fs::write(home.join("原件"), b"keep").unwrap();
-    let offer = FileInfo { size: 0, mtime: 0 };
+    let offer = FileInfo { size: 0, mtime: 0, exec: false };
     let mut request = target(&home, "原件");
     let cancel = AtomicBool::new(false);
     let fs::Ready::Receive(part) = fs::prepare(&request, offer, &cancel).unwrap() else { panic!() };

@@ -253,6 +253,7 @@ dependencies = [
  "file-transfer",
  "gpui-kit",
  "iroh",
+ "libc",
  "media-mac",
  "media-win",
  "parking_lot",

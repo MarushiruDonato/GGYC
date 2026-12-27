@@ -57,6 +57,7 @@ static void runVideo(int height, int sourceHz, int seconds, BOOL hevc, int quiet
         c->params.compact_refresh = 1;
     }
     c->queue = dispatch_queue_create("ggyc.test.frames", DISPATCH_QUEUE_SERIAL);
+    c->gateQueue = dispatch_queue_create("ggyc.test.gate", DISPATCH_QUEUE_SERIAL);
     c->encodeQueue = dispatch_queue_create("ggyc.test.encoder", DISPATCH_QUEUE_SERIAL);
     assert(![c makeEncoder]);
     if (quietSeconds) {
@@ -141,6 +142,7 @@ static void testLongHEVC(const char *path) {
     GGMacCapture *c = [GGMacCapture new];
     c->params = (GGStreamParams){0, 1280, 720, 60, 6000, 0, 1, 1, 0, 0};
     c->queue = dispatch_queue_create("ggyc.test.long.frames", DISPATCH_QUEUE_SERIAL);
+    c->gateQueue = dispatch_queue_create("ggyc.test.long.gate", DISPATCH_QUEUE_SERIAL);
     c->encodeQueue = dispatch_queue_create("ggyc.test.long.encoder", DISPATCH_QUEUE_SERIAL);
     assert(![c makeEncoder]);
     FILE *output = fopen(path, "wb");

@@ -27,6 +27,28 @@ void gg_post_key(uint16_t code, int down, int repeat, uint8_t modifiers) {
     post(event, modifiers);
 }
 
+void gg_post_unicode(const uint16_t *chars, size_t len) {
+    if (!chars || len == 0) return;
+    // CGEventKeyboardSetUnicodeString reliably accepts up to 20 UTF-16 code units per event.
+    for (size_t off = 0; off < len; off += 20) {
+        size_t chunk = len - off > 20 ? 20 : len - off;
+        CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
+        if (down) {
+            CGEventSetFlags(down, 0);
+            CGEventKeyboardSetUnicodeString(down, chunk, (const UniChar *)(chars + off));
+            CGEventPost(kCGHIDEventTap, down);
+            CFRelease(down);
+        }
+        CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
+        if (up) {
+            CGEventSetFlags(up, 0);
+            CGEventKeyboardSetUnicodeString(up, chunk, (const UniChar *)(chars + off));
+            CGEventPost(kCGHIDEventTap, up);
+            CFRelease(up);
+        }
+    }
+}
+
 void gg_post_mouse(double x, double y, int button, int action, int clicks, uint8_t modifiers) {
     CGEventType type;
     switch (action) {

@@ -111,7 +111,7 @@ where
         .map(|(file, hasher, offset)| (tokio::fs::File::from_std(file), hasher, offset))
         .map_err(|e| fs::failure(&e, path))?;
     write_frame(tx, &Start { offset }).await?;
-    on(Progress::Started { offset, restarted: answer.offset > 0 && offset == 0 });
+    on(Progress::Started { offset, restarted: !answer.whole && answer.offset > 0 && offset == 0 });
 
     let verdict = read_reply::<_, Saved>(rx);
     tokio::pin!(verdict);
@@ -195,19 +195,38 @@ where
             None => name,
         },
     };
-    let mut partial = match ready {
-        Ready::Done(name) => {
-            let saved = saved(name);
-            write_frame::<_, Reply<Answer>>(tx, &Ok(Answer { offset: 0, hash: String::new(), done: Some(saved.rel.clone()) })).await?;
-            on(Progress::Started { offset: offer.size, restarted: false });
-            return Ok(saved);
+    let (mut partial, start): (_, Start) = match ready {
+        Ready::Complete { name, hash } => {
+            let answer = Answer { offset: offer.size, hash: hash.clone(), done: None, whole: true };
+            write_frame::<_, Reply<Answer>>(tx, &Ok(answer)).await?;
+            let start: Start = read_frame(rx).await?;
+            if start.offset == offer.size {
+                on(Progress::Started { offset: offer.size, restarted: false });
+                // 没有内容要收，只剩结束标记和校验值
+                let mut rest = Vec::new();
+                Unpacker::default().read(rx, &mut rest).await.map_err(Failure::link)?;
+                let trailer = read_reply::<_, Trailer>(rx).await?;
+                if !rest.is_empty() || trailer.hash != hash {
+                    return Err(Failure::new(Code::Corrupt, format!("“{}”校验不一致，需要重新传输", target.rel)));
+                }
+                return Ok(saved(name));
+            }
+            // 大小和时间碰巧相同，内容不一样：这个文件还没传过
+            let target = Target { resumed: false, ..target.clone() };
+            match blocking.run(move |cancel| fs::prepare(&target, offer, cancel)).await?? {
+                Ready::Receive(mut partial) => {
+                    partial.restart()?;
+                    (partial, start)
+                }
+                Ready::Complete { .. } => unreachable!("只有续传才核对完整文件"),
+            }
         }
-        Ready::Receive(partial) => partial,
+        Ready::Receive(partial) => {
+            let hash = partial.hasher.finalize().to_hex().to_string();
+            write_frame::<_, Reply<Answer>>(tx, &Ok(Answer { offset: partial.have, hash, done: None, whole: false })).await?;
+            (partial, read_frame(rx).await?)
+        }
     };
-    let hash = partial.hasher.finalize().to_hex().to_string();
-    write_frame::<_, Reply<Answer>>(tx, &Ok(Answer { offset: partial.have, hash, done: None })).await?;
-
-    let start: Start = read_frame(rx).await?;
     let restarted = partial.have > 0 && start.offset == 0;
     if restarted {
         partial.restart()?;

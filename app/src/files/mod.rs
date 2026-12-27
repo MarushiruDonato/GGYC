@@ -3,7 +3,7 @@
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) mod host;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) use file_session as link;
 #[cfg(target_os = "windows")]
 pub(crate) mod worker;

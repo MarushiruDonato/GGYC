@@ -18,7 +18,7 @@ pub const ALPN_PRESENCE_INFO: &[u8] = b"ggyc/ping/3";
 pub const ALPN_PRESENCE_FEATURES: &[u8] = b"ggyc/ping/4";
 /// 能让已配对设备读写本机的文件。
 const FEATURE_FILES: &str = "files";
-const FILES_SUPPORTED: bool = cfg!(target_os = "windows");
+const FILES_SUPPORTED: bool = cfg!(any(target_os = "windows", target_os = "macos"));
 pub(super) const CLOSE_BUSY: &[u8] = b"busy";
 pub(super) const CLOSE_TESTING: &[u8] = b"testing";
 pub(super) const CLOSE_REVOKED: &[u8] = b"revoked";

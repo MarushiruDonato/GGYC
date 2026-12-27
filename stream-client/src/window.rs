@@ -42,6 +42,28 @@ impl ShortcutPrefix {
             Self::CtrlAltShift => &["Ctrl", "Alt", "Shift"],
         }
     }
+
+    pub fn platform_label(self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            match self {
+                Self::CtrlLeftAlt => "Ctrl + 左 Option",
+                Self::CtrlAltShift => "Ctrl + Option + Shift",
+            }
+        } else {
+            self.label()
+        }
+    }
+
+    pub fn platform_mod_keys(self) -> &'static [&'static str] {
+        if cfg!(target_os = "macos") {
+            match self {
+                Self::CtrlLeftAlt => &["Ctrl", "左 Option"],
+                Self::CtrlAltShift => &["Ctrl", "Option", "Shift"],
+            }
+        } else {
+            self.mod_keys()
+        }
+    }
 }
 
 /// 连接进度的四个阶段。

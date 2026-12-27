@@ -147,11 +147,26 @@ static GGButton *button(NSString *title, NSString *icon, id owner, SEL selector)
 - (void)rightMouseDown:(NSEvent *)event {}
 @end
 
+// 仅观看时跟随远端热点绘制的光标容器：自动按源屏幕区域裁剪，不拦截鼠标事件。
+@interface GGViewCursorHost : NSView
+@end
+@implementation GGViewCursorHost
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+@end
+
 enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, KeysButton,
-       FullscreenButton, PinButton, DisconnectButton };
+       FilesButton, FullscreenButton, PinButton, DisconnectButton };
 
 @implementation GGSessionView {
     NSView *video, *page;
+    GGViewCursorHost *cursorHost;
+    NSImageView *cursorImageView;
+    NSBitmapImageRep *cursorRep, *cachedCursorRep;
+    NSImage *cachedCursorImage;
+    NSSize cachedCursorSize;
+    int cursorHotX, cursorHotY, cursorSrcW;
+    BOOL cursorHidden, hasCursorPos;
+    uint32_t cursorPosX, cursorPosY, cursorMonitorW, cursorMonitorH;
     NSString *device;
     GGStatsView *badge;
     GGToolbar *bar;
@@ -163,7 +178,7 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     GGButton *suggest;
     NSDictionary *hud, *stage;
     NSTimer *timer;
-    BOOL useHandle, pinned, showing, menuOpen, audio, wasLimited;
+    BOOL useHandle, pinned, showing, menuOpen, audio, wasLimited, fileTransfer;
     CGFloat center;
     NSTimeInterval hoverSince, leaveSince, peekUntil, quietUntil, suggestUntil, lastBadge;
     NSArray *offer;
@@ -184,6 +199,14 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     video = surface;
     video.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [self addSubview:video];
+    cursorHost = [GGViewCursorHost new];
+    cursorHost.wantsLayer = YES;
+    cursorHost.layer.masksToBounds = YES;
+    cursorHost.hidden = YES;
+    cursorImageView = [NSImageView new];
+    cursorImageView.imageScaling = NSImageScaleAxesIndependently;
+    [cursorHost addSubview:cursorImageView];
+    [self addSubview:cursorHost];
     badge = [GGStatsView new];
     badge.mode = 2;
     badge.hidden = YES;
@@ -206,13 +229,15 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     divider = [NSView new];
     rounded(divider,0,rgb(0xe2e8f0));
     [bar addSubview:divider];
-    NSArray *names = @[@"屏幕 ▾",@"控制中",@"画质 ▾",@"信息 ▾",@"声音",@"按键 ▾",@"全屏",@"固定",@"断开"];
+    NSArray *names = @[@"屏幕 ▾",@"控制中",@"画质 ▾",@"信息 ▾",@"声音",@"按键 ▾",@"文件",@"全屏",@"固定",@"断开"];
     NSArray *icons = @[@"display",@"cursorarrow",@"slider.horizontal.3",@"chart.xyaxis.line",
-                       @"speaker.wave.2",@"keyboard",@"arrow.up.left.and.arrow.down.right",@"pin",@"power"];
+                       @"speaker.wave.2",@"keyboard",@"arrow.left.arrow.right",
+                       @"arrow.up.left.and.arrow.down.right",@"pin",@"power"];
     NSMutableArray *list = [NSMutableArray array];
     for (NSUInteger i=0; i<names.count; ++i) {
         GGButton *b = button(names[i],icons[i],self,@selector(tool:));
         b.tag = i;
+        if (i == FilesButton) b.hidden = YES;
         [bar addSubview:b];
         [list addObject:b];
     }
@@ -259,18 +284,21 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
     page.frame = self.bounds;
     if (card && !page.hidden) [self layoutCard];
-    CGFloat bw = MIN(860,MAX(1,w-16));
+    BOOL showFiles = fileTransfer;
+    NSInteger visibleCount = showFiles ? 10 : 9;
+    tools[FilesButton].hidden = !showFiles;
+    CGFloat bw = MIN(showFiles ? 928 : 860,MAX(1,w-16));
     CGFloat x = MAX(8,MIN(w-bw-8,round(w*(useHandle ? center : 0.5)-bw/2)));
     bar.frame = NSMakeRect(x,h-(showing ? 54 : -2),bw,44);
     handle.frame = NSMakeRect(MAX(0,MIN(w-40,round(w*center)-20)),h-20,40,20);
     // 宽窗口与 Windows 一样直接列出屏幕。空间不足时收进菜单，再缩成图标。
-    const CGFloat widths[] = {64,66,62,60,54,60,66,56,58};
-    BOOL compact = bw < 638 || (offer && bw < 738);
+    const CGFloat widths[] = {64,66,62,60,54,60,54,66,56,58};
+    BOOL compact = bw < (showFiles ? 698 : 638) || (offer && bw < (showFiles ? 798 : 738));
     CGFloat gap = compact ? 3 : 6;
-    CGFloat slot = MIN(43,floor((bw-(offer ? 165 : 36))/9)-gap);
+    CGFloat slot = MIN(43,floor((bw-(offer ? 165 : 36))/visibleCount)-gap);
     CGFloat right = bw-12;
     for (GGButton *b in tools.reverseObjectEnumerator) {
-        if (b.tag == ScreenButton) continue;
+        if (b.tag == ScreenButton || b.hidden) continue;
         b.imagePosition = compact ? NSImageOnly : NSNoImage;
         right -= compact ? slot : widths[b.tag];
         b.frame = NSMakeRect(right,8,compact ? slot : widths[b.tag],28);
@@ -303,8 +331,81 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     }
     CGFloat sw = badge.mode == 1 ? 236 : 184, sh = badge.mode == 1 ? 28 : 156;
     badge.frame = NSMakeRect(round((w+vw)/2-sw-12), round((h-vh)/2+MAX(8,vh*0.06)), sw,sh);
+    [self updateViewCursor];
 }
 - (void)setVideoSize:(NSSize)size { _videoSize = size; self.needsLayout = YES; }
+- (void)updateViewCursor {
+    if (!_streaming || _control || cursorHidden || !hasCursorPos || !cursorRep ||
+        cursorMonitorW == 0 || cursorMonitorH == 0 ||
+        cursorPosX >= cursorMonitorW || cursorPosY >= cursorMonitorH) {
+        cursorHost.hidden = YES;
+        return;
+    }
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    if (w < 1 || h < 1) {
+        cursorHost.hidden = YES;
+        return;
+    }
+    CGFloat vw = w, vh = h;
+    if (_videoSize.width > 0 && _videoSize.height > 0) {
+        CGFloat vs = MIN(w / _videoSize.width, h / _videoSize.height);
+        vw = _videoSize.width * vs;
+        vh = _videoSize.height * vs;
+    }
+    CGFloat vx = (w - vw) * 0.5, vy = (h - vh) * 0.5;
+    CGFloat ds = MIN(vw / cursorMonitorW, vh / cursorMonitorH);
+    CGFloat dw = cursorMonitorW * ds, dh = cursorMonitorH * ds;
+    if (dw < 1 || dh < 1) {
+        cursorHost.hidden = YES;
+        return;
+    }
+    cursorHost.frame = NSMakeRect(vx + (vw - dw) * 0.5, vy + (vh - dh) * 0.5, dw, dh);
+    double scale = cursorSrcW > 0 ? dw / cursorSrcW : ds;
+    scale = MIN(2.0, MAX(0.15, scale));
+    CGFloat imgW = MIN(256.0, MAX(1.0, round(cursorRep.pixelsWide * scale)));
+    CGFloat imgH = MIN(256.0, MAX(1.0, round(cursorRep.pixelsHigh * scale)));
+    if (cachedCursorRep != cursorRep || fabs(cachedCursorSize.width - imgW) > 0.5 ||
+        fabs(cachedCursorSize.height - imgH) > 0.5) {
+        NSBitmapImageRep *rep = [cursorRep copy];
+        rep.size = NSMakeSize(imgW, imgH);
+        NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(imgW, imgH)];
+        [img addRepresentation:rep];
+        cachedCursorRep = cursorRep;
+        cachedCursorSize = NSMakeSize(imgW, imgH);
+        cachedCursorImage = img;
+        cursorImageView.image = img;
+    }
+    double sx = imgW / MAX(1, cursorRep.pixelsWide);
+    double sy = imgH / MAX(1, cursorRep.pixelsHigh);
+    CGFloat px = cursorPosX * ds;
+    CGFloat py = cursorPosY * ds;
+    CGFloat hx = cursorHotX * sx;
+    CGFloat hy = cursorHotY * sy;
+    cursorImageView.frame = NSMakeRect(round(px - hx), round(dh - (py - hy) - imgH), imgW, imgH);
+    cursorHost.hidden = NO;
+}
+- (void)setRemoteCursor:(NSBitmapImageRep *)rep hotX:(int)hotX hotY:(int)hotY sourceWidth:(int)srcW {
+    cursorRep = rep;
+    cursorHotX = hotX;
+    cursorHotY = hotY;
+    cursorSrcW = srcW;
+    cachedCursorRep = nil;
+    cachedCursorImage = nil;
+    [self updateViewCursor];
+}
+- (void)setRemoteCursorVisible:(BOOL)visible {
+    cursorHidden = !visible;
+    [self updateViewCursor];
+}
+- (void)setRemoteCursorPositionVisible:(BOOL)visible x:(uint32_t)x y:(uint32_t)y
+                           sourceWidth:(uint32_t)sw sourceHeight:(uint32_t)sh {
+    hasCursorPos = visible;
+    cursorPosX = x;
+    cursorPosY = y;
+    cursorMonitorW = sw;
+    cursorMonitorH = sh;
+    [self updateViewCursor];
+}
 - (BOOL)overControls:(NSPoint)p {
     return !_streaming || (!bar.hidden && NSPointInRect(p,bar.frame)) || (!handle.hidden && NSPointInRect(p,handle.frame));
 }
@@ -400,6 +501,7 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     tools[AudioButton].toolTip = audio ? @"关闭远端声音" : @"打开远端声音";
     tools[PinButton].toolTip = pinned ? @"取消固定" : @"固定工具条";
     tools[KeysButton].toolTip = _control ? @"特殊按键" : @"切换为控制中后可用";
+    tools[FilesButton].toolTip = @"打开文件传输";
     tools[InfoButton].toolTip = @"状态角标";
     [self refreshTitle];
 }
@@ -409,11 +511,34 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
         self.window.title = [NSString stringWithFormat:@"%@  ·  %@  %@",device,_control ? @"控制中" : @"仅观看",summary];
     }
 }
-- (void)setControl:(BOOL)on { _control = on; [self refreshTools]; }
+- (void)setControl:(BOOL)on { _control = on; [self refreshTools]; [self updateViewCursor]; }
+- (void)cycleMonitor {
+    NSArray *monitors = hud[@"monitors"];
+    if (!_streaming || monitors.count < 2) return;
+    int current = [hud[@"monitor"] intValue];
+    NSUInteger idx = 0;
+    for (NSUInteger i = 0; i < monitors.count; ++i) {
+        NSDictionary *d = monitors[i];
+        if ((current < 0 && [d[@"is_primary"] boolValue]) || [d[@"index"] intValue] == current) {
+            idx = i;
+            break;
+        }
+    }
+    NSDictionary *next = monitors[(idx + 1) % monitors.count];
+    [self action:GGMonitor value:[next[@"index"] intValue]];
+}
+- (void)selectMonitorSlot:(int)slot {
+    NSArray *monitors = hud[@"monitors"];
+    if (!_streaming || slot < 0 || (NSUInteger)slot >= monitors.count) return;
+    [self action:GGMonitor value:[monitors[slot][@"index"] intValue]];
+}
 - (void)lower:(id)sender {
     if (!offer) return;
-    [self.delegate pushMenuAction:(GgycMenuAction){GGFixedProfile,[offer[0] intValue],
-                                 [offer[1] intValue],[hud[@"quality"] intValue]}];
+    if (offer.count >= 4 && [offer[3] boolValue]) {
+        [self action:GGSetHeight value:[offer[0] intValue]];
+    } else {
+        [self action:GGSetFps value:[offer[1] intValue]];
+    }
     offer = nil;
     self.needsLayout = YES;
 }
@@ -425,6 +550,11 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     }
     if (update[@"stats"]) badge.mode = [update[@"stats"] integerValue];
     if (update[@"audio"]) audio = [update[@"audio"] boolValue];
+    if (update[@"fileTransfer"]) {
+        fileTransfer = [update[@"fileTransfer"] boolValue];
+        tools[FilesButton].hidden = !fileTransfer;
+        self.needsLayout = YES;
+    }
     if (update[@"stage"]) {
         _streaming = NO;
         [activeMenu cancelTracking];
@@ -433,6 +563,8 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
         bar.hidden = badge.hidden = handle.hidden = YES;
         showing = wasLimited = NO;
         offer = nil;
+        hasCursorPos = NO;
+        cursorHost.hidden = YES;
         stage = update[@"stage"];
         [self showPage];
         [self.window invalidateCursorRectsForView:video];
@@ -446,6 +578,7 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
         [self.window makeFirstResponder:video];
         [self.window invalidateCursorRectsForView:video];
         [self refreshTools];
+        [self updateViewCursor];
         if (pinned || !useHandle) [self peek:2.5];
         [timer invalidate];
         __weak GGSessionView *weak = self;
@@ -522,17 +655,20 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     for (NSArray *row in @[@[@720,@"720p　1280 × 720"],@[@1080,@"1080p　1920 × 1080"],
                            @[@1440,@"2K　2560 × 1440"],@[@2160,@"4K　3840 × 2160"]]) {
         [self add:res name:row[1] checked:!follow && [row[0] isEqual:height]
-             command:@[@(GGFixedProfile),row[0],fps,q]];
+             command:@[@(GGSetHeight),row[0]]];
     }
+    BOOL autoRes = [hud[@"autoRes"] boolValue];
+    [res addItem:NSMenuItem.separatorItem];
+    [self add:res name:@"线路太差时自动降分辨率" checked:autoRes command:@[@(GGAutoRes),@(!autoRes)]];
     NSMenu *rate = [self submenu:[NSString stringWithFormat:@"帧率　%@ fps",fps] of:m];
     for (NSNumber *n in @[@30,@60,@90,@120,@144]) {
         if (n.intValue <= [hud[@"maxFps"] intValue])
             [self add:rate name:[n.stringValue stringByAppendingString:@" fps"] checked:[fps isEqual:n]
-                 command:@[@(GGProfile),height,n,q]];
+                 command:@[@(GGSetFps),n]];
     }
     [m addItem:NSMenuItem.separatorItem];
-    [self add:m name:@"标准" checked:!q.intValue command:@[@(GGProfile),height,fps,@0]];
-    [self add:m name:@"高清（1.5 倍码率）" checked:q.intValue == 1 command:@[@(GGProfile),height,fps,@1]];
+    [self add:m name:@"标准" checked:!q.intValue command:@[@(GGSetQuality),@0]];
+    [self add:m name:@"高清（1.5 倍码率）" checked:q.intValue == 1 command:@[@(GGSetQuality),@1]];
     [m addItem:NSMenuItem.separatorItem];
     NSMenu *codec = [self submenu:[hud[@"codec"] intValue] ? @"编码　HEVC" : @"编码　H.264" of:m];
     for (NSNumber *n in hud[@"codecs"]) {
@@ -559,10 +695,48 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
         [self add:enc name:name checked:[e[@"id"] isEqual:hud[@"encoder"]] command:@[@(GGEncoder),@(i++)]];
     }
     [m addItemWithTitle:@"本机解码　VideoToolbox（自动）" action:nil keyEquivalent:@""];
-    NSMenu *limit = [self submenu:@"限制带宽（测试）" of:m];
+    NSNumber *activeLimit = hud[@"limit"];
+    NSString *limitTitle = @"限制带宽（测试）";
+    if (activeLimit.intValue > 0) {
+        for (NSArray *item in hud[@"limits"]) {
+            NSNumber *kbps = item[0] == NSNull.null ? @0 : item[0];
+            if ([kbps isEqual:activeLimit]) {
+                limitTitle = [NSString stringWithFormat:@"限制带宽（测试）：%@", item[1]];
+                break;
+            }
+        }
+    }
+    NSMenu *limit = [self submenu:limitTitle of:m];
     for (NSArray *item in hud[@"limits"]) {
         NSNumber *kbps = item[0] == NSNull.null ? @0 : item[0];
-        [self add:limit name:item[1] checked:[kbps isEqual:hud[@"limit"]] command:@[@(GGLimit),kbps]];
+        [self add:limit name:item[1] checked:[kbps isEqual:activeLimit] command:@[@(GGLimit),kbps]];
+    }
+    BOOL simQueue = [hud[@"simQueue"] boolValue];
+    [limit addItem:NSMenuItem.separatorItem];
+    [self add:limit name:@"超出时先排队，不直接丢包" checked:simQueue command:@[@(GGSimQueue),@(!simQueue)]];
+    NSString *simLabel = [hud[@"simLinkLabel"] isKindOfClass:NSString.class] ? hud[@"simLinkLabel"] : nil;
+    NSString *simTitle = simLabel ? [NSString stringWithFormat:@"模拟网络（测试）：%@", simLabel] : @"模拟网络（测试）";
+    NSMenu *sim = [self submenu:simTitle of:m];
+    id simPreset = hud[@"simPreset"];
+    NSArray *presets = hud[@"simPresets"];
+    for (NSUInteger idx = 0; idx < presets.count; ++idx) {
+        BOOL checked = [simPreset isKindOfClass:NSNumber.class] && [simPreset unsignedIntegerValue] == idx;
+        [self add:sim name:presets[idx] checked:checked command:@[@(GGSimPreset),@(idx)]];
+    }
+    [sim addItem:NSMenuItem.separatorItem];
+    NSMenu *delays = [self submenu:@"增加延迟" of:sim];
+    NSNumber *curDelay = hud[@"simDelay"];
+    NSArray *delayList = hud[@"simDelays"];
+    for (NSUInteger idx = 0; idx < delayList.count; ++idx) {
+        NSArray *row = delayList[idx];
+        [self add:delays name:row[1] checked:[curDelay isEqual:row[0]] command:@[@(GGSimDelay),@(idx)]];
+    }
+    NSMenu *losses = [self submenu:@"丢包率" of:sim];
+    NSNumber *curLoss = hud[@"simLoss"];
+    NSArray *lossList = hud[@"simLosses"];
+    for (NSUInteger idx = 0; idx < lossList.count; ++idx) {
+        NSArray *row = lossList[idx];
+        [self add:losses name:row[1] checked:[curLoss isEqual:row[0]] command:@[@(GGSimLoss),@(idx)]];
     }
     return m;
 }
@@ -630,6 +804,7 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
         case QualityButton: [self showQualityAt:pt]; break;
         case AudioButton: audio = !audio; [self action:GGAudio value:audio]; break;
         case KeysButton: if (_control) [self popup:[self keyMenu] at:pt]; break;
+        case FilesButton: [self action:GGFileTransfer value:0]; break;
         case InfoButton: [self popup:[self infoMenu] at:pt]; break;
         case FullscreenButton: [self.delegate toggleFS]; break;
         case PinButton: [self togglePin]; break;

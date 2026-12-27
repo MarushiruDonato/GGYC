@@ -13,6 +13,7 @@ use stream_proto::{InputEvent, MouseButton, input::mac_keycode_to_hid};
 unsafe extern "C" {
     fn gg_input_access(request: c_int) -> c_int;
     fn gg_post_key(code: u16, down: c_int, repeat: c_int, modifiers: u8);
+    fn gg_post_unicode(chars: *const u16, len: usize);
     fn gg_post_mouse(x: f64, y: f64, button: c_int, action: c_int, clicks: c_int, modifiers: u8);
     fn gg_post_scroll(x: f64, y: f64, dx: i32, dy: i32, modifiers: u8);
 }
@@ -66,6 +67,7 @@ struct Pressed {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Event {
     Key(u16, bool, bool),
+    Unicode(char),
     Pointer(f64, f64, i32, i32, i32),
     Wheel(f64, f64, i32, i32),
 }
@@ -74,6 +76,11 @@ fn post(event: Event, mods: u8) {
     unsafe {
         match event {
             Event::Key(code, down, repeat) => gg_post_key(code, down.into(), repeat.into(), mods),
+            Event::Unicode(ch) => {
+                let mut buf = [0u16; 2];
+                let slice = ch.encode_utf16(&mut buf);
+                gg_post_unicode(slice.as_ptr(), slice.len());
+            }
             Event::Pointer(x, y, button, action, clicks) => {
                 gg_post_mouse(x, y, button, action, clicks, mods)
             }
@@ -157,8 +164,8 @@ impl Pressed {
                 let repeat = down && !self.keys.insert(hid);
                 Some(Event::Key(code, down, repeat))
             }
-            // Mac 只声明物理键码支持，忽略未协商的文字事件。
-            InputEvent::Text(_) | InputEvent::ReleaseAll => None,
+            InputEvent::Text(ch) => (ch != '\0').then_some(Event::Unicode(ch)),
+            InputEvent::ReleaseAll => None,
         }
     }
 
@@ -228,6 +235,10 @@ impl Input {
 }
 
 impl InputInjector for Input {
+    fn supports_unicode_input(&self) -> bool {
+        true
+    }
+
     fn inject(&mut self, event: InputEvent, target: InputTarget) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.dispatch(event, target, || desktop_active() && input_access(), post);
@@ -313,7 +324,11 @@ mod tests {
         }
         assert_eq!(keycode(0xffff), None);
         let mut p = Pressed::default();
-        assert!(p.translate(InputEvent::Text('字'), retina(), TARGET).is_none());
+        assert_eq!(p.translate(InputEvent::Text('字'), retina(), TARGET), Some(Event::Unicode('字')));
+        assert_eq!(p.translate(InputEvent::Text('😀'), retina(), TARGET), Some(Event::Unicode('😀')));
+        assert_eq!(p.translate(InputEvent::Text('\0'), retina(), TARGET), None);
+        let mut buf = [0u16; 2];
+        assert_eq!('😀'.encode_utf16(&mut buf).len(), 2);
         let mut press = |hid| p.translate(InputEvent::Key { hid, down: true }, retina(), TARGET);
         assert_eq!(press(0xe3), Some(Event::Key(0x37, true, false)));
         assert_eq!(press(4), Some(Event::Key(0, true, false)));
@@ -352,7 +367,9 @@ mod tests {
         state.dispatch(key, target, || false, &mut record);
         state.dispatch(movement, TARGET, || true, &mut record);
         assert!(!state.sent_input);
-        for ev in [movement, left, wheel, win, key] {
+        state.dispatch(InputEvent::Text('中'), target, || false, &mut record);
+        assert!(!state.sent_input);
+        for ev in [movement, left, wheel, win, key, InputEvent::Text('中')] {
             state.dispatch(ev, target, || true, &mut record);
         }
         state.dispatch(movement, target, || false, &mut record);
@@ -365,6 +382,7 @@ mod tests {
                 (Event::Wheel(-1920., -200., 0, 40), 0),
                 (Event::Key(0x37, true, false), 8),
                 (Event::Key(0, true, false), 8),
+                (Event::Unicode('中'), 8),
                 (Event::Pointer(-1920., -200., 0, 2, 1), 8),
                 (Event::Key(0, false, false), 8),
                 (Event::Key(0x37, false, false), 0),
