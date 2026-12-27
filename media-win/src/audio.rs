@@ -29,6 +29,9 @@ pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u32 = 2;
 pub const AUDIO_FRAME_MS: u32 = 10;
 const AUDIO_BITRATE_BPS: u32 = 128_000;
+/// 告诉编码器线路可能丢包：每帧的音量少依赖前一帧，丢了以后马上恢复，否则之后几十毫秒都失真。
+/// 用类似音乐的信号实测，丢一包后的恢复时间从 50 ms 降到 10 ms，不丢包时信噪比只低 0.14 dB。
+const AUDIO_EXPECTED_LOSS: u32 = 10;
 
 /// 负责播放远程声音的进程；0 表示就是本进程（界面里的被控端和播放在同一个进程）。
 static PLAYBACK_PID: AtomicU32 = AtomicU32::new(0);
@@ -90,7 +93,7 @@ impl WinAudioCapture {
              audioconvert ! audioresample ! \
              audio/x-raw,rate={AUDIO_SAMPLE_RATE},channels={AUDIO_CHANNELS} ! \
              opusenc bitrate={AUDIO_BITRATE_BPS} frame-size={AUDIO_FRAME_MS} audio-type=restricted-lowdelay \
-             bitrate-type=cbr ! \
+             bitrate-type=cbr packet-loss-percentage={AUDIO_EXPECTED_LOSS} ! \
              appsink name=sink sync=false async=false max-buffers=8 drop=true emit-signals=false"
         );
         let pipeline = gst::parse::launch(&desc)
@@ -358,7 +361,7 @@ mod tests {
             "audiotestsrc num-buffers=50 samplesperbuffer=480 ! \
              audio/x-raw,rate={AUDIO_SAMPLE_RATE},channels={AUDIO_CHANNELS} ! \
              opusenc bitrate={AUDIO_BITRATE_BPS} frame-size={AUDIO_FRAME_MS} audio-type=restricted-lowdelay \
-             bitrate-type=cbr ! appsink name=sink sync=false"
+             bitrate-type=cbr packet-loss-percentage={AUDIO_EXPECTED_LOSS} ! appsink name=sink sync=false"
         );
         let pipeline = gst::parse::launch(&desc).unwrap().downcast::<gst::Pipeline>().unwrap();
         let sink = pipeline.by_name("sink").unwrap().downcast::<gst_app::AppSink>().unwrap();

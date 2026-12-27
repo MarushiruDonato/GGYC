@@ -23,7 +23,9 @@ enum { SampleRate = 48000, Channels = 2, FrameSize = 480, PacketCapacity = 400 }
     encoder = opus_encoder_create(SampleRate, Channels, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &status);
     if (!encoder || status != OPUS_OK ||
         opus_encoder_ctl(encoder, OPUS_SET_BITRATE(128000)) != OPUS_OK ||
-        opus_encoder_ctl(encoder, OPUS_SET_VBR(0)) != OPUS_OK) return nil;
+        opus_encoder_ctl(encoder, OPUS_SET_VBR(0)) != OPUS_OK ||
+        // 丢包后马上恢复，理由见 media-win/src/audio.rs 的 AUDIO_EXPECTED_LOSS
+        opus_encoder_ctl(encoder, OPUS_SET_PACKET_LOSS_PERC(10)) != OPUS_OK) return nil;
     output = handler;
     logMessage = diagnostic;
     context = ctx;
