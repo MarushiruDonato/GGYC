@@ -171,6 +171,53 @@ async fn several_controllers_share_one_host() {
     assert!(slots.is_empty());
 }
 
+/// 取消配对：正在控制的那台马上断开且不能再连，别的设备不受影响。
+#[tokio::test]
+async fn unpairing_ends_only_that_controller() {
+    let host = Hooks::new(true);
+    let lookup = MemoryLookup::new();
+    let ep = signaling(&host, &lookup).await;
+    let clients = [Hooks::new(false), Hooks::new(false)];
+    let key = |n: usize| clients[n].store.secret_key().unwrap().public();
+    for (n, client) in clients.iter().enumerate() {
+        host.store.add_device(&format!("device {n}"), key(n)).unwrap();
+        client.store.add_device("host", ep.id()).unwrap();
+    }
+    let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = server.local_addr();
+    let cancel = CancellationToken::new();
+    let slots = Arc::new(Slots::new(test_lease(&host, "Unpair")));
+    let service = serve(host.clone(), cancel.clone(), slots.clone(), Some(server), local_files(), |_| Arc::new(NoCapture));
+    let scenario = async {
+        wait_for_idle(&host).await;
+        let removed = open_as(&clients[0], ep.id(), addr, "client").await.unwrap();
+        let kept = open_as(&clients[1], ep.id(), addr, "client").await.unwrap();
+        wait_for_controllers(&host, 2).await;
+
+        // 列表一时读不出来不算取消配对
+        let list = host.store.dir().join("devices.json");
+        let saved = std::fs::read(&list).unwrap();
+        std::fs::write(&list, "{").unwrap();
+        tokio::time::sleep(UNPAIR_CHECK * 2).await;
+        assert!(removed.0.conn.close_reason().is_none() && kept.0.conn.close_reason().is_none());
+        std::fs::write(&list, saved).unwrap();
+
+        host.store.remove_devices(&[key(0)]).unwrap();
+        let why = timeout(UNPAIR_CHECK * 3, removed.0.conn.closed()).await.expect("still connected after unpairing");
+        // 带着“主动结束”的理由，对方不会自动重连
+        assert!(matches!(why, quinn::ConnectionError::ApplicationClosed(ref c) if &c.reason[..] == b"host-ended:unpaired"), "{why:?}");
+        wait_for_controllers(&host, 1).await;
+        assert!(kept.0.conn.close_reason().is_none());
+        assert!(open_as(&clients[0], ep.id(), addr, "client").await.is_none());
+        cancel.cancel();
+    };
+    let (result, ()) = timeout(Duration::from_secs(24), async { tokio::join!(service, scenario) })
+        .await
+        .expect("host loop stalled");
+    result.unwrap();
+    assert!(slots.is_empty());
+}
+
 #[tokio::test]
 async fn real_host_releases_its_lease_and_accepts_the_next_device() {
     let host = Hooks::new(true);

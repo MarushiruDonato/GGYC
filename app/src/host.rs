@@ -540,7 +540,7 @@ async fn serve(
             Arc::new(move || store.find_by_id(pid).ok().flatten().is_some())
                 as Arc<dyn Fn() -> bool + Send + Sync>
         });
-        sessions.spawn(run_session(accepted, slot, make_factory(&config), cfg, sessions_cancel.clone()));
+        sessions.spawn(run_session(accepted, slot, make_factory(&config), cfg, hooks.store().clone(), sessions_cancel.clone()));
     }
 
     sessions_cancel.cancel();
@@ -568,20 +568,55 @@ async fn serve(
     Ok(())
 }
 
+/// 等到 `peer` 被取消配对才返回，没配对就连进来的（`None`）一直等。
+///
+/// 取消配对可能发生在别的进程（界面、命令行、系统服务），所以定期看设备列表。
+/// 读不出列表不等于取消了配对，不能因此断开正在进行的控制。
+pub(crate) async fn until_unpaired(store: &Store, peer: Option<peerlink::EndpointId>) {
+    let Some(peer) = peer else { return std::future::pending().await };
+    let mut check = tokio::time::interval(UNPAIR_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut warned = false;
+    loop {
+        check.tick().await;
+        match store.find_by_id(peer) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                diag::log!("host: {} is no longer paired, disconnecting", peer.fmt_short());
+                return;
+            }
+            Err(err) if !warned => {
+                warned = true;
+                diag::warn!("host: cannot check whether {} is still paired: {err:#}", peer.fmt_short());
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+const UNPAIR_CHECK: Duration = Duration::from_secs(1);
+
 /// 服务一个控制端（或陪它做网络测试）直到断开。返回是不是因为画面起不来而需要重启代理。
 async fn run_session(
     accepted: Accepted,
     slot: SlotGuard,
     factory: Arc<dyn stream_host::VideoPipelineFactory>,
     cfg: stream_host::HostSessionConfig,
+    store: Store,
     cancel: CancellationToken,
 ) -> bool {
-    let Accepted { conn, peer, tunnel, opened, .. } = accepted;
+    let Accepted { conn, peer, tunnel, opened, peer_id, .. } = accepted;
+    let stopped = async {
+        tokio::select! {
+            _ = cancel.cancelled() => "stopped",
+            _ = until_unpaired(&store, peer_id) => "unpaired",
+        }
+    };
     let mut restart = false;
     if opened.is_probe() {
         diag::log!("host: network test requested by {peer}");
         tokio::select! {
-            _ = cancel.cancelled() => {}
+            why = stopped => conn.close(0u32.into(), &stream_proto::host_ended_reason(why)),
             res = stream_proto::probe::serve(conn.clone(), opened.tx, opened.rx) => {
                 if let Err(err) = res { diag::warn!("host: network test with {peer} ended: {err:#}"); }
             }
@@ -597,8 +632,8 @@ async fn run_session(
                 Ok(Err(err)) => diag::warn!("host: session with {peer} failed: {err:#}"),
                 Err(err) => diag::warn!("host: session task for {peer} failed: {err}"),
             },
-            _ = cancel.cancelled() => {
-                conn.close(0u32.into(), &stream_proto::host_ended_reason("stopped"));
+            why = stopped => {
+                conn.close(0u32.into(), &stream_proto::host_ended_reason(why));
                 let _ = session.await;
             }
         }
