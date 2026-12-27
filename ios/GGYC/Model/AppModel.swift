@@ -27,6 +27,7 @@ struct ProbeState: Identifiable {
 final class AppModel {
     let journal: Journal
     let session: SessionController
+    let files: FilesController
     @ObservationIgnored private let prefs: Preferences
 
     var page = Page.devices
@@ -58,11 +59,14 @@ final class AppModel {
     @ObservationIgnored private var status: Task<Void, Never>?
     @ObservationIgnored private var refreshAgain = false
     @ObservationIgnored private var diagnosed = -1
+    @ObservationIgnored private var foreground = true
+    @ObservationIgnored private var orientation: UIInterfaceOrientationMask?
 
     init(prefs: Preferences = Preferences()) {
         self.prefs = prefs
         journal = Journal()
         session = SessionController(app: journal, prefs: prefs)
+        files = FilesController(app: journal, prefs: prefs)
         settings = prefs.settings()
         journal.networkChanged = { [unowned self] in
             session.networkChanged()
@@ -79,13 +83,14 @@ final class AppModel {
         initError = ""
         await attempt({ initError = $0 }) {
             let manager = FileManager.default
-            var folder = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-                .appending(path: "Identity")
+            var folder = Storage.identity
             try manager.createDirectory(at: folder, withIntermediateDirectories: true)
             // 身份只属于这台设备，恢复到另一台上会出现两个相同的设备 ID
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try folder.setResourceValues(values)
+            Storage.relocate(from: prefs.home, to: NSHomeDirectory(), tasks: folder.appending(path: "files"))
+            prefs.home = NSHomeDirectory()
             load(try await Bridge.open(identity: folder, logs: Journal.logs))
             session.simOptions = NetworkSim.Options(try await Bridge.request(["op": "network_sims"]))
             journal.record("本机身份已加载")
@@ -96,7 +101,7 @@ final class AppModel {
     private func load(_ info: JSON) {
         selfId = info.text("id")
         devices = info.objects("devices").map {
-            Device(id: $0.text("id"), name: $0.text("name"), platform: Platform(rawValue: $0.text("platform")))
+            Device(id: $0.text("id"), name: $0.text("name"), platform: Platform(rawValue: $0.text("platform")), files: $0.bool("files"))
         }
         presets = [:]
         links = [:]
@@ -162,6 +167,13 @@ final class AppModel {
                                 return device
                             }
                         }
+                        if let known = data.object("files") {
+                            devices = devices.map {
+                                var device = $0
+                                device.files = known.bool($0.id, $0.files)
+                                return device
+                            }
+                        }
                         states = Dictionary(uniqueKeysWithValues: devices.map {
                             ($0.id, DevicePresence(rawValue: snapshot.text($0.id)) ?? .unknown)
                         })
@@ -221,6 +233,7 @@ final class AppModel {
 
     func forget(_ device: Device) {
         if session.state?.target.device == device.id { session.disconnect() }
+        files.forget(device.id)
         edit(["op": "forget", "device": device.id]) { [self] in prefs.clear(device.id) }
     }
 
@@ -324,9 +337,19 @@ final class AppModel {
         pair = nil
     }
 
+    /// 文件页盖住会话时，画面先停下，把带宽让给传输。手机上会话锁着横屏，文件页跟随设备方向。
+    func filesCovering(_ on: Bool) {
+        guard session.presented else { return }
+        if on { orientation = Orientation.mask }
+        Orientation.lock(on ? nil : orientation)
+        session.setForeground(!on && foreground, leaving: false)
+    }
+
     /// 切到聊天应用分享本机码时，给已启动的监听留一分钟。
     func setForeground(_ enabled: Bool) {
-        session.setForeground(enabled)
+        foreground = enabled
+        session.setForeground(enabled && !files.presented, leaving: !enabled)
+        files.setForeground(enabled)
         pairTimeout?.cancel()
         guard !enabled, let listener = pairing, !listener.isCancelled, pair?.local == true else { return }
         pairTimeout = Task {

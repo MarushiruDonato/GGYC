@@ -37,6 +37,8 @@ struct RootView: View {
                 .background()
             }
         }
+        .fullScreenCover(isPresented: Bindable(model.files).presented) { FilesPage(files: model.files) }
+        .onChange(of: model.files.presented) { model.filesCovering(model.files.presented) }
         .statusBarHidden(session.presented)
         .persistentSystemOverlays(session.presented ? .hidden : .automatic)
         .task(id: Watch(id: model.selfId, active: phase == .active && !session.presented && model.page != .diagnostics)) {

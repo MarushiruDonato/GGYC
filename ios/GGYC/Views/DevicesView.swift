@@ -173,6 +173,10 @@ struct DeviceDetail: View {
                         }
                     }
                     .buttonStyle(.glass).controlSize(.large)
+                    if device.files {
+                        Button { model.files.open(device) } label: { Label("文件传输", systemImage: "folder").frame(maxWidth: .infinity) }
+                            .buttonStyle(.glass).controlSize(.large).accessibilityIdentifier("open-files")
+                    }
                 }
                 .listRowInsets(EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0))
                 .listRowBackground(Color.clear).listRowSeparator(.hidden)

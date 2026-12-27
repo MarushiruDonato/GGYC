@@ -52,6 +52,8 @@ struct SessionState {
     var hud: JSON?
     var cursor: RemoteCursor?
     var cursorVisible = true
+    /// 对方能传文件。
+    var files = false
 
     var connected: Bool { phase == .playing }
     var terminal: Bool { phase == .failed || phase == .ended }

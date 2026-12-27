@@ -174,6 +174,8 @@ final class SessionController {
             if s.connected, e.has("profile"), paired != nil, NetworkSim.describe(e) == nil {
                 lastLink = LastLink(route: e.text("route"), rtt: e.number("rtt"), rounds: s.rounds)
             }
+        case "files":
+            state?.files = e.bool("supported")
         case "visible":
             state?.cursorVisible = e.bool("visible")
         case "cursor":
@@ -272,12 +274,13 @@ final class SessionController {
 
     // MARK: 前后台与画中画
 
-    func setForeground(_ enabled: Bool) {
+    /// `leaving` 为假时应用还在前台，只是被别的页面盖住了。
+    func setForeground(_ enabled: Bool, leaving: Bool = true) {
         guard foreground != enabled else { return }
         foreground = enabled
         hideTask?.cancel()
         guard let s = state else { return }
-        app.record(enabled ? "回到前台" : "进入后台")
+        app.record(enabled ? "回到前台" : leaving ? "进入后台" : "会话被盖住")
         if !enabled { router.release() }
         Bridge.action(s.id, "foreground", ["enabled": enabled])
         if enabled {
@@ -287,7 +290,7 @@ final class SessionController {
             return
         }
         // 没有声音也没有画中画时，系统很快会挂起应用。多要一点时间，短暂切走再回来不用重连
-        if background == .invalid {
+        if leaving, background == .invalid {
             background = UIApplication.shared.beginBackgroundTask { [weak self] in self?.endBackgroundTask() }
         }
         // 自动画中画稍晚才开始，等它一下再决定停不停画面

@@ -3,6 +3,7 @@ import SwiftUI
 /// 会话中的悬浮控件：边缘把手展开成工具栏，再从工具栏打开各个面板。
 struct SessionOverlay: View {
     let controller: SessionController
+    let files: FilesController
     let state: SessionState
     let router: InputRouter
     let panel: SessionPanel
@@ -60,6 +61,12 @@ struct SessionOverlay: View {
                     if monitors.count > 1 { tool("切换显示器", "rectangle.on.rectangle", "tool-monitors") { open(.monitors) } }
                     tool("远程声音", state.preset.audio ? "speaker.wave.2" : "speaker.slash", "tool-audio") { edit { $0.audio.toggle() } }
                     tool("画质", "slider.horizontal.3", "tool-quality") { open(.quality) }
+                    if state.files, let id = state.target.device {
+                        tool("文件传输", "folder", "tool-files") {
+                            open(.none)
+                            files.open(Device(id: id, name: state.target.name))
+                        }
+                    }
                     tool("性能角标 · \(state.preset.hud.title)", "gauge.with.needle", "tool-hud") { edit { $0.hud = $0.hud.next } }
                     if controller.pip?.possible == true { tool("画中画", "pip.enter", "tool-pip") { controller.togglePip() } }
                     if UIDevice.current.userInterfaceIdiom == .phone {

@@ -49,7 +49,7 @@ struct SessionScreen: View {
             if streaming {
                 // 两种状态共用这一处，面板的滚动位置才不会丢
                 if state.connected ? !typing : panel == .quality {
-                    SessionOverlay(controller: controller, state: state, router: router, panel: panel, split: split, open: open)
+                    SessionOverlay(controller: controller, files: model.files, state: state, router: router, panel: panel, split: split, open: open)
                 }
                 if state.phase == .recovering {
                     Label(state.message, systemImage: "hourglass").font(.subheadline)
@@ -92,7 +92,7 @@ struct SessionScreen: View {
                         && (state.mode == .pad || (state.mode == .direct && router.pointing)))
                 PadView(
                     router: router, settings: controller.settings, mode: state.mode,
-                    controlling: state.connected && controller.presented && [.none, .toolbar, .keys, .keyboard].contains(panel),
+                    controlling: state.connected && controller.presented && !model.files.presented && [.none, .toolbar, .keys, .keyboard].contains(panel),
                     wantsKeys: panel != .keyboard
                 ) { ring = Ring(point: $0) }
                 if let ring { ClickRing().position(ring.point).id(ring.id).allowsHitTesting(false) }
