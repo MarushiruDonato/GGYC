@@ -108,6 +108,11 @@ pub fn session_active() -> bool {
     unsafe { gg_session_active() != 0 }
 }
 
+/// 屏幕熄了就点亮，不等它亮起来。
+pub fn wake_display() {
+    unsafe { gg_wake_display() }
+}
+
 const SYNTHETIC_STRIDE: i32 = 65_536;
 
 /// 为每个显示器分配互不重叠的合成物理像素框，保持 `right - left == width`、`bottom - top == height`，
@@ -380,8 +385,6 @@ pub struct MacPipelineFactory {
 
 impl MacPipelineFactory {
     pub fn new(allow_input: bool, keep_awake: bool) -> Self {
-        // 每次会话都会新建。屏幕可能已经熄了，先点亮，不等它亮起来
-        unsafe { gg_wake_display() };
         let input = (allow_input && input_access()).then(input::Input::default);
         diag::log!(
             "mac-host: keyboard/mouse injector enabled={}",

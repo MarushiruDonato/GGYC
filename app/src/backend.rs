@@ -2665,6 +2665,18 @@ impl crate::host::HostHooks for GuiHost {
         }
         Ok(())
     }
+    #[cfg(target_os = "macos")]
+    fn unpaired_may_stay(&self) -> bool {
+        media_mac::host::desktop_active()
+    }
+    #[cfg(target_os = "macos")]
+    fn may_transfer_files(&self) -> Result<(), String> {
+        self.may_accept()?;
+        if !media_mac::host::desktop_active() {
+            return Err("对方 Mac 锁屏了，解锁后才能传文件".into());
+        }
+        Ok(())
+    }
     fn ask_allow(&self, name: String) -> crate::host::BoxFuture<bool> {
         #[cfg(target_os = "macos")]
         let view_only = !self.config().mac_allow_input;
@@ -2986,6 +2998,12 @@ impl<H: crate::host::HostHooks> crate::host::HostHooks for GenHooks<H> {
     }
     fn may_accept(&self) -> Result<(), String> {
         self.inner.may_accept()
+    }
+    fn unpaired_may_stay(&self) -> bool {
+        self.inner.unpaired_may_stay()
+    }
+    fn may_transfer_files(&self) -> Result<(), String> {
+        self.inner.may_transfer_files()
     }
     fn ask_allow(&self, name: String) -> crate::host::BoxFuture<bool> {
         self.inner.ask_allow(name)

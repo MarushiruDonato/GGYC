@@ -85,6 +85,14 @@ pub trait HostHooks: Send + Sync + 'static {
     fn may_accept(&self) -> Result<(), String> {
         Ok(())
     }
+    /// 没配对的人已经连进来后，现在还能不能留着；不能时断开。锁屏后仍能看和操作的系统上用。
+    fn unpaired_may_stay(&self) -> bool {
+        true
+    }
+    /// 已配对设备现在能不能经局域网直连传文件；`Err` 为拒绝原因（给对方看）。
+    fn may_transfer_files(&self) -> Result<(), String> {
+        self.may_accept()
+    }
     /// 弹窗问本机用户是否允许 `name` 连进来
     fn ask_allow(&self, name: String) -> BoxFuture<bool>;
     /// 已配对设备找本机用的信令端点（被控身份）
@@ -540,7 +548,7 @@ async fn serve(
             Arc::new(move || store.find_by_id(pid).ok().flatten().is_some())
                 as Arc<dyn Fn() -> bool + Send + Sync>
         });
-        sessions.spawn(run_session(accepted, slot, make_factory(&config), cfg, hooks.store().clone(), sessions_cancel.clone()));
+        sessions.spawn(run_session(accepted, slot, make_factory(&config), cfg, hooks.clone(), sessions_cancel.clone()));
     }
 
     sessions_cancel.cancel();
@@ -596,20 +604,40 @@ pub(crate) async fn until_unpaired(store: &Store, peer: Option<peerlink::Endpoin
 
 const UNPAIR_CHECK: Duration = Duration::from_secs(1);
 
+/// 等到没配对的人不能再留着（本机锁屏）才返回，已配对的一直等。第一次检查不等待：
+/// 准入之后、会话开始之前也可能刚好锁屏。
+async fn until_unpaired_must_leave(hooks: &dyn HostHooks, paired: bool) {
+    if paired {
+        return std::future::pending().await;
+    }
+    let mut check = tokio::time::interval(LOCK_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        check.tick().await;
+        if !hooks.unpaired_may_stay() {
+            diag::log!("host: this machine is locked, disconnecting the unpaired controller");
+            return;
+        }
+    }
+}
+
+const LOCK_CHECK: Duration = Duration::from_millis(250);
+
 /// 服务一个控制端（或陪它做网络测试）直到断开。返回是不是因为画面起不来而需要重启代理。
 async fn run_session(
     accepted: Accepted,
     slot: SlotGuard,
     factory: Arc<dyn stream_host::VideoPipelineFactory>,
     cfg: stream_host::HostSessionConfig,
-    store: Store,
+    hooks: Arc<dyn HostHooks>,
     cancel: CancellationToken,
 ) -> bool {
-    let Accepted { conn, peer, tunnel, opened, peer_id, .. } = accepted;
+    let Accepted { conn, peer, tunnel, opened, peer_id, paired, .. } = accepted;
     let stopped = async {
         tokio::select! {
             _ = cancel.cancelled() => "stopped",
-            _ = until_unpaired(&store, peer_id) => "unpaired",
+            _ = until_unpaired(hooks.store(), peer_id) => "unpaired",
+            _ = until_unpaired_must_leave(hooks.as_ref(), paired) => "locked",
         }
     };
     let mut restart = false;
@@ -623,6 +651,8 @@ async fn run_session(
         }
         conn.close(0u32.into(), b"probe done");
     } else {
+        #[cfg(target_os = "macos")]
+        media_mac::host::wake_display();
         let mut session = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
             stream_host::run_host_session_with(conn.clone(), opened, factory, cfg),
         ));
@@ -764,7 +794,7 @@ async fn admit_lan(
             conn.close(1u32.into(), b"not paired");
             return None;
         };
-        let refused = if files.supported() { hooks.may_accept().err() } else { Some("这台电脑暂不支持传文件".into()) };
+        let refused = if files.supported() { hooks.may_transfer_files().err() } else { Some("这台电脑暂不支持传文件".into()) };
         match hs.finish(refused.is_none(), refused.as_deref().unwrap_or_default()).await {
             Ok(()) if refused.is_none() => files.serve(conn, device, None),
             _ => {
