@@ -14,19 +14,12 @@ class DecoderSubmissionsTest {
             frames.submit(3, 300, pts + 20_000)
             assertEquals(2L, frames.output(pts + 10_000)?.frame)
             assertNull(frames.output(pts))
-            assertEquals(2, frames.timeoutMs(pts + 21_000))
             assertEquals(300L, frames.output(pts + 20_000)?.capture)
-            assertEquals(35, frames.timeoutMs(pts + 22_000))
         }
     }
 
-    @Test fun lostFinalFrameStopsFastPollingButDoesNotHideARealStall() {
-        repeat(48) { i ->
-            val pts = i * 1_000_000L
-            frames.submit(i.toLong(), 10, pts)
-            assertEquals(2, frames.timeoutMs(pts + 1_000))
-            assertEquals(35, frames.timeoutMs(pts + 500_000))
-        }
+    @Test fun framesThatNeverComeBackAreARealStall() {
+        repeat(48) { i -> frames.submit(i.toLong(), 10, i * 1_000_000L) }
         assertThrows(IllegalStateException::class.java) { frames.submit(49, 10, 49_000_000) }
         frames.clear()
         frames.submit(50, 20, 50_000_000)

@@ -41,6 +41,23 @@ class SessionActivity : ComponentActivity() {
     private var videoRect by mutableStateOf<Rect?>(null)
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
+    /** 屏幕刷新得越快，解好的画面等得越短，偶尔挤在一起的两帧也能很快错开。 */
+    private fun preferHighRefresh() {
+        window.attributes = window.attributes.apply {
+            @Suppress("DEPRECATION") val display = windowManager.defaultDisplay
+            val now = display.mode
+            preferredDisplayModeId = display.supportedModes
+                .filter { it.physicalWidth == now.physicalWidth && it.physicalHeight == now.physicalHeight }
+                .maxByOrNull { it.refreshRate }?.modeId ?: 0
+        }
+    }
+
+    /** 折叠屏展开后是另一块屏幕，刷新率要重新选。 */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        preferHighRefresh()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (session.state == null) {
@@ -48,6 +65,7 @@ class SessionActivity : ComponentActivity() {
             return
         }
         enableEdgeToEdge()
+        preferHighRefresh()
         input = session.router
         pip = isInPictureInPictureMode
         setContent {

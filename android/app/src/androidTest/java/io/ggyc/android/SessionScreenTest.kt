@@ -1,6 +1,9 @@
 package io.ggyc.android
 
 import android.graphics.Rect
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -9,6 +12,7 @@ import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.core.view.children
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.After
 import org.junit.Assert.*
@@ -46,12 +50,12 @@ class SessionScreenTest {
         compose.waitForIdle()
     }
 
-    /** [at] 周围最亮的一点有多亮。 */
+    /** [at] 周围最亮的一点有多亮。视频在窗口下面，窗口截图里那里是透明的，当作黑色。 */
     private fun brightness(at: Offset): Float {
         val pixels = compose.onRoot().captureToImage().toPixelMap()
         val x = at.x.toInt()
         val y = at.y.toInt()
-        return (x - 4..x + 12).maxOf { i -> (y - 4..y + 12).maxOf { j -> pixels[i, j].red } }
+        return (x - 4..x + 12).maxOf { i -> (y - 4..y + 12).maxOf { j -> pixels[i, j].run { red * alpha } } }
     }
 
     private fun cursor() = with(input.view) { Offset(video.left + left + input.x * width, video.top + top + input.y * height) }
@@ -71,6 +75,55 @@ class SessionScreenTest {
 
         compose.onNodeWithContentDescription("收起画质").performScrollTo().performClick()
         compose.onNodeWithText("画质与会话控制").assertDoesNotExist()
+    }
+
+    /** 画面、光标和触摸用同一套坐标，视频必须正好落在算出来的位置。 */
+    @Test fun videoFollowsZoomAndPan() {
+        show()
+        fun find(view: View): SurfaceView? = view as? SurfaceView
+            ?: (view as? ViewGroup)?.children?.firstNotNullOfOrNull(::find)
+        for (mode in ScaleMode.entries) {
+            compose.runOnIdle { input.view = input.view.copy(mode = mode, zoom = 2f, panX = 40f, panY = -25f) }
+            compose.runOnIdle {
+                val surface = checkNotNull(find(compose.activity.window.decorView))
+                val corners = floatArrayOf(0f, 0f, surface.width.toFloat(), surface.height.toFloat())
+                surface.matrix.mapPoints(corners)
+                val v = input.view
+                assertArrayEquals("$mode", floatArrayOf(v.left, v.top, v.left + v.width, v.top + v.height), corners, 1f)
+            }
+        }
+    }
+
+    @Test fun badgeSaysWhenTheNetworkIsSimulated() {
+        fun hud(sim: String?, limit: Int?) = obj("rtt" to 61.0, "finalLoss" to 0.0, "sim" to sim, "limit" to limit)
+        state = state.copy(hud = hud(null, null), preset = Preset(hud = HudStyle.Compact))
+        show()
+        compose.onNodeWithText("模拟", substring = true).assertDoesNotExist()
+        compose.runOnIdle { state = state.copy(hud = hud(null, 20_000)) }
+        compose.onNodeWithText("模拟 · ", substring = true).assertIsDisplayed()
+        compose.runOnIdle { state = state.copy(hud = hud("手机网络", 20_000), preset = Preset(hud = HudStyle.Detail)) }
+        compose.onNodeWithText("手机网络 · 限 20 Mbps").assertIsDisplayed()
+        compose.onNodeWithText("RTT（模拟）").assertIsDisplayed()
+    }
+
+    /** 选项来自原生端，点了以后留到下一次连接。 */
+    @Test fun simulatedNetworkIsPickedInTheQualityPanel() {
+        show()
+        try {
+            compose.onNodeWithContentDescription("会话工具栏").performClick()
+            compose.onNodeWithContentDescription("画质").performScrollTo().performClick()
+            compose.onNodeWithText("模拟网络（测试）").performScrollTo().performClick()
+            compose.onNodeWithText("拥挤 Wi-Fi").performScrollTo().performClick()
+            compose.onNodeWithText("先排队").assertDoesNotExist()
+            compose.onNodeWithText("3").performScrollTo().performClick()
+            compose.onNodeWithText("先排队").performScrollTo().performClick()
+            compose.runOnIdle { assertEquals(NetworkSim(2, 20, 20, 3000, true), session.networkSim) }
+            compose.onNodeWithText("拥挤 Wi-Fi · 限 3 Mbps").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("100 ms").performScrollTo().performClick()
+            compose.runOnIdle { assertEquals("改了延迟就不再是现成的网络", NetworkSim(0, 100, 20, 3000, true), session.networkSim) }
+        } finally {
+            compose.runOnIdle { session.simulate(NetworkSim()) }
+        }
     }
 
     @Test fun directModeShowsTheTouchInsteadOfTheCursor() {

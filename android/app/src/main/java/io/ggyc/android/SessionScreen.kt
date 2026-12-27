@@ -1,11 +1,8 @@
 package io.ggyc.android
 
-import android.graphics.Matrix
 import android.graphics.Rect
-import android.graphics.RectF
-import android.graphics.SurfaceTexture
-import android.view.Surface
-import android.view.TextureView
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -135,30 +132,25 @@ private fun VideoPane(
         if (!state.terminal) {
             AndroidView(
                 factory = { ctx ->
-                    TextureView(ctx).apply {
-                        isOpaque = false
-                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            private lateinit var output: Surface
-                            override fun onSurfaceTextureAvailable(texture: SurfaceTexture, w: Int, h: Int) {
-                                output = Surface(texture)
-                                controller.attach(output)
-                            }
-                            override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, w: Int, h: Int) = Unit
-                            override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
-                            override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
-                                controller.detach(output, texture)
-                                return false
-                            }
-                        }
+                    // 画面直接交给系统合成。TextureView 要先画进应用窗口，会多等一次刷新
+                    SurfaceView(ctx).apply {
+                        pivotX = 0f
+                        pivotY = 0f
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) = controller.attach(holder.surface)
+                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) = Unit
+                            override fun surfaceDestroyed(holder: SurfaceHolder) = controller.detach(holder.surface)
+                        })
                     }
                 },
                 modifier = Modifier.fillMaxSize(),
                 update = { view ->
                     val v = if (pip) input.view.copy(mode = ScaleMode.Fit, zoom = 1f, panX = 0f, panY = 0f, minimumFitWidth = 0f)
                         else input.view
-                    val from = RectF(0f, 0f, v.screenW, v.screenH)
-                    val to = RectF(v.left, v.top, v.left + v.width, v.top + v.height)
-                    view.setTransform(Matrix().apply { setRectToRect(from, to, Matrix.ScaleToFit.FILL) })
+                    view.scaleX = v.width / v.screenW
+                    view.scaleY = v.height / v.screenH
+                    view.translationX = v.left
+                    view.translationY = v.top
                 },
             )
         }

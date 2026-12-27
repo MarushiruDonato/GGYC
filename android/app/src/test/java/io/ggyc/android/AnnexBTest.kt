@@ -52,6 +52,38 @@ class AnnexBTest {
         assertEquals(1910 to 1084, size("677a0028bdd2484a4909492130886924252484a490949212924252484a490949212924252484a4909492129215191a6501e0111b25a0", false))
     }
 
+    private fun srgb(units: String, hevc: Boolean): String {
+        val bytes = units.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val frame = ByteBuffer.allocateDirect(bytes.size + 2).apply { put(9); put(9); put(bytes); flip(); position(2) }
+        AnnexB.markSrgb(frame, hevc)
+        assertEquals("位置不能动", 2 to bytes.size + 2, frame.position() to frame.limit())
+        assertEquals("前面的内容不能动", 9 to 9, frame.get(0).toInt() to frame.get(1).toInt())
+        return (2 until frame.limit()).joinToString("") { "%02x".format(frame.get(it)) }
+    }
+
+    /** SPS 取自 AMD 硬件编码器，期望值用 ffprobe 核对过。标的是 BT.709（1-1-1），只有传输曲线变成 13。 */
+    @Test fun bt709TransferIsRelabelledAsSrgb() {
+        val pps = "0000000168ce0f2c80"
+        val idr = "0000016588010101010101"
+        assertEquals(
+            "0000000167420434da00f0010fbff0001000142021a028000003000800000303c478442350$pps$idr",
+            srgb("0000000167420434da00f0010fbff00010001420202028000003000800000303c478442350$pps$idr", false),
+        )
+        assertEquals(
+            "0000000140010c0000000142010101" + "6000000300b0000003000003009ca001e020021c5cb92429592e3ff000100016a021a02080000003008000001e62",
+            srgb("0000000140010c0000000142010101" + "6000000300b0000003000003009ca001e020021c5cb92429592e3ff000100016a020202080000003008000001e62", true),
+        )
+    }
+
+    @Test fun streamsWithoutBt709MarksStayAsTheyAre() {
+        // 没写颜色；图像数据里碰巧有一样的内容；另一种编码的参数
+        val plain = "0000000167640028ac0000000168ce0f2c800000016588808080808080"
+        assertEquals(plain, srgb(plain, false))
+        val other = "0000000142010101808080"
+        assertEquals(other, srgb(other, false))
+        for (short in listOf("", "000001", "00000167")) assertEquals(short, srgb(short, false))
+    }
+
     @Test fun brokenParameterSetsHaveNoSize() {
         assertNull(AnnexB.size(emptyList(), false))
         assertNull(size("6764", false))

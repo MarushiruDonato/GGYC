@@ -2,7 +2,6 @@ package io.ggyc.android
 
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.SurfaceTexture
 import android.os.SystemClock
 import android.util.Base64
 import android.view.Surface
@@ -11,6 +10,8 @@ import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 
 internal enum class Phase(val title: String) {
     Connecting("连接中"), Playing("会话中"), Recovering("恢复画面中"),
@@ -59,6 +60,8 @@ internal class SessionController(private val app: GgycApp) {
     private var idleCheck: Job? = null
     private var watchdog: Job? = null
     private var surface: Surface? by mutableStateOf(null)
+    /** 各个 Surface 上最近一次的解码。退出后马上重进时，新页面的画面会先接上，旧的才收回。 */
+    private val decoding = mutableMapOf<Surface, Future<*>>()
     val inBackground get() = surface == null && state?.linked == true
     lateinit var handle: HandlePosition
         private set
@@ -89,12 +92,12 @@ internal class SessionController(private val app: GgycApp) {
 
     var state by mutableStateOf<SessionState?>(null)
         private set
-    var settings by mutableStateOf(app.prefs.settings())
-        private set
-
     /** 测试用，不保存：重启应用后恢复为不模拟。 */
     var networkSim by mutableStateOf(NetworkSim())
         private set
+    var settings by mutableStateOf(app.prefs.settings())
+        private set
+
     // 同步即时操控偏好。后台会话保留自己的方向、画面模式及连接预设。
     fun updateGestures(value: Settings) {
         if (state == null) return
@@ -275,7 +278,7 @@ internal class SessionController(private val app: GgycApp) {
         val token = ++videoToken
         Bridge.action(s.id, "surface", "enabled" to true)
         waitForFrame()
-        videoThread.execute {
+        decoding[out] = videoThread.submit {
             try {
                 VideoDecoder(s.id, out, settings.hardwareVideo, { token == videoToken }, preparing = {
                     val now = state
@@ -331,7 +334,8 @@ internal class SessionController(private val app: GgycApp) {
         startVideo()
     }
 
-    fun detach(out: Surface, texture: SurfaceTexture) {
+    /** 返回后系统就收回 [out]，所以要等用它的解码器停下。解码线程不会反过来等主线程，设上限只防厂商解码器卡住。 */
+    fun detach(out: Surface) {
         if (surface === out) {
             surface = null
             videoToken++
@@ -341,7 +345,7 @@ internal class SessionController(private val app: GgycApp) {
                 if (it.connected) state = it.copy(phase = Phase.Recovering, message = "正在恢复画面…")
             }
         }
-        videoThread.execute { out.release(); texture.release() }
+        decoding.remove(out)?.let { runCatching { it.get(300, TimeUnit.MILLISECONDS) } }
     }
 
     fun setForeground(enabled: Boolean) {
@@ -379,10 +383,6 @@ internal class SessionController(private val app: GgycApp) {
         Bridge.action(s.id, "monitor", "index" to index)
     }
 
-    /** picked：用户点的是分辨率，和记着的一样也要告诉原生端，因为实际可能正临时降了档。 */
-    fun change(preset: Preset, picked: Boolean = false) {
-        val s = state ?: return
-        state = s.copy(preset = preset)
     /** 会话中立即生效，没有会话时留给之后的连接。 */
     fun simulate(sim: NetworkSim) {
         networkSim = sim
@@ -391,6 +391,10 @@ internal class SessionController(private val app: GgycApp) {
         }
     }
 
+    /** picked：用户点的是分辨率，和记着的一样也要告诉原生端，因为实际可能正临时降了档。 */
+    fun change(preset: Preset, picked: Boolean = false) {
+        val s = state ?: return
+        state = s.copy(preset = preset)
         if (picked || preset.copy(hud = s.preset.hud) != s.preset) {
             Bridge.action(s.id, "preset", "preset" to preset.toJson(), "picked" to picked)
         }
