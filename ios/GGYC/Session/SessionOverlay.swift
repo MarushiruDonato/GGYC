@@ -199,6 +199,7 @@ struct SessionOverlay: View {
                 }
                 Picking("画面缩放", Binding { router.view.mode } set: { router.view = router.view.resetZoom($0) })
                 Picking("性能角标", Binding { state.preset.hud } set: { value in edit { $0.hud = value } })
+                NetworkSimPanel(controller)
                 if controls {
                     Button { router.release() } label: { Label("释放全部按键", systemImage: "arrow.counterclockwise").frame(maxWidth: .infinity) }
                         .buttonStyle(.glass)

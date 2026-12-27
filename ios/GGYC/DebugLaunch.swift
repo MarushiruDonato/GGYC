@@ -4,6 +4,7 @@ import SwiftUI
 /// 联调用的启动参数，只在调试版里有：
 /// `-page devices|connect|diagnostics|settings`、`-connect 地址`、`-mode pad|direct|watch`、
 /// `-panel toolbar|keyboard|keys|quality|mode|monitors|disconnect`、`-codec h264|hevc`、`-portrait YES`、`-pair 配对码`、`-type 要输入的文字`、
+/// `-sim 序号` 模拟第几种网络并限速 50 Mbps。
 /// `-device 1` 选中第一台已配对设备，`-open YES` 再直接连接它。`-pip YES` 连上几秒后打开画中画。
 enum DebugLaunch {
     private static func text(_ key: String) -> String? { UserDefaults.standard.string(forKey: key) }
@@ -19,6 +20,11 @@ enum DebugLaunch {
         if text("device") != nil, let device = model.devices.first {
             model.selected = device.id
             if UserDefaults.standard.bool(forKey: "open") { model.connect(Target(name: device.name, kind: .device(device.id))) }
+        }
+        if let index = text("sim").flatMap({ Int($0) }), model.session.simOptions.presets.indices.contains(index) {
+            var sim = NetworkSim(limit: 50_000)
+            sim.use(index, of: model.session.simOptions.presets)
+            model.session.simulate(sim)
         }
         guard let addr = text("connect") else { return }
         if let codec = text("codec").flatMap(VideoCodec.init) {

@@ -5,6 +5,10 @@ import UIKit
 @Observable
 final class SessionController {
     private(set) var state: SessionState?
+    /// 测试用，不保存：重启应用后恢复为不模拟。
+    private(set) var networkSim = NetworkSim()
+    /// 初始化之后才有。
+    var simOptions = NetworkSim.Options()
     private(set) var settings: Settings
     private(set) var router = InputRouter(sensitivity: 1) { _, _, _ in false }
     private(set) var output = VideoOutput()
@@ -123,6 +127,7 @@ final class SessionController {
                 let outcome = try await Bridge.run([
                     "kind": "connect", "target": current.target.json, "name": self.settings.name,
                     "control": current.mode != .watch, "preset": current.preset.json, "codecs": VideoDecoder.supported,
+                    "sim": self.networkSim.json,
                 ], started: { id in
                     self.state?.id = id
                     Bridge.action(id, "foreground", ["enabled": self.foreground])
@@ -165,7 +170,8 @@ final class SessionController {
             waitForFrame()
         case "hud":
             state?.hud = e
-            if s.connected, e.has("profile"), paired != nil {
+            // “上次线路”会存下来，不能把模拟的延迟当成真的
+            if s.connected, e.has("profile"), paired != nil, NetworkSim.describe(e) == nil {
                 lastLink = LastLink(route: e.text("route"), rtt: e.number("rtt"), rounds: s.rounds)
             }
         case "visible":
@@ -364,6 +370,13 @@ final class SessionController {
         guard let s = state else { return }
         router.release()
         Bridge.action(s.id, "monitor", ["index": index])
+    }
+
+    /// 会话中立即生效，没有会话时留给之后的连接。
+    func simulate(_ sim: NetworkSim) {
+        networkSim = sim
+        guard let s = state, !s.terminal, s.id != 0 else { return }
+        if !Bridge.action(s.id, "network_sim", ["sim": sim.json]) { app.record("模拟网络没有生效") }
     }
 
     /// `picked`：用户点的是分辨率，和记着的一样也要告诉原生端，因为实际可能正临时降了档。

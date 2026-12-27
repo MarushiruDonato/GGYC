@@ -87,6 +87,7 @@ final class AppModel {
             values.isExcludedFromBackup = true
             try folder.setResourceValues(values)
             load(try await Bridge.open(identity: folder, logs: Journal.logs))
+            session.simOptions = NetworkSim.Options(try await Bridge.request(["op": "network_sims"]))
             journal.record("本机身份已加载")
         }
         checkPresence()

@@ -64,6 +64,7 @@ struct SettingsView: View {
                     Toggle("会话中保持常亮", isOn: bind(\.stayAwake))
                     Toggle("切到其他应用时自动画中画", isOn: bind(\.autoPip))
                 }
+                Section { NetworkSimPanel(model.session) }
                 Section {
                     Picking(title: "无操作自动断开", values: [0, 5, 15, 30, 60], value: bind(\.idleMinutes)) { $0 == 0 ? "关闭" : "\($0) 分" }
                     ForEach(model.devices) { device in

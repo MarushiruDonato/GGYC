@@ -47,13 +47,16 @@ struct SessionScreen: View {
                 }
             }
             if streaming {
-                if state.connected, !typing {
+                // 两种状态共用这一处，面板的滚动位置才不会丢
+                if state.connected ? !typing : panel == .quality {
                     SessionOverlay(controller: controller, state: state, router: router, panel: panel, split: split, open: open)
                 }
                 if state.phase == .recovering {
                     Label(state.message, systemImage: "hourglass").font(.subheadline)
                         .padding(.horizontal, 18).padding(.vertical, 12).glassEffect(.regular, in: .capsule)
                         .accessibilityIdentifier("recovering")
+                        // 面板在竖屏占下半边，提示让到上面
+                        .frame(maxHeight: .infinity, alignment: panel == .quality ? .top : .center).padding(.vertical, 24)
                 }
             } else {
                 ConnectionPage(controller: controller, state: state)
@@ -63,8 +66,8 @@ struct SessionScreen: View {
         .defersSystemGestures(on: controller.presented ? .all : [])
         .onChange(of: state.id) { open(.none) }
         .onChange(of: state.phase) {
-            // 短暂重建画面时留着键盘。新会话和结束会话都收起。
-            if !state.connected, !(state.phase == .recovering && typing) { open(.none) }
+            // 短暂重建画面时留着键盘。改分辨率、编码时也会重建，画质面板由用户自己收起。新会话和结束会话都收起。
+            if !state.connected, !(state.phase == .recovering && (typing || panel == .quality)) { open(.none) }
             #if DEBUG
             if state.connected, let panel = DebugLaunch.panel { open(panel) }
             #endif

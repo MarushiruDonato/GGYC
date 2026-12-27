@@ -46,17 +46,20 @@ struct HudView: View {
         let rtt = data.number("rtt").metric(" ms")
         let profile = data.object("profile")
         let label = profile.map { "\($0.int("height").resolution) \($0.int("fps")) fps \($0.text("codec").uppercased())" } ?? state.preset.label
+        // 正在模拟网络时要标明，免得把模拟的延迟、丢包当成真的
+        let simulated = NetworkSim.describe(data), mark = simulated == nil ? "" : "（模拟）"
         if state.preset.hud == .compact {
-            Text("\(label) · \(rtt) · \(loss.metric("%", digits: 2))").font(.caption2.monospacedDigit()).foregroundStyle(ink)
+            Text("\(simulated == nil ? "" : "模拟 · ")\(label) · \(rtt) · \(loss.metric("%", digits: 2))").font(.caption2.monospacedDigit()).foregroundStyle(ink)
         } else {
             VStack(alignment: .leading, spacing: 2) {
                 Text("\(state.route) · \(label)").font(.caption.bold()).foregroundStyle(.white)
                 line("时长", data.int("time").durationText)
                 line("采集至解码", data.number("endToEnd").metric(" ms"))
-                line("RTT", rtt)
+                if let simulated { line("模拟网络", simulated, .warning) }
+                line("RTT\(mark)", rtt)
                 line("采 / 编 / 解", ["capture", "encode", "decode"].map { data.number($0).metric() }.joined(separator: " / ") + " ms")
                 line("接收 / 帧率", data.number("rx").metric(" Mbps") + " / " + data.number("fps").metric(" fps", digits: 0))
-                line("丢包 / 补发后", data.number("loss").metric("%", digits: 2) + " / " + loss.metric("%", digits: 2), ink)
+                line("丢包 / 补发后\(mark)", data.number("loss").metric("%", digits: 2) + " / " + loss.metric("%", digits: 2), ink)
                 history(data.raw["history"] as? [[Any]] ?? [])
             }
             .frame(width: 214)
