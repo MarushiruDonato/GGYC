@@ -38,6 +38,11 @@ targets:
           UIColorName: Canvas
         # 播放远程电脑的声音、画中画时，切到其他应用仍保持会话
         UIBackgroundModes: [audio]
+        # 传文件时切到后台接着传
+        BGTaskSchedulerPermittedIdentifiers: ["$(PRODUCT_BUNDLE_IDENTIFIER).files.*"]
+        # 收到的文件显示在系统的「文件」里
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         UIApplicationSupportsIndirectInputEvents: true
         CADisableMinimumFrameDurationOnPhone: true
         NSLocalNetworkUsageDescription: 用来发现并直接连接同一局域网里的电脑。

@@ -203,6 +203,8 @@ struct Device: Identifiable, Equatable {
     let id: String
     let name: String
     var platform: Platform?
+    /// 对方能传文件。
+    var files = false
     var controllerOnly: Bool { platform?.controllerOnly == true }
 }
 

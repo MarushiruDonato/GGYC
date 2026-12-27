@@ -30,6 +30,7 @@ nonisolated struct JSON: @unchecked Sendable {
 
     func number(_ key: String) -> Double? { (raw[key] as? NSNumber)?.doubleValue }
     func int(_ key: String, _ fallback: Int = 0) -> Int { (raw[key] as? NSNumber)?.intValue ?? fallback }
+    func long(_ key: String) -> Int64 { (raw[key] as? NSNumber)?.int64Value ?? 0 }
     func bool(_ key: String, _ fallback: Bool = false) -> Bool { (raw[key] as? NSNumber)?.boolValue ?? fallback }
     func object(_ key: String) -> JSON? { (raw[key] as? [String: Any]).map(JSON.init) }
     func objects(_ key: String) -> [JSON] { (raw[key] as? [[String: Any]] ?? []).map(JSON.init) }

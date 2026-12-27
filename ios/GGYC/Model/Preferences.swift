@@ -49,7 +49,26 @@ struct Preferences {
         data.set(JSON.encode(["route": link.route, "rtt": link.rtt ?? NSNull(), "rounds": link.rounds]), forKey: "last/\(id)")
     }
 
+    /// 收藏的文件夹。远端的按设备记，`id` 为空是本机的。本机的只存应用文件夹里的相对位置，更新应用后绝对路径会变。
+    func favorites(_ id: String?) -> [String] {
+        let saved = data.stringArray(forKey: id.map { "favorites/\($0)" } ?? "favorites") ?? []
+        return id == nil ? saved.map { Storage.root + $0 } : saved
+    }
+    func saveFavorites(_ id: String?, _ paths: [String]) {
+        data.set(id == nil ? paths.map { String($0.dropFirst(Storage.root.count)) } : paths, forKey: id.map { "favorites/\($0)" } ?? "favorites")
+    }
+
+    func columns(_ side: Side) -> [Double]? { data.array(forKey: "columns/\(side.rawValue)") as? [Double] }
+    func saveColumns(_ side: Side, _ widths: [Double]) { data.set(widths, forKey: "columns/\(side.rawValue)") }
+
+    /// 应用文件夹上次所在的位置。
+    var home: String {
+        get { data.string(forKey: "home") ?? "" }
+        nonmutating set { data.set(newValue, forKey: "home") }
+    }
+
     func clear(_ id: String) {
+        data.removeObject(forKey: "favorites/\(id)")
         data.removeObject(forKey: "preset/\(id)")
         data.removeObject(forKey: "last/\(id)")
     }
