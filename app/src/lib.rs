@@ -978,7 +978,7 @@ fn run_host_command(cmd: Command) -> Result<()> {
                         Arc::new(move || check_store.find_by_id(pid).ok().flatten().is_some())
                             as Arc<dyn Fn() -> bool + Send + Sync>
                     });
-                    let quit = quit.clone();
+                    let (quit, store) = (quit.clone(), lan_store.clone());
                     sessions.spawn(async move {
                         // Ctrl+C 时先关闭连接，让会话正常拆除管线后再退出
                         let session_conn = conn.clone();
@@ -989,10 +989,16 @@ fn run_host_command(cmd: Command) -> Result<()> {
                             }
                             stream_host::run_host_session_with(session_conn, opened, session_factory, session_cfg).await
                         });
+                        let stopped = async {
+                            tokio::select! {
+                                _ = quit.cancelled() => "exit",
+                                _ = host::until_unpaired(&store, peer_id) => "unpaired",
+                            }
+                        };
                         let res = tokio::select! {
                             res = &mut session => res,
-                            _ = quit.cancelled() => {
-                                conn.close(0u32.into(), &stream_proto::host_ended_reason("exit"));
+                            why = stopped => {
+                                conn.close(0u32.into(), &stream_proto::host_ended_reason(why));
                                 session.await
                             }
                         };
