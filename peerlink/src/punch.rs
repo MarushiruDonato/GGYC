@@ -1818,11 +1818,23 @@ async fn stun_probe(socket: &UdpSocket) -> Result<Seen> {
             None => diag::log!("stun: {server} no response"),
         }
     }
-    let seen: Vec<SocketAddrV4> = answers.into_iter().flatten().collect();
+    let answered = pending.iter().zip(answers).filter_map(|((server, _, _), answer)| Some((*server, answer?)));
+    let seen = without_proxied(answered.collect());
     if seen.len() < 2 {
         bail!("探测不到本机的公网地址：UDP 可能被屏蔽（{} 个 STUN 服务器只有 {} 个有回应）", pending.len(), seen.len());
     }
     Seen::from_answers(&seen).context("探测不到本机的公网地址")
+}
+
+/// 去掉经代理转发的回应。代理软件开着虚拟网卡时会把一些域名解析成 198.18.0.0/15 里的假地址，
+/// 再用自己的套接字转发：看到的公网端口是代理的，和本套接字的不同，端口固定的网络会被误判成不固定。
+/// 真实服务器的回应不够用时仍全部留下。
+fn without_proxied(answers: Vec<(SocketAddr, SocketAddrV4)>) -> Vec<SocketAddrV4> {
+    let proxied = |server: &SocketAddr| {
+        matches!(server.ip(), std::net::IpAddr::V4(ip) if ip.octets()[0] == 198 && ip.octets()[1] & 0xfe == 18)
+    };
+    let enough = answers.iter().filter(|(server, _)| !proxied(server)).count() >= 2;
+    answers.into_iter().filter(|(server, _)| !enough || !proxied(server)).map(|(_, seen)| seen).collect()
 }
 
 fn parse_mapped_address(data: &[u8]) -> Option<SocketAddrV4> {
@@ -1963,6 +1975,20 @@ mod tests {
         assert_eq!((seen.ip, seen.other_ips), (Ipv4Addr::new(203, 0, 113, 7), vec![Ipv4Addr::new(198, 51, 100, 9)]));
         assert_eq!(classify(&seen.ports), NatKind::Fixed);
         assert_eq!(Seen::from_answers(&[]), None);
+    }
+
+    #[test]
+    fn stun_answers_through_a_proxy_do_not_make_the_nat_look_symmetric() {
+        let answer = |server: &str, port| -> (SocketAddr, SocketAddrV4) {
+            (server.parse().unwrap(), SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), port))
+        };
+        let ports = |answers| without_proxied(answers).iter().map(|a| a.port()).collect::<Vec<_>>();
+        let (a, b) = (answer("192.0.2.1:3478", 34764), answer("192.0.2.2:3478", 34764));
+        assert_eq!(ports(vec![a, answer("198.18.0.9:3478", 34767), b]), [34764, 34764]);
+        assert_eq!(ports(vec![a, answer("198.19.0.9:3478", 34767), b]), [34764, 34764]);
+        // 198.17、198.20 是普通地址；真实的不到两个时，有多少用多少
+        assert_eq!(ports(vec![a, answer("198.17.0.9:3478", 1), answer("198.20.0.9:3478", 2)]), [34764, 1, 2]);
+        assert_eq!(ports(vec![a, answer("198.18.0.9:3478", 34767)]), [34764, 34767]);
     }
 
     /// 旧版发来的消息没有新字段；发给旧版的消息里，它认识的字段都还在。
