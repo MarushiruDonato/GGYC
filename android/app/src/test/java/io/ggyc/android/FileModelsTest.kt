@@ -34,6 +34,28 @@ class FileModelsTest {
         assertTrue(WindowsPaths.same("D:\\Work", "d:\\work"))
     }
 
+    /** 从 Mac 下载曾经用反斜杠拼路径，对方报文件不存在。 */
+    @Test
+    fun remotePathsFollowTheOtherComputer() {
+        val paths: PathStyle = RemotePaths
+        assertEquals("/Users/a/Desktop", paths.normalize(" /Users/a//Desktop/ "))
+        assertEquals("/Users/a/x.wav", paths.join("/Users/a", "x.wav"))
+        assertEquals("/a", paths.join("/", "a"))
+        assertEquals(listOf(Crumb("/", "/"), Crumb("Users", "/Users"), Crumb("a", "/Users/a")), paths.crumbs("/Users/a"))
+        assertEquals("/Users", paths.parent("/Users/a"))
+        assertNull(paths.parent("/"))
+        assertFalse(paths.same("/Users/a", "/Users/A"))
+        assertEquals("/new/a", paths.relocate("/old/a", "/old", "/new"))
+        assertNull(paths.relocate("/old\\a", "/old", "/new"))
+
+        assertEquals("D:\\a", paths.normalize("D:/a"))
+        assertEquals("D:\\a\\b", paths.join("D:\\a", "b"))
+        assertEquals("D:\\", paths.parent("D:\\a"))
+        assertEquals("", paths.parent("D:\\"))
+        assertTrue(paths.same("D:\\Work", "d:\\work"))
+        assertEquals("D:\\new\\a", paths.relocate("D:\\old\\a", "D:\\old", "D:\\new"))
+    }
+
     @Test
     fun phonePathsStayInsideTheStorage() {
         val download = "/storage/emulated/0/Download"

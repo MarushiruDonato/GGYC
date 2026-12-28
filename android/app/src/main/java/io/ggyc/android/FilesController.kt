@@ -109,7 +109,7 @@ internal class FilesController(private val app: GgycApp) {
 
     fun pane(side: Side) = if (side == Side.Remote) remote else local
     fun other(side: Side) = pane(if (side == Side.Remote) Side.Local else Side.Remote)
-    fun paths(side: Side): PathStyle = if (side == Side.Remote) WindowsPaths else localPaths
+    fun paths(side: Side): PathStyle = if (side == Side.Remote) RemotePaths else localPaths
     fun places(side: Side) = if (side == Side.Remote) remotePlaces else localPlaces
     fun favorites(side: Side) = favorites[side].orEmpty()
 
@@ -226,7 +226,7 @@ internal class FilesController(private val app: GgycApp) {
             remotePlaces = known.optJSONArray("places").objects().map { Place(it.getString("label"), it.getString("path")) }
             if (link == FileLink.Connected && was != link) {
                 val path = remote.path
-                if (path == null) go(Side.Remote, WindowsPaths.normalize(known.text("home")), remember = false) else refresh(Side.Remote)
+                if (path == null) go(Side.Remote, RemotePaths.normalize(known.text("home")), remember = false) else refresh(Side.Remote)
             }
         }
         state.optJSONArray("notices").strings().lastOrNull()?.let(::say)

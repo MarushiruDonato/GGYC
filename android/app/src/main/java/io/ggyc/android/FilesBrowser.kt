@@ -341,7 +341,8 @@ private fun PlacesMenu(files: FilesController, side: Side, open: Boolean, close:
             HorizontalDivider(Modifier.padding(vertical = 6.dp), color = palette.line)
         }
         MenuTitle("常用位置")
-        if (side == Side.Remote) row(WindowsPaths.COMPUTER, "", false)
+        // Mac 没有盘符
+        if (side == Side.Remote && files.remotePlaces.any { WindowsPaths.isDrive(it.path) }) row(WindowsPaths.COMPUTER, "", false)
         files.places(side).forEach { row(it.label, it.path, false) }
     }
 }
