@@ -15,23 +15,33 @@
     <symbol id="github" viewBox="0 0 24 24">
       <path fill="currentColor" stroke="none" d="M12 .8a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.55v-2.14c-3.21.7-3.89-1.36-3.89-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.72.08-.7.08-.7 1.16.09 1.77 1.2 1.77 1.2 1.02 1.76 2.68 1.25 3.34.96.1-.74.4-1.25.73-1.54-2.56-.29-5.25-1.28-5.25-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.47.11-3.06 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.76 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.59.23 2.77.12 3.06a4.48 4.48 0 0 1 1.18 3.1c0 4.42-2.7 5.39-5.27 5.68.42.37.78 1.07.78 2.15v3.12c0 .3.21.66.79.55A11.5 11.5 0 0 0 12 .8Z"/>
     </symbol>
+    <symbol id="windows" viewBox="0 0 24 24">
+      <path fill="currentColor" stroke="none" d="M1 1h10.2v10.2H1zm11.8 0H23v10.2H12.8zM1 12.8h10.2V23H1zm11.8 0H23V23H12.8z"/>
+    </symbol>
     <symbol id="arrow-out" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
     <symbol id="monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10"/></symbol>
     <symbol id="phone-icon" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></symbol>
     <symbol id="cursor" viewBox="0 0 24 24"><path d="m3 3 7 18 3-8 8-3L3 3Zm10 10 7 7"/></symbol>
     <symbol id="view" viewBox="0 0 24 24"><path d="M2 12q10-16 20 0-10 16-20 0Z"/><circle cx="12" cy="12" r="3"/></symbol>
     <symbol id="close" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7"/></symbol>
+    <symbol id="minus" viewBox="0 0 24 24"><path d="M6 12h12"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8m0-4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16m0 4v-4h-4"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></symbol>
+    <symbol id="transfer" viewBox="0 0 24 24"><path d="M4 8h14m-4-4 4 4-4 4M20 16H6m4-4-4 4 4 4"/></symbol>
   </svg>
 
   <header class="header">
     <div class="wrap bar">
       <a class="brand" href="#top" aria-label="GG远程首页">
-        <img src="./assets/logo.svg" alt="" width="46" height="39">
-        <span>GG远程</span>
+        <img src="./assets/logo.svg" alt="" width="40" height="34">
+        <span class="brand-word">GG远程</span>
       </a>
       <nav aria-label="页面导航" id="main-nav">
+        <a href="#features">亮点</a>
         <a href="#scenes">使用场景</a>
-        <a href="#streaming">串流优化</a>
         <a href="#guide">快速上手</a>
         <a href="#download">下载</a>
         <a href="https://github.com/MarushiruDonato/GGYC/releases">更新日志<svg class="icon" aria-hidden="true"><use href="#arrow-out"/></svg></a>
@@ -47,212 +57,368 @@
 
   <main>
     <section class="hero" aria-labelledby="product">
+      <div class="hero-bg" aria-hidden="true">
+        <div class="hero-sky"></div>
+        <div class="hero-bay"></div>
+      </div>
       <div class="wrap hero-layout">
         <div class="intro">
-          <h1 id="product"><span>GG</span>远程<img class="pointer pixel" src="./assets/pointer.png" alt="" width="72" height="64"></h1>
-          <p class="subtitle">远程桌面与局域网游戏串流</p>
-          <p class="description">连接公司和家里的电脑，也能在局域网玩游戏。<br>免登录，画面和文件在设备间直接传输。</p>
+          <p class="eyebrow">
+            <span class="px-dot px-emerald" aria-hidden="true"></span>
+            免费开源 · P2P 点对点直连 · 免登录
+          </p>
+          <h1 id="product">
+            <span class="gg">GG</span>远程<img class="pointer pixel" src="./assets/pointer.png" alt="" width="72" height="64">
+          </h1>
+          <p class="subtitle">低延迟远程桌面与局域网游戏串流</p>
+          <p class="description">连接公司和家里的电脑，也能在局域网里玩游戏。<br>画面、声音、键鼠与文件在两台设备之间直接传输，不经过媒体中继。</p>
           <div class="actions">
             <a class="button primary" href="https://github.com/MarushiruDonato/GGYC/releases/latest">
-              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-                <path fill="currentColor" stroke="none" d="M1 1h10.2v10.2H1zm11.8 0H23v10.2H12.8zM1 12.8h10.2V23H1zm11.8 0H23V23H12.8z"/>
-              </svg>
+              <svg class="icon" aria-hidden="true"><use href="#windows"/></svg>
               下载 Windows 版
             </a>
             <a class="button secondary" href="https://github.com/MarushiruDonato/GGYC/releases/latest">
               <svg class="icon" aria-hidden="true"><use href="#phone-icon"/></svg>
-              Android 版
+              Android 预览版
             </a>
           </div>
-          <p class="version">免费开源 <b aria-hidden="true">·</b> Windows 10 / 11 <b aria-hidden="true">·</b> Android 8.0 及以上</p>
+          <div class="hero-submeta">
+            <p class="hero-meta">
+              <span>最高 4K 144&nbsp;fps</span>
+              <span class="sep" aria-hidden="true">·</span>
+              <span>Windows 10 / 11</span>
+              <span class="sep" aria-hidden="true">·</span>
+              <span>Android 8.0+</span>
+              <span class="sep" aria-hidden="true">·</span>
+              <span>GPL-3.0</span>
+            </p>
+            <p class="hero-links">
+              <a href="https://github.com/MarushiruDonato/GGYC/blob/master/docs/usage.md">使用说明</a>
+              <span class="sep" aria-hidden="true">·</span>
+              <a href="https://github.com/MarushiruDonato/GGYC/blob/master/docs/macos.md">macOS 自行构建说明</a>
+            </p>
+          </div>
         </div>
-        <a class="preview" data-zoom href="./assets/main.webp" aria-haspopup="dialog" aria-label="放大查看 GG远程主窗口截图">
-          <img src="./assets/main.webp" alt="GG远程主窗口，选中的家里电脑在线，可远程控制、仅观看、传文件或进行网络测试" width="1890" height="1225" fetchpriority="high">
-          <span class="expand"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
-        </a>
+
+        <figure class="hero-showcase">
+          <div class="window-frame">
+            <span class="px-corner" aria-hidden="true"></span>
+            <a class="preview" data-zoom data-caption="Windows 主窗口：选中家里电脑后可直接远程控制、仅观看、传文件或进行网络测试" href="./assets/main.webp" aria-haspopup="dialog" aria-label="放大查看 GG远程主窗口截图">
+              <img src="./assets/main.webp" alt="GG远程主窗口，选中的家里电脑在线，可远程控制、仅观看、传文件或进行网络测试" width="1890" height="1225" fetchpriority="high">
+              <span class="expand" aria-hidden="true"><svg class="icon"><use href="#expand"/></svg></span>
+            </a>
+          </div>
+          <figcaption class="showcase-chip">
+            <span class="px-dot px-emerald" aria-hidden="true"></span>
+            <span>主窗口</span>
+            <span class="sep" aria-hidden="true">·</span>
+            <span>公网直连 18.4 ms</span>
+            <span class="sep" aria-hidden="true">·</span>
+            <span class="chip-hint">点击放大</span>
+          </figcaption>
+        </figure>
       </div>
     </section>
 
-    <section class="wrap features" id="features" aria-label="功能亮点">
-      <article>
-        <img class="pixel" src="./assets/direct.png" width="72" height="64" alt="">
-        <h2>点对点直连</h2>
-        <p>局域网里自动找到电脑，在外面通过打洞直连，不经过中转服务器。</p>
-      </article>
-      <article>
-        <img class="pixel" src="./assets/speed.png" width="72" height="64" alt="">
-        <h2>低延迟串流</h2>
-        <p>用显卡编解码，最高支持 4K 和 144&nbsp;fps，码率随网络自动调整。</p>
-      </article>
-      <article>
-        <img class="pixel" src="./assets/trust.png" width="72" height="64" alt="">
-        <h2>免登录配对</h2>
-        <p>用 8 位配对码添加常用设备。临时帮忙时，可以只连接一次。</p>
-      </article>
-      <article>
-        <img class="pixel" src="./assets/night.png" width="72" height="64" alt="">
-        <h2>无人值守</h2>
-        <p>Windows 电脑锁屏、重启后还没登录时，也能连上操作。</p>
-      </article>
+    <section class="wrap features reveal" id="features" aria-label="核心亮点">
+      <div class="feature-grid">
+        <article class="feature-card">
+          <span class="px-corner" aria-hidden="true"></span>
+          <div class="feature-head">
+            <img class="pixel" src="./assets/direct.png" width="72" height="64" alt="">
+            <span class="tag tag-cyan">无媒体中继</span>
+          </div>
+          <h2>点对点直连</h2>
+          <p>局域网里自动发现电脑，出门在外通过 NAT 打洞建立直连，画面和文件不经第三方中转。</p>
+        </article>
+        <article class="feature-card">
+          <span class="px-corner" aria-hidden="true"></span>
+          <div class="feature-head">
+            <img class="pixel" src="./assets/speed.png" width="72" height="64" alt="">
+            <span class="tag tag-blue">4K · 144 fps</span>
+          </div>
+          <h2>低延迟串流</h2>
+          <p>采集、编解码与显示尽量走显卡，<span class="nowrap">无 B 帧</span>，带纠错与码率自适应，弱网也不易积压延迟。</p>
+        </article>
+        <article class="feature-card">
+          <span class="px-corner" aria-hidden="true"></span>
+          <div class="feature-head">
+            <img class="pixel" src="./assets/trust.png" width="72" height="64" alt="">
+            <span class="tag tag-violet">8 位配对码</span>
+          </div>
+          <h2>免登录配对</h2>
+          <p>无需注册账号。设备密钥作为身份，8 位配对码互认一次即可直连；临时协助可只连一次。</p>
+        </article>
+        <article class="feature-card">
+          <span class="px-corner" aria-hidden="true"></span>
+          <div class="feature-head">
+            <img class="pixel" src="./assets/night.png" width="72" height="64" alt="">
+            <span class="tag tag-emerald">系统服务</span>
+          </div>
+          <h2>无人值守</h2>
+          <p>Windows 可装为系统服务，在开机未登录、锁屏界面和 UAC 弹窗下也能查看并操作。</p>
+        </article>
+      </div>
     </section>
 
     <section class="scenes wrap" id="scenes" aria-labelledby="scenes-title">
-      <h2 class="heading" id="scenes-title">使用场景</h2>
+      <div class="section-head reveal">
+        <span class="px-bar" aria-hidden="true"></span>
+        <h2 class="heading" id="scenes-title">使用场景</h2>
+        <p class="lead">围绕日常远程办公、局域网串流、双向传文件与移动控制打磨。</p>
+      </div>
 
-      <article class="scene">
+      <article class="scene reveal">
         <div class="scene-text">
+          <span class="scene-label"><span class="px-nav-ind" aria-hidden="true"></span>日常办公 · 跨网互连</span>
           <h3>公司和家里的电脑互连</h3>
-          <p>文件落在公司，或者要用家里电脑上的软件，直接连过去操作。</p>
-          <dl>
-            <div><dt>配对一次</dt><dd>用 8 位配对码添加设备，以后从列表里点一下就能连。</dd></div>
-            <div><dt>剪贴板同步</dt><dd>两台 Windows 电脑之间，可以互相复制粘贴文字和图片。</dd></div>
-            <div><dt>多显示器、多台电脑</dt><dd>可以切换对方的屏幕，也可以同时连几台，每台一个窗口。</dd></div>
+          <p>文件落在公司，或要用家里电脑上的软件，免登录，从列表选中就能连。</p>
+          <dl class="detail-list">
+            <div><dt>配对一次</dt><dd>用 8 位配对码添加设备，以后直接从列表连接，不需要逐次确认。</dd></div>
+            <div><dt>剪贴板同步</dt><dd>已配对的 Windows 设备之间可同步文字和图片，复制时只传元数据，粘贴时才传正文。</dd></div>
+            <div><dt>多显示器、多台电脑</dt><dd>可切换对方屏幕，主控端能同时连多台电脑；被控端最多支持 4 台同时控制。</dd></div>
           </dl>
-          <p class="note">被控的电脑要开着机并连着网，目前没有远程开机功能。</p>
+          <p class="note">被控电脑需保持开机并联网，目前暂不支持远程开机（Wake-on-LAN）。</p>
         </div>
-        <div class="example" aria-hidden="true">
-          <div class="window">
-            <div class="window-title">设备<span class="bridge"></span></div>
-            <div class="device"><svg class="icon"><use href="#monitor"/></svg><div><strong>家里电脑</strong>公网直连 · 18 ms</div><span class="waiting">在线</span></div>
-            <div class="device"><svg class="icon"><use href="#monitor"/></svg><div><strong>公司工作站</strong>公网直连 · 24 ms</div><span class="waiting">在线</span></div>
-            <div class="mock-buttons"><span><svg class="icon"><use href="#cursor"/></svg>远程控制</span><span><svg class="icon"><use href="#view"/></svg>仅观看</span></div>
+
+        <div class="studio-card">
+          <span class="px-corner" aria-hidden="true"></span>
+          <div class="mock-app" id="scene-mock-app" aria-label="客户端设备列表交互示例">
+            <div class="mock-app-bar">
+              <div class="mock-brand">
+                <span class="px-bar sm" aria-hidden="true"></span>
+                <span>设备</span>
+              </div>
+              <span class="mock-status-pill" id="mock-active-status">
+                <span class="px-dot px-emerald" aria-hidden="true"></span>
+                <span id="mock-active-text">已选：家里电脑 · 18 ms</span>
+              </span>
+            </div>
+
+            <div class="mock-device-list" role="group" aria-label="选择示例设备">
+              <button type="button" class="mock-device is-selected" data-device="home" aria-pressed="true">
+                <svg class="icon" aria-hidden="true"><use href="#monitor"/></svg>
+                <span class="mock-device-info">
+                  <strong>家里电脑</strong>
+                  <small>公网直连 · 18.4 ms · 第 1 轮打通</small>
+                </span>
+                <span class="mock-online"><span class="px-dot px-emerald" aria-hidden="true"></span>在线</span>
+              </button>
+              <button type="button" class="mock-device" data-device="office" aria-pressed="false">
+                <svg class="icon" aria-hidden="true"><use href="#monitor"/></svg>
+                <span class="mock-device-info">
+                  <strong>公司工作站</strong>
+                  <small>公网直连 · 24.1 ms · 第 1 轮打通</small>
+                </span>
+                <span class="mock-online"><span class="px-dot px-emerald" aria-hidden="true"></span>在线</span>
+              </button>
+            </div>
+
+            <div class="mock-detail-strip" id="mock-device-detail">
+              <div><span>线路</span><strong id="mock-route">公网 NAT 直连</strong></div>
+              <div><span>延迟</span><strong id="mock-rtt">18.4 ms</strong></div>
+              <div><span>预设</span><strong id="mock-preset">跟随 · 60 fps · 低延迟</strong></div>
+            </div>
+
+            <div class="mock-actions">
+              <span class="mock-btn mock-btn-primary"><svg class="icon" aria-hidden="true"><use href="#cursor"/></svg>远程控制</span>
+              <span class="mock-btn"><svg class="icon" aria-hidden="true"><use href="#view"/></svg>仅观看</span>
+              <span class="mock-btn"><svg class="icon" aria-hidden="true"><use href="#transfer"/></svg>传文件</span>
+            </div>
+            <p class="mock-tip">点击上方两台设备卡片，可预览切换后的连接信息</p>
           </div>
         </div>
       </article>
 
-      <article class="scene">
-        <div class="scene-text">
-          <h3>在局域网里串流游戏</h3>
-          <p>游戏在配置高的电脑上运行，画面和声音传到同一网络里的另一台电脑。</p>
-          <dl>
-            <div><dt>最高 4K 144 fps</dt><dd>实际能到多少，取决于两边的显卡、屏幕和网络。</dd></div>
-            <div><dt>低延迟模式</dt><dd>画面收齐就显示，不额外缓冲。</dd></div>
-            <div><dt>常见显卡都能用</dt><dd>支持 NVIDIA、AMD 和 Intel 显卡，核显也可以。</dd></div>
-          </dl>
-          <p class="note">目前用键盘和鼠标操作，不支持手柄。靠鼠标转视角的游戏（比如第一人称射击）暂时不适合。</p>
-        </div>
-        <div class="example photo">
-          <a class="shot" data-zoom href="./assets/lan.webp" aria-haspopup="dialog" aria-label="放大查看局域网页截图">
+      <article class="scene scene-flip reveal">
+        <div class="studio-card studio-photo">
+          <span class="px-corner" aria-hidden="true"></span>
+          <a class="shot" data-zoom data-caption="局域网页：自动发现同一路由器下的电脑，无需手动填 IP 地址" href="./assets/lan.webp" aria-haspopup="dialog" aria-label="放大查看局域网页截图">
             <img src="./assets/lan.webp" alt="GG远程的局域网页，列出了同一网络里的书房游戏主机和客厅台式机，帧率预设为 144" width="1435" height="1085" loading="lazy">
-            <span class="expand"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
+            <span class="expand" aria-hidden="true"><svg class="icon"><use href="#expand"/></svg></span>
           </a>
+        </div>
+
+        <div class="scene-text">
+          <span class="scene-label"><span class="px-nav-ind" aria-hidden="true"></span>高帧率 · 硬件管线</span>
+          <h3>在局域网里串流游戏</h3>
+          <p>游戏在高配电脑上运行，画面与系统声音直传至同一网络里的另一台电脑。</p>
+          <dl class="detail-list">
+            <div><dt>最高 4K 144 fps</dt><dd>实际能跑多少，取决于两边的显卡编解码能力、屏幕刷新率和网络条件。</dd></div>
+            <div><dt>低延迟模式</dt><dd>画面收齐立即显示，不额外堆积播放缓冲；也提供均衡与流畅模式。</dd></div>
+            <div><dt>常见显卡都能用</dt><dd>支持 NVIDIA、AMD 和 Intel 显卡硬件编码，核显同样可用。</dd></div>
+          </dl>
+          <p class="note">目前用键盘和鼠标操作，不支持手柄。依赖鼠标高频转视角的游戏（例如第一人称射击）暂时不适合。</p>
         </div>
       </article>
 
-      <article class="scene">
+      <article class="scene reveal">
         <div class="scene-text">
+          <span class="scene-label"><span class="px-nav-ind" aria-hidden="true"></span>双栏浏览 · 断点续传</span>
           <h3>两台设备之间传文件</h3>
-          <p>左边是本机，右边是对方的电脑，选中就能传。不用先打开远程画面。</p>
-          <dl>
-            <div><dt>断了接着传</dt><dd>暂停、断网或重启软件后，从上次的进度继续。</dd></div>
-            <div><dt>文件夹一起传</dt><dd>遇到同名文件，可以跳过、保留两份或覆盖。</dd></div>
-            <div><dt>不抢画面的带宽</dt><dd>同时开着远程画面时，会自动让出带宽。</dd></div>
+          <p>左边是本机，右边是对方的电脑，选中或拖拽即可互传，无需先打开远程画面。</p>
+          <dl class="detail-list">
+            <div><dt>断了接着传</dt><dd>暂停、断网或重启软件后，可从上次进度继续传输并做完整性校验。</dd></div>
+            <div><dt>文件夹与自适应压缩</dt><dd>支持整个文件夹入队与 zstd 自适应压缩；遇到同名文件可跳过、保留或覆盖。</dd></div>
+            <div><dt>不抢画面的带宽</dt><dd>同时开着远程控制画面时，文件传输流量会主动给画面让路。</dd></div>
           </dl>
         </div>
-        <div class="example photo">
-          <a class="shot" data-zoom href="./assets/files.webp" aria-haspopup="dialog" aria-label="放大查看文件传输窗口截图">
+
+        <div class="studio-card studio-photo">
+          <span class="px-corner" aria-hidden="true"></span>
+          <a class="shot" data-zoom data-caption="文件传输窗口：左右双栏分别是公司笔记本与家里电脑，队列支持暂停与断点续传" href="./assets/files.webp" aria-haspopup="dialog" aria-label="放大查看文件传输窗口截图">
             <img src="./assets/files.webp" alt="GG远程的文件传输窗口，左右两栏是公司笔记本和家里电脑上的文件，队列里正在接收产品照片文件夹" width="2065" height="1400" loading="lazy">
-            <span class="expand"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
+            <span class="expand" aria-hidden="true"><svg class="icon"><use href="#expand"/></svg></span>
           </a>
         </div>
       </article>
 
-      <article class="mobile">
-        <h3>用手机和平板操作电脑</h3>
-        <p>Android 版目前是预览版，可以控制电脑，不能被控，一次连一台。</p>
-        <dl>
-          <div><dt>两种触控方式</dt><dd>把屏幕当触控板，或者像平板一样直接点画面。</dd></div>
-          <div><dt>直接打中文</dt><dd>用手机自己的输入法，也可以外接键盘和鼠标。</dd></div>
-          <div><dt>和电脑互传文件</dt><dd>切到别的应用或锁屏后，会继续传。</dd></div>
-        </dl>
+      <article class="mobile-card reveal">
+        <div class="mobile-header">
+          <div class="mobile-copy">
+            <span class="scene-label"><span class="px-nav-ind" aria-hidden="true"></span>Android 预览版 · 手机与平板</span>
+            <h3>出门在外，<br>用手机和平板操作电脑</h3>
+            <p>支持 Android 8.0 及以上的 ARM64 设备。目前只作主控端，不能被控，一次保持一个远程会话。</p>
+          </div>
+          <dl class="detail-list mobile-points">
+            <div>
+              <dt>两种触控方式</dt>
+              <dd>可把屏幕当触控板滑动光标，或像平板一样直接点按画面。</dd>
+            </div>
+            <div>
+              <dt>直接打中文</dt>
+              <dd>支持系统输入法直输中文，也可以外接实体键盘与鼠标操作。</dd>
+            </div>
+            <div>
+              <dt>后台与文件互传</dt>
+              <dd>支持画中画与前台服务；和电脑互传文件时，切到后台或锁屏也会继续。</dd>
+            </div>
+          </dl>
+        </div>
+
+        <div class="device-duo-stage">
+          <a class="tablet-frame" data-zoom data-caption="Android 平板横屏界面：左侧导航栏、设备列表与「书房游戏主机」（局域网 2.1 ms · 144 fps）同屏展示" href="./assets/android-tablet.webp" aria-haspopup="dialog" aria-label="放大查看 Android 平板界面截图">
+            <img src="./assets/android-tablet.webp" alt="GG远程 Android 平板横屏实机界面，左侧为导航栏，中间是已配对设备列表，右侧显示书房游戏主机的局域网直连状态、操作按钮与 2K 144 fps 连接预设" width="1920" height="1200" loading="lazy">
+            <span class="expand" aria-hidden="true"><svg class="icon"><use href="#expand"/></svg></span>
+          </a>
+
+          <a class="phone-frame" data-zoom data-caption="Android 手机界面：查看「家里电脑」公网直连状态、发起远程控制或文件传输、调整连接预设" href="./assets/android-phone.webp" aria-haspopup="dialog" aria-label="放大查看 Android 手机界面截图">
+            <img src="./assets/android-phone.webp" alt="GG远程 Android 手机竖屏实机界面，显示家里电脑在线、远程控制、仅观看、测速、文件传输按钮以及分辨率和帧率等连接预设" width="1080" height="2400" loading="lazy">
+            <span class="expand" aria-hidden="true"><svg class="icon"><use href="#expand"/></svg></span>
+          </a>
+        </div>
       </article>
     </section>
 
-    <section class="streaming wrap" id="streaming" aria-labelledby="streaming-title">
-      <h2 class="heading" id="streaming-title">串流优化</h2>
-      <p class="lead">延迟和卡顿来自每一个环节，所以从采集到显示都做了处理。</p>
-      <ol class="pipeline" aria-label="一帧画面经过的环节">
-        <li>采集</li>
-        <li class="link" aria-hidden="true"></li>
-        <li>编码</li>
-        <li class="link" aria-hidden="true"></li>
-        <li>传输</li>
-        <li class="link" aria-hidden="true"></li>
-        <li>解码</li>
-        <li class="link" aria-hidden="true"></li>
-        <li>显示</li>
-      </ol>
-      <dl>
-        <div><dt>尽量都在显卡上处理</dt><dd>采集、编码、解码和显示尽量由显卡完成，减少画面来回复制的时间。</dd></div>
-        <div><dt>丢包时先补上</dt><dd>画面拆成小块发送，并带一些冗余数据。丢了几块可以直接补回来，不用重发整张画面。</dd></div>
-        <div><dt>码率跟着网络变</dt><dd>持续检查丢包和实际速度，网络变差就降低码率，好转后再升回去。</dd></div>
-        <div><dt>网络堵了不排队</dt><dd>来不及发送时先少采几帧，避免画面越积越多、延迟越来越高。</dd></div>
-        <div><dt>线路太差时降分辨率</dt><dd>画面快出不来时临时降低分辨率，恢复后再升回去。不需要的话可以关掉。</dd></div>
-        <div><dt>声音单独照顾</dt><dd>丢包时声音会重复发送，减少断断续续的情况。</dd></div>
-      </dl>
-    </section>
+    <section class="guide-section" id="guide" aria-labelledby="guide-title">
+      <div class="wrap guide-wrap">
+        <div class="section-head reveal">
+          <span class="px-bar" aria-hidden="true"></span>
+          <h2 id="guide-title" class="heading">快速上手</h2>
+          <p class="lead">两台设备装好后，按使用场景选择一种连接方式。</p>
+        </div>
 
-    <section class="guide" id="guide" aria-labelledby="guide-title">
-      <div class="wrap">
-        <h2 id="guide-title" class="heading">快速上手</h2>
-        <p class="lead">两台电脑都装好后，选一种连接方式。</p>
-        <div class="modes" role="radiogroup" aria-label="连接方式">
-          <input class="sr-only" id="pair" type="radio" name="mode" checked>
-          <input class="sr-only" id="once" type="radio" name="mode">
-          <input class="sr-only" id="lan" type="radio" name="mode">
-          <div class="segments">
-            <label for="pair">设备配对</label>
-            <label for="once">临时连接</label>
-            <label for="lan">局域网</label>
+        <div class="guide-tabs reveal">
+          <div class="seg-tablist" role="tablist" aria-label="连接方式" data-tabs="guide">
+            <button type="button" class="seg-tab" role="tab" id="guide-tab-pair" aria-selected="true" tabindex="0">设备配对</button>
+            <button type="button" class="seg-tab" role="tab" id="guide-tab-once" aria-selected="false" tabindex="-1">临时连接</button>
+            <button type="button" class="seg-tab" role="tab" id="guide-tab-lan" aria-selected="false" tabindex="-1">局域网</button>
           </div>
 
-          <div class="method pairing">
-            <ol>
-              <li><h3>允许远程控制</h3><p>在被控电脑上进入「本机」，打开「允许远程控制」。</p></li>
-              <li><h3>用 8 位配对码添加设备</h3><p>两台电脑都点左上角的「+」。一台显示本机配对码，另一台选择「输入对方配对码」，填好后点「开始配对」。</p></li>
-              <li><h3>从设备列表连接</h3><p>选中已配对的电脑，点「远程控制」或「仅观看」。下次连接无需再输入配对码。</p></li>
-            </ol>
-            <div class="example" aria-hidden="true">
-              <div class="window">
-                <div class="window-title">添加设备<span class="bridge"></span><svg class="icon"><use href="#close"/></svg></div>
-                <div class="mock-tabs"><span>本机配对码</span><span>输入对方配对码</span></div>
-                <div class="code"><strong>K7QM-3XFD</strong>示例配对码</div>
-                <div class="waiting">等待对方输入…</div>
-                <div class="mock-buttons"><span>重新生成</span><span>复制配对码</span></div>
-              </div>
-            </div>
-          </div>
-          <div class="method temporary">
-            <ol>
-              <li><h3>获取临时连接码</h3><p>请对方在「本机」打开「允许远程控制」，把临时连接码告诉你。</p></li>
-              <li><h3>发起一次连接</h3><p>在你的电脑上打开「临时连接」，输入对方提供的临时连接码，点「远程控制」。</p></li>
-              <li><h3>等对方确认</h3><p>默认需要对方在 30 秒内点「允许」。连接结束后，双方都不会保存对方的设备。</p></li>
-            </ol>
-            <div class="example" aria-hidden="true">
-              <div class="window">
-                <div class="window-title">临时连接<span class="bridge"></span></div>
-                <p>请对方在本机页上把「临时连接码」告诉你，连上前对方要点一次「允许」。</p>
-                <div class="code"><strong>H6FR-9NXP</strong>示例临时连接码</div>
-                <div class="mock-buttons"><span><svg class="icon"><use href="#cursor"/></svg>远程控制</span><span><svg class="icon"><use href="#view"/></svg>仅观看</span></div>
-              </div>
-            </div>
-          </div>
-          <div class="method network">
-            <ol>
-              <li><h3>连入同一网络</h3><p>将两台电脑接入同一个路由器，在要连接的电脑上打开「允许远程控制」。</p></li>
-              <li><h3>查找附近的电脑</h3><p>进入「局域网」，GG远程会自动查找设备。如果列表中没有目标电脑，也可以手动输入它的局域网 IP 地址。</p></li>
-              <li><h3>选择操作模式</h3><p>点「远程控制」使用键盘和鼠标操作对方的电脑。只想看看画面时，选「仅观看」。</p></li>
-            </ol>
-            <div class="example" aria-hidden="true">
-              <div class="window">
-                <div class="window-title">局域网<span class="bridge"></span></div>
-                <p>自动列出同一网络里开着「允许远程控制」的电脑，不用填地址。</p>
-                <div class="device">
-                  <svg class="icon"><use href="#monitor"/></svg>
-                  <div><strong>客厅游戏主机</strong>192.168.1.18</div>
-                  <span class="waiting">已配对</span>
+          <div class="guide-panels">
+            <div role="tabpanel" id="guide-panel-pair" aria-labelledby="guide-tab-pair" tabindex="0">
+              <div class="method-body">
+                <ol class="steps">
+                  <li><h3>允许远程控制</h3><p>在被控电脑上进入「本机」，打开「允许远程控制」。</p></li>
+                  <li><h3>用 8 位配对码添加设备</h3><p>两台设备都点左上角的「+」。一台显示本机配对码，另一台选择「输入对方配对码」，填好后点「开始配对」。</p></li>
+                  <li><h3>从设备列表连接</h3><p>选中已配对的电脑，点「远程控制」或「仅观看」。之后连接无需再输入配对码。</p></li>
+                </ol>
+                <div class="studio-card studio-compact">
+                  <span class="px-corner" aria-hidden="true"></span>
+                  <div class="window-mock">
+                    <div class="window-title">
+                      添加设备
+                      <span class="px-bar sm" aria-hidden="true"></span>
+                      <svg class="icon win-close" aria-hidden="true"><use href="#close"/></svg>
+                    </div>
+                    <div class="mock-tabs" aria-hidden="true"><span class="on">本机配对码</span><span>输入对方配对码</span></div>
+                    <div class="code-box">
+                      <strong id="demo-pair-code">K7QM-3XFD</strong>
+                      <span>示例配对码</span>
+                    </div>
+                    <div class="mock-wait"><span class="px-dot px-emerald" aria-hidden="true"></span>等待对方输入…</div>
+                    <div class="mock-actions">
+                      <button type="button" class="mock-btn" id="regen-code">
+                        <svg class="icon" aria-hidden="true"><use href="#refresh"/></svg>
+                        重新生成
+                      </button>
+                      <button type="button" class="mock-btn mock-btn-primary" id="copy-code">
+                        <svg class="icon" aria-hidden="true"><use href="#copy"/></svg>
+                        <span id="copy-code-label">复制配对码</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
-                <div class="mock-buttons"><span><svg class="icon"><use href="#cursor"/></svg>远程控制</span><span><svg class="icon"><use href="#view"/></svg>仅观看</span></div>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="guide-panel-once" aria-labelledby="guide-tab-once" hidden="until-found">
+              <div class="method-body">
+                <ol class="steps">
+                  <li><h3>获取临时连接码</h3><p>请对方在「本机」打开「允许远程控制」，把临时连接码告诉你。</p></li>
+                  <li><h3>发起一次连接</h3><p>在你的设备上打开「临时连接」，输入对方提供的临时连接码，点「远程控制」。</p></li>
+                  <li><h3>等对方确认</h3><p>默认需要对方在 30 秒内点「允许」。连接结束后，双方都不会保存对方的设备。</p></li>
+                </ol>
+                <div class="studio-card studio-compact">
+                  <span class="px-corner" aria-hidden="true"></span>
+                  <div class="window-mock">
+                    <div class="window-title">
+                      临时连接
+                      <span class="px-bar sm" aria-hidden="true"></span>
+                    </div>
+                    <p class="win-desc">请对方在本机页把「临时连接码」告诉你，连上前对方要点一次「允许」。</p>
+                    <div class="code-box">
+                      <strong>H6FR-9NXP</strong>
+                      <span>示例临时连接码</span>
+                    </div>
+                    <div class="mock-actions">
+                      <span class="mock-btn mock-btn-primary"><svg class="icon" aria-hidden="true"><use href="#cursor"/></svg>远程控制</span>
+                      <span class="mock-btn"><svg class="icon" aria-hidden="true"><use href="#view"/></svg>仅观看</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="guide-panel-lan" aria-labelledby="guide-tab-lan" hidden="until-found">
+              <div class="method-body">
+                <ol class="steps">
+                  <li><h3>连入同一网络</h3><p>将两台电脑接入同一个路由器，在要被控制的电脑上打开「允许远程控制」。</p></li>
+                  <li><h3>查找附近的电脑</h3><p>进入「局域网」，GG远程会自动列出附近设备。没看到时也可以手动输入 IPv4 / IPv6 地址（可带端口）。</p></li>
+                  <li><h3>选择操作模式</h3><p>点「远程控制」操作对方电脑，只想看画面时选「仅观看」。</p></li>
+                </ol>
+                <div class="studio-card studio-compact">
+                  <span class="px-corner" aria-hidden="true"></span>
+                  <div class="window-mock">
+                    <div class="window-title">
+                      局域网
+                      <span class="px-bar sm" aria-hidden="true"></span>
+                    </div>
+                    <p class="win-desc">自动列出同一网络里开着「允许远程控制」的电脑，不用填地址。</p>
+                    <div class="lan-row">
+                      <svg class="icon" aria-hidden="true"><use href="#monitor"/></svg>
+                      <div class="mock-device-info">
+                        <strong>客厅游戏主机</strong>
+                        <small>192.168.1.18</small>
+                      </div>
+                      <span class="tag tag-emerald">已配对</span>
+                    </div>
+                    <div class="mock-actions">
+                      <span class="mock-btn mock-btn-primary"><svg class="icon" aria-hidden="true"><use href="#cursor"/></svg>远程控制</span>
+                      <span class="mock-btn"><svg class="icon" aria-hidden="true"><use href="#view"/></svg>仅观看</span>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -260,37 +426,99 @@
       </div>
     </section>
 
-    <section class="download wrap" id="download" aria-labelledby="download-title">
-      <h2 class="heading" id="download-title">下载</h2>
-      <p class="lead">安装包在 GitHub 发布页底部的 Assets 里，按系统选择。Windows 安装包没有代码签名，安装时可能会弹出 SmartScreen 提示。</p>
-      <table>
-        <thead><tr><th scope="col">系统</th><th scope="col">控制别的电脑</th><th scope="col">被控制</th><th scope="col">传文件</th><th scope="col">获取</th></tr></thead>
-        <tbody>
-          <tr><th scope="row">Windows<small>10 / 11，x64</small></th><td>支持</td><td>支持</td><td>支持</td><td><a href="https://github.com/MarushiruDonato/GGYC/releases/latest">下载 .exe</a></td></tr>
-          <tr><th scope="row">Android 预览版<small>8.0 及以上，ARM64</small></th><td>支持</td><td>不支持</td><td>支持</td><td><a href="https://github.com/MarushiruDonato/GGYC/releases/latest">下载 .apk</a></td></tr>
-          <tr><th scope="row">macOS<small>Apple 芯片，未发布安装包</small></th><td>支持</td><td>支持</td><td>支持</td><td><a href="https://github.com/MarushiruDonato/GGYC/blob/master/docs/macos.md">自行编译</a></td></tr>
-        </tbody>
-      </table>
+    <section class="download wrap reveal" id="download" aria-labelledby="download-title">
+      <div class="section-head">
+        <span class="px-bar" aria-hidden="true"></span>
+        <h2 class="heading" id="download-title">下载与平台支持</h2>
+        <p class="lead">安装包位于 GitHub Releases 底部的 Assets 中；Windows 安装包暂无代码签名，安装时可能弹出 SmartScreen 提示。</p>
+      </div>
+
+      <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="download-title">
+        <table class="dl-table">
+          <thead>
+            <tr>
+              <th scope="col">平台</th>
+              <th scope="col">控制别的电脑</th>
+              <th scope="col">被控制</th>
+              <th scope="col">传文件</th>
+              <th scope="col">获取</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">
+                <span class="plat-name">Windows <span class="tag tag-blue">主要平台</span></span>
+                <small>Windows 10 / 11，x64 · 被控端需支持硬件编码</small>
+              </th>
+              <td><span class="cell-yes"><svg class="icon" aria-hidden="true"><use href="#check"/></svg>支持</span></td>
+              <td><span class="cell-yes"><svg class="icon" aria-hidden="true"><use href="#check"/></svg>支持</span></td>
+              <td><span class="cell-yes"><svg class="icon" aria-hidden="true"><use href="#check"/></svg>支持</span></td>
+              <td><a class="dl-link" href="https://github.com/MarushiruDonato/GGYC/releases/latest">下载 .exe<svg class="icon" aria-hidden="true"><use href="#arrow-out"/></svg></a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="plat-name">Android <span class="tag tag-cyan">预览版</span></span>
+                <small>Android 8.0 及以上，ARM64</small>
+              </th>
+              <td><span class="cell-yes"><svg class="icon" aria-hidden="true"><use href="#check"/></svg>支持</span></td>
+              <td><span class="cell-no"><svg class="icon" aria-hidden="true"><use href="#minus"/></svg>不支持</span></td>
+              <td><span class="cell-yes"><svg class="icon" aria-hidden="true"><use href="#check"/></svg>支持</span></td>
+              <td><a class="dl-link" href="https://github.com/MarushiruDonato/GGYC/releases/latest">下载 .apk<svg class="icon" aria-hidden="true"><use href="#arrow-out"/></svg></a></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <span class="plat-name">macOS <span class="tag tag-violet">源码构建</span></span>
+                <small>Apple 芯片 · 尚未发布安装包</small>
+              </th>
+              <td><span class="cell-yes"><svg class="icon" aria-hidden="true"><use href="#check"/></svg>支持</span></td>
+              <td><span class="cell-yes"><svg class="icon" aria-hidden="true"><use href="#check"/></svg>支持</span></td>
+              <td><span class="cell-yes"><svg class="icon" aria-hidden="true"><use href="#check"/></svg>支持</span></td>
+              <td><a class="dl-link" href="https://github.com/MarushiruDonato/GGYC/blob/master/docs/macos.md">查看编译说明<svg class="icon" aria-hidden="true"><use href="#arrow-out"/></svg></a></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <nav class="doc-strip" aria-label="更多文档">
+        <a href="https://github.com/MarushiruDonato/GGYC/blob/master/docs/usage.md">
+          <strong>使用说明</strong>
+          <span>安装、连接、文件权限与命令行</span>
+        </a>
+        <a href="https://github.com/MarushiruDonato/GGYC/blob/master/docs/macos.md">
+          <strong>macOS 说明</strong>
+          <span>Apple 芯片构建与系统权限</span>
+        </a>
+        <a href="https://github.com/MarushiruDonato/GGYC/blob/master/docs/troubleshooting.md">
+          <strong>故障排查</strong>
+          <span>连不上、无画面与编码器检查</span>
+        </a>
+        <a href="https://github.com/MarushiruDonato/GGYC/blob/master/docs/building.md">
+          <strong>从源码构建</strong>
+          <span>Windows 与 macOS 开发环境</span>
+        </a>
+      </nav>
     </section>
   </main>
 
   <footer>
-    <div class="wrap">
-      <a class="brand" href="#top"><img src="./assets/logo.svg" alt="" width="39" height="33">GG远程</a>
+    <div class="wrap footer-inner">
+      <a class="brand" href="#top"><img src="./assets/logo.svg" alt="" width="34" height="29"><span class="brand-word">GG远程</span></a>
       <a class="license" href="https://github.com/MarushiruDonato/GGYC/blob/master/LICENSE">GPL-3.0-or-later</a>
       <a href="https://github.com/MarushiruDonato/GGYC">GitHub</a>
+      <a href="https://github.com/MarushiruDonato/GGYC/blob/master/docs/usage.md">使用说明</a>
       <a href="https://github.com/MarushiruDonato/GGYC/issues">问题反馈</a>
       <a class="up" href="#top" aria-label="回到顶部"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></a>
     </div>
   </footer>
 
-  <dialog class="viewer" aria-label="查看大图">
+  <dialog class="viewer" closedby="any" aria-label="查看大图">
     <button class="close" type="button" aria-label="关闭截图" autofocus><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button>
     <div class="image-scroll">
       <button class="zoom" type="button" aria-label="放大截图" aria-pressed="false">
         <img src="./assets/main.webp" alt="">
       </button>
     </div>
+    <p class="viewer-caption" id="viewer-caption"></p>
   </dialog>
 </body>
 </html>
