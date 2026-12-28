@@ -307,6 +307,23 @@ fn visibility(_: &Metadata, name: &str) -> (bool, bool) {
     (false, name.starts_with('.'))
 }
 
+/// “文档”里的“我的音乐”这类系统联接点：给旧程序兼容用的，指向别处的文件夹，系统禁止列出里面的内容。
+#[cfg(windows)]
+fn is_system_link(item: &std::fs::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+    };
+    const ALL: u32 =
+        FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SYSTEM;
+    item.metadata().is_ok_and(|m| m.file_attributes() & ALL == ALL)
+}
+
+#[cfg(not(windows))]
+fn is_system_link(_: &std::fs::DirEntry) -> bool {
+    false
+}
+
 fn entry(item: &std::fs::DirEntry, name: String) -> Option<Entry> {
     let own = item.metadata().ok()?;
     // 链接按它指向的东西显示，指向不存在的就按链接本身
@@ -380,7 +397,7 @@ pub struct Tree {
 }
 
 /// 展开一个文件或文件夹。单个文件只有一项，相对路径为空。
-/// 会跟随指向目录的链接，但跳过指回上层的，不会无限递归。
+/// 会跟随指向目录的链接，但跳过指回上层的，不会无限递归。系统自带的联接点也跳过。
 pub fn walk(root: &Path, cancel: &AtomicBool) -> Reply<Tree> {
     reading(root, || walk_here(root, cancel))
 }
@@ -422,7 +439,7 @@ fn walk_here(root: &Path, cancel: &AtomicBool) -> Reply<Tree> {
                 tree.unreadable.push(format!("{prefix}{}", item.file_name().to_string_lossy()));
                 continue;
             };
-            if is_part(&name) {
+            if is_part(&name) || is_system_link(item) {
                 continue;
             }
             let rel = format!("{prefix}{name}");

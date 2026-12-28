@@ -528,6 +528,36 @@ async fn finished_records_are_kept_until_cleared() {
     assert!(saved.lock().is_empty());
 }
 
+/// “文档”里有“我的音乐”这样禁止列目录的系统联接点，跳过它，不算失败。
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn system_links_inside_a_folder_are_skipped() {
+    let run = |program: &str, args: &[&std::ffi::OsStr]| {
+        let out = std::process::Command::new(program).args(args).output().unwrap();
+        assert!(out.status.success(), "{program}: {out:?}");
+    };
+    let dir = Dir::new();
+    let (docs, music, dst) = (dir.sub("文档"), dir.sub("音乐"), dir.sub("dst"));
+    std::fs::write(docs.join("a.txt"), b"a").unwrap();
+    std::fs::write(music.join("b.mp3"), b"b").unwrap();
+    // 用户自己建的联接照常跟随
+    for link in ["我的音乐", "自己的链接"] {
+        run("cmd", &["/c".as_ref(), "mklink".as_ref(), "/J".as_ref(), docs.join(link).as_ref(), music.as_ref()]);
+    }
+    let link = docs.join("我的音乐");
+    run("attrib", &["+h".as_ref(), "+s".as_ref(), link.as_ref(), "/l".as_ref()]);
+    run("icacls", &[link.as_ref(), "/deny".as_ref(), "*S-1-1-0:(RD)".as_ref(), "/L".as_ref()]);
+    let (q, _) = queue();
+    q.set_remote(Some(Peer::new().remote()));
+    q.add(Direction::Upload, vec![item(&docs)], dst.to_str().unwrap());
+    until("传完", || first(&q).state.is_finished() || first(&q).state.can_resume()).await;
+    let state = first(&q).state;
+    run("icacls", &[link.as_ref(), "/remove:d".as_ref(), "*S-1-1-0".as_ref(), "/L".as_ref()]);
+    assert_eq!(state, TaskState::Done);
+    assert_eq!(visible(&dst.join("文档")), ["a.txt", "自己的链接"]);
+    assert_eq!(std::fs::read(dst.join("文档/自己的链接/b.mp3")).unwrap(), b"b");
+}
+
 /// 能压缩的文件少走网络，传完内容不变。
 #[tokio::test(flavor = "multi_thread")]
 async fn compressible_files_use_less_bandwidth() {
