@@ -112,6 +112,55 @@ fn mouse_capture_is_released_even_if_control_or_video_stops_while_holding() {
     assert_eq!(captured(hwnd), null_mut());
 }
 
+/// 拖动时画面中断，松手的位置正好是进度页的“取消”，不能把会话关掉。
+#[test]
+fn progress_buttons_only_react_to_a_press_that_started_on_them() {
+    let _serial = WINDOW_TESTS.blocking_lock();
+    let a = open("A");
+    let hwnd = a.shared.hwnd();
+    let press = |msg, buttons, at: isize| unsafe { SendMessageW(hwnd, msg, buttons, at) };
+    let (on, off) = (300 | (300 << 16), 5 | (300 << 16));
+    let cancelled = || {
+        a.poll_event();
+        a.shared.actions.lock().drain(..).any(|act| act == UiAction::Quit)
+    };
+    let interrupt = || {
+        a.set_stage(SessionStage::Recovering { detail: "" });
+        // 隐藏的窗口不重画，按钮位置自己放
+        let rect = RECT { left: 100, top: 100, right: 400, bottom: 400 };
+        *a.shared.main_hits.lock() = vec![HitRect { rect, kind: MainButtonKind::Cancel }];
+    };
+
+    for control in [true, false] {
+        a.set_stage(SessionStage::Streaming);
+        a.shared.set_control(control);
+        cancelled();
+        press(WM_LBUTTONDOWN, 0x01, on);
+        interrupt();
+        press(WM_LBUTTONUP, 0, on);
+        assert!(!cancelled(), "控制 {control}");
+    }
+
+    // 同时按着右键，先松左键
+    a.set_stage(SessionStage::Streaming);
+    a.shared.set_control(true);
+    press(WM_LBUTTONDOWN, 0x01, on);
+    press(WM_RBUTTONDOWN, 0x03, on);
+    interrupt();
+    press(WM_LBUTTONUP, 0x02, on);
+    press(WM_RBUTTONUP, 0, on);
+    assert!(!cancelled());
+    assert_eq!(captured(hwnd), null_mut());
+
+    // 按下后移开再松手不算，正常点击照常取消
+    press(WM_LBUTTONDOWN, 0x01, on);
+    press(WM_LBUTTONUP, 0, off);
+    assert!(!cancelled());
+    press(WM_LBUTTONDOWN, 0x01, on);
+    press(WM_LBUTTONUP, 0, on);
+    assert!(cancelled());
+}
+
 #[test]
 fn opening_a_menu_releases_every_held_key() {
     let _serial = WINDOW_TESTS.blocking_lock();

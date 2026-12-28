@@ -350,6 +350,8 @@ struct Shared {
     scan_to_hid: HashMap<(u16, bool), u16>,
     main_hits: Mutex<Vec<HitRect<MainButtonKind>>>,
     main_hover: Mutex<Option<MainButtonKind>>,
+    /// 在进度页哪个按钮上按下的，松开时还在它上面才算点击
+    main_pressed: Mutex<Option<MainButtonKind>>,
     toolbar_hits: Mutex<Vec<HitRect<ToolbarItemKind>>>,
     /// 工具条上次画好的内容（字和按钮），毛玻璃刷新时复用。
     toolbar_content: Mutex<Option<Content>>,
@@ -1436,6 +1438,14 @@ fn no_mouse_buttons(flags: usize) -> bool {
     flags & 0x73 == 0
 }
 
+/// 鼠标消息落在进度页的哪个按钮上。按钮位置是逻辑像素、相对标题栏下沿。
+fn main_button_at(shared: &Shared, hwnd: HWND, lparam: LPARAM) -> Option<MainButtonKind> {
+    let k = window_scale(hwnd);
+    let x = ((lparam & 0xFFFF) as u16 as i16 as f32 / k) as i32;
+    let y = ((((lparam >> 16) & 0xFFFF) as u16 as i16 as i32 - caption_height(hwnd)) as f32 / k) as i32;
+    shared.main_hits.lock().iter().find(|h| pt_in_rect(&h.rect, x, y)).map(|h| h.kind)
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let Some(shared) = current() else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1809,17 +1819,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_MOUSEMOVE => {
             if !streaming {
-                // 进度页的按钮位置是相对标题栏下沿算的
-                // 进度页按钮的位置是逻辑像素、相对标题栏下沿
-                let k = window_scale(hwnd);
-                let x = ((lparam & 0xFFFF) as u16 as i16 as f32 / k) as i32;
-                let y = ((((lparam >> 16) & 0xFFFF) as u16 as i16 as i32 - caption_height(hwnd)) as f32 / k) as i32;
-                let hit = shared
-                    .main_hits
-                    .lock()
-                    .iter()
-                    .find(|h| pt_in_rect(&h.rect, x, y))
-                    .map(|h| h.kind);
+                let hit = main_button_at(&shared, hwnd, lparam);
                 let mut hov = shared.main_hover.lock();
                 if *hov != hit {
                     *hov = hit;
@@ -1834,6 +1834,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return 0;
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            // 串流时按下的记成没有，画面中断后松手不会点到进度页的按钮
+            *shared.main_pressed.lock() = if streaming { None } else { main_button_at(&shared, hwnd, lparam) };
             if streaming {
                 button(MouseButton::Left, true);
             }
@@ -1842,17 +1844,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_LBUTTONUP => {
             if !streaming {
                 release_capture();
-                // 进度页按钮的位置是逻辑像素、相对标题栏下沿
-                let k = window_scale(hwnd);
-                let x = ((lparam & 0xFFFF) as u16 as i16 as f32 / k) as i32;
-                let y = ((((lparam >> 16) & 0xFFFF) as u16 as i16 as i32 - caption_height(hwnd)) as f32 / k) as i32;
-                let hit = shared
-                    .main_hits
-                    .lock()
-                    .iter()
-                    .find(|h| pt_in_rect(&h.rect, x, y))
-                    .map(|h| h.kind);
-                if let Some(kind) = hit {
+                let pressed = shared.main_pressed.lock().take();
+                if let Some(kind) = pressed.filter(|_| pressed == main_button_at(&shared, hwnd, lparam)) {
                     match kind {
                         MainButtonKind::Cancel => {
                             // 等首帧和恢复画面时会话仍在运行，单发窗口事件不能中断串流。
@@ -2422,6 +2415,7 @@ impl WinSessionHandle {
             scan_to_hid,
             main_hits: Mutex::new(Vec::new()),
             main_hover: Mutex::new(None),
+            main_pressed: Mutex::new(None),
             toolbar_hits: Mutex::new(Vec::new()),
             toolbar_content: Mutex::new(None),
             toolbar_key: Mutex::new(String::new()),
