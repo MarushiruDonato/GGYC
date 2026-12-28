@@ -29,10 +29,10 @@ document.addEventListener('keydown', event => {
 });
 compact.addEventListener('change', () => setMenu(false));
 
-const preview = document.querySelector('.preview');
 const viewer = document.querySelector('.viewer');
 const scrollArea = viewer.querySelector('.image-scroll');
 const zoom = viewer.querySelector('.zoom');
+const large = zoom.querySelector('img');
 
 // Zoom around the selected part of the interface, or the centre for keyboard users.
 function setZoom(enlarged, event) {
@@ -53,12 +53,19 @@ function setZoom(enlarged, event) {
   }
 }
 
-preview.addEventListener('click', event => {
-  if (!viewer.showModal || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-  event.preventDefault();
-  viewer.showModal();
-  if (compact.matches) setZoom(true, event);
-});
+for (const shot of document.querySelectorAll('[data-zoom]')) {
+  shot.addEventListener('click', event => {
+    if (!viewer.showModal || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    const image = shot.querySelector('img');
+    large.src = shot.href;
+    large.alt = image.alt;
+    large.width = image.getAttribute('width');
+    large.height = image.getAttribute('height');
+    viewer.showModal();
+    if (compact.matches) setZoom(true, event);
+  });
+}
 viewer.querySelector('.close').addEventListener('click', () => viewer.close());
 viewer.addEventListener('click', event => {
   if (event.target === viewer) viewer.close();
