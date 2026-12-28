@@ -31,6 +31,7 @@
       </a>
       <nav aria-label="页面导航" id="main-nav">
         <a href="#scenes">使用场景</a>
+        <a href="#streaming">串流优化</a>
         <a href="#guide">快速上手</a>
         <a href="#download">下载</a>
         <a href="https://github.com/MarushiruDonato/GGYC/releases">更新日志<svg class="icon" aria-hidden="true"><use href="#arrow-out"/></svg></a>
@@ -165,6 +166,30 @@
           <div><dt>和电脑互传文件</dt><dd>切到别的应用或锁屏后，会继续传。</dd></div>
         </dl>
       </article>
+    </section>
+
+    <section class="streaming wrap" id="streaming" aria-labelledby="streaming-title">
+      <h2 class="heading" id="streaming-title">串流优化</h2>
+      <p class="lead">延迟和卡顿来自每一个环节，所以从采集到显示都做了处理。</p>
+      <ol class="pipeline" aria-label="一帧画面经过的环节">
+        <li>采集</li>
+        <li class="link" aria-hidden="true"></li>
+        <li>编码</li>
+        <li class="link" aria-hidden="true"></li>
+        <li>传输</li>
+        <li class="link" aria-hidden="true"></li>
+        <li>解码</li>
+        <li class="link" aria-hidden="true"></li>
+        <li>显示</li>
+      </ol>
+      <dl>
+        <div><dt>尽量都在显卡上处理</dt><dd>采集、编码、解码和显示尽量由显卡完成，减少画面来回复制的时间。</dd></div>
+        <div><dt>丢包时先补上</dt><dd>画面拆成小块发送，并带一些冗余数据。丢了几块可以直接补回来，不用重发整张画面。</dd></div>
+        <div><dt>码率跟着网络变</dt><dd>持续检查丢包和实际速度，网络变差就降低码率，好转后再升回去。</dd></div>
+        <div><dt>网络堵了不排队</dt><dd>来不及发送时先少采几帧，避免画面越积越多、延迟越来越高。</dd></div>
+        <div><dt>线路太差时降分辨率</dt><dd>画面快出不来时临时降低分辨率，恢复后再升回去。不需要的话可以关掉。</dd></div>
+        <div><dt>声音单独照顾</dt><dd>丢包时声音会重复发送，减少断断续续的情况。</dd></div>
+      </dl>
     </section>
 
     <section class="guide" id="guide" aria-labelledby="guide-title">
