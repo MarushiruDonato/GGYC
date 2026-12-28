@@ -1,6 +1,6 @@
 use super::*;
 use crate::state::now_unix_secs;
-use std::sync::{Mutex, atomic::{AtomicUsize, Ordering}};
+use std::sync::{Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use stream_proto::{ChainHop, ControlMessage, LanServer, connect_lan, control::PROTOCOL_VERSION, write_control};
 
 struct Hooks {
@@ -8,6 +8,8 @@ struct Hooks {
     prompts: AtomicUsize,
     status: Mutex<HostStatus>,
     locked: bool,
+    /// 现在不接受看屏幕，见 [`HostHooks::may_accept`]
+    closed: AtomicBool,
     signal: std::sync::OnceLock<iroh::Endpoint>,
 }
 
@@ -18,7 +20,7 @@ impl Hooks {
             "ggyc-accept-{}-{}-{}", std::process::id(), now_unix_secs(), NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&dir).unwrap();
-        Arc::new(Self { store: Store::at(dir).unwrap(), prompts: AtomicUsize::new(0), status: Mutex::new(HostStatus::Off), locked, signal: Default::default() })
+        Arc::new(Self { store: Store::at(dir).unwrap(), prompts: AtomicUsize::new(0), status: Mutex::new(HostStatus::Off), locked, closed: AtomicBool::new(false), signal: Default::default() })
     }
 }
 
@@ -38,9 +40,13 @@ impl HostHooks for Hooks {
     fn temp_code(&self) -> ShortCode { ShortCode::generate() }
     fn rotate_temp_code(&self) {}
     fn temp_code_changed(&self) -> Arc<Notify> { Arc::default() }
+    fn may_accept(&self) -> Result<(), String> {
+        if self.closed.load(Ordering::Relaxed) { Err("closed".into()) } else { Ok(()) }
+    }
     fn unattended_check(&self) -> Result<(), String> {
         if self.locked { Err("locked".into()) } else { Ok(()) }
     }
+    fn unpaired_may_stay(&self) -> bool { !self.locked }
     fn ask_allow(&self, _: String) -> BoxFuture<bool> {
         self.prompts.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { true })
@@ -138,6 +144,28 @@ async fn direct_lan_prompts_even_with_temp_confirmation_disabled() {
     assert_eq!(admission(true, 1, false, None, PROTOCOL_VERSION).await, (false, false, 0));
     assert_eq!(admission(false, 0, false, None, PROTOCOL_VERSION).await, (false, false, 0));
     assert_eq!(admission(true, 0, true, None, PROTOCOL_VERSION).await, (true, true, 0));
+}
+
+#[tokio::test]
+async fn a_session_waits_for_the_woken_display_but_not_forever() {
+    let start = Instant::now();
+    until_display_ready(|| start.elapsed() >= Duration::from_millis(120), Duration::from_secs(30)).await;
+    assert!((Duration::from_millis(120)..Duration::from_secs(10)).contains(&start.elapsed()));
+    let start = Instant::now();
+    until_display_ready(|| false, Duration::from_millis(120)).await;
+    assert!(start.elapsed() >= Duration::from_millis(120));
+}
+
+#[tokio::test]
+async fn locking_only_ends_unpaired_sessions() {
+    let ends = async |locked, paired| {
+        let hooks = Hooks::new(locked);
+        let wait = until_unpaired_must_leave(&*hooks, paired);
+        tokio::time::timeout(LOCK_CHECK * 3, wait).await.is_ok()
+    };
+    assert!(ends(true, false).await);
+    assert!(!ends(true, true).await);
+    assert!(!ends(false, false).await);
 }
 
 #[tokio::test]

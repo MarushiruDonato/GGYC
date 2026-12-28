@@ -16,4 +16,10 @@ fi
 
 uid=$(/usr/bin/stat -f %u /dev/console) || exit 0
 [ "$uid" -ge 501 ] || exit 0
-/bin/mkdir -m 700 "$(/usr/bin/dirname "$0")/.upgrade-$uid" || echo "无法记录升级状态，请在安装完成后手动打开 GG远程" >&2
+mark="$(/usr/bin/dirname "$0")/.upgrade-$uid"
+if ! /bin/mkdir -m 700 "$mark"; then
+    echo "无法记录升级状态，请在安装完成后手动打开 GG远程" >&2
+    exit 0
+fi
+# 记下旧版的签名要求，postinstall 据此判断录屏、键鼠授权能不能沿用。临时签名没有，留空
+/usr/bin/codesign -d -r- "$app" 2>/dev/null | /usr/bin/sed -n 's/^designated => //p' > "$mark/requirement" || :

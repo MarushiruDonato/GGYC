@@ -69,6 +69,8 @@ unsafe extern "C" {
     fn gg_displays(out: *mut Display, capacity: usize) -> usize;
     fn gg_screen_access(request: c_int) -> c_int;
     fn gg_desktop_active() -> c_int;
+    fn gg_session_active() -> c_int;
+    fn gg_wake_display();
     fn gg_hardware_encoder(hevc: c_int) -> c_int;
     fn gg_capture_create(
         params: *const Params,
@@ -96,8 +98,24 @@ pub fn request_screen_access() -> bool {
     unsafe { gg_screen_access(1) != 0 }
 }
 
+/// 已登录、在前台并且没有锁屏。
 pub fn desktop_active() -> bool {
     unsafe { gg_desktop_active() != 0 }
+}
+
+/// 已登录并且在前台，锁屏时也算。锁屏界面属于当前用户的会话，可以采集，也可以输入密码解锁。
+pub fn session_active() -> bool {
+    unsafe { gg_session_active() != 0 }
+}
+
+/// 屏幕熄了就点亮，不等它亮起来。
+pub fn wake_display() {
+    unsafe { gg_wake_display() }
+}
+
+/// 有没有能采集的显示器。屏幕熄着时没有，点亮后过一会儿才出现。
+pub fn display_ready() -> bool {
+    !displays().is_empty()
 }
 
 const SYNTHETIC_STRIDE: i32 = 65_536;
@@ -174,7 +192,7 @@ pub fn check_host(source: CaptureSource) -> Result<()> {
     );
     if source == CaptureSource::Desktop {
         ensure!(screen_access(), "{SCREEN_ACCESS_HELP}");
-        ensure!(desktop_active(), "请解锁 Mac 后再共享屏幕");
+        ensure!(session_active(), "请先登录这台 Mac 再共享屏幕");
         ensure!(!displays().is_empty(), "未检测到可用的显示器");
     }
     Ok(())

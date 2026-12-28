@@ -31,7 +31,12 @@ typedef void (*GGGateWait)(const void *context);
 
 size_t gg_displays(GGDisplay *displays, size_t capacity);
 int gg_screen_access(int request);
+// Logged in and on console, locked or not.
+int gg_session_active(void);
+// Same, and not locked.
 int gg_desktop_active(void);
+// Turns a sleeping display on without waiting for it.
+void gg_wake_display(void);
 int gg_hardware_encoder(int hevc);
 void *gg_capture_create(const GGStreamParams *params, GGFrameHandler handler, GGAudioHandler audio,
                         GGDiagnosticHandler diagnostic, GGGateWait gateWait, void *context,

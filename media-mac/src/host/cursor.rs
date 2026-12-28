@@ -28,6 +28,28 @@ unsafe extern "C" {
     fn gg_cursor_request_shape(cb: ShapeCallback, ctx: *mut c_void);
 }
 
+/// 控制端该不该画光标。
+///
+/// macOS 打字时会藏起光标，等鼠标移动再显示，但它不理会我们发的移动，点击或移到程序坞才恢复。
+/// 所以系统藏着光标时，只要位置变了就让控制端画出来。
+#[derive(Default)]
+struct Shown {
+    /// 系统藏起光标时它在哪里，`None` 表示系统正显示着
+    hidden_at: Option<(f64, f64)>,
+    moved: bool,
+}
+
+impl Shown {
+    fn update(&mut self, visible: bool, pos: (f64, f64)) -> bool {
+        if visible {
+            *self = Self::default();
+            return true;
+        }
+        self.moved |= *self.hidden_at.get_or_insert(pos) != pos;
+        self.moved
+    }
+}
+
 struct ShapeState {
     tx: mpsc::Sender<CursorUpdate>,
     alive: Arc<AtomicBool>,
@@ -117,12 +139,17 @@ pub(super) fn watch_cursor(
         .name("ggyc-mac-cursor".into())
         .spawn(move || {
             let mut last_visible: Option<bool> = None;
+            let mut shown = Shown::default();
             let mut last_pos: Option<Option<(i32, i32)>> = None;
             while thread_alive.load(Ordering::Acquire) {
                 let (mut x, mut y, mut visible) = (0.0f64, 0.0f64, 1 as c_int);
                 if unsafe { gg_cursor_position(&mut x, &mut y, &mut visible) } != 0 {
-                    let vis = visible != 0;
+                    let vis = shown.update(visible != 0, (x, y));
                     if last_visible != Some(vis) && tx.try_send(CursorUpdate::Visible(vis)).is_ok() {
+                        // 控制端看不到光标时，据此分清是这台 Mac 让它藏的还是控制端没画
+                        if !vis || last_visible.is_some() {
+                            diag::log!("mac-host: cursor shown={vis} system_visible={} at {x:.0},{y:.0}", visible != 0);
+                        }
                         last_visible = Some(vis);
                     }
                     if let Some(pos_tx) = &position {
@@ -151,6 +178,24 @@ pub(super) fn watch_cursor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hidden_cursor_comes_back_when_the_mouse_moves() {
+        let mut shown = Shown::default();
+        assert!(shown.update(true, (5.0, 5.0)));
+        assert!(!shown.update(false, (5.0, 5.0)));
+        assert!(!shown.update(false, (5.0, 5.0)));
+        assert!(shown.update(false, (6.0, 5.0)));
+        // 移回原处、系统恢复显示都不该再闪一下
+        assert!(shown.update(false, (5.0, 5.0)));
+        assert!(shown.update(true, (5.0, 5.0)));
+        // 再打字又藏起来
+        assert!(!shown.update(false, (5.0, 5.0)));
+        // 连上时已经藏着
+        let mut shown = Shown::default();
+        assert!(!shown.update(false, (5.0, 5.0)));
+        assert!(shown.update(false, (6.0, 5.0)));
+    }
 
     #[test]
     fn a_shape_dropped_by_a_full_channel_is_sent_again() {

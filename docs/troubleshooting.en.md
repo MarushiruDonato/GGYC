@@ -10,7 +10,7 @@ A passing network test only means the connection works. After a GPU driver updat
 - A Windows host first tries to recover capture and encoding. If recovery fails, or the GPU is confirmed changed while idle, the system service can restart the host agent; automatic restarts have a 120-second cooldown.
 - After the agent restarts, paired connections whose identity can be verified retry automatically, up to 3 times. Temporary connections do not reconnect automatically; tap Retry with the same code and the other side taps Allow again. A new code is only needed if the other side rotates the code after each connection.
 - Manual recovery: quit from the tray first, then open GG Remote as administrator and right-click the tray icon to choose "Restart host service…" (shown only when the system service is installed). Restarting interrupts inbound sessions and keeps pairing and settings.
-- On Android, a paired session retries automatically up to 3 times after a drop; temporary codes, manually entered IPs, and sessions ended by the host do not reconnect automatically. On Mac with no picture, first check that the desktop is unlocked and screen recording is allowed; see the [macOS notes](macos.en.md).
+- On Android, a paired session retries automatically up to 3 times after a drop; temporary codes, manually entered IPs, and sessions ended by the host do not reconnect automatically. On Mac with no picture, first check that a user is logged in and screen recording is allowed; see the [macOS notes](macos.en.md).
 
 ## Cannot connect
 

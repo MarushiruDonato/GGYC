@@ -10,7 +10,7 @@ for name in mac_audio mac_capture; do
     clang -O2 -fobjc-arc -Wall -Werror -Wno-deprecated-declarations -I native/mac-host \
         -I"$GGYC_GST_LIB_DIR/../include/opus" -Wl,-rpath,"$libs" "$libs/libopus.0.dylib" \
         -framework Foundation -framework CoreMedia -framework CoreGraphics -framework QuartzCore \
-        -framework CoreVideo -framework VideoToolbox -framework ScreenCaptureKit \
+        -framework CoreVideo -framework VideoToolbox -framework ScreenCaptureKit -framework IOKit \
         "scripts/tests/$name.m" native/mac-host/GGMacAudio.m -o "$work/$name"
     if [[ "$name" == mac_audio ]]; then
         "$work/$name" "$work/test.opus-packets"

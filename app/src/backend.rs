@@ -2649,8 +2649,8 @@ impl crate::host::HostHooks for GuiHost {
     }
     fn may_accept(&self) -> Result<(), String> {
         #[cfg(target_os = "macos")]
-        if !media_mac::host::desktop_active() || !media_mac::host::screen_access() {
-            return Err("对方 Mac 已锁定或未授权屏幕共享".into());
+        if !media_mac::host::session_active() || !media_mac::host::screen_access() {
+            return Err("对方 Mac 没有登录或未授权屏幕共享".into());
         }
         Ok(())
     }
@@ -2661,9 +2661,13 @@ impl crate::host::HostHooks for GuiHost {
         }
         #[cfg(target_os = "macos")]
         if !media_mac::host::desktop_active() {
-            return Err("对方 Mac 已锁定".into());
+            return Err("对方 Mac 锁屏了，现在只有已配对的设备能连".into());
         }
         Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    fn unpaired_may_stay(&self) -> bool {
+        media_mac::host::desktop_active()
     }
     fn ask_allow(&self, name: String) -> crate::host::BoxFuture<bool> {
         #[cfg(target_os = "macos")]
@@ -2986,6 +2990,9 @@ impl<H: crate::host::HostHooks> crate::host::HostHooks for GenHooks<H> {
     }
     fn may_accept(&self) -> Result<(), String> {
         self.inner.may_accept()
+    }
+    fn unpaired_may_stay(&self) -> bool {
+        self.inner.unpaired_may_stay()
     }
     fn ask_allow(&self, name: String) -> crate::host::BoxFuture<bool> {
         self.inner.ask_allow(name)

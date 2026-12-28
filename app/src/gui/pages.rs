@@ -429,7 +429,7 @@ impl GgycApp {
         let connected = matches!(self.snap.host_status, HostStatus::Controlled { .. });
 
         let screen_tip = if screen {
-            "已允许录屏。锁屏或退出应用会结束共享。点击打开系统的录屏授权页。"
+            "已允许录屏。锁屏时已配对的设备仍可连接，退出应用会结束共享。点击打开系统的录屏授权页。"
         } else {
             "共享屏幕需要允许录屏。点击去授权，系统提示时请重新打开 GG远程。"
         };
