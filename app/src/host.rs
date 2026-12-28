@@ -623,6 +623,20 @@ async fn until_unpaired_must_leave(hooks: &dyn HostHooks, paired: bool) {
 
 const LOCK_CHECK: Duration = Duration::from_millis(250);
 
+/// 屏幕点亮后等显示器出现，再开始会话：发给控制端的显示器列表和采集都要用到它。
+/// 一直没有就不等了，由会话报出原因。
+#[cfg(any(target_os = "macos", test))]
+async fn until_display_ready(ready: impl Fn() -> bool, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while !ready() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// 要短于控制端等被控端回复的 15 秒。
+#[cfg(target_os = "macos")]
+const DISPLAY_WAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// 服务一个控制端（或陪它做网络测试）直到断开。返回是不是因为画面起不来而需要重启代理。
 async fn run_session(
     accepted: Accepted,
@@ -651,11 +665,18 @@ async fn run_session(
         }
         conn.close(0u32.into(), b"probe done");
     } else {
-        #[cfg(target_os = "macos")]
-        media_mac::host::wake_display();
-        let mut session = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-            stream_host::run_host_session_with(conn.clone(), opened, factory, cfg),
-        ));
+        let session_conn = conn.clone();
+        let mut session = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            #[cfg(target_os = "macos")]
+            {
+                media_mac::host::wake_display();
+                tokio::select! {
+                    _ = until_display_ready(media_mac::host::display_ready, DISPLAY_WAKE_TIMEOUT) => {}
+                    _ = session_conn.closed() => {}
+                }
+            }
+            stream_host::run_host_session_with(session_conn, opened, factory, cfg).await
+        }));
         tokio::select! {
             res = &mut session => match res {
                 Ok(Ok(summary)) => restart = summary.restart_for_video,

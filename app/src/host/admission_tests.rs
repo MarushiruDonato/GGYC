@@ -142,6 +142,16 @@ async fn direct_lan_prompts_even_with_temp_confirmation_disabled() {
 }
 
 #[tokio::test]
+async fn a_session_waits_for_the_woken_display_but_not_forever() {
+    let start = Instant::now();
+    until_display_ready(|| start.elapsed() >= Duration::from_millis(120), Duration::from_secs(30)).await;
+    assert!((Duration::from_millis(120)..Duration::from_secs(10)).contains(&start.elapsed()));
+    let start = Instant::now();
+    until_display_ready(|| false, Duration::from_millis(120)).await;
+    assert!(start.elapsed() >= Duration::from_millis(120));
+}
+
+#[tokio::test]
 async fn locking_only_ends_unpaired_sessions() {
     let ends = async |locked, paired| {
         let hooks = Hooks::new(locked);

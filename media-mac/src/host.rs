@@ -113,6 +113,11 @@ pub fn wake_display() {
     unsafe { gg_wake_display() }
 }
 
+/// 有没有能采集的显示器。屏幕熄着时没有，点亮后过一会儿才出现。
+pub fn display_ready() -> bool {
+    !displays().is_empty()
+}
+
 const SYNTHETIC_STRIDE: i32 = 65_536;
 
 /// 为每个显示器分配互不重叠的合成物理像素框，保持 `right - left == width`、`bottom - top == height`，
