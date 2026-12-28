@@ -78,12 +78,12 @@ internal interface PathStyle {
     fun crumbs(path: String): List<Crumb>
     fun same(a: String, b: String): Boolean
     fun parent(path: String): String?
-    val separator: Char
+    fun separator(path: String): Char
 
     /** [from] 变成 [to] 以后，它自己和里面的路径变成什么。不相干的路径返回 null。 */
     fun relocate(path: String, from: String, to: String): String? = when {
         same(path, from) -> to
-        path.getOrNull(from.length) == separator && same(path.take(from.length), from) -> to + path.drop(from.length)
+        path.getOrNull(from.length) == separator(from) && same(path.take(from.length), from) -> to + path.drop(from.length)
         else -> null
     }
 
@@ -93,7 +93,7 @@ internal interface PathStyle {
 /** Windows 电脑的路径，空字符串表示“此电脑”。规则与桌面端一致。 */
 internal object WindowsPaths : PathStyle {
     const val COMPUTER = "此电脑"
-    override val separator = '\\'
+    override fun separator(path: String) = '\\'
 
     override fun normalize(raw: String): String {
         val text = raw.trim().trim('"').replace('/', '\\')
@@ -133,9 +133,23 @@ internal object WindowsPaths : PathStyle {
     fun isDrive(path: String) = path.length == 3 && path[0].isLetter() && path.endsWith(":\\")
 }
 
-/** 手机上的路径。[roots] 是能浏览的几个存储位置，上级到它为止。 */
+/** 远端电脑的路径，写法看路径本身：`/` 开头的是 Mac，其余是 Windows。规则与桌面端一致。 */
+internal object RemotePaths : PathStyle {
+    private val mac = LocalPaths(emptyList())
+
+    private fun of(path: String) = if (path.startsWith('/')) mac else WindowsPaths
+
+    override fun normalize(raw: String) = raw.trim().trim('"').let { of(it).normalize(it) }
+    override fun join(dir: String, name: String) = of(dir).join(dir, name)
+    override fun crumbs(path: String) = of(path).crumbs(path)
+    override fun same(a: String, b: String) = of(a).same(a, b)
+    override fun parent(path: String) = of(path).parent(path)
+    override fun separator(path: String) = of(path).separator(path)
+}
+
+/** 用 `/` 分隔的路径。[roots] 是手机上能浏览的几个存储位置，上级到它为止；没有时到 `/` 为止。 */
 internal class LocalPaths(private val roots: List<Place>) : PathStyle {
-    override val separator = '/'
+    override fun separator(path: String) = '/'
 
     private fun root(path: String) = roots.filter { path == it.path || path.startsWith(it.path + "/") }.maxByOrNull { it.path.length }
 
