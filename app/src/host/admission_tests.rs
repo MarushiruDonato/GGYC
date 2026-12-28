@@ -1,6 +1,6 @@
 use super::*;
 use crate::state::now_unix_secs;
-use std::sync::{Mutex, atomic::{AtomicUsize, Ordering}};
+use std::sync::{Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use stream_proto::{ChainHop, ControlMessage, LanServer, connect_lan, control::PROTOCOL_VERSION, write_control};
 
 struct Hooks {
@@ -8,6 +8,8 @@ struct Hooks {
     prompts: AtomicUsize,
     status: Mutex<HostStatus>,
     locked: bool,
+    /// 现在不接受看屏幕，见 [`HostHooks::may_accept`]
+    closed: AtomicBool,
     signal: std::sync::OnceLock<iroh::Endpoint>,
 }
 
@@ -18,7 +20,7 @@ impl Hooks {
             "ggyc-accept-{}-{}-{}", std::process::id(), now_unix_secs(), NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&dir).unwrap();
-        Arc::new(Self { store: Store::at(dir).unwrap(), prompts: AtomicUsize::new(0), status: Mutex::new(HostStatus::Off), locked, signal: Default::default() })
+        Arc::new(Self { store: Store::at(dir).unwrap(), prompts: AtomicUsize::new(0), status: Mutex::new(HostStatus::Off), locked, closed: AtomicBool::new(false), signal: Default::default() })
     }
 }
 
@@ -38,6 +40,9 @@ impl HostHooks for Hooks {
     fn temp_code(&self) -> ShortCode { ShortCode::generate() }
     fn rotate_temp_code(&self) {}
     fn temp_code_changed(&self) -> Arc<Notify> { Arc::default() }
+    fn may_accept(&self) -> Result<(), String> {
+        if self.closed.load(Ordering::Relaxed) { Err("closed".into()) } else { Ok(()) }
+    }
     fn unattended_check(&self) -> Result<(), String> {
         if self.locked { Err("locked".into()) } else { Ok(()) }
     }

@@ -89,10 +89,6 @@ pub trait HostHooks: Send + Sync + 'static {
     fn unpaired_may_stay(&self) -> bool {
         true
     }
-    /// 已配对设备现在能不能经局域网直连传文件；`Err` 为拒绝原因（给对方看）。
-    fn may_transfer_files(&self) -> Result<(), String> {
-        self.may_accept()
-    }
     /// 弹窗问本机用户是否允许 `name` 连进来
     fn ask_allow(&self, name: String) -> BoxFuture<bool>;
     /// 已配对设备找本机用的信令端点（被控身份）
@@ -810,14 +806,15 @@ async fn admit_lan(
         LanPeer::Unpaired { .. } => None,
     };
     if stream_proto::quic::is_files(&conn) {
-        // 传文件不占控制名额。没配对的不弹窗，直接断开
+        // 传文件不占控制名额，也不看能不能看屏幕（锁屏、没有录屏授权都不影响），和打洞、复用线路一样只要求已配对。
+        // 没配对的不弹窗，直接断开
         let Some(device) = device else {
             conn.close(1u32.into(), b"not paired");
             return None;
         };
-        let refused = if files.supported() { hooks.may_transfer_files().err() } else { Some("这台电脑暂不支持传文件".into()) };
-        match hs.finish(refused.is_none(), refused.as_deref().unwrap_or_default()).await {
-            Ok(()) if refused.is_none() => files.serve(conn, device, None),
+        let supported = files.supported();
+        match hs.finish(supported, if supported { "" } else { "这台电脑暂不支持传文件" }).await {
+            Ok(()) if supported => files.serve(conn, device, None),
             _ => {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 conn.close(1u32.into(), b"refused");

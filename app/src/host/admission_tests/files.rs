@@ -111,6 +111,8 @@ async fn exchange(session: &FileSession, root: &Path) {
 #[tokio::test(flavor = "multi_thread")]
 async fn files_need_pairing_only_and_never_take_a_controller_slot() {
     let Pair { host, client, id } = paired();
+    // 现在不能看屏幕（比如 Mac 没有录屏授权）也不影响传文件
+    host.closed.store(true, Ordering::Relaxed);
     let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = server.local_addr();
     let cancel = CancellationToken::new();
