@@ -29,6 +29,9 @@ internal class Pane(val side: Side, sort: Sort = Sort()) {
     val history = mutableStateListOf<String>()
     var list by mutableStateOf(LazyListState())
     var job: Job? = null
+        private set
+    /** 正在列目录时又要刷新，列完再来一次。 */
+    private var stale = false
 
     val shown by derivedStateOf { folder.items.arranged(filter.orEmpty(), this.sort) }
     val chosen by derivedStateOf { folder.items.filter { it.name in selected } }
@@ -39,6 +42,23 @@ internal class Pane(val side: Side, sort: Sort = Sort()) {
 
     /** 菜单作用在哪些项上：长按的那一项在勾选里时是全部勾选的，否则只是它自己。 */
     fun targets(item: FileItem) = if (item.name in selected) chosen else listOf(item)
+
+    /** 列目录，[work] 结束时把 [loading] 改回去。上一次没列完的话直接取消。 */
+    fun load(scope: CoroutineScope, refresh: () -> Unit, work: suspend () -> Unit) {
+        job?.cancel()
+        loading = true
+        stale = false
+        job = scope.launch {
+            work()
+            if (stale) refresh()
+        }
+    }
+
+    /** 刷新前调用，返回现在能不能列。正在列的不打断，否则连续传完很多文件时一直列不完，用户点开的文件夹也进不去。 */
+    fun canRefresh(): Boolean {
+        stale = loading
+        return !loading
+    }
 
     fun reset() {
         job?.cancel()
@@ -297,9 +317,7 @@ internal class FilesController(private val app: GgycApp) {
     fun go(side: Side, path: String, remember: Boolean = true, highlight: String? = null, arrived: () -> Unit = {}) {
         val pane = pane(side)
         val from = pane.path
-        pane.job?.cancel()
-        pane.loading = true
-        pane.job = scope.launch {
+        pane.load(scope, { refresh(side) }) {
             attempt({ reason ->
                 pane.loading = false
                 if (pane.path == null) pane.error = reason else say(reason)
@@ -348,6 +366,7 @@ internal class FilesController(private val app: GgycApp) {
     }
 
     fun refresh(side: Side) {
+        if (!pane(side).canRefresh()) return
         val path = pane(side).path
         when {
             path != null -> go(side, path, remember = false, highlight = pane(side).highlight)
