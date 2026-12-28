@@ -8,7 +8,7 @@ use crate::{
     backend::{LinkTestOutcome, LinkTestRoute, LinkTestState},
     gui::{
         GgycApp, c_amber, c_amber_soft, c_amber_text, c_blue, c_block, c_green, c_green_soft, c_green_text,
-        c_hairline, c_ink, c_ink_muted, c_ink_sub, c_rose, c_rose_soft, c_violet, icon_el,
+        c_hairline, c_ink, c_ink_muted, c_ink_sub, c_rose, c_rose_soft, c_violet, icon_el, modal_backdrop,
         pages::{danger_btn, primary_btn, soft_btn, tonal_block},
         pixel::{pixel_accent_bar, pixel_dot},
     },
@@ -28,18 +28,13 @@ impl GgycApp {
         &self,
         test: &LinkTestState,
         body_max_h: f32,
+        is_maximized: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let running = test.outcome == LinkTestOutcome::Running;
         let device = self.snap.devices.iter().find(|d| d.id.to_string() == test.device_id).cloned();
 
-        div()
-            .absolute()
-            .inset_0()
-            .bg(rgba(0xe2e8f099))
-            .flex()
-            .items_center()
-            .justify_center()
+        modal_backdrop("link-test-modal", is_maximized)
             .child(
                 div()
                     .w(px(580.0))
