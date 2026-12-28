@@ -350,6 +350,8 @@ struct Shared {
     scan_to_hid: HashMap<(u16, bool), u16>,
     main_hits: Mutex<Vec<HitRect<MainButtonKind>>>,
     main_hover: Mutex<Option<MainButtonKind>>,
+    /// 在进度页哪个按钮上按下的，松开时还在它上面才算点击
+    main_pressed: Mutex<Option<MainButtonKind>>,
     toolbar_hits: Mutex<Vec<HitRect<ToolbarItemKind>>>,
     /// 工具条上次画好的内容（字和按钮），毛玻璃刷新时复用。
     toolbar_content: Mutex<Option<Content>>,
@@ -467,6 +469,15 @@ impl Shared {
     fn release_all(&self) {
         self.keyboard.lock().on_kill_focus();
         self.send(InputEvent::ReleaseAll);
+    }
+
+    /// 弹出菜单，直到它关掉。菜单开着时按键不转发，松开的键远端收不到，所以先全部释放。
+    fn with_menu<T>(&self, show: impl FnOnce() -> T) -> T {
+        self.menu_open.store(true, Ordering::Relaxed);
+        self.release_all();
+        let choice = show();
+        self.menu_open.store(false, Ordering::Relaxed);
+        choice
     }
 
     fn select_monitor(&self, monitor_index: i32) {
@@ -1235,11 +1246,9 @@ unsafe extern "system" fn toolbar_proc(
                         let k = overlay_scale(&shared);
                         let mut pt = POINT { x: (hit.rect.left as f32 * k) as i32, y: (hit.rect.bottom as f32 * k) as i32 };
                         unsafe { ClientToScreen(hwnd, &mut pt) };
-                        shared.menu_open.store(true, Ordering::Relaxed);
                         let hud = shared.hud.lock().clone();
                         let decoder = *shared.decoder_device.lock();
-                        let choice = show_quality_menu(shared.hwnd(), pt, hud.as_ref(), decoder);
-                        shared.menu_open.store(false, Ordering::Relaxed);
+                        let choice = shared.with_menu(|| show_quality_menu(shared.hwnd(), pt, hud.as_ref(), decoder));
                         match choice {
                             Some(QualityChoice::Action(act)) => shared.push_action(act),
                             // 解码管线在下一帧到来时按新显卡重建（等关键帧）
@@ -1251,9 +1260,7 @@ unsafe extern "system" fn toolbar_proc(
                         let k = overlay_scale(&shared);
                         let mut pt = POINT { x: (hit.rect.left as f32 * k) as i32, y: (hit.rect.bottom as f32 * k) as i32 };
                         unsafe { ClientToScreen(hwnd, &mut pt) };
-                        shared.menu_open.store(true, Ordering::Relaxed);
-                        let choice = show_stats_menu(shared.hwnd(), pt, shared.stats_mode());
-                        shared.menu_open.store(false, Ordering::Relaxed);
+                        let choice = shared.with_menu(|| show_stats_menu(shared.hwnd(), pt, shared.stats_mode()));
                         if let Some(mode) = choice {
                             diag::log!("win-client: stats badge {mode:?}");
                             shared.set_stats_mode(mode);
@@ -1263,9 +1270,7 @@ unsafe extern "system" fn toolbar_proc(
                         let k = overlay_scale(&shared);
                         let mut pt = POINT { x: (hit.rect.left as f32 * k) as i32, y: (hit.rect.bottom as f32 * k) as i32 };
                         unsafe { ClientToScreen(hwnd, &mut pt) };
-                        shared.menu_open.store(true, Ordering::Relaxed);
-                        let events = show_special_keys_menu(shared.hwnd(), pt);
-                        shared.menu_open.store(false, Ordering::Relaxed);
+                        let events = shared.with_menu(|| show_special_keys_menu(shared.hwnd(), pt));
                         for ev in events {
                             shared.send(ev);
                         }
@@ -1433,20 +1438,34 @@ fn no_mouse_buttons(flags: usize) -> bool {
     flags & 0x73 == 0
 }
 
+/// 鼠标消息落在进度页的哪个按钮上。按钮位置是逻辑像素、相对标题栏下沿。
+fn main_button_at(shared: &Shared, hwnd: HWND, lparam: LPARAM) -> Option<MainButtonKind> {
+    let k = window_scale(hwnd);
+    let x = ((lparam & 0xFFFF) as u16 as i16 as f32 / k) as i32;
+    let y = ((((lparam >> 16) & 0xFFFF) as u16 as i16 as i32 - caption_height(hwnd)) as f32 / k) as i32;
+    shared.main_hits.lock().iter().find(|h| pt_in_rect(&h.rect, x, y)).map(|h| h.kind)
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let Some(shared) = current() else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     let streaming = shared.is_streaming();
     let control = streaming && shared.control.load(Ordering::Relaxed);
+    // 按着鼠标时控制可能被关掉、画面可能中断，松开时不管还在不在控制都要放开捕获，
+    // 否则鼠标消息一直归主窗口，工具条和标题栏按钮点不动。
+    let release_capture = || unsafe {
+        if no_mouse_buttons(wparam) && GetCapture() == hwnd {
+            ReleaseCapture();
+        }
+    };
     let button = |button: MouseButton, down: bool| {
+        if !down {
+            release_capture();
+        }
         if control {
-            unsafe {
-                if down {
-                    SetCapture(hwnd);
-                } else if no_mouse_buttons(wparam) && GetCapture() == hwnd {
-                    ReleaseCapture();
-                }
+            if down {
+                unsafe { SetCapture(hwnd) };
             }
             shared.send_mouse_move(lparam);
             shared.send(InputEvent::MouseButton { button, down });
@@ -1800,17 +1819,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_MOUSEMOVE => {
             if !streaming {
-                // 进度页的按钮位置是相对标题栏下沿算的
-                // 进度页按钮的位置是逻辑像素、相对标题栏下沿
-                let k = window_scale(hwnd);
-                let x = ((lparam & 0xFFFF) as u16 as i16 as f32 / k) as i32;
-                let y = ((((lparam >> 16) & 0xFFFF) as u16 as i16 as i32 - caption_height(hwnd)) as f32 / k) as i32;
-                let hit = shared
-                    .main_hits
-                    .lock()
-                    .iter()
-                    .find(|h| pt_in_rect(&h.rect, x, y))
-                    .map(|h| h.kind);
+                let hit = main_button_at(&shared, hwnd, lparam);
                 let mut hov = shared.main_hover.lock();
                 if *hov != hit {
                     *hov = hit;
@@ -1825,6 +1834,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return 0;
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            // 串流时按下的记成没有，画面中断后松手不会点到进度页的按钮
+            *shared.main_pressed.lock() = if streaming { None } else { main_button_at(&shared, hwnd, lparam) };
             if streaming {
                 button(MouseButton::Left, true);
             }
@@ -1832,17 +1843,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_LBUTTONUP => {
             if !streaming {
-                // 进度页按钮的位置是逻辑像素、相对标题栏下沿
-                let k = window_scale(hwnd);
-                let x = ((lparam & 0xFFFF) as u16 as i16 as f32 / k) as i32;
-                let y = ((((lparam >> 16) & 0xFFFF) as u16 as i16 as i32 - caption_height(hwnd)) as f32 / k) as i32;
-                let hit = shared
-                    .main_hits
-                    .lock()
-                    .iter()
-                    .find(|h| pt_in_rect(&h.rect, x, y))
-                    .map(|h| h.kind);
-                if let Some(kind) = hit {
+                release_capture();
+                let pressed = shared.main_pressed.lock().take();
+                if let Some(kind) = pressed.filter(|_| pressed == main_button_at(&shared, hwnd, lparam)) {
                     match kind {
                         MainButtonKind::Cancel => {
                             // 等首帧和恢复画面时会话仍在运行，单发窗口事件不能中断串流。
@@ -1966,9 +1969,6 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     let Some(shared) = keyboard_target(unsafe { GetForegroundWindow() }) else {
         return pass();
     };
-    if !shared.is_streaming() || shared.menu_open.load(Ordering::Relaxed) {
-        return pass();
-    }
     let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
     let down = info.flags & LLKHF_UP == 0;
     let scan = info.scanCode as u16;
@@ -1977,10 +1977,14 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         return pass();
     };
 
-    // 和 WM_KILLFOCUS 的释放串行，避免切走后又给原窗口补发一次按下。
+    // 和切走、开菜单、停止串流时的释放串行，避免释放完又补发一次按下。
     let mut keyboard = shared.keyboard.lock();
     let hwnd = shared.hwnd();
-    if hwnd.is_null() || unsafe { GetForegroundWindow() } != hwnd {
+    if hwnd.is_null()
+        || unsafe { GetForegroundWindow() } != hwnd
+        || !shared.is_streaming()
+        || shared.menu_open.load(Ordering::Relaxed)
+    {
         drop(keyboard);
         return pass();
     }
@@ -2411,6 +2415,7 @@ impl WinSessionHandle {
             scan_to_hid,
             main_hits: Mutex::new(Vec::new()),
             main_hover: Mutex::new(None),
+            main_pressed: Mutex::new(None),
             toolbar_hits: Mutex::new(Vec::new()),
             toolbar_content: Mutex::new(None),
             toolbar_key: Mutex::new(String::new()),
@@ -2520,7 +2525,8 @@ impl WinSessionHandle {
             input_rx: Some(input_rx),
             clipboard_session,
             audio: None,
-            audio_failed: false,
+            audio_retry: AudioRetry::default(),
+            audio_output: AUDIO_OUTPUT,
             title_at: None,
             finished: false,
             pacer: None,
@@ -2685,7 +2691,7 @@ impl Drop for Chain {
     }
 }
 
-use stream_client::audio::{AudioFrame, AudioJitter, AudioLimits, opus_packet_duration};
+use stream_client::audio::{AudioFrame, AudioJitter, AudioLimits, AudioRetry, opus_packet_duration};
 
 /// 控制端声音播放，使用与 Mac 共用的按序号排期的缓冲。
 /// 管线延迟设成 0：声卡输出本身的延迟不计入同步，否则 GStreamer 会在缓冲之外再推迟约 20 ms。
@@ -2726,13 +2732,14 @@ fn push_audio_frame(appsrc: &gst_app::AppSrc, frame: AudioFrame) -> Result<()> {
     Ok(())
 }
 
+const AUDIO_OUTPUT: &str = "wasapi2sink low-latency=true sync=true buffer-time=20000 latency-time=10000";
+
 impl AudioPlayback {
-    fn new() -> Result<Self> {
-        let desc = "appsrc name=src is-live=true format=time do-timestamp=false max-buffers=0 max-bytes=0 max-time=0 \
+    fn new(output: &str) -> Result<Self> {
+        let desc = format!("appsrc name=src is-live=true format=time do-timestamp=false max-buffers=0 max-bytes=0 max-time=0 \
                     caps=\"audio/x-opus,rate=48000,channels=2,channel-mapping-family=0\" ! \
-                    opusdec plc=true ! audioconvert ! audioresample ! \
-                    wasapi2sink low-latency=true sync=true buffer-time=20000 latency-time=10000";
-        let pipeline = gst::parse::launch(desc)
+                    opusdec plc=true ! audioconvert ! audioresample ! {output}");
+        let pipeline = gst::parse::launch(&desc)
             .context("创建声音播放管线失败")?
             .downcast::<gst::Pipeline>()
             .map_err(|_| anyhow::anyhow!("launch 结果不是 GstPipeline"))?;
@@ -2822,7 +2829,9 @@ pub struct WinVideoSink {
     input_rx: Option<stream_client::LocalInputReceiver>,
     clipboard_session: Option<Box<dyn stream_client::ClientClipboardSession>>,
     audio: Option<AudioPlayback>,
-    audio_failed: bool,
+    audio_retry: AudioRetry,
+    /// 声音输出元素，测试时换掉
+    audio_output: &'static str,
     title_at: Option<Instant>,
     finished: bool,
     /// 准点送帧的线程（第一次要准点送时才开）和还在它手里的帧数
@@ -2851,6 +2860,13 @@ impl WinVideoSink {
         // finish 后还要取一次最后的解码统计，只有重建时才丢弃旧管线的样本。
         if !self.finished {
             self.decoded_samples.lock().clear();
+        }
+    }
+
+    fn audio_failed(&mut self, err: &anyhow::Error) {
+        self.audio = None;
+        if self.audio_retry.failed(Instant::now()) {
+            diag::warn!("client: audio playback failed, will keep retrying: {err:#}");
         }
     }
 
@@ -3206,11 +3222,14 @@ impl VideoSink for WinVideoSink {
     }
 
     fn push_audio(&mut self, seq: u32, payload: &[u8]) {
-        if self.audio_failed || self.finished || !self.shared.audio_enabled.load(Ordering::Relaxed) {
+        if self.finished || !self.shared.audio_enabled.load(Ordering::Relaxed) {
             return;
         }
         if self.audio.is_none() {
-            match AudioPlayback::new() {
+            if !self.audio_retry.ready(Instant::now()) {
+                return;
+            }
+            match AudioPlayback::new(self.audio_output) {
                 Ok(mut playback) => {
                     diag::log!("win-client: audio playback started");
                     playback.set_floor(self.playout_delay);
@@ -3218,8 +3237,7 @@ impl VideoSink for WinVideoSink {
                     self.audio = Some(playback)
                 }
                 Err(err) => {
-                    diag::warn!("client: audio unavailable for this session: {err:#}");
-                    self.audio_failed = true;
+                    self.audio_failed(&err);
                     return;
                 }
             }
@@ -3227,9 +3245,7 @@ impl VideoSink for WinVideoSink {
         if let Some(playback) = &mut self.audio
             && let Err(err) = playback.push(seq, payload)
         {
-            diag::warn!("client: audio playback stopped: {err:#}");
-            self.audio = None;
-            self.audio_failed = true;
+            self.audio_failed(&err);
         }
     }
 
@@ -3237,9 +3253,7 @@ impl VideoSink for WinVideoSink {
         if let Some(playback) = &mut self.audio
             && let Err(err) = playback.poll()
         {
-            diag::warn!("client: audio playback stopped: {err:#}");
-            self.audio = None;
-            self.audio_failed = true;
+            self.audio_failed(&err);
         }
     }
 

@@ -138,7 +138,7 @@ fn device_output_stays_clean_when_packets_are_reordered() {
             std::process::id()
         ));
         crate::start_pipeline(&recorder).unwrap();
-        let mut playback = AudioPlayback::new().unwrap();
+        let mut playback = AudioPlayback::new(AUDIO_OUTPUT).unwrap();
         let mut arrivals: Vec<_> = (0..packets.len())
             .filter(|&i| !old || late(i).is_none())
             .map(|i| (DUR * (i - i % 2) as u32 + late(i).unwrap_or_default(), i))
@@ -190,4 +190,25 @@ fn device_output_stays_clean_when_packets_are_reordered() {
     let (blocks, after) = run(false);
     assert!(before > 20, "这个检查分辨不出断续的声音");
     assert!(after * 100 < blocks, "{after}/{blocks}");
+}
+
+/// 开始时没有播放设备，之后插上耳机要能听到声音。用假的输出元素代替声卡。
+#[test]
+fn sound_starts_once_an_output_device_appears() {
+    let _serial = super::multi_session_tests::WINDOW_TESTS.blocking_lock();
+    gst::init().unwrap();
+    let window = WinSessionHandle::open("声音", false, true, SessionStage::Ended { reason: String::new() }, None).unwrap();
+    let mut sink = window.attach_sink().unwrap();
+    let packet = [0xf4, 0xff, 0xfe];
+    sink.audio_output = "fakesink state-error=null-to-ready";
+    sink.push_audio(0, &packet);
+    assert!(sink.audio.is_none());
+
+    sink.audio_output = "fakesink sync=true";
+    // 刚失败过，隔几秒才再试
+    sink.push_audio(1, &packet);
+    assert!(sink.audio.is_none());
+    sink.audio_retry = AudioRetry::default();
+    sink.push_audio(2, &packet);
+    assert!(sink.audio.is_some());
 }

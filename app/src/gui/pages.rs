@@ -18,7 +18,7 @@ use crate::{
         GgycApp, NavPage, PairTab, SettingsTab, c_amber, c_amber_soft, c_amber_text, c_block,
         c_block_hover, c_blue, c_blue_border, c_blue_hover, c_blue_soft, c_card, c_green,
         c_green_soft, c_green_text, c_hairline, c_ice_block, c_ink, c_ink_muted, c_ink_sub, c_rose,
-        c_rose_hover, c_rose_soft, c_seg_track, icon_el, status_colors,
+        c_rose_hover, c_rose_soft, c_seg_track, icon_el, modal_backdrop, status_colors,
         pixel::{
             pixel_accent_bar, pixel_corner_ornament, pixel_dot, pixel_monitor_badge,
             pixel_p2p_bridge, pixel_signal_bars,
@@ -2062,7 +2062,7 @@ impl GgycApp {
     }
 
     /// 自动更新的确认框：说明会发生什么，正在远程连接时提醒会断开。
-    pub(crate) fn render_update_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    pub(crate) fn render_update_modal(&self, is_maximized: bool, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let release = self.update_status.installable()?.clone();
         let size = release.installer.as_ref()?.size;
         let connected = self.snap.has_session();
@@ -2070,14 +2070,7 @@ impl GgycApp {
         let size_text = if size > 0 { format!("（约 {:.0} MB）", size as f64 / 1_000_000.0) } else { String::new() };
 
         Some(
-            div()
-                .id("update-modal-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(rgba(0xe2e8f099))
-                .flex()
-                .items_center()
-                .justify_center()
+            modal_backdrop("update-modal-backdrop", is_maximized)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.confirm_update = false;
                     cx.notify();
@@ -2663,16 +2656,10 @@ impl GgycApp {
 
     // ─── 6. 透明磨玻璃「添加设备」模态框（glass_04_pair_modal） ──────────────
 
-    pub(crate) fn render_pair_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_pair_modal(&self, is_maximized: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let is_show = self.pair_tab == PairTab::ShowCode;
 
-        div()
-            .absolute()
-            .inset_0()
-            .bg(rgba(0xe2e8f099))
-            .flex()
-            .items_center()
-            .justify_center()
+        modal_backdrop("pair-modal", is_maximized)
             .child(
                 div()
                     .w(px(440.0))

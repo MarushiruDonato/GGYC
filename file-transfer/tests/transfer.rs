@@ -193,7 +193,7 @@ async fn folders_go_both_ways_with_empty_ones_and_times() {
     assert_eq!(out.join("a/空文件.txt").metadata().unwrap().len(), 0);
     assert_eq!(out.join("5.txt").metadata().unwrap().modified().unwrap(), old);
     assert_eq!(visible(&out), visible(&tree));
-    assert!(saved.lock().tasks.is_empty());
+    until("存盘", || saved.lock().tasks.is_empty()).await;
 }
 
 /// 安卓选择器给的文件没有路径，每次都通过系统重新打开。
@@ -525,7 +525,90 @@ async fn finished_records_are_kept_until_cleared() {
     q.cancel_all();
     assert_eq!(q.snapshot().tasks.len(), 1);
     q.clear_finished();
-    assert!(saved.lock().is_empty());
+    until("清空记录", || saved.lock().is_empty()).await;
+}
+
+/// 一次选几千个文件：加入、暂停、取消都不等磁盘，保存合并成几次，关窗时存下的是最新的。
+#[tokio::test(flavor = "multi_thread")]
+async fn thousands_of_files_do_not_wait_for_the_disk() {
+    const FILES: usize = 5000;
+    let (saves, saved) = (Arc::new(AtomicU64::new(0)), Arc::new(Mutex::new(SavedQueue::default())));
+    let (count, sink) = (saves.clone(), saved.clone());
+    let q = Queue::new(tokio::runtime::Handle::current(), SavedQueue::default(), move |s| {
+        count.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        *sink.lock() = s.clone();
+    });
+    let items = || -> Vec<_> {
+        (0..FILES).map(|n| Item { path: format!("C:\\src\\{n}"), name: n.to_string(), dir: false, size: 1 }).collect()
+    };
+    let began = std::time::Instant::now();
+    q.add(Direction::Upload, items(), "D:\\dst");
+    // 同样的不重复加
+    q.add(Direction::Upload, items(), "D:\\dst");
+    let tasks = q.snapshot().tasks;
+    assert_eq!(tasks.len(), FILES);
+    q.pause_all();
+    for task in &tasks[..50] {
+        q.cancel(task.id);
+    }
+    assert!(began.elapsed() < Duration::from_millis(1000), "{:?}", began.elapsed());
+    q.shutdown().await;
+    assert_eq!(saved.lock().tasks.len(), FILES - 50);
+    assert!(saves.load(Ordering::SeqCst) <= 3);
+
+    // 取消配对时删掉存盘文件，之后的变化不能再写出来
+    q.stop_saving();
+    let before = saves.load(Ordering::SeqCst);
+    q.cancel_all();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(saves.load(Ordering::SeqCst), before);
+}
+
+/// 关窗时等写盘，不能卡住同一运行时上的其他任务。这里只有一个线程，卡住就看得出来。
+#[tokio::test]
+async fn closing_does_not_block_other_tasks_while_saving() {
+    let q = Queue::new(tokio::runtime::Handle::current(), SavedQueue::default(), |_| {
+        std::thread::sleep(Duration::from_millis(600));
+    });
+    let began = std::time::Instant::now();
+    let other = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        began.elapsed()
+    };
+    let (_, waited) = tokio::join!(q.shutdown(), other);
+    assert!(waited < Duration::from_millis(300), "{waited:?}");
+    assert!(began.elapsed() >= Duration::from_millis(600), "要等存完才返回");
+}
+
+/// “文档”里有“我的音乐”这样禁止列目录的系统联接点，跳过它，不算失败。
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn system_links_inside_a_folder_are_skipped() {
+    let run = |program: &str, args: &[&std::ffi::OsStr]| {
+        let out = std::process::Command::new(program).args(args).output().unwrap();
+        assert!(out.status.success(), "{program}: {out:?}");
+    };
+    let dir = Dir::new();
+    let (docs, music, dst) = (dir.sub("文档"), dir.sub("音乐"), dir.sub("dst"));
+    std::fs::write(docs.join("a.txt"), b"a").unwrap();
+    std::fs::write(music.join("b.mp3"), b"b").unwrap();
+    // 用户自己建的联接照常跟随
+    for link in ["我的音乐", "自己的链接"] {
+        run("cmd", &["/c".as_ref(), "mklink".as_ref(), "/J".as_ref(), docs.join(link).as_ref(), music.as_ref()]);
+    }
+    let link = docs.join("我的音乐");
+    run("attrib", &["+h".as_ref(), "+s".as_ref(), link.as_ref(), "/l".as_ref()]);
+    run("icacls", &[link.as_ref(), "/deny".as_ref(), "*S-1-1-0:(RD)".as_ref(), "/L".as_ref()]);
+    let (q, _) = queue();
+    q.set_remote(Some(Peer::new().remote()));
+    q.add(Direction::Upload, vec![item(&docs)], dst.to_str().unwrap());
+    until("传完", || first(&q).state.is_finished() || first(&q).state.can_resume()).await;
+    let state = first(&q).state;
+    run("icacls", &[link.as_ref(), "/remove:d".as_ref(), "*S-1-1-0".as_ref(), "/L".as_ref()]);
+    assert_eq!(state, TaskState::Done);
+    assert_eq!(visible(&dst.join("文档")), ["a.txt", "自己的链接"]);
+    assert_eq!(std::fs::read(dst.join("文档/自己的链接/b.mp3")).unwrap(), b"b");
 }
 
 /// 能压缩的文件少走网络，传完内容不变。

@@ -1413,17 +1413,33 @@ impl Render for GgycApp {
             )
             // 透明磨玻璃添加设备模态框
             .when(self.show_pair_modal, |el| {
-                el.child(self.render_pair_modal(cx))
+                el.child(self.render_pair_modal(is_maximized, cx))
             })
             // 自动更新确认框
-            .when(self.confirm_update, |el| el.children(self.render_update_modal(cx)))
+            .when(self.confirm_update, |el| el.children(self.render_update_modal(is_maximized, cx)))
             // 网络测试进度与报表
             .when_some(self.snap.link_test.clone(), |el, test| {
                 // 报表正文按窗口高度留出标题和底部按钮的位置，小窗口里正文滚动
                 let body_max = (f32::from(window.viewport_size().height) - 260.0).clamp(200.0, 560.0);
-                el.child(self.render_link_test_modal(&test, body_max, cx))
+                el.child(self.render_link_test_modal(&test, body_max, is_maximized, cx))
             })
     }
+}
+
+/// 弹窗的遮罩，内容居中放进去。挡住鼠标，点击不会漏到底下的页面。
+///
+/// 底下的标题栏也一起被挡住了，所以在遮罩顶上再放一条，弹窗开着时仍能拖动、最小化和关窗。
+fn modal_backdrop(id: &'static str, is_maximized: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(rgba(0xe2e8f099))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().absolute().top_0().left_0().right_0().child(render_window_titlebar_strip(is_maximized)))
 }
 
 /// 右侧顶部自绘标题栏拖拽条与 Windows 窗口控制按钮（无原生黑条，无缝融入浅色画布）。

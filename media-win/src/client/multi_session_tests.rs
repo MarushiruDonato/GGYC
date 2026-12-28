@@ -68,6 +68,120 @@ fn simultaneous_windows_route_messages_and_close_independently() {
     assert!(Arc::ptr_eq(&keyboard_target(again.shared.hwnd()).unwrap(), &again.shared));
 }
 
+/// 窗口线程上捕获着鼠标的窗口。
+fn captured(hwnd: HWND) -> HWND {
+    unsafe {
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = size_of::<GUITHREADINFO>() as u32;
+        assert_ne!(GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, null_mut()), &mut info), 0);
+        info.hwndCapture
+    }
+}
+
+#[test]
+fn mouse_capture_is_released_even_if_control_or_video_stops_while_holding() {
+    let _serial = WINDOW_TESTS.blocking_lock();
+    let a = open("A");
+    let hwnd = a.shared.hwnd();
+    let at = 300 | (300 << 16);
+    let press = |msg, buttons| unsafe { SendMessageW(hwnd, msg, buttons, at) };
+    let start = || {
+        a.set_stage(SessionStage::Streaming);
+        a.shared.set_control(true);
+        press(WM_LBUTTONDOWN, 0x01);
+        assert_eq!(captured(hwnd), hwnd);
+    };
+
+    start();
+    a.shared.set_control(false);
+    press(WM_LBUTTONUP, 0);
+    assert_eq!(captured(hwnd), null_mut(), "控制被关掉");
+
+    start();
+    a.set_stage(SessionStage::Recovering { detail: "" });
+    press(WM_LBUTTONUP, 0);
+    assert_eq!(captured(hwnd), null_mut(), "画面进入恢复");
+
+    // 还按着别的键时继续捕获
+    start();
+    press(WM_RBUTTONDOWN, 0x03);
+    a.shared.set_control(false);
+    press(WM_LBUTTONUP, 0x02);
+    assert_eq!(captured(hwnd), hwnd);
+    press(WM_RBUTTONUP, 0);
+    assert_eq!(captured(hwnd), null_mut());
+}
+
+/// 拖动时画面中断，松手的位置正好是进度页的“取消”，不能把会话关掉。
+#[test]
+fn progress_buttons_only_react_to_a_press_that_started_on_them() {
+    let _serial = WINDOW_TESTS.blocking_lock();
+    let a = open("A");
+    let hwnd = a.shared.hwnd();
+    let press = |msg, buttons, at: isize| unsafe { SendMessageW(hwnd, msg, buttons, at) };
+    let (on, off) = (300 | (300 << 16), 5 | (300 << 16));
+    let cancelled = || {
+        a.poll_event();
+        a.shared.actions.lock().drain(..).any(|act| act == UiAction::Quit)
+    };
+    let interrupt = || {
+        a.set_stage(SessionStage::Recovering { detail: "" });
+        // 隐藏的窗口不重画，按钮位置自己放
+        let rect = RECT { left: 100, top: 100, right: 400, bottom: 400 };
+        *a.shared.main_hits.lock() = vec![HitRect { rect, kind: MainButtonKind::Cancel }];
+    };
+
+    for control in [true, false] {
+        a.set_stage(SessionStage::Streaming);
+        a.shared.set_control(control);
+        cancelled();
+        press(WM_LBUTTONDOWN, 0x01, on);
+        interrupt();
+        press(WM_LBUTTONUP, 0, on);
+        assert!(!cancelled(), "控制 {control}");
+    }
+
+    // 同时按着右键，先松左键
+    a.set_stage(SessionStage::Streaming);
+    a.shared.set_control(true);
+    press(WM_LBUTTONDOWN, 0x01, on);
+    press(WM_RBUTTONDOWN, 0x03, on);
+    interrupt();
+    press(WM_LBUTTONUP, 0x02, on);
+    press(WM_RBUTTONUP, 0, on);
+    assert!(!cancelled());
+    assert_eq!(captured(hwnd), null_mut());
+
+    // 按下后移开再松手不算，正常点击照常取消
+    press(WM_LBUTTONDOWN, 0x01, on);
+    press(WM_LBUTTONUP, 0, off);
+    assert!(!cancelled());
+    press(WM_LBUTTONDOWN, 0x01, on);
+    press(WM_LBUTTONUP, 0, on);
+    assert!(cancelled());
+}
+
+#[test]
+fn opening_a_menu_releases_every_held_key() {
+    let _serial = WINDOW_TESTS.blocking_lock();
+    let a = open("A");
+    let (tx, mut rx) = stream_client::input_channel();
+    *a.shared.input_tx.lock() = Some(tx);
+    for hid in [HID_LCTRL, HID_LALT, 0x1A] {
+        a.shared.keyboard.lock().handle_key(hid, true, true, ShortcutPrefix::default());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    a.shared.with_menu(|| {
+        assert!(a.shared.menu_open.load(Ordering::Relaxed));
+        let sent = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), rx.recv()).await });
+        assert_eq!(sent, Ok(Some(vec![InputEvent::ReleaseAll])));
+    });
+    assert!(!a.shared.menu_open.load(Ordering::Relaxed));
+    // 菜单开着时松开的键收不到，本地不能还当它们按着，否则单按 F 会变成快捷键
+    let next = a.shared.keyboard.lock().handle_key(HID_F, true, true, ShortcutPrefix::default());
+    assert_eq!(next.action, KeyAction::ForwardRemote);
+}
+
 #[test]
 fn monitor_hotkeys_respect_single_dual_missing_and_window_isolation() {
     let _serial = WINDOW_TESTS.blocking_lock();

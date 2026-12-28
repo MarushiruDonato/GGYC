@@ -1235,6 +1235,7 @@ pub(crate) struct HostClipboardCore {
     next_local_seq: u64,
     enabled: bool,
     desktop_available: bool,
+    /// 同步暂停（锁屏、仅观看等）期间占位还在系统剪贴板里，来源也要留着，恢复后才能粘贴。
     origin: HostOrigin,
     last_seen_os_seq: u32,
     tx: mpsc::Sender<HostClipboardEvent>,
@@ -1258,9 +1259,6 @@ impl HostClipboardCore {
         self.enabled = enabled;
         self.last_seen_os_seq = os.sequence_number();
         self.synced.forget();
-        if !enabled && matches!(self.origin, HostOrigin::Remote { .. }) {
-            self.origin = HostOrigin::None;
-        }
     }
 
     pub fn on_desktop_available(&mut self, avail: bool, os: &dyn ClipboardOs) {
@@ -1270,9 +1268,6 @@ impl HostClipboardCore {
         self.desktop_available = avail;
         self.last_seen_os_seq = os.sequence_number();
         self.synced.forget();
-        if !avail && matches!(self.origin, HostOrigin::Remote { .. }) {
-            self.origin = HostOrigin::None;
-        }
         let _ = self.tx.try_send(HostClipboardEvent::DesktopAvailable(avail));
     }
 
@@ -2497,6 +2492,51 @@ mod tests {
         assert!(matches!(rx.try_recv().unwrap(), HostClipboardEvent::DesktopAvailable(true)));
         core.on_clipboard_updated(&os, Instant::now());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn host_can_still_paste_a_remote_copy_after_sync_was_paused() {
+        let mut os = FakeOs::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut core = HostClipboardCore::new(os.seq, true, tx);
+        core.set_enabled(true, &os);
+        let fetched = |rx: &mut mpsc::Receiver<HostClipboardEvent>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|ev| matches!(ev, HostClipboardEvent::FetchRequested { remote_seq: 5, .. }))
+        };
+        let text = || ClipboardPayload::Text("remote".into());
+
+        core.set_remote_offer(5, vec![ClipboardFormat::Text], None, &mut os, Instant::now());
+        // 锁屏或 UAC：期间不取内容，解锁后照常
+        core.on_desktop_available(false, &os);
+        core.set_enabled(false, &os);
+        core.on_render_format(ClipboardFormat::Text);
+        assert!(!fetched(&mut rx));
+        assert!(!core.complete_remote_fetch(5, text(), "h".into(), &mut os, Instant::now()));
+        core.on_desktop_available(true, &os);
+        core.set_enabled(true, &os);
+        core.on_render_format(ClipboardFormat::Text);
+        assert!(fetched(&mut rx));
+
+        // 切到仅观看再切回来，同样能取到
+        core.set_enabled(false, &os);
+        core.set_enabled(true, &os);
+        core.on_render_format(ClipboardFormat::Text);
+        assert!(fetched(&mut rx));
+        assert!(core.complete_remote_fetch(5, text(), "h".into(), &mut os, Instant::now()));
+        assert_eq!(os.text.as_deref(), Some("remote"));
+
+        // 暂停期间本机复制了别的，恢复后不再去取
+        core.set_remote_offer(6, vec![ClipboardFormat::Text], None, &mut os, Instant::now());
+        core.on_desktop_available(false, &os);
+        core.on_destroy_clipboard();
+        os.user_copy_text("local");
+        core.on_desktop_available(true, &os);
+        while rx.try_recv().is_ok() {}
+        core.on_render_format(ClipboardFormat::Text);
+        assert!(rx.try_recv().is_err());
+        assert!(!core.complete_remote_fetch(6, text(), "h".into(), &mut os, Instant::now()));
+        assert_eq!(os.text.as_deref(), Some("local"));
     }
 }
 
