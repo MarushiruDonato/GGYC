@@ -193,7 +193,7 @@ async fn folders_go_both_ways_with_empty_ones_and_times() {
     assert_eq!(out.join("a/空文件.txt").metadata().unwrap().len(), 0);
     assert_eq!(out.join("5.txt").metadata().unwrap().modified().unwrap(), old);
     assert_eq!(visible(&out), visible(&tree));
-    assert!(saved.lock().tasks.is_empty());
+    until("存盘", || saved.lock().tasks.is_empty()).await;
 }
 
 /// 安卓选择器给的文件没有路径，每次都通过系统重新打开。
@@ -525,7 +525,44 @@ async fn finished_records_are_kept_until_cleared() {
     q.cancel_all();
     assert_eq!(q.snapshot().tasks.len(), 1);
     q.clear_finished();
-    assert!(saved.lock().is_empty());
+    until("清空记录", || saved.lock().is_empty()).await;
+}
+
+/// 一次选几千个文件：加入、暂停、取消都不等磁盘，保存合并成几次，关窗时存下的是最新的。
+#[tokio::test(flavor = "multi_thread")]
+async fn thousands_of_files_do_not_wait_for_the_disk() {
+    const FILES: usize = 5000;
+    let (saves, saved) = (Arc::new(AtomicU64::new(0)), Arc::new(Mutex::new(SavedQueue::default())));
+    let (count, sink) = (saves.clone(), saved.clone());
+    let q = Queue::new(tokio::runtime::Handle::current(), SavedQueue::default(), move |s| {
+        count.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        *sink.lock() = s.clone();
+    });
+    let items = || -> Vec<_> {
+        (0..FILES).map(|n| Item { path: format!("C:\\src\\{n}"), name: n.to_string(), dir: false, size: 1 }).collect()
+    };
+    let began = std::time::Instant::now();
+    q.add(Direction::Upload, items(), "D:\\dst");
+    // 同样的不重复加
+    q.add(Direction::Upload, items(), "D:\\dst");
+    let tasks = q.snapshot().tasks;
+    assert_eq!(tasks.len(), FILES);
+    q.pause_all();
+    for task in &tasks[..50] {
+        q.cancel(task.id);
+    }
+    assert!(began.elapsed() < Duration::from_millis(1000), "{:?}", began.elapsed());
+    q.shutdown().await;
+    assert_eq!(saved.lock().tasks.len(), FILES - 50);
+    assert!(saves.load(Ordering::SeqCst) <= 3);
+
+    // 取消配对时删掉存盘文件，之后的变化不能再写出来
+    q.stop_saving();
+    let before = saves.load(Ordering::SeqCst);
+    q.cancel_all();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(saves.load(Ordering::SeqCst), before);
 }
 
 /// “文档”里有“我的音乐”这样禁止列目录的系统联接点，跳过它，不算失败。

@@ -377,6 +377,7 @@ pub async fn forget(session: Option<Arc<FileSession>>, state_file: &std::path::P
         Some(session) => session.close().await,
         None => queue.shutdown().await,
     }
+    queue.stop_saving();
     if let Some(session) = session {
         session.set(LinkState::Lost { reason: "已取消与这台设备的配对".into(), retrying: false });
     }

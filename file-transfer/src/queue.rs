@@ -38,6 +38,8 @@ const BIG_FILE: u64 = 8 * 1024 * 1024;
 const TICK: Duration = Duration::from_millis(500);
 /// 运行中每隔这么多个 [`TICK`] 保存一次，程序被强行结束时也能续传。
 const SAVE_EVERY: u32 = 10;
+/// 连着有变化时，两次保存至少隔这么久。
+const SAVE_GAP: Duration = Duration::from_millis(500);
 /// 关窗后还留着这么多条已结束的记录。
 const HISTORY: usize = 50;
 
@@ -355,8 +357,12 @@ struct Inner {
     state: Mutex<State>,
     files: Arc<Semaphore>,
     version: AtomicU64,
-    /// 保存时一直持有，后保存的内容不会被先保存的覆盖
-    save: Mutex<Save>,
+    /// 保存时一直持有，后保存的内容不会被先保存的覆盖。不用再保存时为空
+    save: Mutex<Option<Save>>,
+    /// 有变化还没保存
+    unsaved: AtomicBool,
+    /// 后台正在保存，或者刚保存完在等下一次
+    saving: AtomicBool,
 }
 
 /// 一台设备的任务队列。克隆共享同一个队列。
@@ -364,7 +370,7 @@ struct Inner {
 pub struct Queue(Arc<Inner>);
 
 impl Queue {
-    /// `save` 在未完成的任务变化时调用，可能在任意线程上。上次没完成的任务恢复成已暂停。
+    /// `save` 在未完成的任务变化后调用，在后台线程上，连着的变化会合并。上次没完成的任务恢复成已暂停。
     pub fn new(rt: tokio::runtime::Handle, saved: SavedQueue, save: impl Fn(&SavedQueue) + Send + Sync + 'static) -> Self {
         let mut state = State { discards: saved.discards, ..Default::default() };
         for PastTask { task, files, cancelled } in saved.history {
@@ -382,7 +388,9 @@ impl Queue {
             state: Mutex::new(state),
             files: Arc::new(Semaphore::new(MAX_FILES)),
             version: AtomicU64::new(1),
-            save: Mutex::new(Box::new(save)),
+            save: Mutex::new(Some(Box::new(save))),
+            unsaved: AtomicBool::new(false),
+            saving: AtomicBool::new(false),
         }))
     }
 
@@ -425,11 +433,10 @@ impl Queue {
     pub fn add(&self, direction: Direction, items: Vec<Item>, dest: &str) {
         {
             let mut state = self.0.state.lock();
+            let open = |t: &&Task| t.core.direction == direction && t.core.dest == dest && !t.state.is_finished();
+            let mut sources: HashSet<_> = state.tasks.iter().filter(open).map(|t| t.core.source.clone()).collect();
             for item in items {
-                let twin = |t: &Task| {
-                    t.core.direction == direction && t.core.source == item.path && t.core.dest == dest && !t.state.is_finished()
-                };
-                if state.tasks.iter().any(twin) {
+                if !sources.insert(item.path.clone()) {
                     continue;
                 }
                 state.next_id += 1;
@@ -538,7 +545,13 @@ impl Queue {
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
         self.0.state.lock().remote = None;
-        self.save();
+        self.0.unsaved.store(true, Ordering::SeqCst);
+        self.write_saved();
+    }
+
+    /// 之后不再保存，正在保存的先等它写完。删掉存盘文件前调用，免得又被写出来。
+    pub fn stop_saving(&self) {
+        *self.0.save.lock() = None;
     }
 
     fn stop(&self, which: impl Fn(&Task) -> bool, how: Stop) {
@@ -596,8 +609,36 @@ impl Queue {
         });
     }
 
+    /// 记下有变化，由后台保存。不在这里写盘：界面线程不能等，连着传完很多文件时也不必每个都写一遍。
     fn save(&self) {
+        self.0.unsaved.store(true, Ordering::SeqCst);
+        if !self.0.saving.swap(true, Ordering::SeqCst) {
+            self.0.rt.spawn(self.clone().keep_saving());
+        }
+    }
+
+    async fn keep_saving(self) {
+        loop {
+            let queue = self.clone();
+            let _ = tokio::task::spawn_blocking(move || queue.write_saved()).await;
+            tokio::time::sleep(SAVE_GAP).await;
+            if self.0.unsaved.load(Ordering::SeqCst) {
+                continue;
+            }
+            self.0.saving.store(false, Ordering::SeqCst);
+            // 刚停下时又有变化，而且还没有别的后台任务接手
+            if !self.0.unsaved.load(Ordering::SeqCst) || self.0.saving.swap(true, Ordering::SeqCst) {
+                return;
+            }
+        }
+    }
+
+    fn write_saved(&self) {
         let save = self.0.save.lock();
+        let Some(save) = save.as_ref() else { return };
+        if !self.0.unsaved.swap(false, Ordering::SeqCst) {
+            return;
+        }
         let saved = {
             let state = self.0.state.lock();
             let mut history: Vec<_> = state.tasks.iter().filter(|t| t.state.is_finished()).map(Task::past).collect();
