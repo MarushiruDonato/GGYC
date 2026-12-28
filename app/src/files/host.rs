@@ -114,9 +114,15 @@ impl FileHost {
         let host = self.clone();
         tokio::spawn(async move {
             host.run(&conn, device).await;
+            // 要在自己关闭之前取，关闭之后读到的就总是本机关的了
+            let reason = match conn.close_reason() {
+                None => "sharing stopped".into(),
+                Some(quinn::ConnectionError::LocallyClosed) => "closed here, replaced or no longer paired".into(),
+                Some(err) => err.to_string(),
+            };
             conn.close(0u32.into(), b"done");
             host.peers.lock().1.retain(|p| p.id != id);
-            diag::log!("files: {} disconnected", device.fmt_short());
+            diag::log!("files: {} disconnected: {reason}", device.fmt_short());
             if let Some(tunnel) = tunnel {
                 tunnel.close().await;
             }
