@@ -38,6 +38,7 @@ use crate::displays::monitor_rects;
 /// USB HID 键码：L、左右 Win 键
 const HID_L: u16 = 0x0F;
 const HID_LEFT_GUI: u16 = 0xE3;
+const HID_NUM_LOCK: u16 = 0x53;
 const HID_RIGHT_GUI: u16 = 0xE7;
 /// 没有分配用途的虚拟键（0xE8），用来打断“单独按了一下 Win 键”
 const VK_MASK: u16 = 0xE8;
@@ -415,7 +416,7 @@ impl Injector {
     }
 
     fn send_key(&self, hid: u16, down: bool) {
-        let Some((scancode, extended)) = hid_to_win_scancode(hid) else {
+        let Some((scancode, extended)) = injected_scancode(hid) else {
             return;
         };
         let mut flags = KEYEVENTF_SCANCODE;
@@ -549,6 +550,16 @@ impl Injector {
     }
 }
 
+
+/// 注入用的扫描码。按下 Num Lock 时系统报的是 0x45 带扩展标志，共用表照此记录；
+/// 注入时带这个标志系统却不认，要去掉。
+fn injected_scancode(hid: u16) -> Option<(u16, bool)> {
+    match hid {
+        HID_NUM_LOCK => Some((0x45, false)),
+        _ => hid_to_win_scancode(hid),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,6 +594,21 @@ mod tests {
                     let key = unsafe { input.Anonymous.ki };
                     assert_eq!((key.wVk, key.wScan, key.dwFlags), (0, unit, KEYEVENTF_UNICODE | up));
                 }
+            }
+        }
+    }
+
+    /// 只查系统的键盘表，不注入按键。
+    #[test]
+    fn num_lock_is_injected_as_a_key_the_system_knows() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, VK_NUMLOCK};
+        let key = |(scan, extended): (u16, bool)| unsafe {
+            MapVirtualKeyW(u32::from(scan) | if extended { 0xE000 } else { 0 }, MAPVK_VSC_TO_VK_EX)
+        };
+        assert_eq!(key(injected_scancode(HID_NUM_LOCK).unwrap()), u32::from(VK_NUMLOCK));
+        for hid in (0x04..=0x65).filter(|&hid| hid != 0x32) {
+            if let Some(scan) = injected_scancode(hid) {
+                assert_ne!(key(scan), 0, "HID {hid:#x}");
             }
         }
     }
