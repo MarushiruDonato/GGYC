@@ -9,7 +9,7 @@
 //! - 一段时间没有来晚的包，缓冲变浅一档。网络稳的时候保持在最浅。
 
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 跳号后最多扣住往后这么多号以内的包，再远的不等缺的包。
 const AUDIO_HOLD_MAX: i32 = 32;
@@ -117,6 +117,26 @@ pub fn opus_packet_duration(packet: &[u8]) -> Option<Duration> {
         _ => u64::from(*packet.get(1)? & 0x3F),
     };
     (frames > 0 && frame_us * frames <= 120_000).then(|| Duration::from_micros(frame_us * frames))
+}
+
+/// 播放失败后隔这么久再试：可能是还没接上播放设备。
+const AUDIO_RETRY: Duration = Duration::from_secs(5);
+
+/// 声音播放不了时的重试节奏，每场会话一个。
+#[derive(Default)]
+pub struct AudioRetry {
+    failed_at: Option<Instant>,
+}
+
+impl AudioRetry {
+    pub fn ready(&self, now: Instant) -> bool {
+        self.failed_at.is_none_or(|at| now.saturating_duration_since(at) >= AUDIO_RETRY)
+    }
+
+    /// 记下一次失败，返回是不是这场会话的第一次，只有第一次要写日志。
+    pub fn failed(&mut self, now: Instant) -> bool {
+        self.failed_at.replace(now).is_none()
+    }
 }
 
 /// 输出设备取样周期不同，留给下一个音频回调的时间也不同。
@@ -441,6 +461,24 @@ impl AudioJitter {
         let discont = std::mem::take(&mut self.discont);
         self.stats.pushed += 1;
         Some((pts, discont))
+    }
+}
+
+#[cfg(test)]
+mod audio_retry_tests {
+    use super::*;
+
+    #[test]
+    fn failed_playback_is_retried_every_few_seconds_and_logged_once() {
+        let (mut retry, start) = (AudioRetry::default(), Instant::now());
+        assert!(retry.ready(start));
+        assert!(retry.failed(start));
+        assert!(!retry.ready(start + AUDIO_RETRY / 2));
+        let later = start + AUDIO_RETRY;
+        assert!(retry.ready(later));
+        assert!(!retry.failed(later));
+        assert!(!retry.ready(later + AUDIO_RETRY / 2));
+        assert!(retry.ready(later + AUDIO_RETRY));
     }
 }
 

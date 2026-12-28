@@ -2531,7 +2531,8 @@ impl WinSessionHandle {
             input_rx: Some(input_rx),
             clipboard_session,
             audio: None,
-            audio_failed: false,
+            audio_retry: AudioRetry::default(),
+            audio_output: AUDIO_OUTPUT,
             title_at: None,
             finished: false,
             pacer: None,
@@ -2696,7 +2697,7 @@ impl Drop for Chain {
     }
 }
 
-use stream_client::audio::{AudioFrame, AudioJitter, AudioLimits, opus_packet_duration};
+use stream_client::audio::{AudioFrame, AudioJitter, AudioLimits, AudioRetry, opus_packet_duration};
 
 /// 控制端声音播放，使用与 Mac 共用的按序号排期的缓冲。
 /// 管线延迟设成 0：声卡输出本身的延迟不计入同步，否则 GStreamer 会在缓冲之外再推迟约 20 ms。
@@ -2737,13 +2738,14 @@ fn push_audio_frame(appsrc: &gst_app::AppSrc, frame: AudioFrame) -> Result<()> {
     Ok(())
 }
 
+const AUDIO_OUTPUT: &str = "wasapi2sink low-latency=true sync=true buffer-time=20000 latency-time=10000";
+
 impl AudioPlayback {
-    fn new() -> Result<Self> {
-        let desc = "appsrc name=src is-live=true format=time do-timestamp=false max-buffers=0 max-bytes=0 max-time=0 \
+    fn new(output: &str) -> Result<Self> {
+        let desc = format!("appsrc name=src is-live=true format=time do-timestamp=false max-buffers=0 max-bytes=0 max-time=0 \
                     caps=\"audio/x-opus,rate=48000,channels=2,channel-mapping-family=0\" ! \
-                    opusdec plc=true ! audioconvert ! audioresample ! \
-                    wasapi2sink low-latency=true sync=true buffer-time=20000 latency-time=10000";
-        let pipeline = gst::parse::launch(desc)
+                    opusdec plc=true ! audioconvert ! audioresample ! {output}");
+        let pipeline = gst::parse::launch(&desc)
             .context("创建声音播放管线失败")?
             .downcast::<gst::Pipeline>()
             .map_err(|_| anyhow::anyhow!("launch 结果不是 GstPipeline"))?;
@@ -2833,7 +2835,9 @@ pub struct WinVideoSink {
     input_rx: Option<stream_client::LocalInputReceiver>,
     clipboard_session: Option<Box<dyn stream_client::ClientClipboardSession>>,
     audio: Option<AudioPlayback>,
-    audio_failed: bool,
+    audio_retry: AudioRetry,
+    /// 声音输出元素，测试时换掉
+    audio_output: &'static str,
     title_at: Option<Instant>,
     finished: bool,
     /// 准点送帧的线程（第一次要准点送时才开）和还在它手里的帧数
@@ -2862,6 +2866,13 @@ impl WinVideoSink {
         // finish 后还要取一次最后的解码统计，只有重建时才丢弃旧管线的样本。
         if !self.finished {
             self.decoded_samples.lock().clear();
+        }
+    }
+
+    fn audio_failed(&mut self, err: &anyhow::Error) {
+        self.audio = None;
+        if self.audio_retry.failed(Instant::now()) {
+            diag::warn!("client: audio playback failed, will keep retrying: {err:#}");
         }
     }
 
@@ -3217,11 +3228,14 @@ impl VideoSink for WinVideoSink {
     }
 
     fn push_audio(&mut self, seq: u32, payload: &[u8]) {
-        if self.audio_failed || self.finished || !self.shared.audio_enabled.load(Ordering::Relaxed) {
+        if self.finished || !self.shared.audio_enabled.load(Ordering::Relaxed) {
             return;
         }
         if self.audio.is_none() {
-            match AudioPlayback::new() {
+            if !self.audio_retry.ready(Instant::now()) {
+                return;
+            }
+            match AudioPlayback::new(self.audio_output) {
                 Ok(mut playback) => {
                     diag::log!("win-client: audio playback started");
                     playback.set_floor(self.playout_delay);
@@ -3229,8 +3243,7 @@ impl VideoSink for WinVideoSink {
                     self.audio = Some(playback)
                 }
                 Err(err) => {
-                    diag::warn!("client: audio unavailable for this session: {err:#}");
-                    self.audio_failed = true;
+                    self.audio_failed(&err);
                     return;
                 }
             }
@@ -3238,9 +3251,7 @@ impl VideoSink for WinVideoSink {
         if let Some(playback) = &mut self.audio
             && let Err(err) = playback.push(seq, payload)
         {
-            diag::warn!("client: audio playback stopped: {err:#}");
-            self.audio = None;
-            self.audio_failed = true;
+            self.audio_failed(&err);
         }
     }
 
@@ -3248,9 +3259,7 @@ impl VideoSink for WinVideoSink {
         if let Some(playback) = &mut self.audio
             && let Err(err) = playback.poll()
         {
-            diag::warn!("client: audio playback stopped: {err:#}");
-            self.audio = None;
-            self.audio_failed = true;
+            self.audio_failed(&err);
         }
     }
 

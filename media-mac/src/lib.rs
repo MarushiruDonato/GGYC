@@ -25,6 +25,7 @@ mod macos_impl {
 
     use anyhow::{Context, Result, bail};
     use gstreamer as gst;
+    use stream_client::audio::AudioRetry;
     use stream_client::{DecodeSample, HudSnapshot, PresentSample, UiAction, VideoSink};
     use stream_proto::{
         Codec, CompletedFrame, CursorShape, InputEvent, MouseButton, Quality, VideoProfile,
@@ -237,9 +238,9 @@ mod macos_impl {
         input_rx: Option<stream_client::LocalInputReceiver>,
         focus_ctx: *mut super::clipboard::MacClientClipboardHandle,
         clip_session: Option<Box<dyn stream_client::ClientClipboardSession>>,
-        /// 收到第一个音频帧时才创建；创建或播放失败后不再重试（只是没有声音）
+        /// 收到第一个音频帧时才创建；创建或播放失败后隔几秒再试
         audio: Option<AudioPlayback>,
-        audio_failed: bool,
+        audio_retry: AudioRetry,
     }
 
     // `presenter` 内部方法均为线程安全（通过 mutex/dispatch_async 同步）
@@ -271,7 +272,7 @@ mod macos_impl {
 
             Ok(Self {
                 audio: None,
-                audio_failed: false,
+                audio_retry: AudioRetry::default(),
                 input_tx,
                 input_rx: Some(rx),
                 focus_ctx,
@@ -295,6 +296,13 @@ mod macos_impl {
                 keyframe_needed: false,
                 finished: false,
             })
+        }
+
+        fn audio_failed(&mut self, err: &anyhow::Error) {
+            self.audio = None;
+            if self.audio_retry.failed(Instant::now()) {
+                diag::warn!("mac-client: 声音播放不了，之后会一直重试: {err:#}");
+            }
         }
 
         /// 解码完成记录来自解码回调（解码输出时刻），上屏记录只用于"解码 → 上屏"统计。
@@ -506,17 +514,19 @@ mod macos_impl {
         }
 
         fn push_audio(&mut self, seq: u32, payload: &[u8]) {
-            if self.audio_failed || self.finished {
+            if self.finished {
                 return;
             }
             if self.audio.is_none() {
+                if !self.audio_retry.ready(Instant::now()) {
+                    return;
+                }
                 match AudioPlayback::new(&self.timing) {
                     Ok(playback) => {
                         self.audio = Some(playback);
                     }
                     Err(err) => {
-                        diag::warn!("mac-client: {err:#}，本次会话没有声音");
-                        self.audio_failed = true;
+                        self.audio_failed(&err);
                         return;
                     }
                 }
@@ -524,9 +534,7 @@ mod macos_impl {
             if let Some(playback) = &mut self.audio
                 && let Err(err) = playback.push(seq, payload)
             {
-                diag::warn!("mac-client: {err:#}，停止播放声音");
-                self.audio = None;
-                self.audio_failed = true;
+                self.audio_failed(&err);
             }
         }
 
@@ -534,9 +542,7 @@ mod macos_impl {
             if let Some(playback) = &mut self.audio
                 && let Err(err) = playback.poll()
             {
-                diag::warn!("mac-client: {err:#}，停止播放声音");
-                self.audio = None;
-                self.audio_failed = true;
+                self.audio_failed(&err);
             }
         }
 
