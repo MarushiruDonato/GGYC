@@ -68,6 +68,50 @@ fn simultaneous_windows_route_messages_and_close_independently() {
     assert!(Arc::ptr_eq(&keyboard_target(again.shared.hwnd()).unwrap(), &again.shared));
 }
 
+/// 窗口线程上捕获着鼠标的窗口。
+fn captured(hwnd: HWND) -> HWND {
+    unsafe {
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = size_of::<GUITHREADINFO>() as u32;
+        assert_ne!(GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, null_mut()), &mut info), 0);
+        info.hwndCapture
+    }
+}
+
+#[test]
+fn mouse_capture_is_released_even_if_control_or_video_stops_while_holding() {
+    let _serial = WINDOW_TESTS.blocking_lock();
+    let a = open("A");
+    let hwnd = a.shared.hwnd();
+    let at = 300 | (300 << 16);
+    let press = |msg, buttons| unsafe { SendMessageW(hwnd, msg, buttons, at) };
+    let start = || {
+        a.set_stage(SessionStage::Streaming);
+        a.shared.set_control(true);
+        press(WM_LBUTTONDOWN, 0x01);
+        assert_eq!(captured(hwnd), hwnd);
+    };
+
+    start();
+    a.shared.set_control(false);
+    press(WM_LBUTTONUP, 0);
+    assert_eq!(captured(hwnd), null_mut(), "控制被关掉");
+
+    start();
+    a.set_stage(SessionStage::Recovering { detail: "" });
+    press(WM_LBUTTONUP, 0);
+    assert_eq!(captured(hwnd), null_mut(), "画面进入恢复");
+
+    // 还按着别的键时继续捕获
+    start();
+    press(WM_RBUTTONDOWN, 0x03);
+    a.shared.set_control(false);
+    press(WM_LBUTTONUP, 0x02);
+    assert_eq!(captured(hwnd), hwnd);
+    press(WM_RBUTTONUP, 0);
+    assert_eq!(captured(hwnd), null_mut());
+}
+
 #[test]
 fn monitor_hotkeys_respect_single_dual_missing_and_window_isolation() {
     let _serial = WINDOW_TESTS.blocking_lock();

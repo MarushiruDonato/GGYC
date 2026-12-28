@@ -1439,14 +1439,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     };
     let streaming = shared.is_streaming();
     let control = streaming && shared.control.load(Ordering::Relaxed);
+    // 按着鼠标时控制可能被关掉、画面可能中断，松开时不管还在不在控制都要放开捕获，
+    // 否则鼠标消息一直归主窗口，工具条和标题栏按钮点不动。
+    let release_capture = || unsafe {
+        if no_mouse_buttons(wparam) && GetCapture() == hwnd {
+            ReleaseCapture();
+        }
+    };
     let button = |button: MouseButton, down: bool| {
+        if !down {
+            release_capture();
+        }
         if control {
-            unsafe {
-                if down {
-                    SetCapture(hwnd);
-                } else if no_mouse_buttons(wparam) && GetCapture() == hwnd {
-                    ReleaseCapture();
-                }
+            if down {
+                unsafe { SetCapture(hwnd) };
             }
             shared.send_mouse_move(lparam);
             shared.send(InputEvent::MouseButton { button, down });
@@ -1832,6 +1838,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_LBUTTONUP => {
             if !streaming {
+                release_capture();
                 // 进度页按钮的位置是逻辑像素、相对标题栏下沿
                 let k = window_scale(hwnd);
                 let x = ((lparam & 0xFFFF) as u16 as i16 as f32 / k) as i32;
