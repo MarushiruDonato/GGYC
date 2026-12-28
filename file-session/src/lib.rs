@@ -372,12 +372,12 @@ pub async fn forget(session: Option<Arc<FileSession>>, state_file: &std::path::P
         None if state_file.exists() => Queue::new(tokio::runtime::Handle::current(), load(state_file), |_| {}),
         None => return,
     };
+    queue.stop_saving();
     queue.cancel_all();
     match &session {
         Some(session) => session.close().await,
         None => queue.shutdown().await,
     }
-    queue.stop_saving();
     if let Some(session) = session {
         session.set(LinkState::Lost { reason: "已取消与这台设备的配对".into(), retrying: false });
     }

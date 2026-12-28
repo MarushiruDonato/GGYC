@@ -546,7 +546,8 @@ impl Queue {
         }
         self.0.state.lock().remote = None;
         self.0.unsaved.store(true, Ordering::SeqCst);
-        self.write_saved();
+        let queue = self.clone();
+        let _ = self.0.rt.spawn_blocking(move || queue.write_saved()).await;
     }
 
     /// 之后不再保存，正在保存的先等它写完。删掉存盘文件前调用，免得又被写出来。

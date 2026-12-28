@@ -565,6 +565,22 @@ async fn thousands_of_files_do_not_wait_for_the_disk() {
     assert_eq!(saves.load(Ordering::SeqCst), before);
 }
 
+/// 关窗时等写盘，不能卡住同一运行时上的其他任务。这里只有一个线程，卡住就看得出来。
+#[tokio::test]
+async fn closing_does_not_block_other_tasks_while_saving() {
+    let q = Queue::new(tokio::runtime::Handle::current(), SavedQueue::default(), |_| {
+        std::thread::sleep(Duration::from_millis(600));
+    });
+    let began = std::time::Instant::now();
+    let other = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        began.elapsed()
+    };
+    let (_, waited) = tokio::join!(q.shutdown(), other);
+    assert!(waited < Duration::from_millis(300), "{waited:?}");
+    assert!(began.elapsed() >= Duration::from_millis(600), "要等存完才返回");
+}
+
 /// “文档”里有“我的音乐”这样禁止列目录的系统联接点，跳过它，不算失败。
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
