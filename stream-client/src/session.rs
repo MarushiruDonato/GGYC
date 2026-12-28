@@ -697,7 +697,7 @@ impl LocalInputSender {
 }
 
 impl LocalInputReceiver {
-    async fn recv(&mut self) -> Option<Vec<InputEvent>> {
+    pub async fn recv(&mut self) -> Option<Vec<InputEvent>> {
         loop {
             self.wake.recv().await?;
             let events = lock_queue(&self.queue).take();

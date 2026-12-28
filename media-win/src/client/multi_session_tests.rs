@@ -113,6 +113,27 @@ fn mouse_capture_is_released_even_if_control_or_video_stops_while_holding() {
 }
 
 #[test]
+fn opening_a_menu_releases_every_held_key() {
+    let _serial = WINDOW_TESTS.blocking_lock();
+    let a = open("A");
+    let (tx, mut rx) = stream_client::input_channel();
+    *a.shared.input_tx.lock() = Some(tx);
+    for hid in [HID_LCTRL, HID_LALT, 0x1A] {
+        a.shared.keyboard.lock().handle_key(hid, true, true, ShortcutPrefix::default());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    a.shared.with_menu(|| {
+        assert!(a.shared.menu_open.load(Ordering::Relaxed));
+        let sent = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), rx.recv()).await });
+        assert_eq!(sent, Ok(Some(vec![InputEvent::ReleaseAll])));
+    });
+    assert!(!a.shared.menu_open.load(Ordering::Relaxed));
+    // 菜单开着时松开的键收不到，本地不能还当它们按着，否则单按 F 会变成快捷键
+    let next = a.shared.keyboard.lock().handle_key(HID_F, true, true, ShortcutPrefix::default());
+    assert_eq!(next.action, KeyAction::ForwardRemote);
+}
+
+#[test]
 fn monitor_hotkeys_respect_single_dual_missing_and_window_isolation() {
     let _serial = WINDOW_TESTS.blocking_lock();
     let make_hud = |monitors: Vec<stream_proto::MonitorInfo>, active_monitor: i32| HudSnapshot {

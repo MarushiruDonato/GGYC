@@ -469,6 +469,15 @@ impl Shared {
         self.send(InputEvent::ReleaseAll);
     }
 
+    /// 弹出菜单，直到它关掉。菜单开着时按键不转发，松开的键远端收不到，所以先全部释放。
+    fn with_menu<T>(&self, show: impl FnOnce() -> T) -> T {
+        self.menu_open.store(true, Ordering::Relaxed);
+        self.release_all();
+        let choice = show();
+        self.menu_open.store(false, Ordering::Relaxed);
+        choice
+    }
+
     fn select_monitor(&self, monitor_index: i32) {
         let should_switch = {
             let mut hud = self.hud.lock();
@@ -1235,11 +1244,9 @@ unsafe extern "system" fn toolbar_proc(
                         let k = overlay_scale(&shared);
                         let mut pt = POINT { x: (hit.rect.left as f32 * k) as i32, y: (hit.rect.bottom as f32 * k) as i32 };
                         unsafe { ClientToScreen(hwnd, &mut pt) };
-                        shared.menu_open.store(true, Ordering::Relaxed);
                         let hud = shared.hud.lock().clone();
                         let decoder = *shared.decoder_device.lock();
-                        let choice = show_quality_menu(shared.hwnd(), pt, hud.as_ref(), decoder);
-                        shared.menu_open.store(false, Ordering::Relaxed);
+                        let choice = shared.with_menu(|| show_quality_menu(shared.hwnd(), pt, hud.as_ref(), decoder));
                         match choice {
                             Some(QualityChoice::Action(act)) => shared.push_action(act),
                             // 解码管线在下一帧到来时按新显卡重建（等关键帧）
@@ -1251,9 +1258,7 @@ unsafe extern "system" fn toolbar_proc(
                         let k = overlay_scale(&shared);
                         let mut pt = POINT { x: (hit.rect.left as f32 * k) as i32, y: (hit.rect.bottom as f32 * k) as i32 };
                         unsafe { ClientToScreen(hwnd, &mut pt) };
-                        shared.menu_open.store(true, Ordering::Relaxed);
-                        let choice = show_stats_menu(shared.hwnd(), pt, shared.stats_mode());
-                        shared.menu_open.store(false, Ordering::Relaxed);
+                        let choice = shared.with_menu(|| show_stats_menu(shared.hwnd(), pt, shared.stats_mode()));
                         if let Some(mode) = choice {
                             diag::log!("win-client: stats badge {mode:?}");
                             shared.set_stats_mode(mode);
@@ -1263,9 +1268,7 @@ unsafe extern "system" fn toolbar_proc(
                         let k = overlay_scale(&shared);
                         let mut pt = POINT { x: (hit.rect.left as f32 * k) as i32, y: (hit.rect.bottom as f32 * k) as i32 };
                         unsafe { ClientToScreen(hwnd, &mut pt) };
-                        shared.menu_open.store(true, Ordering::Relaxed);
-                        let events = show_special_keys_menu(shared.hwnd(), pt);
-                        shared.menu_open.store(false, Ordering::Relaxed);
+                        let events = shared.with_menu(|| show_special_keys_menu(shared.hwnd(), pt));
                         for ev in events {
                             shared.send(ev);
                         }
@@ -1973,9 +1976,6 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     let Some(shared) = keyboard_target(unsafe { GetForegroundWindow() }) else {
         return pass();
     };
-    if !shared.is_streaming() || shared.menu_open.load(Ordering::Relaxed) {
-        return pass();
-    }
     let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
     let down = info.flags & LLKHF_UP == 0;
     let scan = info.scanCode as u16;
@@ -1984,10 +1984,14 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         return pass();
     };
 
-    // 和 WM_KILLFOCUS 的释放串行，避免切走后又给原窗口补发一次按下。
+    // 和切走、开菜单、停止串流时的释放串行，避免释放完又补发一次按下。
     let mut keyboard = shared.keyboard.lock();
     let hwnd = shared.hwnd();
-    if hwnd.is_null() || unsafe { GetForegroundWindow() } != hwnd {
+    if hwnd.is_null()
+        || unsafe { GetForegroundWindow() } != hwnd
+        || !shared.is_streaming()
+        || shared.menu_open.load(Ordering::Relaxed)
+    {
         drop(keyboard);
         return pass();
     }
