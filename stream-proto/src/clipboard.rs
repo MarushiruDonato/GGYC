@@ -142,13 +142,6 @@ impl ClipboardPayload {
             Self::ImagePng(_) => ClipboardFormat::Image,
         }
     }
-
-    pub fn raw_bytes(&self) -> &[u8] {
-        match self {
-            Self::Text(s) => s.as_bytes(),
-            Self::ImagePng(b) => b.as_slice(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -421,6 +414,135 @@ impl RecentHashCache {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+    }
+}
+
+/// 一次拉取对端剪贴板的结果。
+#[derive(Debug)]
+pub enum FetchOutcome {
+    Ready { seq: u64, format: ClipboardFormat, bytes: usize, elapsed_ms: u64 },
+    Skipped { seq: u64 },
+    TooLarge { seq: u64, message: String },
+    Failed { seq: u64, message: String },
+}
+
+/// 应答对端在数据流上的一次拉取。`reject` 是现在不能给的原因；`read` 读本机剪贴板，会在阻塞线程上跑。
+/// `log` 是日志前缀。
+pub async fn serve_fetch(
+    mut tx: quinn::SendStream,
+    mut rx: quinn::RecvStream,
+    reject: Option<(ClipboardErrorCode, String)>,
+    read: impl FnOnce(u64, ClipboardFormat) -> Result<ClipboardPayload, (ClipboardErrorCode, String)> + Send + 'static,
+    read_failed: &str,
+    log: &str,
+) {
+    let started = Instant::now();
+    let req = match tokio::time::timeout(Duration::from_secs(5), read_fetch_request(&mut rx)).await {
+        Ok(Ok(req)) => req,
+        _ => return,
+    };
+    let encoded = match reject {
+        Some(reason) => Err(reason),
+        // 压缩大段文字、算大图的哈希都要好一会儿，和读取一起放在阻塞线程上
+        None => tokio::task::spawn_blocking(move || encode_payload(&read(req.seq, req.format)?))
+            .await
+            .unwrap_or_else(|_| Err((ClipboardErrorCode::Internal, read_failed.into()))),
+    };
+    match encoded {
+        Ok(enc) => {
+            let wire_len = enc.wire.len();
+            let ok = tokio::time::timeout(
+                req.format.fetch_timeout(),
+                write_fetch_response(&mut tx, &enc.response_header(), Some(&enc.wire)),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok());
+            diag::log!(
+                "{log}: served seq={} format={} enc={:?} wire={} raw={} ok={ok} elapsed_ms={}",
+                req.seq,
+                req.format.label(),
+                enc.encoding,
+                wire_len,
+                enc.raw_len,
+                started.elapsed().as_millis()
+            );
+        }
+        Err((code, message)) => {
+            diag::log!("{log}: serve seq={} rejected code={code:?}", req.seq);
+            // 对方不收时不能一直占着
+            let reply = ClipboardFetchResponse::Err { code, message };
+            let _ = tokio::time::timeout(Duration::from_secs(5), write_fetch_response(&mut tx, &reply, None)).await;
+        }
+    }
+    let _ = tx.finish();
+}
+
+/// 向对端拉取一种格式并交给 `apply` 写入（会在阻塞线程上跑，返回 `false` 表示已经过时）。
+/// `peer` 是失败说明里对另一端的称呼。
+pub async fn run_fetch(
+    conn: quinn::Connection,
+    seq: u64,
+    format: ClipboardFormat,
+    peer: &str,
+    apply: impl FnOnce(u64, ClipboardPayload, String) -> bool + Send + 'static,
+) -> FetchOutcome {
+    let started = Instant::now();
+    let res = tokio::time::timeout(format.fetch_timeout(), async {
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        tx.write_all(&[STREAM_TAG_CLIPBOARD_DATA]).await?;
+        write_fetch_request(&mut tx, &ClipboardFetchRequest { seq, format }).await?;
+        let _ = tx.finish();
+        let (header, wire) = read_fetch_response(&mut rx).await?;
+        Ok::<_, anyhow::Error>((header, wire))
+    })
+    .await;
+
+    let (header, wire) = match res {
+        Ok(Ok(v)) => v,
+        Ok(Err(_)) => return FetchOutcome::Failed { seq, message: format!("读取{peer}剪贴板失败") },
+        Err(_) => return FetchOutcome::Failed { seq, message: format!("读取{peer}剪贴板超时") },
+    };
+
+    match header {
+        ClipboardFetchResponse::Err { code: ClipboardErrorCode::TooLarge, message } => {
+            FetchOutcome::TooLarge { seq, message }
+        }
+        ClipboardFetchResponse::Err { code: ClipboardErrorCode::Stale, .. } => {
+            FetchOutcome::Skipped { seq }
+        }
+        ClipboardFetchResponse::Err { message, .. } => FetchOutcome::Failed { seq, message },
+        ClipboardFetchResponse::Ok { format: resp_fmt, encoding, raw_len, content_hash, .. } => {
+            let Some(wire) = wire else {
+                return FetchOutcome::Failed { seq, message: "剪贴板响应体缺失".into() };
+            };
+            if resp_fmt != format {
+                return FetchOutcome::Failed { seq, message: "剪贴板格式不匹配".into() };
+            }
+            let wire_len = wire.len();
+            let decoded = tokio::task::spawn_blocking(move || {
+                decode_payload(resp_fmt, encoding, &wire, raw_len, &content_hash)
+                    .map(|p| (p, content_hash))
+            })
+            .await;
+            match decoded {
+                Ok(Ok((payload, hash))) => {
+                    let applied = tokio::task::spawn_blocking(move || apply(seq, payload, hash))
+                        .await
+                        .unwrap_or(false);
+                    if applied {
+                        FetchOutcome::Ready {
+                            seq,
+                            format,
+                            bytes: wire_len,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                        }
+                    } else {
+                        FetchOutcome::Skipped { seq }
+                    }
+                }
+                _ => FetchOutcome::Failed { seq, message: "剪贴板数据校验失败".into() },
+            }
+        }
     }
 }
 

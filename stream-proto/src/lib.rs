@@ -11,6 +11,7 @@ pub mod discovery;
 mod erasure;
 pub mod fec;
 pub mod input;
+pub mod loop_watch;
 pub mod probe;
 pub mod profile;
 pub mod quic;
@@ -25,7 +26,7 @@ pub use cursor::{CursorShape, SystemCursor};
 pub use datagram::{
     AudioPacket, ClockPing, ClockPong, Datagram, VideoFec, VideoNack, VideoShard,
 };
-pub use fec::{packetize_frame, recover_group_shard};
+pub use fec::packetize_frame;
 pub use input::{InputEvent, MouseButton};
 pub use profile::{Capabilities, Codec, EncoderOption, LatencyMode, MonitorInfo, Quality, VideoProfile, choose_codec, fps_within, negotiate_codec};
 pub use quic::{LanServer, STREAM_ALPN, connect_lan, file_transport_config, host_transport_config, stream_transport_config};

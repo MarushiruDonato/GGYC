@@ -113,21 +113,6 @@ impl InputEvent {
     }
 }
 
-/// 把一批事件里连续的鼠标移动合并成最后一个（中间位置对主机没有意义），其余事件保持原顺序。
-pub fn coalesce_moves(events: &mut Vec<InputEvent>) {
-    let mut out: Vec<InputEvent> = Vec::with_capacity(events.len());
-    for ev in events.drain(..) {
-        if let (InputEvent::MouseMove { .. }, Some(last @ InputEvent::MouseMove { .. })) =
-            (ev, out.last_mut())
-        {
-            *last = ev;
-        } else {
-            out.push(ev);
-        }
-    }
-    *events = out;
-}
-
 /// macOS 虚拟键码（`NSEvent.keyCode`，即 Carbon 的 `kVK_*`）→ USB HID 键码。
 pub fn mac_keycode_to_hid(keycode: u16) -> Option<u16> {
     Some(match keycode {
@@ -228,6 +213,11 @@ pub fn mac_keycode_to_hid(keycode: u16) -> Option<u16> {
         0x6D => 0x43, // F10
         0x6F => 0x45, // F12
         0x71 => 0x6A, // F15
+        0x5D => 0x89, // 日文键盘 ¥
+        0x5E => 0x87, // 日文键盘 _（ろ）
+        0x5F => 0x85, // 日文键盘的小键盘逗号
+        0x66 => 0x91, // 英数
+        0x68 => 0x90, // かな
         0x72 => 0x49, // Help → Insert
         0x73 => 0x4A, // Home
         0x74 => 0x4B, // Page Up
@@ -282,6 +272,8 @@ pub fn hid_to_win_scancode(hid: u16) -> Option<(u16, bool)> {
         0x45 => plain(0x58),                     // F12
         0x46 => ext(0x37),                       // Print Screen
         0x47 => plain(0x46),                     // Scroll Lock
+        // Pause。系统给它的扫描码和 Num Lock 一样，只是不带扩展标志
+        0x48 => plain(0x45),
         0x49 => ext(0x52),                       // Insert
         0x4A => ext(0x47),                       // Home
         0x4B => ext(0x49),                       // Page Up
@@ -304,6 +296,14 @@ pub fn hid_to_win_scancode(hid: u16) -> Option<(u16, bool)> {
         0x65 => ext(0x5D),                       // 菜单键
         0x67 => plain(0x59),                     // 小键盘 =
         0x68..=0x73 => plain(F13_TO_F24[usize::from(hid - 0x68)]),
+        0x85 => plain(0x7E),                     // 小键盘逗号（日文、巴西键盘）
+        0x87 => plain(0x73),                     // ろ
+        0x88 => plain(0x70),                     // かな/カタカナ
+        0x89 => plain(0x7D),                     // ¥
+        0x8A => plain(0x79),                     // 変換
+        0x8B => plain(0x7B),                     // 無変換
+        0x90 => plain(0x72),                     // 韩/英，Mac 的かな
+        0x91 => plain(0x71),                     // 汉字，Mac 的英数
         0xE0 => plain(0x1D),                     // 左 Ctrl
         0xE1 => plain(0x2A),                     // 左 Shift
         0xE2 => plain(0x38),                     // 左 Alt
@@ -348,24 +348,27 @@ mod tests {
     }
 
     #[test]
-    fn coalesces_only_adjacent_moves() {
-        let click = InputEvent::MouseButton { button: MouseButton::Left, down: true };
-        let mut evs = vec![
-            InputEvent::MouseMove { x: 1, y: 1 },
-            InputEvent::MouseMove { x: 2, y: 2 },
-            click,
-            InputEvent::MouseMove { x: 3, y: 3 },
-            InputEvent::MouseMove { x: 4, y: 4 },
-        ];
-        coalesce_moves(&mut evs);
-        assert_eq!(
-            evs,
-            vec![
-                InputEvent::MouseMove { x: 2, y: 2 },
-                click,
-                InputEvent::MouseMove { x: 4, y: 4 },
-            ]
-        );
+    fn pause_and_japanese_korean_keys_have_scancodes() {
+        // Pause 和 Num Lock 扫描码相同，靠扩展标志区分
+        assert_eq!(hid_to_win_scancode(0x48), Some((0x45, false)));
+        assert_eq!(hid_to_win_scancode(0x53), Some((0x45, true)));
+        for (hid, scan) in [
+            (0x85, 0x7E), (0x87, 0x73), (0x88, 0x70), (0x89, 0x7D), (0x8A, 0x79), (0x8B, 0x7B),
+            (0x90, 0x72), (0x91, 0x71),
+        ] {
+            assert_eq!(hid_to_win_scancode(hid), Some((scan, false)), "HID {hid:#x}");
+        }
+        // 不同的键不能撞到同一个扫描码（0x31 和 0x32 本来就是同一个位置的反斜杠）
+        let mut seen = std::collections::HashSet::new();
+        for hid in (0u16..=0xE7).filter(|&hid| hid != 0x32) {
+            if let Some(scan) = hid_to_win_scancode(hid) {
+                assert!(seen.insert(scan), "HID {hid:#x} {scan:?}");
+            }
+        }
+        // Mac 的日文键盘
+        for (keycode, hid) in [(0x5D, 0x89), (0x5E, 0x87), (0x5F, 0x85), (0x66, 0x91), (0x68, 0x90)] {
+            assert_eq!(mac_keycode_to_hid(keycode), Some(hid), "Mac {keycode:#x}");
+        }
     }
 
     #[test]

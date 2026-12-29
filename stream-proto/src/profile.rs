@@ -108,7 +108,7 @@ impl VideoProfile {
 
     /// 按 lan-stream 档位表计算目标码率（kbps）：
     /// 60 fps 标准档：720p=6000, 1080p=12000, 1440p=24000, 2160p=48000；
-    /// 按 `fps / 60` 线性缩放，高清档为标准档 1.5 倍，上限 100 Mbps。
+    /// 90 帧以内按 `fps / 60` 线性缩放，再往上按平方根增长；高清档为标准档 1.5 倍，上限 100 Mbps。
     /// `override_kbps` 与 lan-stream 的 `--bitrate` 一致：覆盖标准档码率，高清档仍乘 1.5。
     /// 非法档位（未知分辨率或帧率）按默认 1080p60 计算，避免得到 0 或异常值。
     pub fn target_bitrate_kbps(self, override_kbps: Option<u32>) -> u32 {
@@ -132,7 +132,6 @@ impl VideoProfile {
         scaled.min(u64::from(MAX_H264_BITRATE_KBPS)) as u32
     }
 
-    /// 按分辨率限制编码器最大 QP（720p/1080p=28, 2K=30, 4K=36）。
     /// 编码器允许用到的最粗量化（数值越大画面越糊、码率越低）。
     ///
     /// 默认 51，也就是不设画质下限。原来按分辨率设成 28 / 30 / 36，画面变化大时编码器为了守住画质

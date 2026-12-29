@@ -1,6 +1,6 @@
 //! 串流 QUIC 传输配置（BBR + 大容量 datagram 缓冲）与局域网直连封装。
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::{IpAddr, SocketAddr}, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -54,6 +54,14 @@ fn base_transport(time_threshold: f32) -> quinn::TransportConfig {
     transport.packet_threshold(128).time_threshold(time_threshold);
     transport.congestion_controller_factory(Arc::new(courtesy::Factory::new(INITIAL_WINDOW)));
     transport
+}
+
+/// 对端是不是内网地址（私有、回环、链路本地，含映射成 IPv6 的）。
+pub fn is_local_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unique_local() || v6.is_loopback() || v6.is_unicast_link_local(),
+    }
 }
 
 /// 低延迟串流专用 QUIC 传输参数：
@@ -183,11 +191,6 @@ pub(crate) async fn connect_paired_lan(addr: SocketAddr) -> Result<(quinn::Endpo
 
 pub(crate) async fn connect_files_lan(addr: SocketAddr) -> Result<(quinn::Endpoint, quinn::Connection)> {
     connect_lan_with(addr, FILES_LAN_ALPN, file_transport_config()).await
-}
-
-#[doc(hidden)]
-pub async fn connect_files_for_test(addr: SocketAddr, transport: Arc<quinn::TransportConfig>) -> Result<(quinn::Endpoint, quinn::Connection)> {
-    connect_lan_with(addr, FILES_LAN_ALPN, transport).await
 }
 
 fn lan_client_config(alpn: &[u8], transport: Arc<quinn::TransportConfig>) -> Result<quinn::ClientConfig> {

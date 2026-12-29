@@ -35,6 +35,9 @@ const MAX_LINE_BYTES: usize = 64 * 1024;
 struct Budget {
     hour: u64,
     bytes: u64,
+    /// 本小时已经写过“满了”的说明
+    noted_info: bool,
+    noted_warn: bool,
 }
 
 impl Budget {
@@ -43,6 +46,8 @@ impl Budget {
         if hour > self.hour {
             self.hour = hour;
             self.bytes = 0;
+            self.noted_info = false;
+            self.noted_warn = false;
         }
         let limit = if level == Level::Warn { HOURLY_BYTES } else { HOURLY_BYTES - WARN_RESERVE };
         if self.bytes.saturating_add(bytes) > limit {
@@ -50,6 +55,19 @@ impl Budget {
         }
         self.bytes += bytes;
         true
+    }
+
+    /// 某一级在本小时第一次写不下时返回要记的说明。
+    fn note_full(&mut self, level: Level) -> Option<&'static str> {
+        let (noted, note) = match level {
+            Level::Info => (&mut self.noted_info, "log: hourly limit reached, only warnings are kept until the next hour"),
+            Level::Warn => {
+                // 已经说过什么都不写了，不能再说还留着警告
+                self.noted_info = true;
+                (&mut self.noted_warn, "log: hourly limit reached, nothing more is written until the next hour")
+            }
+        };
+        (!std::mem::replace(noted, true)).then_some(note)
     }
 }
 
@@ -135,10 +153,17 @@ pub fn init(dir: &Path, role: &str) -> io::Result<PathBuf> {
     let _ = std::thread::Builder::new().name("ggyc-log-prune".into()).spawn(|| loop {
         std::thread::sleep(PRUNE_EVERY);
         if let Some(log) = LOG.get() {
-            log.with_current(|current| prune(&log.dir, &current.path, SystemTime::now()));
+            prune_unlocked(log, |dir, keep| prune(dir, keep, SystemTime::now()));
         }
     });
     Ok(path)
+}
+
+/// 清理时不占日志锁：磁盘慢时列目录、删文件要很久，别的线程不能等着。
+fn prune_unlocked(log: &Log, prune: impl FnOnce(&Path, &Path)) {
+    if let Some(keep) = log.with_current(|current| current.path.clone()) {
+        prune(&log.dir, &keep);
+    }
 }
 
 fn log_panics() {
@@ -402,24 +427,35 @@ pub fn write_at(level: Level, args: fmt::Arguments<'_>) {
 }
 
 fn append_line(log: &Log, level: Level, line: &str) {
-    log.with_current(|cur| append_to(log, cur, level, line));
+    if log.with_current(|cur| append_to(log, cur, level, line)) == Some(true) {
+        prune_unlocked(log, |dir, keep| prune(dir, keep, SystemTime::now()));
+    }
 }
 
-fn append_to(log: &Log, cur: &mut Current, level: Level, line: &str) {
+/// 返回是否换了新文件。
+fn append_to(log: &Log, cur: &mut Current, level: Level, line: &str) -> bool {
     let len = line.len() as u64;
     if !cur.budget.allow(log.started.elapsed(), level, len) {
-        return;
+        // 说明这一行不占额度，每小时每级只写一次
+        if let Some(note) = cur.budget.note_full(level) {
+            let note = format_line(utc_now(), log.started.elapsed().as_secs_f64(), Level::Warn, note);
+            if cur.file.write_all(note.as_bytes()).is_ok() {
+                cur.written += note.len() as u64;
+            }
+        }
+        return false;
     }
-    if cur.written.saturating_add(len) > MAX_FILE_BYTES {
-        let Ok((path, file)) = create_file(&log.dir, &log.role) else { return };
+    let rotate = cur.written.saturating_add(len) > MAX_FILE_BYTES;
+    if rotate {
+        let Ok((path, file)) = create_file(&log.dir, &log.role) else { return false };
         cur.file = file;
         cur.path = path;
         cur.written = 0;
-        prune(&log.dir, &cur.path, SystemTime::now());
     }
     if cur.file.write_all(line.as_bytes()).is_ok() {
         cur.written += len;
     }
+    rotate
 }
 
 /// 只写进日志文件（INFO）。
@@ -572,6 +608,65 @@ mod tests {
         assert!(!stale.exists() && dir.join("first.log").exists());
         std::fs::write(dir.join("packed.zip"), b"not a log").unwrap();
         assert_eq!(dir_size(&dir).unwrap(), 8, "keep + next");
+        drop(log);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn test_log(name: &str) -> (Log, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ggyc-diag-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, file) = create_unique(&dir, name).unwrap();
+        let log = Log {
+            dir, role: "test".to_owned(), started: Instant::now(),
+            current: Mutex::new(Current { file, path: path.clone(), written: 0, budget: Budget::default() }),
+        };
+        (log, path)
+    }
+
+    #[test]
+    fn pruning_does_not_hold_the_log_lock() {
+        let (log, path) = test_log("prune");
+        std::thread::scope(|s| {
+            prune_unlocked(&log, |dir, keep| {
+                assert_eq!((dir, keep), (log.dir.as_path(), path.as_path()));
+                let (done, wait) = std::sync::mpsc::channel();
+                let log = &log;
+                s.spawn(move || {
+                    append_line(log, Level::Warn, "while pruning;");
+                    let _ = done.send(());
+                });
+                assert!(wait.recv_timeout(Duration::from_secs(2)).is_ok(), "清理时别的线程写不进日志");
+            });
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), b"while pruning;");
+        let dir = log.dir.clone();
+        drop(log);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_full_hour_is_noted_once_per_level() {
+        let (log, path) = test_log("full");
+        log.current.lock().unwrap().budget.bytes = HOURLY_BYTES - WARN_RESERVE;
+        for _ in 0..3 {
+            append_line(&log, Level::Info, "dropped info\n");
+        }
+        append_line(&log, Level::Warn, "kept warn\n");
+        log.current.lock().unwrap().budget.bytes = HOURLY_BYTES;
+        for _ in 0..3 {
+            append_line(&log, Level::Warn, "dropped warn\n");
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(lines[0].contains("WARN") && lines[0].contains("only warnings"), "{text}");
+        assert_eq!(lines[1], "kept warn");
+        assert!(lines[2].contains("WARN") && lines[2].contains("nothing more"), "{text}");
+        // 警告先写不下的话，之后不再说“只留警告”
+        let mut budget = Budget::default();
+        assert!(budget.note_full(Level::Warn).is_some_and(|note| note.contains("nothing more")));
+        assert_eq!(budget.note_full(Level::Info), None);
+        let dir = log.dir.clone();
         drop(log);
         std::fs::remove_dir_all(dir).unwrap();
     }

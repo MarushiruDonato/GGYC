@@ -135,7 +135,7 @@ fn xor_group(group: &[VideoShard]) -> (Vec<u8>, u16) {
 }
 
 /// 分组异或：当同一 FEC 组内恰好缺少 1 片且已收到对应 `VideoFec` 时，无损恢复缺失的 `VideoShard`。
-pub fn recover_group_shard(
+pub(crate) fn recover_group_shard(
     group_shards: &[Option<&VideoShard>],
     fec: &VideoFec,
     missing_shard_idx: u16,

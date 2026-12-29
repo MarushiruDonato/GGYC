@@ -48,9 +48,9 @@ const DATA_HEADER_LEN: usize = 7;
 const DATA_PACKET_LEN: usize = crate::datagram::VIDEO_HEADER_LEN + 1120;
 
 /// 探测包的发送间隔
-pub const PING_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const PING_INTERVAL: Duration = Duration::from_millis(50);
 /// 空载测延迟的时长
-pub const IDLE_PHASE: Duration = Duration::from_secs(4);
+pub(crate) const IDLE_PHASE: Duration = Duration::from_secs(4);
 /// 探测包这么久没回来算丢了
 const PONG_TIMEOUT: Duration = Duration::from_secs(1);
 /// 每一级发多久
@@ -60,9 +60,9 @@ const STEP_GRACE: Duration = Duration::from_millis(300);
 /// 一级发完后最多等这么久让发送队列排空
 const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 /// 翻倍往上找的速率（kbps）
-pub const RATE_LADDER_KBPS: [u32; 9] = [4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000, 512_000, 1_000_000];
+pub(crate) const RATE_LADDER_KBPS: [u32; 9] = [4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000, 512_000, 1_000_000];
 /// 主机最多按这么快发
-pub const MAX_RATE_KBPS: u32 = 1_000_000;
+pub(crate) const MAX_RATE_KBPS: u32 = 1_000_000;
 /// 第一次不干净之后再二分几次
 const BISECT_STEPS: usize = 2;
 /// 二分到比这还小的速率就不再细分
@@ -168,8 +168,6 @@ pub struct ProbeResults {
     pub down: Option<BandwidthStats>,
     /// 控制端 → 主机
     pub up: Option<BandwidthStats>,
-    /// 测试包的实际大小（连接允许的数据报上限比视频包小时会跟着变小）
-    pub packet_size: Option<usize>,
     pub rtt_samples: Vec<RttSample>,
 }
 
@@ -614,7 +612,9 @@ pub async fn run_client(
     // 仅在测试开始、尚未发送数据报时读取一次。quinn 会预留数据报元数据空间。
     let full_space = conn.datagram_send_buffer_space();
     let counts: RxCounts = Arc::default();
-    let mut results = ProbeResults { packet_size: Some(packet_len(conn)?), ..Default::default() };
+    // 开测前先确认连接发得了测试包
+    packet_len(conn)?;
+    let mut results = ProbeResults::default();
 
     let _reader = {
         let conn = conn.clone();
@@ -896,7 +896,6 @@ mod tests {
         let up = results.up.as_ref().unwrap();
         assert!(down.stable_kbps.unwrap_or(0) >= 16_000, "{down:?}");
         assert!(up.stable_kbps.unwrap_or(0) >= 16_000, "{up:?}");
-        assert_eq!(results.packet_size, Some(DATA_PACKET_LEN));
         assert!(results.rtt_samples.iter().any(|s| s.phase == ProbePhase::Down));
         assert_eq!(last.lock().unwrap().as_ref().unwrap().results, results);
     }

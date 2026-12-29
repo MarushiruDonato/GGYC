@@ -138,10 +138,6 @@ impl ClockSync {
         }
     }
 
-    pub fn is_synced(&self) -> bool {
-        self.offset_us.is_some()
-    }
-
     pub fn latest_rtt_ms(&self) -> Option<f64> {
         self.latest_rtt_ms
     }
@@ -194,7 +190,7 @@ mod tests {
         };
         sync.ping(100_000, now);
         assert_eq!(sync.on_pong(pong, 104_100, now), Some(4.0));
-        assert!(sync.is_synced());
+        assert!(sync.offset_us.is_some());
         assert!((sync.latest_rtt_ms().unwrap() - 4.0).abs() < 0.01);
         let delay = sync
             .elapsed_since_host_capture_ms(5_100_000, 110_000)
@@ -225,7 +221,7 @@ mod tests {
                 ),
                 None
             );
-            assert!(!sync.is_synced());
+            assert!(sync.offset_us.is_none());
         }
     }
 

@@ -23,7 +23,7 @@ const MAX_SHARD_RETRIES: u8 = 6;
 ///
 /// 等关键帧的时候本来就没有别的画面可以显示，放弃它只能再要一个同样大的，
 /// 线路不好时会一直收不齐（公网实测：4K 关键帧每个丢 6%，按 45 毫秒就放弃，画面卡死）。
-pub const KEYFRAME_PATIENCE: Duration = Duration::from_millis(1500);
+pub(crate) const KEYFRAME_PATIENCE: Duration = Duration::from_millis(1500);
 /// 一个普通帧从第一个包到收齐最多等这么久，超过就放弃（哪怕包还在陆续到）。
 ///
 /// 主机是限速发包的，一个大帧要几十到一两百毫秒才发得完。判断"这一帧丢了"要看它多久没有新包到，
@@ -45,7 +45,7 @@ const LOST_FRAME_PROBE: u16 = 16;
 /// 补发间隔和补发等待跟着往返时间走，最多这么长。
 const MAX_REPAIR_WAIT: Duration = Duration::from_millis(250);
 /// 单帧分片数上限（4K 高清 IDR 约 1500 片，按最小 256 B 分片也够用）。超过的包直接丢弃。
-pub const MAX_SHARDS_PER_FRAME: usize = 8192;
+pub(crate) const MAX_SHARDS_PER_FRAME: usize = 8192;
 /// 同时在重组中的帧数上限，超出时丢弃最旧的帧。等一张关键帧补齐时，后面的帧都留着，
 /// 所以一次最多会交付这么多帧，接收方的队列要装得下。
 pub const MAX_PENDING_FRAMES: usize = 216 + 1;
@@ -57,7 +57,7 @@ const MAX_PENDING_SLOTS: usize = 65_536;
 /// 只接受距最近已交付帧不超过这么多帧号的包，防止异常帧号把会话卡死。
 const MAX_FRAME_ID_AHEAD: u32 = 1024;
 /// 单个 NACK 最多携带的分片序号数（7 + 2×480 = 967 B，保证装得进一个 datagram）。
-pub const MAX_NACK_INDICES: usize = 480;
+pub(crate) const MAX_NACK_INDICES: usize = 480;
 /// 序号跳跃超过该值视为断流后重新对齐，不计入丢包。
 const SEQ_RESYNC_GAP: i32 = 10_000;
 
@@ -107,15 +107,6 @@ impl FrameSendCache {
         }) {
             if let Some((_, old)) = self.frames.pop_first() { self.bytes -= old.bytes; }
         }
-    }
-
-    pub fn handle_nack(&mut self, nack: &VideoNack) -> Vec<VideoShard> {
-        let mut out = Vec::new();
-        self.retransmit(nack, |shard| {
-            out.push(shard);
-            true
-        });
-        out
     }
 
     /// Backpressure must not consume the retry budget of unsent shards.
@@ -175,7 +166,7 @@ pub struct LossStats {
 ///
 /// 网络会把包的先后顺序打乱：后发的先到，看上去像前面那个丢了，其实一两毫秒后它自己就到了。
 /// 公网实测（4K 90 帧）：一个包都没真丢，控制端却请求补发了 19 万个包，主机多发了三成流量，全是白发。
-pub const REORDER_WAIT: Duration = Duration::from_millis(3);
+pub(crate) const REORDER_WAIT: Duration = Duration::from_millis(3);
 
 struct PendingShardSlot {
     shard: Option<VideoShard>,
@@ -725,7 +716,8 @@ impl FrameReassembler {
             if ahead > MAX_FRAME_ID_AHEAD {
                 // 只有视频长时间没有进展，才允许超窗的关键帧重新建立基准。
                 // 不完整的关键帧不能提前推进 last_delivered_frame。
-                if self.last_delivery.is_none_or(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
+                // 一帧都没显示过时没有进展可等。
+                if self.last_delivery.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
                     return false;
                 }
                 if self.awaiting_keyframe_since.is_none() {
@@ -1254,6 +1246,16 @@ mod tests {
     use crate::fec::packetize_frame;
     use crate::fec::{FecPlan, packetize_bytes};
 
+    /// 缓存按这个请求补发出来的分片（发送队列不设限）。
+    pub(super) fn resend(cache: &mut FrameSendCache, nack: &VideoNack) -> Vec<VideoShard> {
+        let mut out = Vec::new();
+        cache.retransmit(nack, |shard| {
+            out.push(shard);
+            true
+        });
+        out
+    }
+
     fn deliver_all(
         r: &mut FrameReassembler,
         shards: Vec<VideoShard>,
@@ -1324,7 +1326,7 @@ mod tests {
         let t1 = t0 + Duration::from_millis(4);
         let mut delivered = Vec::new();
         for nack in nacks {
-            for rtx in cache.handle_nack(&nack) {
+            for rtx in resend(&mut cache, &nack) {
                 let (done, _) = reassembler.push_shard(rtx, t1);
                 delivered.extend(done);
             }
@@ -1363,7 +1365,7 @@ mod tests {
         assert!(deliver_all(&mut rx, s, f, now + ms(17)).is_empty());
         rx.tick(now + ms(30));
         assert!(!rx.take_keyframe_request());
-        let repair = cache.handle_nack(&nacks[0]).remove(0);
+        let repair = resend(&mut cache, &nacks[0]).remove(0);
         let (frames, _) = rx.push_shard(repair, now + ms(41));
         assert_eq!(frames.iter().map(|f| f.frame_id).collect::<Vec<_>>(), [2, 3]);
         assert_eq!(frames[0].payload.as_ref(), &[2; 5000]);
@@ -1400,7 +1402,7 @@ mod tests {
                 assert!(!rx.take_keyframe_request());
             }
             if arrives {
-                let repair = cache.handle_nack(&second[0]).remove(0);
+                let repair = resend(&mut cache, &second[0]).remove(0);
                 let (frames, _) = rx.push_shard(repair, now + ms(90));
                 assert_eq!(frames.iter().map(|f| f.frame_id).collect::<Vec<_>>(), [2, 3]);
                 assert_eq!(rx.stats(now + ms(90)).frames_dropped, 0);
@@ -1413,7 +1415,7 @@ mod tests {
                 assert!(rx.awaiting_keyframe_since().is_some());
                 assert_eq!(rx.stats(now + ms(110)).frames_dropped, 0);
                 // 已经要了关键帧，补发却晚到了：照样接着放
-                let repair = cache.handle_nack(&second[0]).remove(0);
+                let repair = resend(&mut cache, &second[0]).remove(0);
                 let (frames, _) = rx.push_shard(repair, now + ms(130));
                 assert_eq!(frames.iter().map(|f| f.frame_id).collect::<Vec<_>>(), [2, 3]);
                 assert!(rx.awaiting_keyframe_since().is_none());
@@ -1545,7 +1547,7 @@ mod tests {
             assert_eq!(asked, vec![38, 39], "keyframe={is_keyframe}: 尾部缺片要请求补发");
             let mut done = Vec::new();
             for n in &nacks {
-                for rtx in cache.handle_nack(n) {
+                for rtx in resend(&mut cache, n) {
                     done.extend(r.push_shard(rtx, t0 + ms(25)).0);
                 }
             }
@@ -1687,7 +1689,7 @@ mod tests {
             }
             nacks.extend(r.tick(t0 + ms(20)).1);
             for n in &nacks {
-                for rtx in cache.handle_nack(n) {
+                for rtx in resend(&mut cache, n) {
                     done.extend(r.push_shard(rtx, t0 + ms(22)).0);
                 }
             }
@@ -1774,7 +1776,7 @@ mod tests {
         assert_eq!(nacks.iter().map(|n| n.frame_id).collect::<Vec<_>>(), [2]);
         // 一个往返之内不重复要
         assert!(r.tick(t0 + ms(20)).1.is_empty());
-        let repairs = cache.handle_nack(&nacks[0]);
+        let repairs = resend(&mut cache, &nacks[0]);
         assert_eq!(repairs.len(), 2);
         let mut got = Vec::new();
         for s in repairs {
@@ -1970,11 +1972,35 @@ mod tests {
         let mut r = FrameReassembler::new(Duration::from_secs(60));
         let mut seq = 1u32;
         let now = Instant::now();
-        for fid in 1..=200u32 {
+        let extra = 50;
+        for fid in 1..=(MAX_PENDING_FRAMES + extra) as u32 {
             let (s, _) = packetize_frame(fid, 0, Codec::H264, false, &[0u8; 3000], 1000, &mut seq).unwrap();
             r.push_shard(s[0].clone(), now);
         }
-        assert!(r.pending.len() <= MAX_PENDING_FRAMES);
+        assert_eq!(r.pending.len(), MAX_PENDING_FRAMES);
+        assert_eq!(r.pending.keys().next(), Some(&(extra as u32 + 1)), "丢的是最旧的");
+        assert_eq!(r.stats(now).frames_dropped, extra as u64);
+    }
+
+    /// 一次都没显示过画面（第一张关键帧没收齐就放弃了），之后帧号落后再多也要能从关键帧接上。
+    #[test]
+    fn keyframe_far_ahead_is_accepted_when_nothing_was_ever_shown() {
+        let mut r = FrameReassembler::new(Duration::from_millis(30));
+        let mut seq = 1u32;
+        let t0 = Instant::now();
+        let (first, _) = packetize_frame(1, 0, Codec::H264, true, &[0u8; 3000], 1000, &mut seq).unwrap();
+        r.push_shard(first[0].clone(), t0);
+        let t1 = t0 + KEYFRAME_PATIENCE;
+        // 隔了很久才推进会按自己卡过处理，保护期内不放弃帧；分两步走过保护期
+        r.tick(t1);
+        r.tick(t1 + SELF_STALL - Duration::from_millis(5));
+        let t2 = t1 + SELF_STALL + Duration::from_millis(5);
+        r.tick(t2);
+        assert_eq!(r.stats(t2).frames_dropped, 1);
+        let (shards, fecs) = packetize_frame(MAX_FRAME_ID_AHEAD + 100, 0, Codec::H264, true, &[1u8; 500], 1000, &mut seq).unwrap();
+        let done = deliver_all(&mut r, shards, fecs, t2);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].frame_id, MAX_FRAME_ID_AHEAD + 100);
     }
 
     #[test]
@@ -2086,7 +2112,7 @@ mod tests {
                     if lose() {
                         continue; // NACK 本身丢失
                     }
-                    for rtx in cache.handle_nack(&nack) {
+                    for rtx in resend(&mut cache, &nack) {
                         if !lose() {
                             in_flight_rtx.push((tt + Duration::from_millis(3), rtx));
                         }
@@ -2231,7 +2257,7 @@ mod tests {
         let asked: Vec<u16> = nacks.iter().flat_map(|n| n.missing_shards.clone()).collect();
         assert_eq!(asked, (0..10).collect::<Vec<u16>>());
 
-        let rtx: Vec<VideoShard> = nacks.iter().flat_map(|n| cache.handle_nack(n)).collect();
+        let rtx: Vec<VideoShard> = nacks.iter().flat_map(|n| resend(&mut cache, n)).collect();
         // 缺 10 个、有 7 个冗余包：补发回来 3 个就够
         let mut done = Vec::new();
         for (i, s) in rtx.into_iter().take(3).enumerate() {
@@ -2346,6 +2372,7 @@ mod tests {
 #[cfg(test)]
 mod review_regressions {
     use super::*;
+    use super::tests::resend;
 
     #[test]
     fn review_recover_after_video_gap() {
@@ -2392,7 +2419,7 @@ mod review_regressions {
             assert!(elapsed < KEYFRAME_PATIENCE);
             cache.insert(id, shards, now + elapsed);
         }
-        let reply = cache.handle_nack(&VideoNack {
+        let reply = resend(&mut cache, &VideoNack {
             frame_id: 1,
             missing_shards: vec![0],
         });
@@ -2410,7 +2437,7 @@ mod review_regressions {
         let (mut shards, _) = crate::packetize_frame(1, 0, Codec::H264, true, &[0; 64 * 1024], 64, &mut seq).unwrap();
         let mut cache = FrameSendCache::default();
         cache.insert(1, shards.clone(), now);
-        assert_eq!(cache.handle_nack(&VideoNack {frame_id: 1, missing_shards: vec![1; 128]}).len(), 1);
+        assert_eq!(resend(&mut cache, &VideoNack {frame_id: 1, missing_shards: vec![1; 128]}).len(), 1);
         let mut r = FrameReassembler::new(Duration::from_millis(30));
         let before = scan_counter::get();
         shards.reverse();

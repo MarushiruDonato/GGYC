@@ -150,6 +150,10 @@ pub async fn serve(announce: Announce) -> Result<()> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT))
         .await
         .with_context(|| format!("局域网发现端口 {DISCOVERY_PORT} 被占用"))?;
+    serve_on(socket, announce).await
+}
+
+async fn serve_on(socket: UdpSocket, announce: Announce) -> Result<()> {
     let mut reply = REPLY_PREFIX.to_vec();
     reply.extend(serde_json::to_vec(&announce)?);
     let mut buf = [0u8; 64];
@@ -158,21 +162,17 @@ pub async fn serve(announce: Announce) -> Result<()> {
             // Windows 上对方端口不可达时下一次 recv 会报错（ICMP），忽略继续
             continue;
         };
-        if &buf[..n] == QUERY {
+        if &buf[..n] == QUERY && answers(from.ip()) {
             let _ = socket.send_to(&reply, from).await;
         }
     }
 }
 
 /// 控制端：广播发现请求，在 `wait` 时间内收集回答。按设备 ID 去重，按名字排序。
-pub async fn discover(wait: Duration) -> Result<Vec<FoundHost>> {
-    discover_inner(wait, None).await
-}
-
 /// 设备列表不展示本机。服务和用户端可能使用不同的 ID，服务刚启动时
 /// 也可能还拿不到 ID，此时用实际 UDP 来源地址识别本机，不能按名字去重。
 pub async fn discover_others(wait: Duration, local_ids: &[String]) -> Result<Vec<FoundHost>> {
-    discover_inner(wait, Some(local_ids)).await
+    discover_inner(wait, Some(local_ids), DISCOVERY_PORT).await
 }
 
 fn is_local_reply(id: &str, ip: IpAddr, local_ids: &[String], local_ips: &[Ipv4Addr]) -> bool {
@@ -181,14 +181,14 @@ fn is_local_reply(id: &str, ip: IpAddr, local_ids: &[String], local_ips: &[Ipv4A
         || matches!(ip, IpAddr::V4(ip) if local_ips.contains(&ip))
 }
 
-async fn discover_inner(wait: Duration, local_ids: Option<&[String]>) -> Result<Vec<FoundHost>> {
+async fn discover_inner(wait: Duration, local_ids: Option<&[String]>, port: u16) -> Result<Vec<FoundHost>> {
     let socket = query_socket().await?;
     let (targets, local_ips) = broadcast_targets();
     // 发两遍，防一次丢包
     for _ in 0..2 {
         for target in &targets {
             if local_ids.is_some() && target.is_loopback() { continue; }
-            let _ = socket.send_to(QUERY, SocketAddr::V4(SocketAddrV4::new(*target, DISCOVERY_PORT))).await;
+            let _ = socket.send_to(QUERY, SocketAddr::V4(SocketAddrV4::new(*target, port))).await;
         }
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
@@ -272,9 +272,38 @@ fn broadcast_targets() -> (Vec<Ipv4Addr>, Vec<Ipv4Addr>) {
     (targets, local_ips)
 }
 
+/// 只回答局域网和本机来的请求：电脑直接拨号上网时，公网上的人不该问得出设备名和设备 ID。
+/// 运营商级 NAT（100.64/10）照常回答，虚拟组网常用这一段。
+fn answers(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unique_local(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_local_networks_but_not_the_public_internet() {
+        for ip in [
+            "127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.254", "192.168.1.9", "169.254.3.4",
+            "100.64.0.1", "100.127.255.254", "::1", "fe80::1", "febf::1", "fc00::1", "fdab::5",
+            "::ffff:192.168.1.9",
+        ] {
+            assert!(answers(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "8.8.8.8", "124.90.12.34", "100.63.255.255", "100.128.0.1", "172.32.0.1",
+            "2408:8207::1", "fec0::1", "::ffff:8.8.8.8",
+        ] {
+            assert!(!answers(ip.parse().unwrap()), "{ip}");
+        }
+    }
 
     #[test]
     fn automatic_hints_require_a_recent_matching_local_address() {
@@ -384,20 +413,15 @@ mod tests {
         }
     }
 
-    /// 本机起一个回答者，再广播发现：至少能经回环找到它。
+    /// 本机起一个回答者，再广播发现：经回环找到它。用临时端口，本机开着正式被控服务也照样测到。
     #[tokio::test]
     async fn finds_a_host_on_this_machine() {
         let announce = Announce { name: "test-host".into(), device_id: format!("dev-{}", std::process::id()), port: 51234, platform: String::new() };
-        let server = tokio::spawn(serve(announce.clone()));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if server.is_finished() {
-            // 端口被本机正在运行的主机占着，跳过
-            return;
-        }
-        let found = discover(Duration::from_millis(800)).await.unwrap();
-        let others = discover_others(Duration::from_millis(250), &[]).await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let server = tokio::spawn(serve_on(socket, announce.clone()));
+        let found = discover_inner(Duration::from_millis(800), None, port).await.unwrap();
         server.abort();
-        assert!(!others.iter().any(|h| h.device_id == announce.device_id));
         let me = found.iter().find(|h| h.device_id == announce.device_id).expect("应当发现本机的回答者");
         assert_eq!(me.name, "test-host");
         assert!(me.addrs.iter().all(|a| a.port() == 51234));
