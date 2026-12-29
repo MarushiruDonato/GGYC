@@ -65,8 +65,8 @@ internal fun Hud(s: SessionState, controller: SessionController, settings: () ->
                         },
                     ) { event, delta -> event.consume(); point += delta }
                 }
-                .padding(horizontal = 10.dp, vertical = 7.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
             if (style == HudStyle.Compact) {
                 Label((if (simulated == null) "" else "模拟 · ") + "$label · $rtt · $loss", 10, ink, mono = true)
@@ -75,22 +75,23 @@ internal fun Hud(s: SessionState, controller: SessionController, settings: () ->
                     Dot(palette.green, 5.dp)
                     Label("${s.route} · $label", 11, Color.White, true)
                 }
-                HudLine("时长", data.optLong("time").durationText())
+                HudLine("时长 " + data.optLong("time").durationText(), "RTT$mark $rtt")
                 HudLine("采集至解码", data.number("endToEnd").metric(" ms"))
                 simulated?.let { HudLine("模拟网络", it, palette.amber) }
-                HudLine("RTT$mark", rtt)
-                HudLine("采 / 编 / 解", listOf("capture", "encode", "decode").joinToString(" / ") { data.number(it).metric() } + " ms")
-                HudLine("接收 / 帧率", data.number("rx").metric(" Mbps") + " / " + data.number("fps").metric(" fps", 0))
-                HudLine("丢包 / 补发后$mark", data.number("loss").metric("%", 2) + " / $loss", ink)
+                HudLine("采/编/解", listOf("capture", "encode", "decode").joinToString("/") { data.number(it).metric() } + " ms")
+                HudLine("接收/帧率", data.number("rx").metric(" Mbps") + "/" + data.number("fps").metric(" fps", 0))
+                HudLine("丢包/补发后$mark", data.number("loss").metric("%", 2) + "/$loss", ink)
                 RttHistory(data)
             }
         }
     }
 }
 
+private val HudWidth = 176.dp
+
 @Composable
 private fun HudLine(name: String, value: String, color: Color = Color.White) {
-    Row(Modifier.width(203.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+    Row(Modifier.width(HudWidth), horizontalArrangement = Arrangement.SpaceBetween) {
         Label(name, 10, Color(0xFFD1D5DB))
         Label(value, 10, color, mono = true)
     }
@@ -101,7 +102,7 @@ private fun RttHistory(data: JSONObject) {
     val history = data.optJSONArray("history") ?: return
     val points = List(history.length()) { history.getJSONArray(it) }
     val peak = points.maxOfOrNull { it.optDouble(1, 0.0) }?.coerceAtLeast(5.0) ?: 5.0
-    Canvas(Modifier.width(203.dp).height(29.dp)) {
+    Canvas(Modifier.width(HudWidth).height(16.dp)) {
         var previous: Offset? = null
         for (sample in points) {
             val x = (1f - sample.optDouble(0).toFloat() / 30f) * size.width
