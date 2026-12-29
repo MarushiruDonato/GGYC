@@ -15,9 +15,7 @@ if (-not (Test-Path (Join-Path $GstRoot "bin")) -and $env:GSTREAMER_1_0_ROOT_MSV
 $GstBin = Join-Path $GstRoot "bin"
 if (-not (Test-Path $GstBin)) { throw "找不到 GStreamer，先执行 scripts\fetch-gstreamer.ps1" }
 $OriginalPath = $env:PATH
-if (Test-Path $GstBin) {
-    $env:PATH = "$GstBin;$env:PATH"
-}
+$env:PATH = "$GstBin;$env:PATH"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $RepoRoot

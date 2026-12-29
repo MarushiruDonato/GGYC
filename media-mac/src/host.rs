@@ -27,7 +27,7 @@ mod input;
 pub use input::{input_access, request_input_access};
 use stream_host::{InputInjector, InputTarget};
 
-const ENCODER_ID: &str = "videotoolbox";
+pub(crate) const ENCODER_ID: &str = "videotoolbox";
 pub const SCREEN_ACCESS_HELP: &str =
     "请在「系统设置 → 隐私与安全性 → 屏幕与系统录音」中允许 GG远程 录制屏幕，按提示重新打开应用。";
 
@@ -245,10 +245,12 @@ unsafe extern "C" fn on_audio(
 }
 
 impl Callback {
+    /// 返回 false 表示要原生端让下一帧出关键帧。
     fn frame(&self, data: &[u8], key: bool, capture_us: u32, encode_us: u32) -> bool {
         // 丢了参考帧后，已经在硬件中排队的 P 帧也不能再发。永远为停止事件留一个位置。
+        // 丢第一帧时已经要过关键帧，这里再要会连出两张。
         if !key && self.need_key.load(Ordering::Relaxed) {
-            return false;
+            return true;
         }
         if self.tx.capacity() <= 1 {
             self.need_key.store(true, Ordering::Relaxed);
@@ -259,7 +261,6 @@ impl Callback {
             .try_send(PipelineEvent::Frame(EncodedFrame {
                 data: Bytes::copy_from_slice(data),
                 is_keyframe: key,
-                capture_ts_us: 0, // 发送端按自己的单调时钟减去采集、编码耗时
                 capture_us,
                 encode_us,
             }))
@@ -642,12 +643,13 @@ mod tests {
             need_key: AtomicBool::new(true),
             gate: Arc::default(),
         };
-        assert!(!cb.frame(&[1], false, 1, 2));
+        cb.frame(&[1], false, 1, 2);
+        assert!(rx.try_recv().is_err());
         assert!(cb.frame(&[2], true, 1, 2));
         assert!(cb.frame(&[3], false, 1, 2));
         assert!(!cb.frame(&[4], false, 1, 2));
         rx.try_recv().unwrap();
-        assert!(!cb.frame(&[5], false, 1, 2));
+        cb.frame(&[5], false, 1, 2);
         assert!(cb.frame(&[6], true, 1, 2));
         unsafe {
             on_frame(
@@ -669,6 +671,34 @@ mod tests {
         assert!(
             matches!(rx.try_recv(), Ok(PipelineEvent::Error {message, ..}) if message == "stopped")
         );
+    }
+
+    #[test]
+    fn a_full_queue_asks_for_only_one_keyframe() {
+        let (tx, mut rx) = mpsc::channel(3);
+        let cb = Callback {
+            audio: None,
+            control: None,
+            tx,
+            need_key: AtomicBool::new(true),
+            gate: Arc::default(),
+        };
+        assert!(cb.frame(&[1], true, 1, 2));
+        assert!(cb.frame(&[2], false, 1, 2));
+        assert!(!cb.frame(&[3], false, 1, 2), "队列满丢了参考帧，要补一张关键帧");
+        // 丢帧时已经在编码器里的 P 帧照样丢，但不能再要一张
+        assert!(cb.frame(&[4], false, 1, 2), "同一次丢帧只要一张关键帧");
+        // 要来的关键帧还是放不下，得再要一次
+        assert!(!cb.frame(&[5], true, 1, 2));
+        rx.try_recv().unwrap();
+        assert!(cb.frame(&[6], true, 1, 2));
+        let sent: Vec<u8> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|event| {
+                let PipelineEvent::Frame(frame) = event else { panic!() };
+                frame.data[0]
+            })
+            .collect();
+        assert_eq!(sent, [2, 6]);
     }
 
     #[test]

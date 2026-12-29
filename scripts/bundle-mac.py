@@ -8,6 +8,7 @@ from pathlib import Path
 import platform
 import plistlib
 import re
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -154,8 +155,7 @@ def build_app(work):
     exe = contents / "MacOS/ggyc"
     exe.parent.mkdir()
     shutil.copy2(binary, exe)
-    for name in ("LICENSE", "THIRD-PARTY-NOTICES.txt"):
-        shutil.copy2(ROOT / name, resources / name)
+    shutil.copy2(ROOT / "LICENSE", resources / "LICENSE")
     make_icon(work, resources)
     info = dict(CFBundleExecutable="ggyc", CFBundleName="GG远程", CFBundleDisplayName="GG远程",
                 CFBundleIdentifier=APP_ID, CFBundleIconFile="GGYC",
@@ -168,6 +168,10 @@ def build_app(work):
                 NSLocalNetworkUsageDescription="查找和连接局域网中的 GG远程 电脑，开启屏幕共享后接受连接。")
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
     bundle_libraries(contents, exe)
+    # 仓库根目录那份声明是 Windows 版的
+    notices = runpy.run_path(str(ROOT / "scripts/gen-third-party-notices.py"))
+    dylibs = [path.name for folder in ("Frameworks", "PlugIns") for path in (contents / folder).iterdir()]
+    notices["write_mac"](resources / "THIRD-PARTY-NOTICES.txt", SDK_LIB.parent / "share/licenses", dylibs, ARCH)
     sign(app)
     run("codesign", "--verify", "--deep", "--strict", app)
     return version

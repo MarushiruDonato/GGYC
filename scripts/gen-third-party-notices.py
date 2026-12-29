@@ -8,6 +8,7 @@
 
 用法（仓库根目录）：python scripts/gen-third-party-notices.py
 依赖变了（Cargo.lock、打包的 DLL）就重新生成一次，和代码一起提交。
+上面生成的是 Windows 版；Mac 版由 bundle-mac.py 打包时按实际打进去的 dylib 生成，见 write_mac。
 """
 
 import collections
@@ -133,16 +134,57 @@ BUNDLED = [
 ]
 
 
+def mac_item(name, files, license, home, licenses, source=None):
+    return {"name": name, "files": files, "license": license, "home": home, "licenses": licenses, "source": source}
+
+
+# Mac 应用里的 dylib。files 用"、"分隔完整文件名，打包时逐个对照
+BUNDLED_MAC = [
+    mac_item("GStreamer 1.28.7（gstreamer、gst-plugins-base、gst-plugins-good 中用到的库和插件）",
+             "libgstreamer-1.0.0.dylib、libgstbase-1.0.0.dylib、libgstapp-1.0.0.dylib、libgstaudio-1.0.0.dylib、"
+             "libgstvideo-1.0.0.dylib、libgstpbutils-1.0.0.dylib、libgsttag-1.0.0.dylib、libgstapp.dylib、"
+             "libgstcoreelements.dylib、libgstopus.dylib、libgstaudioconvert.dylib、libgstaudioresample.dylib、"
+             "libgstosxaudio.dylib",
+             "LGPL-2.0-or-later", "https://gstreamer.freedesktop.org/",
+             # 官方 SDK 没有单独带 good 的许可目录，全文和核心库相同
+             ["gstreamer-1.0", "gst-plugins-base-1.0"], "https://gstreamer.freedesktop.org/src/（版本 1.28.7）"),
+    mac_item("GLib（glib、gobject、gio、gmodule）",
+             "libglib-2.0.0.dylib、libgobject-2.0.0.dylib、libgio-2.0.0.dylib、libgmodule-2.0.0.dylib",
+             "LGPL-2.1-or-later", "https://gitlab.gnome.org/GNOME/glib", ["glib"],
+             "https://download.gnome.org/sources/glib/"),
+    mac_item("proxy-libintl", "libintl.8.dylib", "LGPL-2.0-or-later", "https://github.com/frida/proxy-libintl",
+             ["proxy-libintl"], "https://github.com/frida/proxy-libintl"),
+    mac_item("libffi", "libffi.7.dylib", "MIT", "https://sourceware.org/libffi/", ["libffi"]),
+    mac_item("Opus", "libopus.0.dylib", "BSD-3-Clause", "https://opus-codec.org/", ["opus"]),
+    mac_item("ORC", "liborc-0.4.0.dylib", "BSD-2-Clause", "https://gitlab.freedesktop.org/gstreamer/orc", ["orc"]),
+    mac_item("PCRE2", "libpcre2-8.0.dylib", "BSD-3-Clause（含 PCRE2 例外条款）",
+             "https://github.com/PCRE2Project/pcre2", ["pcre2"]),
+    mac_item("zlib", "libz.1.dylib", "Zlib", "https://zlib.net/", ["zlib"]),
+]
+
+WINDOWS_INTRO = [
+    "以下组件以独立的 DLL 文件随程序分发，程序在运行时动态加载。",
+    "其中按 LGPL 授权的组件，你可以把对应的 DLL 替换成自己编译的兼容版本；",
+    "它们的完整源码可以从下面列出的地址获取，GGYC 修改过的两个插件的源码也会随 GGYC 源码一起提供，",
+    "在获取不到时可以向 GGYC 的作者索取。",
+]
+MAC_INTRO = [
+    "以下组件以独立的 dylib 文件放在应用的 Contents/Frameworks 和 Contents/PlugIns 里，程序在运行时动态加载。",
+    "其中按 LGPL 授权的组件，你可以把对应的 dylib 替换成自己编译的兼容版本（替换后需要给应用重新签名）；",
+    "它们的完整源码可以从下面列出的地址获取。",
+]
+
+
 def read(path):
     with open(path, encoding="utf-8", errors="replace") as f:
         return f.read().replace("\r\n", "\n").strip()
 
 
-def rust_crates():
-    """从 app 出发、按 Windows 目标走依赖图，返回用到的第三方库。"""
+def rust_crates(target):
+    """从 app 出发、按目标平台走依赖图，返回用到的第三方库。"""
     meta = json.loads(
         subprocess.run(
-            ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", "x86_64-pc-windows-msvc"],
+            ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target],
             capture_output=True, text=True, encoding="utf-8", cwd=ROOT, check=True,
         ).stdout
     )
@@ -181,9 +223,10 @@ def crate_license_texts(pkg):
     return texts
 
 
-def main():
+def main(out_path=OUT, bundled=BUNDLED, intro=WINDOWS_INTRO, target="x86_64-pc-windows-msvc",
+         gst_licenses=GST_LICENSES, newline="\r\n"):
     version = re.search(r'^version\s*=\s*"([^"]+)"', read(os.path.join(ROOT, "Cargo.toml")), re.M).group(1)
-    crates = rust_crates()
+    crates = rust_crates(target)
 
     # 许可证全文编号：相同内容只印一次
     texts = {}  # hash -> (编号, 标题, 全文)
@@ -206,15 +249,12 @@ def main():
     w("第一部分　随程序分发的运行库和插件")
     w("=" * 78)
     w("")
-    w("以下组件以独立的 DLL 文件随程序分发，程序在运行时动态加载。")
-    w("其中按 LGPL 授权的组件，你可以把对应的 DLL 替换成自己编译的兼容版本；")
-    w("它们的完整源码可以从下面列出的地址获取，GGYC 修改过的两个插件的源码也会随 GGYC 源码一起提供，")
-    w("在获取不到时可以向 GGYC 的作者索取。")
+    out.extend(intro)
     w("")
-    for i, item in enumerate(BUNDLED, 1):
+    for i, item in enumerate(bundled, 1):
         refs = []
         for sub in item["licenses"]:
-            folder = os.path.join(GST_LICENSES, sub)
+            folder = os.path.join(gst_licenses, sub)
             if not os.path.isdir(folder):
                 raise SystemExit(f"找不到 {folder}，请确认 GStreamer 安装目录")
             for name in sorted(os.listdir(folder)):
@@ -267,12 +307,22 @@ def main():
         w(text)
     w("")
 
-    with open(OUT, "w", encoding="utf-8", newline="\r\n") as f:
+    with open(out_path, "w", encoding="utf-8", newline=newline) as f:
         f.write("\n".join(out))
-    size = os.path.getsize(OUT) / 1024
-    print(f"{OUT}：{len(BUNDLED)} 个运行库/插件，{len(crates)} 个 Rust 库，{len(texts)} 份不同的许可全文，{size:.0f} KB")
+    size = os.path.getsize(out_path) / 1024
+    print(f"{out_path}：{len(bundled)} 个运行库/插件，{len(crates)} 个 Rust 库，{len(texts)} 份不同的许可全文，{size:.0f} KB")
     if missing:
         print(f"未附许可文件的 Rust 库 {len(missing)} 个：{', '.join(missing[:20])}{' …' if len(missing) > 20 else ''}")
+
+
+def write_mac(out_path, gst_licenses, dylibs, arch):
+    """生成 Mac 应用附带的声明。dylibs 是实际打进应用的文件名，有没列进来的就不让打包。"""
+    listed = {name for item in BUNDLED_MAC for name in item["files"].split("、")}
+    unlisted = sorted(set(dylibs) - listed)
+    if unlisted:
+        raise SystemExit(f"这些库没有许可声明，请补到 BUNDLED_MAC：{'、'.join(unlisted)}")
+    target = {"arm64": "aarch64-apple-darwin", "x86_64": "x86_64-apple-darwin"}[arch]
+    main(out_path, BUNDLED_MAC, MAC_INTRO, target, str(gst_licenses), "\n")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 name: Release
 
-# 推送版本标签（vX.Y.Z，要和工作区 Cargo.toml 的版本号一致）时构建 Windows 和 Android 安装包，最后创建草稿 Release；
+# 推送版本标签（vX.Y.Z，要和工作区 Cargo.toml 的版本号一致）时先跑 ci.yml 的测试，通过后构建 Windows 和 Android 安装包，
+# 最后创建草稿 Release；
 # 确认两个安装包都在、没问题后在 GitHub 上手动点发布。
 # 手动触发只构建，安装包存为构建产物，不创建 Release。
 on:
@@ -14,10 +15,14 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: test
     runs-on: windows-2022
     timeout-minutes: 90
     outputs:
@@ -29,7 +34,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: 读取版本号并核对标签
         id: version
@@ -46,7 +51,7 @@ jobs:
           rustup override set stable-x86_64-pc-windows-msvc
           rustc --version
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: 准备打包工具（Inno Setup、objdump）
         run: |
@@ -81,7 +86,7 @@ jobs:
           "sha256=$sha" >> $env:GITHUB_OUTPUT
           Write-Host "$($file.Name)  $([math]::Round($file.Length / 1MB, 1)) MB  $sha"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: GGYC-Setup-${{ steps.version.outputs.version }}
           path: |
@@ -91,11 +96,9 @@ jobs:
 
   # Android 安装包，应用内更新靠 APK 和它的校验文件。没有配置签名密钥时跳过，不影响 Windows 发布。
   android:
+    needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    # 依赖的构建脚本用不着写仓库
-    permissions:
-      contents: read
     steps:
       - name: 检查签名密钥
         id: key
@@ -108,10 +111,10 @@ jobs:
             echo "::warning::没有配置 ANDROID_KEYSTORE_BASE64，跳过 Android 安装包"
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: steps.key.outputs.ready
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         if: steps.key.outputs.ready
         with:
           distribution: temurin
@@ -127,7 +130,7 @@ jobs:
           ndk=$(sed -n 's/.*ndkVersion = "\(.*\)".*/\1/p' android/app/build.gradle.kts)
           (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "build-tools;36.0.0" "ndk;$ndk" > /dev/null
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.key.outputs.ready
 
       # 依赖的构建脚本在这一步运行，拿不到密钥
@@ -150,11 +153,51 @@ jobs:
           apk="GGYC-Android-$version.apk"
           mkdir dist
           cp android/app/build/outputs/apk/release/app-release.apk "dist/$apk"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "dist/$apk"
           (cd dist && sha256sum "$apk" | tee "$apk.sha256")
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v4
+      # 签名换了或构建号没变大，手机上装不上，应用内更新也会失败
+      - name: 核对安装包
+        if: steps.key.outputs.ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.apk.outputs.version }}
+          # 正式签名证书的 SHA-256，取自 v0.2.0 的发布构建。换密钥会让已安装的手机无法覆盖升级
+          CERT_SHA256: 88609395415d5b3491bdafb4b886306cc11f3e117a9f0918eba81370657bcc20
+        run: |
+          apk="dist/GGYC-Android-$VERSION.apk"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          fail() { echo "::error::$1"; exit 1; }
+          certs=$("$tools/apksigner" verify --print-certs "$apk")
+          echo "$certs"
+          cert=$(echo "$certs" | sed -n 's/.*certificate SHA-256 digest: *//p' | sort -u)
+          [ "$cert" = "$CERT_SHA256" ] || fail "签名证书不是正式证书"
+          badging=$("$tools/aapt2" dump badging "$apk")
+          package=$(echo "$badging" | grep '^package:')
+          echo "$package"
+          case "$package" in
+            "package: name='io.ggyc.android' "*) ;;
+            *) fail "包名不对" ;;
+          esac
+          case "$package" in
+            *" versionName='$VERSION'"*) ;;
+            *) fail "版本名不是 $VERSION" ;;
+          esac
+          abis=$(echo "$badging" | grep '^native-code:' || true)
+          [ "$abis" = "native-code: 'arm64-v8a'" ] || fail "架构应只有 arm64-v8a，实际：$abis"
+          code=$(echo "$package" | sed -n "s/.* versionCode='\([0-9]*\)'.*/\1/p")
+          [ -n "$code" ] || fail "读不到构建号"
+          # 手动触发时版本号可能和已发布的相同，只在打标签时要求变大
+          if [ "$GITHUB_REF_TYPE" != tag ]; then exit 0; fi
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq '.[] | select(.draft | not) | select(any(.assets[]; .name | startswith("GGYC-Android-"))) | .tag_name')
+          previous=$(echo "$tags" | grep -vxF "$GITHUB_REF_NAME" \
+            | awk -F. '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { sub(/^v/, "", $1); print $1 * 10000 + $2 * 100 + $3 }' \
+            | sort -n | tail -1)
+          [ -n "$previous" ] || fail "找不到已发布的安卓版本，无法核对构建号"
+          [ "$code" -gt "$previous" ] || fail "构建号 $code 没有大于上一版的 $previous"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: steps.key.outputs.ready
         with:
           name: GGYC-Android-${{ steps.apk.outputs.version }}
@@ -168,12 +211,15 @@ jobs:
     if: ${{ !cancelled() && needs.build.result == 'success' && github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # 只有建草稿需要写仓库
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.build.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true

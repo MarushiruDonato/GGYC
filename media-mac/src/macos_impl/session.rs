@@ -212,6 +212,50 @@ impl MacSessionHandle {
     }
 }
 
+/// 按键菜单：(名称, 依次按下的 USB HID 键码)，空组合是释放全部。被控端是 Mac 时换成 Mac 的快捷键。
+fn shortcut_menu(mac_host: bool) -> &'static [(&'static str, &'static [u16])] {
+    if mac_host {
+        return &[
+            ("Command 键", &[0xe3]),
+            ("⌘ Tab（切换应用）", &[0xe3, 0x2b]),
+            ("F11（显示桌面）", &[0x44]),
+            ("⌃ ⌘ Q（锁定屏幕）", &[0xe0, 0xe3, 0x14]),
+            ("⌥ ⌘ Esc（强制退出）", &[0xe2, 0xe3, 0x29]),
+            ("⌘ Q（退出当前应用）", &[0xe3, 0x14]),
+            ("释放全部按键", &[]),
+        ];
+    }
+    &[
+        ("Win 键", &[0xe3]),
+        ("Alt + Tab（切换窗口）", &[0xe2, 0x2b]),
+        ("Win + D（显示桌面）", &[0xe3, 0x07]),
+        ("Win + L（锁定屏幕）", &[0xe3, 0x0f]),
+        ("Ctrl + Shift + Esc（任务管理器）", &[0xe0, 0xe1, 0x29]),
+        ("Alt + F4（关闭当前窗口）", &[0xe2, 0x3d]),
+        ("释放全部按键", &[]),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_menu_matches_the_host_system() {
+        let windows = shortcut_menu(false);
+        assert!(windows.iter().any(|(label, keys)| label.starts_with("Win + L") && *keys == [0xe3, 0x0f]));
+        let mac = shortcut_menu(true);
+        assert!(mac.iter().all(|(label, _)| !label.contains("Win") && !label.contains("Alt")));
+        // Mac 被控端要认得菜单里的每个键
+        for (label, keys) in mac {
+            for &hid in *keys {
+                assert!((0..=0x7f).any(|code| mac_keycode_to_hid(code) == Some(hid)), "{label}: {hid:#x}");
+            }
+        }
+        assert_eq!(mac.last(), windows.last());
+    }
+}
+
 impl MacVideoSink {
     pub(super) fn show_recovery(&mut self) {
         self.waiting_for_frame = true;
@@ -271,6 +315,8 @@ impl MacVideoSink {
         let sim_delays: Vec<_> = NetworkSim::DELAYS_MS.iter().map(|ms| json!([ms, format!("{ms} ms")])).collect();
         let sim_losses: Vec<_> = NetworkSim::LOSSES_PERMILLE.iter().map(|p| json!([p, netsim::loss_label(*p)])).collect();
         let header = format!("{res} {:.0}fps {}", h.fps, p.codec);
+        // 只有 Mac 被控端用 VideoToolbox 编码
+        let mac_host = h.host_encoders.iter().any(|e| e.id == crate::host::ENCODER_ID);
         let data = json!({
             "route":route, "heading":format!("{route} · {header}"), "rows":rows, "history":h.rtt_history,
             "compact":format!("{header}   {latency} ms   {loss:.1}%"),
@@ -285,7 +331,8 @@ impl MacVideoSink {
             "simLoss":h.network_sim.loss_permille, "simPresets":sim_presets,
             "simDelays":sim_delays, "simLosses":sim_losses,
             "encoders":h.host_encoders, "encoder":h.chosen_encoder, "actualEncoder":h.host_encoder,
-            "limited":h.bandwidth_limited, "suggestion":suggestion
+            "limited":h.bandwidth_limited, "suggestion":suggestion,
+            "keys":shortcut_menu(mac_host)
         });
         self.window.update(json!({"hud":data}));
     }
@@ -302,9 +349,6 @@ impl MacVideoSink {
         if let Some(action) = self.window.extra_actions.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
             return Some(action);
         }
-        if let Some(action) = self.queued_action.take() {
-            return Some(action);
-        }
         loop {
             let mut a = GgycMenuAction::default();
             if unsafe { pwp_poll_menu_action(self.presenter, &mut a) } == 0 {
@@ -313,23 +357,6 @@ impl MacVideoSink {
             // 与 GgycMenuAction 的枚举同步。只在当前会话协商的编码器列表内解析索引。
             let n = a.arg1;
             let action = match a.kind {
-                1 | 14 => {
-                    let profile = VideoProfile {
-                        height: n as u16,
-                        fps: a.arg2 as u8,
-                        quality: Quality::from_u8(a.arg3 as u8)?,
-                        codec: self.active,
-                    };
-                    if !profile.is_valid() {
-                        continue;
-                    }
-                    if a.kind == 14 {
-                        self.queued_action = Some(UiAction::SetProfile(profile));
-                        UiAction::SetFollowHostResolution(false)
-                    } else {
-                        UiAction::SetProfile(profile)
-                    }
-                }
                 2 => UiAction::SetMonitor(n),
                 3 => UiAction::Quit,
                 4 => UiAction::SetControl(n != 0),

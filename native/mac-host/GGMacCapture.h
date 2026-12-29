@@ -17,7 +17,7 @@ typedef struct {
 } GGStreamParams;
 
 // The data pointer is borrowed for the duration of the call. A false result
-// means the video queue overflowed and the next frame must be independent.
+// asks for the next frame to be a keyframe.
 typedef int (*GGFrameHandler)(void *context, const uint8_t *bytes, size_t length,
                               int keyframe, uint32_t capture_us, uint32_t encode_us,
                               const char *error);

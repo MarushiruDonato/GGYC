@@ -576,21 +576,6 @@ impl ControllerHub {
         }
     }
 
-    fn on_remote_cancel(&self, id: u64, seq: u64) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = st.sessions.get_mut(&id) {
-            if slot.pending_remote.as_ref().is_some_and(|p| p.seq == seq) {
-                slot.pending_remote = None;
-            }
-            if slot.in_flight_fetch.is_some_and(|(s, _)| s == seq) {
-                slot.in_flight_fetch = None;
-            }
-            if slot.remote_seq == seq {
-                slot.remote_hash = None;
-            }
-        }
-    }
-
     /// 隔多久再看一次剪贴板。
     fn next_look(&self) -> Duration {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -733,10 +718,6 @@ impl ClientClipboardSession for MacClientClipboardSession {
 
     fn on_remote_offer(&self, seq: u64, formats: Vec<ClipboardFormat>, content_hash: Option<String>) {
         self.hub.on_remote_offer(self.id, seq, formats, content_hash);
-    }
-
-    fn on_remote_cancel(&self, seq: u64) {
-        self.hub.on_remote_cancel(self.id, seq);
     }
 
     fn complete_remote_fetch(&self, seq: u64, payload: ClipboardPayload, content_hash: String) -> bool {

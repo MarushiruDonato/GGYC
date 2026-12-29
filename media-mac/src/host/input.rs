@@ -187,10 +187,30 @@ impl Pressed {
     }
 }
 
+/// 桌面状态和权限都要问系统，鼠标移动一秒上百次，隔一会儿问一次就够；撤销权限后最多迟这么久。
+const ACCESS_TTL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Default)]
+struct Access(Option<(Instant, bool)>);
+
+impl Access {
+    fn check(&mut self, now: Instant, probe: impl FnOnce() -> bool) -> bool {
+        match self.0 {
+            Some((at, allowed)) if now.duration_since(at) < ACCESS_TTL => allowed,
+            _ => {
+                let allowed = probe();
+                self.0 = Some((now, allowed));
+                allowed
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     screen: Option<(Display, InputTarget)>,
     pressed: Pressed,
+    access: Access,
     sent_input: bool,
 }
 
@@ -241,7 +261,10 @@ impl InputInjector for Input {
 
     fn inject(&mut self, event: InputEvent, target: InputTarget) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.dispatch(event, target, || session_active() && input_access(), post);
+        let mut access = state.access;
+        let allowed = || access.check(Instant::now(), || session_active() && input_access());
+        state.dispatch(event, target, allowed, post);
+        state.access = access;
     }
 
     fn release_all(&mut self) {
@@ -388,6 +411,26 @@ mod tests {
                 (Event::Key(0x37, false, false), 0),
             ]
         );
+    }
+
+    #[test]
+    fn control_access_is_rechecked_soon_but_not_for_every_event() {
+        let mut access = Access::default();
+        let start = Instant::now();
+        let mut probes = 0;
+        let mut at = |ms, allowed| {
+            access.check(start + Duration::from_millis(ms), || {
+                probes += 1;
+                allowed
+            })
+        };
+        for ms in 0..250 {
+            assert!(at(ms, true));
+        }
+        // 权限撤销后很快生效
+        assert!(!at(250, false));
+        assert!(!at(251, false));
+        assert_eq!(probes, 2);
     }
 
     #[test]

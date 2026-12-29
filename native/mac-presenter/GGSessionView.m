@@ -276,7 +276,7 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
 }
 - (void)dealloc { [timer invalidate]; }
 - (void)action:(GGAction)kind value:(int)n {
-    [self.delegate pushMenuAction:(GgycMenuAction){kind,n,0,0}];
+    [self.delegate pushMenuAction:(GgycMenuAction){kind,n}];
 }
 
 - (void)layout {
@@ -486,7 +486,7 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     tools[AudioButton].title = audio ? @"声音" : @"静音";
     tools[PinButton].title = pinned ? @"已固定" : @"固定";
     tools[FullscreenButton].title = self.window.styleMask & NSWindowStyleMaskFullScreen ? @"退出全屏" : @"全屏";
-    tools[KeysButton].enabled = _control;
+    tools[KeysButton].enabled = _control && hud != nil;
     tools[QualityButton].enabled = tools[ScreenButton].enabled = hud != nil;
     for (GGButton *b in tools) {
         BOOL warning = (b.tag == ControlButton && !_control) || (b.tag == AudioButton && !audio);
@@ -750,12 +750,8 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
 }
 - (NSMenu *)keyMenu {
     NSMenu *m = [NSMenu new];
-    NSArray *labels = @[@"Win 键",@"Alt + Tab（切换窗口）",@"Win + D（显示桌面）",@"Win + L（锁定屏幕）",
-                        @"Ctrl + Shift + Esc（任务管理器）",@"Alt + F4（关闭当前窗口）",@"释放全部按键"];
-    NSArray *chords = @[@[@0xe3],@[@0xe2,@0x2b],@[@0xe3,@7],@[@0xe3,@0x0f],@[@0xe0,@0xe1,@0x29],@[@0xe2,@0x3d],@[]];
-    for (NSUInteger i=0;i<labels.count;++i) {
-        [self add:m name:labels[i] checked:NO command:@[@0,chords[i]]];
-    }
+    // 内容随被控端的系统变化，由 session.rs 给出
+    for (NSArray *row in hud[@"keys"]) [self add:m name:row[0] checked:NO command:@[@0,row[1]]];
     return m;
 }
 - (void)choose:(NSMenuItem *)sender {
@@ -773,11 +769,7 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
         badge.hud = hud;
         badge.needsDisplay = self.needsLayout = YES;
     }
-    if (cmd.count == 4) {
-        [self.delegate pushMenuAction:(GgycMenuAction){kind,n,[cmd[2] intValue],[cmd[3] intValue]}];
-    } else {
-        [self action:kind value:n];
-    }
+    [self action:kind value:n];
 }
 
 - (void)popup:(NSMenu *)menu at:(NSPoint)point {

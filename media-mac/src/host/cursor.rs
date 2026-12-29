@@ -16,7 +16,7 @@ use stream_host::{CursorPositionSender, CursorUpdate};
 use stream_proto::CursorShape;
 use tokio::sync::mpsc;
 
-use super::{displays, map_cursor_point};
+use super::{Display, displays, map_cursor_point};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn gg_cursor_position(x: *mut f64, y: *mut f64, visible: *mut c_int) -> c_int;
     fn gg_cursor_main_alive(timeout_ms: c_int) -> c_int;
     fn gg_cursor_request_shape(cb: ShapeCallback, ctx: *mut c_void);
+    fn gg_cursor_display_generation() -> u32;
 }
 
 /// 控制端该不该画光标。
@@ -47,6 +48,24 @@ impl Shown {
         }
         self.moved |= *self.hidden_at.get_or_insert(pos) != pos;
         self.moved
+    }
+}
+
+/// 显示器布局。枚举一次要逐个查询显示模式，只在布局变化时重做。
+#[derive(Default)]
+struct Layout {
+    displays: Vec<Display>,
+    generation: u32,
+}
+
+impl Layout {
+    fn get(&mut self, generation: u32, enumerate: impl FnOnce() -> Vec<Display>) -> &[Display] {
+        // 连上时屏幕可能还熄着，列表是空的
+        if self.displays.is_empty() || generation != self.generation {
+            self.generation = generation;
+            self.displays = enumerate();
+        }
+        &self.displays
     }
 }
 
@@ -141,6 +160,7 @@ pub(super) fn watch_cursor(
             let mut last_visible: Option<bool> = None;
             let mut shown = Shown::default();
             let mut last_pos: Option<Option<(i32, i32)>> = None;
+            let mut layout = Layout::default();
             while thread_alive.load(Ordering::Acquire) {
                 let (mut x, mut y, mut visible) = (0.0f64, 0.0f64, 1 as c_int);
                 if unsafe { gg_cursor_position(&mut x, &mut y, &mut visible) } != 0 {
@@ -153,7 +173,8 @@ pub(super) fn watch_cursor(
                         last_visible = Some(vis);
                     }
                     if let Some(pos_tx) = &position {
-                        let mapped = map_cursor_point(&displays(), x, y);
+                        let generation = unsafe { gg_cursor_display_generation() };
+                        let mapped = map_cursor_point(layout.get(generation, displays), x, y);
                         if last_pos != Some(mapped) {
                             last_pos = Some(mapped);
                             pos_tx.send_replace(mapped);
@@ -222,6 +243,29 @@ mod tests {
         assert_eq!(received(), Some(2));
         poll(2);
         assert_eq!(received(), None);
+    }
+
+    #[test]
+    fn displays_are_enumerated_only_when_the_layout_changes() {
+        let mut layout = Layout::default();
+        let mut calls = 0;
+        let mut get = |generation, count: usize| {
+            layout
+                .get(generation, || {
+                    calls += 1;
+                    vec![Display::default(); count]
+                })
+                .len()
+        };
+        // 连上时屏幕可能还熄着，拿到东西之前要一直查
+        assert_eq!(get(0, 0), 0);
+        assert_eq!(get(0, 1), 1);
+        for _ in 0..100 {
+            assert_eq!(get(0, 9), 1);
+        }
+        assert_eq!(get(1, 2), 2);
+        assert_eq!(get(1, 9), 2);
+        assert_eq!(calls, 3);
     }
 
     #[test]

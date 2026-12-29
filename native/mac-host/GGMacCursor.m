@@ -1,6 +1,28 @@
 #import "GGMacCursor.h"
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <stdatomic.h>
+
+static _Atomic uint32_t gDisplayGeneration;
+
+static void displaysChanged(CGDirectDisplayID __unused display, CGDisplayChangeSummaryFlags flags,
+                            void *__unused info) {
+    // The begin notification arrives while the old layout is still in place.
+    if (!(flags & kCGDisplayBeginConfigurationFlag)) atomic_fetch_add(&gDisplayGeneration, 1);
+}
+
+uint32_t gg_cursor_display_generation(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            CGDisplayRegisterReconfigurationCallback(displaysChanged, NULL);
+            // Changes before this point went unnoticed, so make callers enumerate again.
+            // Waiting here with dispatch_sync could deadlock: the main thread may be joining the cursor thread.
+            atomic_fetch_add(&gDisplayGeneration, 1);
+        });
+    });
+    return atomic_load(&gDisplayGeneration);
+}
 
 int gg_cursor_position(double *x, double *y, int *visible) {
     CGEventRef ev = CGEventCreate(NULL);

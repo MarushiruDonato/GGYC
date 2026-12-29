@@ -28,7 +28,7 @@ mod macos_impl {
     use stream_client::audio::AudioRetry;
     use stream_client::{DecodeSample, HudSnapshot, PresentSample, UiAction, VideoSink};
     use stream_proto::{
-        Codec, CompletedFrame, CursorShape, InputEvent, MouseButton, Quality, VideoProfile,
+        Codec, CompletedFrame, CursorShape, InputEvent, MouseButton, Quality,
         input::mac_keycode_to_hid,
     };
 
@@ -91,8 +91,6 @@ mod macos_impl {
     struct GgycMenuAction {
         kind: i32,
         arg1: i32,
-        arg2: i32,
-        arg3: i32,
     }
 
     unsafe extern "C" {
@@ -223,7 +221,6 @@ mod macos_impl {
         presenter: *mut c_void,
         window: std::sync::Arc<session::Presenter>,
         encoders: Vec<String>,
-        queued_action: Option<UiAction>,
         last_sim: stream_proto::netsim::NetworkSim,
         waiting_for_frame: bool,
         host_recovering: bool,
@@ -286,7 +283,6 @@ mod macos_impl {
                 presenter,
                 window,
                 encoders: Vec::new(),
-                queued_action: None,
                 last_sim: stream_proto::netsim::NetworkSim::default(),
                 waiting_for_frame: true,
                 host_recovering: false,
@@ -631,6 +627,7 @@ mod macos_impl {
     mod tests {
         use super::*;
         use stream_host::{CaptureConfig, CaptureSource, PipelineEvent, VideoPipelineFactory};
+        use stream_proto::VideoProfile;
 
         unsafe extern "C" {
             fn pwp_create_offscreen() -> *mut c_void;
@@ -739,12 +736,3 @@ mod macos_impl {
 
 #[cfg(target_os = "macos")]
 pub use macos_impl::{MacSessionHandle, MacVideoSink, check_plugins, prepare_bundle_env, run_with_appkit};
-
-#[cfg(not(target_os = "macos"))]
-pub fn run_with_appkit<T, F>(worker: F) -> anyhow::Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
-{
-    worker()
-}

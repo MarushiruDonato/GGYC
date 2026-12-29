@@ -55,12 +55,6 @@ typedef struct {
     int32_t flags;          // 2 = presented_ns is the handler time, not presentedTime
 } PwpStat;
 
-typedef struct {
-    uint64_t submitted, presented, replaced, inactive_dropped, errors, no_drawable,
-        no_presented_time, redraws;
-    int32_t video_w, video_h, window_w, window_h;
-} PwpCounters;
-
 #define PWP_STAT_RING 4096
 // 解码完成记录：VideoToolbox 交出解码画面的时刻。和上屏统计分开，
 // 被单槽邮箱替换掉或因没有 drawable 未上屏的帧也会计入，窗口被遮挡时也不会误判为卡顿。
@@ -245,8 +239,7 @@ static NSInteger g_presenter_count = 0;
     uint32_t ring_head, ring_count;
     uint64_t dec_pts[PWP_DEC_RING], dec_done[PWP_DEC_RING];  // 受 ring_lock 保护
     uint32_t dec_head, dec_count;
-    PwpCounters c;
-    int fit_w, fit_h;
+    int video_w, video_h;  // 受 lock 保护
     int display_sync;
     int max_drawables;
     int offscreen;  // no window to tear down
@@ -317,10 +310,6 @@ static NSInteger g_presenter_count = 0;
     CGSize sz = CGSizeMake(MAX(1, floor(self.bounds.size.width * scale)), MAX(1, floor(self.bounds.size.height * scale)));
     p->layer.contentsScale = scale;
     p->layer.drawableSize = sz;
-    pthread_mutex_lock(&p->lock);
-    p->c.window_w = (int)sz.width;
-    p->c.window_h = (int)sz.height;
-    pthread_mutex_unlock(&p->lock);
     [p requestRedraw];
 }
 - (void)setFrameSize:(NSSize)newSize
@@ -347,7 +336,7 @@ static NSInteger g_presenter_count = 0;
         return self.bounds.size.width;
     }
     pthread_mutex_lock(&p->lock);
-    int vw = p->c.video_w, vh = p->c.video_h;
+    int vw = p->video_w, vh = p->video_h;
     pthread_mutex_unlock(&p->lock);
     NSSize b = self.bounds.size;
     if (vw <= 0 || vh <= 0) {
@@ -376,7 +365,7 @@ static NSInteger g_presenter_count = 0;
         return;
     }
     pthread_mutex_lock(&p->lock);
-    int vw = p->c.video_w, vh = p->c.video_h;
+    int vw = p->video_w, vh = p->video_h;
     pthread_mutex_unlock(&p->lock);
     NSSize b = self.bounds.size;
     if (vw <= 0 || vh <= 0 || b.width < 1 || b.height < 1) {
@@ -801,12 +790,6 @@ static void set_qos_interactive(void)
         ring_head = (ring_head + 1) % PWP_STAT_RING;
     }
     pthread_mutex_unlock(&ring_lock);
-    pthread_mutex_lock(&lock);
-    c.presented++;
-    if (st.flags & 2) {
-        c.no_presented_time++;
-    }
-    pthread_mutex_unlock(&lock);
 }
 
 - (void)requestRedraw
@@ -910,7 +893,7 @@ static void set_qos_interactive(void)
     [self releaseAllInput];
     [self refreshControlUI];
     // 通知会话：控制时由本地绘制光标，仅观看时让主机把光标画进视频
-    [self pushMenuAction:(GgycMenuAction){GGControl, on ? 1 : 0, 0, 0}];
+    [self pushMenuAction:(GgycMenuAction){GGControl, on ? 1 : 0}];
 }
 
 - (void)toggleControlAction:(id)sender
@@ -1039,7 +1022,7 @@ static void set_qos_interactive(void)
 - (void)quitAction:(id)sender
 {
     [self pushEvent:PWP_EVENT_QUIT];
-    [self pushMenuAction:(GgycMenuAction){GGQuit, 0, 0, 0}];
+    [self pushMenuAction:(GgycMenuAction){GGQuit, 0}];
 }
 
 - (void)settingsAction:(id)sender
@@ -1251,9 +1234,6 @@ static void set_qos_interactive(void)
         }
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         if (!drawable) {
-            pthread_mutex_lock(&lock);
-            c.no_drawable++;
-            pthread_mutex_unlock(&lock);
             return;
         }
         // Match this drawable exactly even when the main thread resizes the next one.
@@ -1309,13 +1289,12 @@ static void set_qos_interactive(void)
             last = f;
         } else {
             f = last;
-            c.redraws++;
         }
         redraw = 0;
-        int changed = f && (c.video_w != f->width || c.video_h != f->height);
+        int changed = f && (video_w != f->width || video_h != f->height);
         if (f) {
-            c.video_w = f->width;
-            c.video_h = f->height;
+            video_w = f->width;
+            video_h = f->height;
         }
         pthread_mutex_unlock(&lock);
         if (!f) {
@@ -1334,15 +1313,10 @@ static void set_qos_interactive(void)
     pthread_mutex_lock(&lock);
     // A codec switch can race the texture upload after the first active check.
     if (stop || f->codec != atomic_load(&active)) {
-        c.inactive_dropped++;
         pthread_mutex_unlock(&lock);
         return;
     }
-    if (pending) {
-        c.replaced++;
-    }
     pending = f;
-    c.submitted++;
     pthread_cond_signal(&cond);
     pthread_mutex_unlock(&lock);
 }
@@ -1410,15 +1384,9 @@ static void decoder_output(void *refcon, void *frame_refcon, OSStatus status, VT
     PwpDecoder *h = p->decoder;
     if (status != noErr || !image) {
         atomic_store(&h->failed, 1);
-        pthread_mutex_lock(&p->lock);
-        p->c.errors++;
-        pthread_mutex_unlock(&p->lock);
         return;
     }
     if (atomic_load(&p->active) != h->codec) {
-        pthread_mutex_lock(&p->lock);
-        p->c.inactive_dropped++;
-        pthread_mutex_unlock(&p->lock);
         return;
     }
     @autoreleasepool {
@@ -1430,9 +1398,6 @@ static void decoder_output(void *refcon, void *frame_refcon, OSStatus status, VT
         dec_ring_push(p, pts, done);
         CVMetalTextureRef t0 = NULL, t1 = NULL;
         if (!pwp_cache_wrap_nv12(p, pb, &t0, &t1)) {
-            pthread_mutex_lock(&p->lock);
-            p->c.errors++;
-            pthread_mutex_unlock(&p->lock);
             return;
         }
         PwpFrame *f = [PwpFrame new];
@@ -1769,7 +1734,7 @@ PWP_EXPORT int pwp_begin_stream(void *handle)
     // 旧解码器已由 pwp_end_stream 完全停止。新一轮不能沿用旧帧、时间戳或操作。
     pthread_mutex_lock(&p->lock);
     p->last = p->pending = nil;
-    p->c.video_w = p->c.video_h = 0;
+    p->video_w = p->video_h = 0;
     pthread_mutex_unlock(&p->lock);
     pthread_mutex_lock(&p->ring_lock);
     p->dec_count = p->ring_count = 0;
@@ -1777,7 +1742,7 @@ PWP_EXPORT int pwp_begin_stream(void *handle)
     pthread_mutex_lock(&p->action_lock);
     p->action_count = 0;
     pthread_mutex_unlock(&p->action_lock);
-    [p pushMenuAction:(GgycMenuAction){GGControl,atomic_load(&p->control_enabled),0,0}];
+    [p pushMenuAction:(GgycMenuAction){GGControl,atomic_load(&p->control_enabled)}];
     return 0;
 }
 
@@ -1834,7 +1799,6 @@ PWP_EXPORT void pwp_set_active(void *handle, int codec)
     atomic_store(&p->active, codec);
     if (p->pending && p->pending->codec != codec) {
         p->pending = nil;
-        p->c.inactive_dropped++;
     }
     pthread_mutex_unlock(&p->lock);
 }
