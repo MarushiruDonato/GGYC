@@ -174,7 +174,6 @@ pub struct HudSnapshot {
     pub route_kind: RouteKind,
     pub audio_enabled: bool,
     pub available_codecs: Vec<Codec>,
-    pub host_max_fps: u8,
     pub elapsed_secs: u64,
     pub follow_host_resolution: bool,
     pub auto_resolution: bool,

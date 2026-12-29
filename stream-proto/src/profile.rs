@@ -6,8 +6,6 @@ use serde::{Deserialize, Serialize};
 
 pub const SUPPORTED_HEIGHTS: [u16; 4] = [720, 1080, 1440, 2160];
 pub const SUPPORTED_FPS: [u8; 5] = [30, 60, 90, 120, 144];
-/// 0.1.0 早期的主机只认到 90 帧（它们报的 `max_fps` 就是 90）。
-pub const LEGACY_MAX_FPS: u8 = 90;
 /// 自适应码率及测速报告使用相同的链路余量。
 pub const CAPACITY_SHARE: f64 = 0.7;
 pub const MAX_H264_BITRATE_KBPS: u32 = 100_000;
@@ -183,11 +181,6 @@ fn scale_by_fps(base_60: u64, fps: u8) -> u64 {
     (at_90 * (fps as f64 / 90.0).sqrt()).round() as u64
 }
 
-/// 不超过 `fps` 也不超过 `max` 的最高可选帧率（对方只支持到 `max` 时用）。
-pub fn fps_within(fps: u8, max: u8) -> u8 {
-    SUPPORTED_FPS.iter().copied().filter(|&f| f <= fps.min(max)).max().unwrap_or(SUPPORTED_FPS[0])
-}
-
 pub fn width_for_height(height: u16) -> Option<u16> {
     match height {
         720 => Some(1280),
@@ -210,6 +203,7 @@ pub struct MonitorInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub codecs: Vec<Codec>,
+    /// 这两项没有代码读取，但旧版解析时必填，不发就连不上
     pub max_height: u16,
     pub max_fps: u8,
     /// 主机会按控制端的接收报告（`ControlMessage::ReceiverReport`）自动调码率。
@@ -366,15 +360,6 @@ mod tests {
         assert_eq!(p(1440, 120, Quality::Standard).target_bitrate_kbps(None), 41_569);
         assert_eq!(p(1440, 144, Quality::Standard).target_bitrate_kbps(None), 45_537);
         assert!(p(1080, 144, Quality::Standard).is_valid());
-    }
-
-    #[test]
-    fn fps_clamped_to_peer_limit() {
-        assert_eq!(fps_within(144, 90), 90);
-        assert_eq!(fps_within(120, 144), 120);
-        assert_eq!(fps_within(144, 144), 144);
-        assert_eq!(fps_within(60, 90), 60);
-        assert_eq!(fps_within(144, 0), 30);
     }
 
     #[test]

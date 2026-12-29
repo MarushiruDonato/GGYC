@@ -322,7 +322,7 @@ impl MacVideoSink {
             "compact":format!("{header}   {latency} ms   {loss:.1}%"),
             "summary":format!("{}  ·  {latency} ms  ·  {:.1} Mbps",h.profile_label,h.rx_mbps),
             "height":p.height, "fps":p.fps, "quality":p.quality as u8, "codec":p.codec as u8,
-            "maxFps":h.host_max_fps, "codecs":h.available_codecs.iter().map(|c| *c as u8).collect::<Vec<_>>(),
+            "codecs":h.available_codecs.iter().map(|c| *c as u8).collect::<Vec<_>>(),
             "follow":h.follow_host_resolution, "autoRes":h.auto_resolution, "monitor":h.active_monitor, "monitors":h.monitors,
             "audio":h.audio_enabled, "offset":h.audio_offset_ms, "latency":h.latency_mode.key(),
             "limit":h.network_sim.limit_kbps.unwrap_or(0), "limits":BANDWIDTH_LIMITS,

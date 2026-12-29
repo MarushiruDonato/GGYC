@@ -1905,7 +1905,6 @@ mod gdi_tests {
             route_kind: RouteKind::Lan,
             audio_enabled: true,
             available_codecs: Vec::new(),
-            host_max_fps: 60,
             elapsed_secs: 1,
             follow_host_resolution: false,
             auto_resolution: true,

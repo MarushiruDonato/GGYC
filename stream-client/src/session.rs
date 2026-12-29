@@ -800,15 +800,8 @@ async fn run_session(
     if opts.desired_profile.is_valid() {
         active_profile = opts.desired_profile;
     }
-    // 要记住的设置只跟着用户的操作走：旧版主机上限、编码器级别、自动降档临时改的不算
+    // 要记住的设置只跟着用户的操作走：编码器级别、自动降档临时改的不算
     let mut user_profile = active_profile;
-    // 旧版主机只支持到 90 帧（它报的 max_fps 就是 90），要的帧率比它高时降到它支持的最高一档
-    let host_max_fps = if host_caps.max_fps == 0 { stream_proto::profile::LEGACY_MAX_FPS } else { host_caps.max_fps };
-    if active_profile.fps > host_max_fps {
-        let fps = stream_proto::fps_within(active_profile.fps, host_max_fps);
-        diag::log!("client: host supports up to {host_max_fps} fps, asking for {fps} instead of {}", active_profile.fps);
-        active_profile.fps = fps;
-    }
     if opts.desired_monitor != -1 {
         active_monitor = requested_monitor(&monitors, opts.desired_monitor);
     }
@@ -1339,7 +1332,7 @@ async fn run_session(
                             // 菜单是前一次 HUD 的快照：只改用户点的那一项。只有 SetCodec 才允许切编码。
                             let profile = VideoProfile {
                                 height: change.height.unwrap_or(active_profile.height),
-                                fps: stream_proto::fps_within(change.fps.unwrap_or(active_profile.fps), host_max_fps),
+                                fps: change.fps.unwrap_or(active_profile.fps),
                                 quality: change.quality.unwrap_or(active_profile.quality),
                                 codec: active_profile.codec,
                             };
@@ -1554,7 +1547,6 @@ async fn run_session(
                 let rx_mbps = (recent_bytes as f64 * 8.0) / 1_000_000.0;
                 let loss = reassembler.stats(now);
                 let hud = HudSnapshot {
-                    host_max_fps,
                     capture_ms: latest_capture_ms,
                     encode_ms: latest_encode_ms,
                     rtt_ms: clock_sync.latest_rtt_ms(),

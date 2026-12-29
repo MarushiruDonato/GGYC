@@ -662,9 +662,8 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
     [self add:res name:@"线路太差时自动降分辨率" checked:autoRes command:@[@(GGAutoRes),@(!autoRes)]];
     NSMenu *rate = [self submenu:[NSString stringWithFormat:@"帧率　%@ fps",fps] of:m];
     for (NSNumber *n in @[@30,@60,@90,@120,@144]) {
-        if (n.intValue <= [hud[@"maxFps"] intValue])
-            [self add:rate name:[n.stringValue stringByAppendingString:@" fps"] checked:[fps isEqual:n]
-                 command:@[@(GGSetFps),n]];
+        [self add:rate name:[n.stringValue stringByAppendingString:@" fps"] checked:[fps isEqual:n]
+             command:@[@(GGSetFps),n]];
     }
     [m addItem:NSMenuItem.separatorItem];
     [self add:m name:@"标准" checked:!q.intValue command:@[@(GGSetQuality),@0]];
