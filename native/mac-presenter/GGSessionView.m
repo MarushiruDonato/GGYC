@@ -18,6 +18,9 @@ static void rounded(NSView *v, CGFloat radius, NSColor *background) {
     v.layer.backgroundColor = background.CGColor;
 }
 
+// 详细角标：6 行文字加一条走势线。精简角标：一行。
+static const CGFloat StatsWidth = 180, StatsHeight = 116, StatsCompactWidth = 236, StatsCompactHeight = 28;
+
 // 只负责显示。鼠标交给后面的远程画面。
 @interface GGStatsView : NSView
 @property(nonatomic) NSDictionary *hud;
@@ -36,21 +39,24 @@ static void rounded(NSView *v, CGFloat radius, NSColor *background) {
     NSString *route = h[@"route"];
     NSColor *tint = rgb([route isEqual:@"LAN"] ? 0x34d399 : [route isEqual:@"P2P"] ? 0x60a5fa : 0xc4b5fd);
     [tint setFill];
-    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(10,11,6,6)] fill];
+    [[NSBezierPath bezierPathWithOvalInRect:self.mode == 1 ? NSMakeRect(10,11,6,6) : NSMakeRect(8,10,6,6)] fill];
     NSDictionary *head = @{NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightSemibold],
                            NSForegroundColorAttributeName:NSColor.whiteColor};
     NSString *headline = h[self.mode == 1 ? @"compact" : @"heading"];
-    [headline drawInRect:NSMakeRect(22,7,w-26,16) withAttributes:head];
-    if (self.mode == 1) return;
+    if (self.mode == 1) {
+        [headline drawInRect:NSMakeRect(22,7,w-26,16) withAttributes:head];
+        return;
+    }
+    [headline drawInRect:NSMakeRect(20,6,w-24,16) withAttributes:head];
     NSDictionary *body = @{NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular],
                            NSForegroundColorAttributeName:NSColor.whiteColor};
-    CGFloat y = 24;
+    CGFloat y = 21;
     for (NSArray *row in h[@"rows"]) {
         NSString *value = row[1];
-        CGFloat x = w - 10 - [value sizeWithAttributes:body].width;
-        [row[0] drawInRect:NSMakeRect(10,y,MAX(0,x-12),16) withAttributes:body];
+        CGFloat x = w - 8 - [value sizeWithAttributes:body].width;
+        [row[0] drawInRect:NSMakeRect(8,y,MAX(0,x-10),16) withAttributes:body];
         [value drawAtPoint:NSMakePoint(x,y) withAttributes:body];
-        y += 17;
+        y += 15;
     }
     CGFloat peak = 1;
     for (NSArray *point in h[@"history"]) {
@@ -60,7 +66,7 @@ static void rounded(NSView *v, CGFloat radius, NSColor *background) {
     BOOL first = YES;
     for (NSArray *point in h[@"history"]) {
         if (point[1] == NSNull.null || [point[0] doubleValue] > 30) { first = YES; continue; }
-        NSPoint pt = NSMakePoint(w-10-(w-20)*[point[0] doubleValue]/30.,149-19*[point[1] doubleValue]/peak);
+        NSPoint pt = NSMakePoint(w-8-(w-16)*[point[0] doubleValue]/30.,110-12*[point[1] doubleValue]/peak);
         if (first) [line moveToPoint:pt]; else [line lineToPoint:pt];
         first = NO;
     }
@@ -329,8 +335,12 @@ enum { ScreenButton, ControlButton, QualityButton, InfoButton, AudioButton, Keys
         CGFloat scale = MIN(w/_videoSize.width,h/_videoSize.height);
         vw = _videoSize.width*scale; vh = _videoSize.height*scale;
     }
-    CGFloat sw = badge.mode == 1 ? 236 : 184, sh = badge.mode == 1 ? 28 : 156;
-    badge.frame = NSMakeRect(round((w+vw)/2-sw-12), round((h-vh)/2+MAX(8,vh*0.06)), sw,sh);
+    CGFloat sw = badge.mode == 1 ? StatsCompactWidth : StatsWidth, sh = badge.mode == 1 ? StatsCompactHeight : StatsHeight;
+    // 固定在窗口右下角，不跟着画面走。画面铺到窗口底部时，那里是对方的时钟和通知区，往上让出画面高的 6%；
+    // 角标整个在黑边里就挡不到，直接贴底。
+    CGFloat sx = MAX(0,w-sw-12), sy = 8, below = (h-vh)/2;
+    if (sx < (w+vw)/2 && sy+sh > below) sy = MAX(sy,below+vh*0.06+8);
+    badge.frame = NSMakeRect(round(sx),round(MAX(0,MIN(sy,h-sh))),sw,sh);
     [self updateViewCursor];
 }
 - (void)setVideoSize:(NSSize)size { _videoSize = size; self.needsLayout = YES; }

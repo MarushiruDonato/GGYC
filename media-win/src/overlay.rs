@@ -16,7 +16,7 @@ use windows_sys::Win32::{
         BitBlt, CLEARTYPE_QUALITY, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateRectRgn,
         CreateFontW, CreatePen, CreateSolidBrush, GM_ADVANCED, MWT_IDENTITY, ModifyWorldTransform,
         SetGraphicsMode, SetWorldTransform, XFORM, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
-        DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
+        DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
         DeleteObject, DrawTextW, FillRect, HDC, HFONT, HGDIOBJ, LineTo, MoveToEx, PS_SOLID, RoundRect,
         SRCCOPY, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
     },
@@ -74,11 +74,13 @@ pub const HANDLE_H: i32 = 20;
 /// 精简角标：一行。
 pub const STATS_COMPACT_W: i32 = 236;
 pub const STATS_COMPACT_H: i32 = 28;
-/// 状态角标：窄而高，7 行文字加一条走势线。
-pub const STATS_EXPANDED_W: i32 = 184;
-pub const STATS_EXPANDED_H: i32 = 156;
-/// 状态角标里文字的行数（走势线画在这些行下面）。
-const STATS_ROWS: i32 = 7;
+/// 状态角标：窄而高，6 行文字加一条走势线。
+pub const STATS_EXPANDED_W: i32 = 180;
+pub const STATS_EXPANDED_H: i32 = 116;
+/// 状态角标里文字的行数（走势线画在这些行下面）、每行高和左右留白。
+const STATS_ROWS: i32 = 6;
+const STATS_LINE_H: i32 = 15;
+const STATS_PAD: i32 = 8;
 
 pub fn rgb(r: u8, g: u8, b: u8) -> u32 {
     u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
@@ -1036,13 +1038,12 @@ fn paint_toolbar_right(hdc: HDC, w: i32, h: i32, lx: i32, info: &ToolbarDrawInfo
 ///
 /// 一行一项加一条细折线：
 /// 1. 线路 · 分辨率 帧率 编码
-/// 2. 已连接时长
+/// 2. 已连接时长、网络往返
 /// 3. 画面延迟（采集到解码）
-/// 4. 网络往返
-/// 5. 采集、编码、解码耗时
-/// 6. 码率
-/// 7. 丢包（网络丢包 / 补发后仍丢）
-/// 8. 最近 30 秒往返延迟的走势
+/// 4. 采集、编码、解码耗时
+/// 5. 码率
+/// 6. 丢包（网络丢包 / 补发后仍丢）
+/// 7. 最近 30 秒往返延迟的走势
 ///
 /// 这是“详细”的样子；`mode` 是精简时改画一行（见 [`paint_stats_compact`]），隐藏时角标窗口不显示、不会画。
 pub fn paint_stats_badge(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>, mode: StatsMode) {
@@ -1061,7 +1062,8 @@ pub fn paint_stats_badge(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>, mode: St
         let fonts = ScopedFonts::new(hdc, [(12, 600), (11, 500)]);
         let [f_head, f_line] = fonts.fonts;
         let white = rgb(255, 255, 255);
-        let one_line = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+        // 不裁剪：放大后字形会比按宽度算出的矩形多出一点，右对齐的 % 会缺边
+        let one_line = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | DT_NOCLIP;
 
         let Some(hud) = hud else {
             SelectObject(hdc, f_line);
@@ -1069,54 +1071,24 @@ pub fn paint_stats_badge(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>, mode: St
             return;
         };
 
-        let ms = |v: Option<f64>| v.map_or("—".to_string(), |m| format!("{m:.1}"));
-        let pct = |v: Option<f64>| v.map_or("0.0%".to_string(), |p| format!("{p:.1}%"));
-        let (pad, line_h) = (10, 17);
-        let row = |i: i32| RECT { left: pad, top: 6 + i * line_h, right: w - pad, bottom: 6 + (i + 1) * line_h };
-        // 窄而高：一行一项，名字靠左、数值靠右
-        let kv = |i: i32, key: &str, value: &str| {
-            draw_text_in(hdc, key, row(i), white, DT_LEFT | one_line);
-            draw_text_in(hdc, value, row(i), white, DT_RIGHT | one_line);
-        };
+        let (pad, line_h, top) = (STATS_PAD, STATS_LINE_H, 5);
+        let row = |i: i32| RECT { left: pad, top: top + i * line_h, right: w - pad, bottom: top + (i + 1) * line_h };
 
         // 1. 线路 · 档位
-        draw_dot(hdc, pad + 3, 6 + line_h / 2, 3, route_color(hud.route_kind));
+        draw_dot(hdc, pad + 3, top + line_h / 2, 3, route_color(hud.route_kind));
         SelectObject(hdc, f_head);
-        let route = match hud.route_kind {
-            RouteKind::Lan => "LAN",
-            RouteKind::WanDirect => "P2P",
-            RouteKind::Ipv6 => "IPv6",
-        };
-        let res = match hud.active_profile.height {
-            720 | 1080 | 1440 | 2160 => hud.active_profile.resolution_label().to_string(),
-            h => format!("{h}p"),
-        };
-        let head = format!("{route} · {res} {:.0}fps {}", hud.fps, hud.active_profile.codec.label());
-        draw_text_in(hdc, &head, RECT { left: pad + 12, ..row(0) }, white, DT_LEFT | one_line);
+        draw_text_in(hdc, &stats_heading(hud), RECT { left: pad + 12, ..row(0) }, white, DT_LEFT | one_line);
         SelectObject(hdc, f_line);
 
-        // 2..7. 每行一项
-        let elapsed = format!("{:02}:{:02}", hud.elapsed_secs / 60, hud.elapsed_secs % 60);
-        kv(1, "Time", &elapsed);
-        // 均衡、流畅模式下总延迟里含着播放缓冲，标在名字后面
-        let latency_key = hud.playout_ms.map_or("Latency".to_string(), |b| format!("Latency (buffer {b:.0})"));
-        kv(2, &latency_key, &format!("{} ms", ms(hud.capture_to_decode_ms)));
-        // 开着模拟网络时在受影响的那几项后面标出来，免得忘了关
-        let sim = hud.network_sim;
-        kv(3, if sim.delay_ms > 0 { "RTT (sim)" } else { "RTT" }, &format!("{} ms", ms(hud.rtt_ms)));
-        kv(4, "Cap/Enc/Dec", &format!("{}/{}/{}", ms(hud.capture_ms), ms(hud.encode_ms), ms(hud.decode_ms)));
-        // 收到的速率 / 主机编码器当前的码率（自动调码率后的值）；开了模拟限速时标在名字后面
-        let enc = hud.encoder_kbps.map_or("—".to_string(), |k| format!("{:.1}", f64::from(k) / 1000.0));
-        let key = sim
-            .limit_kbps
-            .map_or("Bitrate".to_string(), |k| format!("Bitrate (limit {})", f64::from(k) / 1000.0));
-        kv(5, &key, &format!("{:.1} / {enc} Mbps", hud.rx_mbps));
-        // 斜杠后面是补发之后仍然丢掉的
-        kv(6, if sim.loss_permille > 0 { "Loss (sim)" } else { "Loss" }, &format!("{} / {}", pct(hud.net_loss_pct), pct(hud.final_loss_pct)));
+        // 2..6. 名字靠左、数值靠右
+        for (i, (key, value)) in (1..).zip(stats_lines(hud)) {
+            draw_text_in(hdc, &key, row(i), white, DT_LEFT | one_line);
+            draw_text_in(hdc, &value, row(i), white, DT_RIGHT | one_line);
+        }
 
-        // 8. 往返延迟走势：一条细线，不画坐标和标题
+        // 7. 往返延迟走势：一条细线，不画坐标和标题
         let (g_left, g_right) = (pad, w - pad);
-        let (plot_top, plot_bottom) = (6 + STATS_ROWS * line_h + 3, h - 6);
+        let (plot_top, plot_bottom) = (top + STATS_ROWS * line_h + 2, h - 6);
         let peak = hud.rtt_history.iter().filter_map(|(_, r)| *r).fold(0.0f32, f32::max);
         let ceiling = (2.0f32).powf(peak.max(1.0).log2().ceil()).max(5.0);
         let line_pen = CreatePen(PS_SOLID, 2, rgb(147, 197, 253));
@@ -1145,6 +1117,51 @@ pub fn paint_stats_badge(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>, mode: St
     }
 }
 
+/// 详细角标的第一行：线路 · 档位。
+fn stats_heading(hud: &HudSnapshot) -> String {
+    let route = match hud.route_kind {
+        RouteKind::Lan => "LAN",
+        RouteKind::WanDirect => "P2P",
+        RouteKind::Ipv6 => "IPv6",
+    };
+    let res = match hud.active_profile.height {
+        720 | 1080 | 1440 | 2160 => hud.active_profile.resolution_label().to_string(),
+        h => format!("{h}p"),
+    };
+    format!("{route} · {res} {:.0}fps {}", hud.fps, hud.active_profile.codec.label())
+}
+
+/// 详细角标第一行以下的文字：(靠左的, 靠右的)。
+fn stats_lines(hud: &HudSnapshot) -> [(String, String); STATS_ROWS as usize - 1] {
+    let ms = |v: Option<f64>| v.map_or("—".to_string(), |m| format!("{m:.1}"));
+    let pct = |v: Option<f64>| v.map_or("0.0%".to_string(), |p| format!("{p:.1}%"));
+    // 开着模拟网络时在受影响的那几项后面标出来，免得忘了关
+    let sim = hud.network_sim;
+    let enc = hud.encoder_kbps.map_or("—".to_string(), |k| format!("{:.1}", f64::from(k) / 1000.0));
+    [
+        (
+            format!("Time {:02}:{:02}", hud.elapsed_secs / 60, hud.elapsed_secs % 60),
+            format!("{} {} ms", if sim.delay_ms > 0 { "RTT (sim)" } else { "RTT" }, ms(hud.rtt_ms)),
+        ),
+        // 均衡、流畅模式下总延迟里含着播放缓冲，标在名字后面
+        (
+            hud.playout_ms.map_or("Latency".to_string(), |b| format!("Latency (buffer {b:.0})")),
+            format!("{} ms", ms(hud.capture_to_decode_ms)),
+        ),
+        ("Cap/Enc/Dec".into(), format!("{}/{}/{}", ms(hud.capture_ms), ms(hud.encode_ms), ms(hud.decode_ms))),
+        // 收到的速率 / 主机编码器当前的码率（自动调码率后的值）；开了模拟限速时标在名字后面
+        (
+            sim.limit_kbps.map_or("Bitrate".to_string(), |k| format!("Rate (cap {})", f64::from(k) / 1000.0)),
+            format!("{:.1}/{enc} Mbps", hud.rx_mbps),
+        ),
+        // 斜杠后面是补发之后仍然丢掉的
+        (
+            if sim.loss_permille > 0 { "Loss (sim)" } else { "Loss" }.into(),
+            format!("{} / {}", pct(hud.net_loss_pct), pct(hud.final_loss_pct)),
+        ),
+    ]
+}
+
 /// 精简角标：一行，线路圆点 + 分辨率 帧率 编码，右边是总延迟（采集到解码）和丢包。
 ///
 /// 丢包是网络丢包；补发后仍有丢包（画面会受影响）时整行数字变成琥珀色，后面跟上补发后的值。
@@ -1156,7 +1173,8 @@ fn paint_stats_compact(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>) {
         let font = make_font(12, 600);
         let old = SelectObject(hdc, font);
         let white = rgb(255, 255, 255);
-        let one_line = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+        // 不裁剪：放大后字形会比按宽度算出的矩形多出一点，右对齐的 % 会缺边
+        let one_line = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | DT_NOCLIP;
         let full = RECT { left: 0, top: 0, right: w, bottom: h };
         match hud {
             None => draw_text_in(hdc, "Waiting for stats…", full, white, DT_CENTER | one_line),
@@ -1502,7 +1520,23 @@ pub fn show_special_keys_menu(owner: HWND, screen_pt: POINT) -> Vec<InputEvent> 
     }
 }
 
-/// 将叠加窗口摆好：工具条在标题栏下方居中，状态角标在视频画面右下角、对方任务栏上方。
+/// 状态角标在主窗口客户区里的左上角（物理像素）：固定在窗口右下角，不跟着画面走。
+///
+/// 画面铺到窗口底部时，右下角是对方的时钟和通知区，要往上让。任务栏通常占对方屏幕高度的 3%–5%，
+/// 这里按 6% 算。画面下方的黑边放得下角标，或者角标整个在画面右侧的黑边里时，挡不到任务栏，直接贴底。
+fn stats_badge_origin(client: (i32, i32), badge: (i32, i32), video: RECT, min_y: i32, scale: f32) -> (i32, i32) {
+    let px = |v: i32| (v as f32 * scale).round() as i32;
+    let ((cw, ch), (sw, sh)) = (client, badge);
+    let x = (cw - sw - px(12)).max(0);
+    let bottom = ch - px(8);
+    let taskbar_top = video.bottom - ((video.bottom - video.top) as f32 * 0.06).round() as i32;
+    let covers_taskbar = x < video.right && bottom - sh < video.bottom;
+    let bottom = if covers_taskbar { bottom.min(taskbar_top - px(8)) } else { bottom };
+    // 窗口很矮时先让开工具条，但不能超出窗口
+    (x, (bottom - sh).max(min_y).min(ch - sh).max(0))
+}
+
+/// 将叠加窗口摆好：工具条在标题栏下方居中，状态角标在窗口右下角（见 [`stats_badge_origin`]）。
 ///
 /// 尺寸按窗口 DPI 放大。`top_inset` 是自绘标题栏的高度；`video` 是视频画面在主窗口客户区里的位置，
 /// 没有时按整个客户区算。`toolbar_shown` 是工具条滑出来的程度（0 收起，1 完全出来，见 [`place_toolbar`]）。
@@ -1549,18 +1583,14 @@ pub fn sync_overlay_positions(
             } else {
                 (px(STATS_COMPACT_W), px(STATS_COMPACT_H))
             };
-            // 贴着视频画面（不是窗口）的右下角，再往上让出对方的任务栏：
-            // 任务栏通常占对方屏幕高度的 3%–5%，这里让出 6%，通知区和时钟都露在外面。
             let v = video.unwrap_or(RECT { left: 0, top: top_inset, right: cw, bottom: ch });
-            let taskbar = ((v.bottom - v.top) as f32 * 0.06).round() as i32;
             let min_y = top_inset + px(TOOLBAR_TOP_MARGIN + TOOLBAR_HEIGHT + 8);
-            let sx = tl.x + (v.right - sw - px(12)).max(v.left + px(8));
-            let sy = tl.y + (v.bottom - taskbar - sh - px(8)).max(min_y);
+            let (x, y) = stats_badge_origin((cw, ch), (sw, sh), v, min_y, scale);
             SetWindowPos(
                 stats_hwnd,
                 null_mut(),
-                sx,
-                sy,
+                tl.x + x,
+                tl.y + y,
                 sw,
                 sh,
                 SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -1967,6 +1997,89 @@ mod gdi_tests {
         let (a, b) = (find(&shown, ToolbarItemKind::Control), find(&hidden, ToolbarItemKind::Control));
         assert_eq!(a.map(|r| (r.left, r.right)), b.map(|r| (r.left, r.right)));
         unsafe { DeleteDC(dc) };
+    }
+}
+
+#[test]
+fn stats_badge_sticks_to_the_window_corner() {
+    let video = |left, top, right, bottom| RECT { left, top, right, bottom };
+    let at = |client, video| stats_badge_origin(client, (180, 116), video, 100, 1.0);
+    // 画面铺满：靠右，底边在对方任务栏（画面高的 6%）上方 8 像素
+    assert_eq!(at((1920, 1080), video(0, 0, 1920, 1080)), (1728, 1080 - 65 - 8 - 116));
+    // 竖长窗口：下方黑边放得下，贴底
+    assert_eq!(at((1000, 1600), video(0, 518, 1000, 1081)), (808, 1600 - 8 - 116));
+    // 黑边很窄：角标还会压到画面底部，要让开任务栏
+    assert_eq!(at((1000, 640), video(0, 38, 1000, 600)), (808, 600 - 34 - 8 - 116));
+    // 横宽窗口：角标整个在右侧黑边里，贴底
+    assert_eq!(at((2000, 800), video(289, 0, 1711, 800)), (1808, 800 - 8 - 116));
+    // 右侧黑边太窄，还会压到画面
+    assert_eq!(at((1520, 800), video(49, 0, 1471, 800)), (1328, 800 - 48 - 8 - 116));
+    // 窗口很小也不超出去
+    assert_eq!(at((160, 90), video(0, 0, 160, 90)), (0, 0));
+    // 高分屏按比例放大边距
+    assert_eq!(stats_badge_origin((3840, 2160), (360, 232), video(0, 0, 3840, 2160), 200, 2.0), (3456, 2160 - 130 - 16 - 232));
+}
+
+#[test]
+fn detailed_stats_text_fits_the_badge() {
+    use windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32W;
+    let hud = |sim: stream_proto::netsim::NetworkSim| HudSnapshot {
+        route_kind: RouteKind::Ipv6,
+        active_profile: VideoProfile { height: 1440, codec: Codec::Hevc, ..Default::default() },
+        fps: 144.0,
+        elapsed_secs: 599 * 60 + 59,
+        rtt_ms: Some(288.8),
+        capture_to_decode_ms: Some(888.8),
+        playout_ms: Some(450.0),
+        capture_ms: Some(28.8),
+        encode_ms: Some(28.8),
+        decode_ms: Some(28.8),
+        rx_mbps: sim.limit_kbps.map_or(188.8, |k| f64::from(k) / 1000.0),
+        encoder_kbps: Some(sim.limit_kbps.unwrap_or(188_800)),
+        net_loss_pct: Some(28.8),
+        final_loss_pct: Some(28.8),
+        network_sim: sim,
+        rtt_history: (0..60).map(|i| (30.0 - i as f32 * 0.5, Some(20.0 + (i * 7 % 13) as f32))).collect(),
+        decode_to_present_ms: None,
+        show_present_row: false,
+        profile_label: String::new(),
+        monitors: Vec::new(),
+        active_monitor: 0,
+        audio_enabled: true,
+        available_codecs: Vec::new(),
+        follow_host_resolution: false,
+        auto_resolution: false,
+        host_encoders: Vec::new(),
+        chosen_encoder: None,
+        host_encoder: None,
+        bandwidth_limited: false,
+        latency_mode: LatencyMode::Smooth,
+        audio_offset_ms: 0,
+    };
+    let limit = BANDWIDTH_LIMITS.iter().filter_map(|(kbps, _)| *kbps).max();
+    let sim = stream_proto::netsim::NetworkSim { delay_ms: 200, loss_permille: 50, limit_kbps: limit, ..Default::default() };
+    // 离屏画，不建窗口
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        let width = |text: &str| {
+            let text: Vec<u16> = text.encode_utf16().collect();
+            let mut size = std::mem::zeroed();
+            GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size);
+            size.cx
+        };
+        let fonts = ScopedFonts::new(dc, [(12, 600), (11, 500)]);
+        let room = STATS_EXPANDED_W - 2 * STATS_PAD;
+        for hud in [hud(Default::default()), hud(sim)] {
+            SelectObject(dc, fonts.fonts[0]);
+            let heading = stats_heading(&hud);
+            assert!(12 + width(&heading) <= room, "{heading}: {}", width(&heading));
+            SelectObject(dc, fonts.fonts[1]);
+            for (key, value) in stats_lines(&hud) {
+                assert!(width(&key) + 4 + width(&value) <= room, "{key} | {value}: {} + {}", width(&key), width(&value));
+            }
+        }
+        drop(fonts);
+        DeleteDC(dc);
     }
 }
 

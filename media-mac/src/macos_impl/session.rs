@@ -280,15 +280,14 @@ impl MacVideoSink {
         let enc = ms(h.encoder_kbps.map(|k| k as f64 / 1000.));
         let rows = [
             (
-                "Time".into(),
-                format!("{:02}:{:02}", h.elapsed_secs / 60, h.elapsed_secs % 60),
+                format!("Time {:02}:{:02}", h.elapsed_secs / 60, h.elapsed_secs % 60),
+                format!("RTT {} ms", ms(h.rtt_ms)),
             ),
             (
                 h.playout_ms
                     .map_or("Latency".into(), |b| format!("Latency (buffer {b:.0})")),
                 format!("{latency} ms"),
             ),
-            ("RTT".into(), format!("{} ms", ms(h.rtt_ms))),
             (
                 "Cap/Enc/Dec".into(),
                 format!(
@@ -300,9 +299,9 @@ impl MacVideoSink {
             ),
             (
                 h.network_sim.limit_kbps.map_or("Bitrate".into(), |k| {
-                    format!("Bitrate (limit {})", k / 1000)
+                    format!("Rate (cap {})", k / 1000)
                 }),
-                format!("{:.1} / {enc} Mbps", h.rx_mbps),
+                format!("{:.1}/{enc} Mbps", h.rx_mbps),
             ),
             (
                 "Loss".into(),
