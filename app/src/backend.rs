@@ -22,7 +22,7 @@ use crate::{
     DEFAULT_HOST_PORT, parse_target_addr as parse_addr,
     platform,
     state::{
-        AppSettings, ConnectionPreset, SessionRecord, TempCodeState, UiState, now_unix_secs,
+        AppSettings, ConnectionPreset, TempCodeState, UiState, now_unix_secs,
     },
 };
 
@@ -375,7 +375,7 @@ impl Backend {
         );
         let local_device_id = store.secret_key()?.public().to_string();
         let local_name = peerlink::host_name();
-        let devices = store.devices().unwrap_or_default();
+        let (devices, banner) = read_devices(&store);
         let mut ui_state = UiState::load(store.dir())?;
         let logs_dir = store.dir().join("logs");
 
@@ -458,7 +458,7 @@ impl Backend {
             ui_state,
             service_temp_code: None,
             logs_dir,
-            banner_message: None,
+            banner_message: banner,
             open_diagnostics_flag: false,
             network_sim: Default::default(),
             newly_paired_device: None,
@@ -668,7 +668,8 @@ impl Backend {
             self.mutate_ui_state(|s| s.settings.auto_start = old.auto_start);
             self.set_banner(format!("更新开机自启失败：{err:#}"));
         }
-        if old.temp_code_rotation != new.temp_code_rotation {
+        // 关掉确认后码只有 1 小时有效，已经过期的要马上换
+        if (old.temp_code_rotation, old.temp_require_confirm) != (new.temp_code_rotation, new.temp_require_confirm) {
             self.temp_code_changed.notify_one();
         }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -1474,8 +1475,11 @@ impl Backend {
             let Some(b) = weak.upgrade() else { return };
             b.sync_agent_ask(st.as_ref().and_then(|st| st.asks.first().cloned()));
             if let Some(st) = &st { b.learn_controller_platform(&st.host); }
+            // 问系统服务管理器可能要等，不能占着界面也要用的锁
+            let running = st.is_none().then(crate::service::running);
             {
                 let mut s = b.snap.lock();
+                let down = st.is_none().then(|| s.agent_host_status.clone());
                 match st {
                     Some(st) => {
                         s.agent_host_status = st.host;
@@ -1487,7 +1491,7 @@ impl Backend {
                         s.service_temp_code = st.temp_code;
                     }
                     None => {
-                        s.agent_host_status = HostStatus::Unavailable(if !crate::service::running() {
+                        s.agent_host_status = HostStatus::Unavailable(if running == Some(false) {
                             "系统服务没有运行（可以在 Windows 的“服务”里启动“GG远程 服务”，或重新安装）".into()
                         } else if !s.is_elevated {
                             "要以管理员权限打开 GG远程 才能管理系统服务".into()
@@ -1497,6 +1501,10 @@ impl Backend {
                     }
                 }
                 s.merge_host_status();
+                // 连不上时每秒报一次，没变化就不用重画
+                if down.is_some_and(|before| before == s.agent_host_status) {
+                    return;
+                }
             }
             b.bump();
         };
@@ -1655,11 +1663,16 @@ impl Backend {
     }
 
     /// 手动换一个临时连接码，旧码立即失效。
-    pub fn rotate_temp_code(&self) {
+    pub fn rotate_temp_code(self: &Arc<Self>) {
         #[cfg(target_os = "windows")]
-        if let Some(link) = self.agent.lock().as_ref() {
-            link.send(crate::agent::ToAgent::RotateTempCode);
-            return;
+        {
+            let sent = self.agent.lock().as_ref().map(|link| link.send(crate::agent::ToAgent::RotateTempCode));
+            if let Some(sent) = sent {
+                if !sent {
+                    self.flash_banner(AGENT_DOWN);
+                }
+                return;
+            }
         }
         self.mutate_ui_state(|u| {
             u.rotate_temp_code();
@@ -1668,10 +1681,14 @@ impl Backend {
     }
 
     /// 断开正连着本机的一台设备（[`Controller::id`]），`None` 是全部断开。
-    pub fn disconnect_incoming_peer(&self, id: Option<u64>) {
+    pub fn disconnect_incoming_peer(self: &Arc<Self>, id: Option<u64>) {
         #[cfg(target_os = "windows")]
-        if let Some(link) = self.agent.lock().as_ref() {
-            link.send(crate::agent::ToAgent::Disconnect { id });
+        {
+            let sent = self.agent.lock().as_ref().map(|link| link.send(crate::agent::ToAgent::Disconnect { id }));
+            // 兼容被控端还在跑时，要断的可能是连在它上面的
+            if sent == Some(false) && !self.host.is_running() {
+                self.flash_banner(AGENT_DOWN);
+            }
         }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         self.host.disconnect_peer(id);
@@ -1918,7 +1935,6 @@ impl Backend {
                 None => preset.clone(),
             };
             let started_at = now_unix_secs();
-            let began = Instant::now();
             let punch_rounds = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
             let link_result = if let Some(link) = preconnected.take() {
@@ -1942,39 +1958,11 @@ impl Backend {
             match link_result {
                 ConnectAttempt::Cancelled => break 'session_loop,
                 ConnectAttempt::Failed { reason, diagnostics } => {
-                    let rounds = punch_rounds.load(Ordering::Relaxed);
-                    self.mutate_ui_state(|u| {
-                        u.push_record(SessionRecord {
-                            id: 0,
-                            target_key: target.key(),
-                            target_name: display_name.clone(),
-                            started_at,
-                            duration_secs: began.elapsed().as_secs(),
-                            profile_label: preset.summary_label(),
-                            route_kind: None,
-                            rtt_ms: None,
-                            cap_to_dec_ms: None,
-                            net_loss_pct: None,
-                            punch_rounds: (rounds > 0).then_some(rounds),
-                            ok: false,
-                            detail: if diagnostics.is_empty() {
-                                reason.clone()
-                            } else {
-                                format!("{reason}\n\n{diagnostics}")
-                            },
-                        });
-                    });
                     handle.set_failed(reason, diagnostics);
-                    match wait_failure_action(&handle).await {
-                        FailureDecision::Retry => continue 'session_loop,
-                        FailureDecision::OpenDiagnostics => {
-                            self.snap.lock().open_diagnostics_flag = true;
-                            self.bump();
-                            self.run_doctor();
-                            break 'session_loop;
-                        }
-                        FailureDecision::Close => break 'session_loop,
+                    if self.wait_for_retry(&handle).await {
+                        continue 'session_loop;
                     }
+                    break 'session_loop;
                 }
                 ConnectAttempt::Connected(link) => {
                     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -2000,14 +1988,8 @@ impl Backend {
                         Err(err) => {
                             link.close().await;
                             handle.set_failed("初始化视频解码管线失败", format!("{err:#}"));
-                            match wait_failure_action(&handle).await {
-                                FailureDecision::Retry => continue 'session_loop,
-                                FailureDecision::OpenDiagnostics => {
-                                    self.snap.lock().open_diagnostics_flag = true;
-                                    self.bump();
-                                    self.run_doctor();
-                                }
-                                FailureDecision::Close => {}
+                            if self.wait_for_retry(&handle).await {
+                                continue 'session_loop;
                             }
                             break 'session_loop;
                         }
@@ -2040,46 +2022,34 @@ impl Backend {
                     let res = run_client_session(&link.tunnel.endpoint, link.tunnel.conn.clone(), Box::new(sink), opts).await;
                     let remote_failure = res.as_ref().err()
                         .and_then(|e| e.downcast_ref::<stream_proto::VideoFailure>()).copied();
-                    let paired = link.paired;
+                    let (paired, rounds) = (link.paired, link.punch_rounds);
                     link.close().await;
 
-                    let rounds = punch_rounds.load(Ordering::Relaxed);
                     let reconnect = match res {
                         Ok(summary) => {
-                            let detail = format!(
-                                "线路：{} | 档位：{} | 往返延迟：{} ms | 采集到解码：{} ms | 带宽：{:.1} Mbps | 网络丢包：{} | 解码 {} 帧",
-                                summary.route_kind.label(),
-                                summary.active_profile_label,
-                                fmt_opt(summary.rtt_ms_median),
-                                fmt_opt(summary.capture_to_decode_ms_median),
-                                summary.rx_mbps,
-                                summary
-                                    .net_loss_pct
-                                    .map_or("0.0%".into(), |v| format!("{v:.2}%")),
-                                summary.frames_decoded,
-                            );
-                            self.mutate_ui_state(|u| {
-                                u.push_record(SessionRecord {
-                                    id: 0,
-                                    target_key: target.key(),
-                                    target_name: display_name.clone(),
-                                    started_at,
-                                    duration_secs: summary.duration_secs,
-                                    profile_label: summary.active_profile_label.clone(),
-                                    route_kind: Some(summary.route_kind),
-                                    rtt_ms: summary.rtt_ms_median,
-                                    cap_to_dec_ms: summary.capture_to_decode_ms_median,
-                                    net_loss_pct: summary.net_loss_pct,
-                                    punch_rounds: (rounds > 0).then_some(rounds),
-                                    ok: true,
-                                    detail,
+                            // 只有已配对设备有设备页
+                            if let Some(id) = &device_id {
+                                self.mutate_ui_state(|u| {
+                                    u.remember_link(id, summary.route_kind, summary.rtt_ms_median, rounds, started_at);
                                 });
-                            });
-                            if summary.user_closed {
+                            }
+                            Ok((ReconnectCause::Network, summary.user_closed, summary.host_ended))
+                        }
+                        Err(_) if should_retry_video(remote_failure, paired, last_video_restart) => {
+                            last_video_restart = Some(Instant::now());
+                            diag::log!("gui: reconnecting after remote video restart");
+                            Ok((ReconnectCause::VideoRestart, false, false))
+                        }
+                        Err(err) => Err(err),
+                    };
+                    match reconnect {
+                        Ok((cause, user_closed, host_ended)) => {
+                            let temp = matches!(target, ConnectTarget::Temp(_));
+                            let mut next = after_disconnect(user_closed, host_ended, temp, 0);
+                            if next == AfterDisconnect::Close {
                                 break 'session_loop;
                             }
-                            // 被控端主动断开：不自动重连，也不给重试
-                            if summary.host_ended {
+                            if next == AfterDisconnect::Ended {
                                 // 页面上只写“被对方断开”
                                 handle.set_ended("");
                                 while !matches!(
@@ -2088,40 +2058,22 @@ impl Backend {
                                 ) {}
                                 break 'session_loop;
                             }
-                            Ok(ReconnectCause::Network)
-                        }
-                        Err(_) if should_retry_video(remote_failure, paired, last_video_restart) => {
-                            last_video_restart = Some(Instant::now());
-                            diag::log!("gui: reconnecting after remote video restart");
-                            Ok(ReconnectCause::VideoRestart)
-                        }
-                        Err(err) => Err(err),
-                    };
-                    match reconnect {
-                        Ok(cause) => {
-                            // 临时连接不自动重连：对方可能已经换了码，重连还要对方再点一次“允许”
-                            if matches!(target, ConnectTarget::Temp(_)) {
+                            if next == AfterDisconnect::ManualRetry {
                                 handle.set_failed(
                                     "连接已断开",
-                                    "临时连接断开后不会自动重连。点“重试”会用同一个码再连一次（对方要重新点“允许”）；如果对方设置了每次连接后换码，需要请对方给新的码。",
+                                    "临时连接断开后不会自动重连。点“重试”会用同一个码再连一次（对方要重新点“允许”）；如果对方设置了每次连接后换码，或者关掉了确认，需要请对方给新的码。",
                                 );
-                                match wait_failure_action(&handle).await {
-                                    FailureDecision::Retry => continue 'session_loop,
-                                    FailureDecision::OpenDiagnostics => {
-                                        self.snap.lock().open_diagnostics_flag = true;
-                                        self.bump();
-                                        self.run_doctor();
-                                        break 'session_loop;
-                                    }
-                                    FailureDecision::Close => break 'session_loop,
+                                if self.wait_for_retry(&handle).await {
+                                    continue 'session_loop;
                                 }
+                                break 'session_loop;
                             }
-                            // 意外断线：自动重连（最多 3 次），超时转失败页
+                            // 意外断线：自动重连，超时转失败页
                             let mut last_err = ("连接意外中断".to_string(), "对端连接已关闭或网络超时".to_string());
-                            for attempt in 1..=3u32 {
+                            while let AfterDisconnect::Reconnect(attempt) = next {
                                 handle.set_reconnecting(
                                     attempt,
-                                    3,
+                                    RECONNECT_ATTEMPTS,
                                     cause.message(),
                                 );
                                 // 已经点了取消就直接退出；等待新代理时也继续响应窗口操作。
@@ -2148,21 +2100,16 @@ impl Backend {
                                         last_err = (reason, diagnostics);
                                     }
                                 }
+                                next = after_disconnect(false, false, temp, attempt);
                             }
                             if preconnected.is_some() {
                                 continue 'session_loop;
                             }
                             handle.set_failed(last_err.0, last_err.1);
-                            match wait_failure_action(&handle).await {
-                                FailureDecision::Retry => continue 'session_loop,
-                                FailureDecision::OpenDiagnostics => {
-                                    self.snap.lock().open_diagnostics_flag = true;
-                                    self.bump();
-                                    self.run_doctor();
-                                    break 'session_loop;
-                                }
-                                FailureDecision::Close => break 'session_loop,
+                            if self.wait_for_retry(&handle).await {
+                                continue 'session_loop;
                             }
+                            break 'session_loop;
                         }
                         Err(err) if err.downcast_ref::<stream_proto::LoopDetected>().is_some() => {
                             // 对方发现绕回了本机（本机连本机，或 A → B → A）：问用户，确认了就重新连
@@ -2192,34 +2139,11 @@ impl Backend {
                                     "对方正在恢复画面。临时连接需要手动重连，如果连接码已轮换，请使用新码。".into(),
                                 _ => format!("{err:#}"),
                             };
-                            self.mutate_ui_state(|u| {
-                                u.push_record(SessionRecord {
-                                    id: 0,
-                                    target_key: target.key(),
-                                    target_name: display_name.clone(),
-                                    started_at,
-                                    duration_secs: began.elapsed().as_secs(),
-                                    profile_label: preset.summary_label(),
-                                    route_kind: None,
-                                    rtt_ms: None,
-                                    cap_to_dec_ms: None,
-                                    net_loss_pct: None,
-                                    punch_rounds: (rounds > 0).then_some(rounds),
-                                    ok: false,
-                                    detail: msg.clone(),
-                                });
-                            });
                             handle.set_failed("串流会话异常中断", msg);
-                            match wait_failure_action(&handle).await {
-                                FailureDecision::Retry => continue 'session_loop,
-                                FailureDecision::OpenDiagnostics => {
-                                    self.snap.lock().open_diagnostics_flag = true;
-                                    self.bump();
-                                    self.run_doctor();
-                                    break 'session_loop;
-                                }
-                                FailureDecision::Close => break 'session_loop,
+                            if self.wait_for_retry(&handle).await {
+                                continue 'session_loop;
                             }
+                            break 'session_loop;
                         }
                     }
                 }
@@ -2231,6 +2155,21 @@ impl Backend {
             && Some(size) != last_size
         {
             self.mutate_ui_state(|u| u.session_window_size = Some(size));
+        }
+    }
+
+    /// 失败页上等用户选择。返回 true 表示重试；选了诊断就顺便跑起来。
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    async fn wait_for_retry(self: &Arc<Self>, handle: &SessionHandle) -> bool {
+        match wait_failure_action(handle).await {
+            FailureDecision::Retry => true,
+            FailureDecision::OpenDiagnostics => {
+                self.snap.lock().open_diagnostics_flag = true;
+                self.bump();
+                self.run_doctor();
+                false
+            }
+            FailureDecision::Close => false,
         }
     }
 
@@ -2321,6 +2260,7 @@ impl Backend {
                         peer_id: Some(host.id),
                         tunnel: peerlink::punch::Tunnel { conn, endpoint: ep },
                         notice,
+                        punch_rounds: 0,
                     })
                 }
                 remote @ (ConnectTarget::Device { .. } | ConnectTarget::Temp(_)) => {
@@ -2407,7 +2347,7 @@ impl Backend {
                         }
                         ConnectTarget::Lan { .. } => unreachable!("局域网直连在上一个分支处理"),
                     };
-                    Ok(GuiLink { paired, peer_id, tunnel, notice: None })
+                    Ok(GuiLink { paired, peer_id, tunnel, notice: None, punch_rounds: 0 })
                 }
             }
         };
@@ -2427,7 +2367,7 @@ impl Backend {
         tokio::select! {
             _ = cancel_fut => ConnectAttempt::Cancelled,
             res = connect_fut => match res {
-                Ok(link) => ConnectAttempt::Connected(link),
+                Ok(link) => ConnectAttempt::Connected(GuiLink { punch_rounds: punch_rounds.load(Ordering::Relaxed), ..link }),
                 Err(err) => {
                     let full = format!("{err:#}");
                     let first_line = full.lines().next().unwrap_or("连接失败").to_string();
@@ -2460,14 +2400,6 @@ impl ConnectTarget {
             Self::Temp(code) => format!("临时连接 {}-****", &code.as_str()[..4]),
         }
     }
-
-    fn key(&self) -> String {
-        match self {
-            Self::Device { id_str, .. } => id_str.clone(),
-            Self::Lan { addr, .. } => format!("lan:{addr}"),
-            Self::Temp(_) => "temp".to_string(),
-        }
-    }
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -2495,6 +2427,37 @@ impl ReconnectCause {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
+const RECONNECT_ATTEMPTS: u32 = 3;
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[derive(Debug, PartialEq)]
+enum AfterDisconnect {
+    Close,
+    /// 被控端主动断开：不自动重连，也不给重试
+    Ended,
+    ManualRetry,
+    /// 第几次自动重连
+    Reconnect(u32),
+    GiveUp,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn after_disconnect(user_closed: bool, host_ended: bool, temp_code: bool, attempts: u32) -> AfterDisconnect {
+    if user_closed {
+        AfterDisconnect::Close
+    } else if host_ended {
+        AfterDisconnect::Ended
+    } else if temp_code {
+        // 对方可能已经换了码，重连还要对方再点一次“允许”
+        AfterDisconnect::ManualRetry
+    } else if attempts < RECONNECT_ATTEMPTS {
+        AfterDisconnect::Reconnect(attempts + 1)
+    } else {
+        AfterDisconnect::GiveUp
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn should_retry_video(failure: Option<stream_proto::VideoFailure>, paired: bool, last: Option<Instant>) -> bool {
     paired && failure == Some(stream_proto::VideoFailure::Restarting)
         && last.is_none_or(|t| t.elapsed() >= crate::host::VIDEO_RESTART_COOLDOWN)
@@ -2511,6 +2474,8 @@ struct GuiLink {
     tunnel: peerlink::punch::Tunnel,
     /// 连上以后要提醒用户的事（比如手动 IP 连到了没配对过的电脑）
     notice: Option<String>,
+    /// 建立这条通道打了几轮洞；没打洞是 0。
+    punch_rounds: u32,
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -2548,6 +2513,20 @@ async fn wait_failure_action(handle: &SessionHandle) -> FailureDecision {
     }
 }
 
+#[cfg(target_os = "windows")]
+const AGENT_DOWN: &str = "系统服务没有连上，刚才的操作没有生效";
+
+/// 启动时读已配对设备；读不出来时返回要显示的提示。
+fn read_devices(store: &Store) -> (Vec<Device>, Option<String>) {
+    match store.devices() {
+        Ok(devices) => (devices, None),
+        Err(err) => {
+            diag::warn!("gui: reading paired devices failed: {err:#}");
+            (Vec::new(), Some(format!("读取已配对设备失败：{err:#}")))
+        }
+    }
+}
+
 /// 整理用户输入的地址：去掉空白，把中文输入法下打出来的全角句号、冒号和全角数字换成半角。
 /// （中文输入法开着时按句点键出来的是“。”，看着像对的，其实解析不了。）
 fn normalize_addr_input(raw: &str) -> String {
@@ -2560,11 +2539,6 @@ fn normalize_addr_input(raw: &str) -> String {
             other => other,
         })
         .collect()
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn fmt_opt(v: Option<f64>) -> String {
-    v.map_or("—".into(), |m| format!("{m:.1}"))
 }
 
 #[cfg(target_os = "windows")]
@@ -3017,6 +2991,36 @@ mod tests {
         assert!(!should_retry_video(Some(Restarting), true, Some(Instant::now())));
         let old = Instant::now().checked_sub(crate::host::VIDEO_RESTART_COOLDOWN);
         assert!(should_retry_video(Some(Restarting), true, old));
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn what_happens_after_a_session_drops() {
+        use AfterDisconnect::{Close, Ended, GiveUp, ManualRetry, Reconnect};
+        // 用户自己关的、对方主动断开的，都不重连
+        assert_eq!(after_disconnect(true, false, false, 0), Close);
+        assert_eq!(after_disconnect(true, true, true, 0), Close);
+        assert_eq!(after_disconnect(false, true, false, 0), Ended);
+        assert_eq!(after_disconnect(false, true, true, 0), Ended);
+        // 临时连接不自动重连
+        assert_eq!(after_disconnect(false, false, true, 0), ManualRetry);
+        // 意外断线最多自动重连 3 次
+        assert_eq!(after_disconnect(false, false, false, 0), Reconnect(1));
+        assert_eq!(after_disconnect(false, false, false, 1), Reconnect(2));
+        assert_eq!(after_disconnect(false, false, false, 2), Reconnect(3));
+        assert_eq!(after_disconnect(false, false, false, 3), GiveUp);
+    }
+
+    #[test]
+    fn an_unreadable_device_list_is_not_shown_as_empty_without_a_word() {
+        let dir = std::env::temp_dir().join(format!("ggyc-devices-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::at(dir.clone()).unwrap();
+        assert_eq!(read_devices(&store), (Vec::new(), None));
+        std::fs::write(dir.join("devices.json"), b"bad json").unwrap();
+        let (devices, banner) = read_devices(&store);
+        assert!(devices.is_empty() && banner.is_some_and(|b| b.contains("设备")));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

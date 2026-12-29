@@ -35,7 +35,8 @@ const PRIVATE_DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 const SECRET_SDDL: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
 const HOST_ID_SDDL: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)";
 
-struct Descriptor(PSECURITY_DESCRIPTOR);
+/// 由 SDDL 解析出来的安全描述符，用完自动释放。
+pub(crate) struct Descriptor(PSECURITY_DESCRIPTOR);
 
 impl Drop for Descriptor {
     fn drop(&mut self) {
@@ -46,7 +47,7 @@ impl Drop for Descriptor {
 }
 
 impl Descriptor {
-    fn parse(text: &str) -> Result<Self> {
+    pub(crate) fn parse(text: &str) -> Result<Self> {
         let mut sd = null_mut();
         if unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -60,6 +61,20 @@ impl Descriptor {
             return Err(std::io::Error::last_os_error().into());
         }
         Ok(Self(sd))
+    }
+
+    /// 创建系统对象时用的安全属性。指向本描述符，用的时候本对象要还在。
+    pub(crate) fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
     }
 
     fn parts(&self) -> Result<(PSID, *mut ACL)> {
@@ -190,6 +205,16 @@ fn owned_by_installer(owner: PSID) -> bool {
     }
 }
 
+/// 建一个只有 SYSTEM 和管理员组能访问、属主也是管理员组的新目录。权限在建立时就设好；
+/// 已经有同名的返回 `AlreadyExists`。
+pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let sd = Descriptor::parse(PRIVATE_DIR_SDDL).map_err(std::io::Error::other)?;
+    if unsafe { CreateDirectoryW(wide(&path.to_string_lossy()).as_ptr(), &sd.attributes()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Keeps the verified directory open without delete sharing through initialization.
 pub(super) struct MachineDir {
     _guard: File,
@@ -245,12 +270,7 @@ fn protect_child(item: &std::fs::DirEntry, depth: usize, in_logs: bool) -> Resul
 
 pub(super) fn prepare(dir: &Path) -> Result<MachineDir> {
     let sd = Descriptor::parse(DIR_SDDL)?;
-    let attr = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.0,
-        bInheritHandle: 0,
-    };
-    if unsafe { CreateDirectoryW(wide(&dir.to_string_lossy()).as_ptr(), &attr) } == 0
+    if unsafe { CreateDirectoryW(wide(&dir.to_string_lossy()).as_ptr(), &sd.attributes()) } == 0
         && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS
     {
         return Err(std::io::Error::last_os_error())

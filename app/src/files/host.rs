@@ -10,10 +10,7 @@ use std::{
     time::Duration,
 };
 
-use file_transfer::{
-    Failure,
-    proto::{LinkSignal, Reply, STREAM_LINK, STREAM_OP, read_frame, write_frame},
-};
+use file_transfer::proto::{LinkSignal, STREAM_LINK, STREAM_OP, read_frame};
 use parking_lot::Mutex;
 use peerlink::{EndpointId, Store, punch::Tunnel};
 use stream_proto::courtesy::{Courtesy, Mode};
@@ -33,9 +30,6 @@ pub(crate) enum Files {
     /// 在本进程里直接处理（macOS 与测试用）
     #[cfg(any(test, target_os = "macos"))]
     Local(Arc<file_transfer::FileServer>),
-    /// 这个系统暂不支持
-    #[allow(dead_code)]
-    Unsupported,
 }
 
 impl Default for Files {
@@ -44,8 +38,6 @@ impl Default for Files {
         return Self::Worker(Default::default());
         #[cfg(target_os = "macos")]
         return Self::Local(Arc::new(file_transfer::FileServer::default()));
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        Self::Unsupported
     }
 }
 
@@ -65,6 +57,8 @@ pub(crate) struct FileHost {
 }
 
 impl FileHost {
+    // 正式的 Windows 版只有工作进程这一种，测试和 Mac 还有进程内处理
+    #[cfg_attr(target_os = "windows", allow(irrefutable_let_patterns))]
     pub fn new(store: Store, files: Files, cancel: CancellationToken, traffic: impl Fn() -> Mode + Send + Sync + 'static) -> Arc<Self> {
         let host = Arc::new(Self { store, files, peers: Mutex::default(), cancel, traffic: Box::new(traffic) });
         #[cfg(target_os = "windows")]
@@ -81,10 +75,6 @@ impl FileHost {
             });
         }
         host
-    }
-
-    pub fn supported(&self) -> bool {
-        !matches!(self.files, Files::Unsupported)
     }
 
     pub fn is_idle(&self) -> bool {
@@ -180,31 +170,30 @@ impl FileHost {
                 }
                 asked.store(false, Ordering::Relaxed);
             }
-            Ok(STREAM_OP) => {
-                let failure = match &self.files {
-                    #[cfg(target_os = "windows")]
-                    Files::Worker(worker) => match worker.open().await {
-                        Ok(pipe) => return bridge(tx, rx, pipe).await,
-                        Err(failure) => failure,
-                    },
-                    #[cfg(any(test, target_os = "macos"))]
-                    Files::Local(server) => {
-                        let (near, far) = tokio::io::duplex(256 * 1024);
-                        let server = server.clone();
-                        tokio::spawn(async move {
-                            let (rx, tx) = tokio::io::split(far);
-                            let _ = server.serve_stream(rx, tx).await;
-                        });
-                        return bridge(tx, rx, near).await;
+            Ok(STREAM_OP) => match &self.files {
+                #[cfg(target_os = "windows")]
+                Files::Worker(worker) => match worker.open().await {
+                    Ok(pipe) => bridge(tx, rx, pipe).await,
+                    Err(failure) => {
+                        use file_transfer::proto::{Reply, write_frame};
+                        if write_frame::<_, Reply<()>>(&mut tx, &Err(failure)).await.is_ok() {
+                            let _ = tx.finish();
+                            // 对方可能还在发请求的后半段，等它读到原因再收掉这条流
+                            let _ = tokio::time::timeout(Duration::from_secs(3), rx.read_to_end(1 << 20)).await;
+                        }
                     }
-                    Files::Unsupported => Failure::new(file_transfer::Code::Other, "这台电脑暂不支持传文件"),
-                };
-                if write_frame::<_, Reply<()>>(&mut tx, &Err(failure)).await.is_ok() {
-                    let _ = tx.finish();
-                    // 对方可能还在发请求的后半段，等它读到原因再收掉这条流
-                    let _ = tokio::time::timeout(Duration::from_secs(3), rx.read_to_end(1 << 20)).await;
+                },
+                #[cfg(any(test, target_os = "macos"))]
+                Files::Local(server) => {
+                    let (near, far) = tokio::io::duplex(256 * 1024);
+                    let server = server.clone();
+                    tokio::spawn(async move {
+                        let (rx, tx) = tokio::io::split(far);
+                        let _ = server.serve_stream(rx, tx).await;
+                    });
+                    bridge(tx, rx, near).await
                 }
-            }
+            },
             _ => {}
         }
     }

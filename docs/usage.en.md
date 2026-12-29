@@ -13,7 +13,7 @@ Windows and Android are the released versions. The Mac version has no installer 
 ## Connecting
 
 - **Pairing**: one device taps "Add device" to show an 8-digit pairing code, the other enters it. After pairing, as long as the other side has "Allow remote control" on, you can connect directly without per-session confirmation.
-- **Temporary connection**: the host shares the temporary code from its "This device" page; the other side enters it under "Temporary connection". The host must tap Allow within 30 seconds.
+- **Temporary connection**: the host shares the temporary code from its "This device" page; the other side enters it under "Temporary connection". By default the host must tap Allow within 30 seconds. With the "temporary connections need my approval" setting turned off, anyone who has the code can connect directly; the code is then replaced after each connection and expires after 1 hour.
 - **LAN**: the "LAN" page lists other computers on the same network that have "Allow remote control" on. You can also enter an IPv4 / IPv6 address manually (port optional).
 - **Multiple sessions**: a Windows controller can connect to several devices at once, each in its own window. A host accepts up to 4 controllers simultaneously; reconnecting from the same device replaces its old session. The "This device" page shows who is controlling and can disconnect them individually. The network test needs exclusive access and cannot run while someone is controlling.
 - **Cursor sync**: when both controller and host are recent versions, cursor shape and position sync separately and are drawn locally on the controller. With an older version or a CLI host, the cursor travels with the video.

@@ -149,6 +149,7 @@ pub fn host_id() -> Option<EndpointId> {
 }
 
 mod security;
+pub(crate) use security::{Descriptor, create_private_dir};
 
 /// Set all permissions before opening logs or loading existing credentials.
 pub fn prepare_machine_dir() -> Result<EndpointId> {
@@ -443,6 +444,16 @@ fn agent_retry_at(code: u32, started: Instant, now: Instant, gpu_retry_at: &mut 
     now
 }
 
+/// 控制台换了会话，代理要跟过去重开。`u32::MAX` 是正在切换、哪个会话都还没接上。
+fn session_moved(agent: u32, console: u32) -> bool {
+    console != u32::MAX && agent != console
+}
+
+/// 现在能不能起代理。
+fn may_start_agent(console: u32, now: Instant, retry_at: Instant) -> bool {
+    console != u32::MAX && now >= retry_at
+}
+
 fn supervise(stop: HANDLE, wake: HANDLE) -> Result<()> {
     let mut agent: Option<Agent> = None;
     // 冷却期由父进程保存。驱动一直坏时，新代理仍能监听、接受配置和网络测试。
@@ -457,12 +468,12 @@ fn supervise(stop: HANDLE, wake: HANDLE) -> Result<()> {
                 retry_at = agent_retry_at(code, a.started, Instant::now(), &mut gpu_retry_at);
                 unsafe { CloseHandle(a.process) };
                 agent = None;
-            } else if a.session != session && session != u32::MAX {
+            } else if session_moved(a.session, session) {
                 diag::log!("service: console session changed {} -> {session}, restarting agent", a.session);
                 agent.take().unwrap().stop();
             }
         }
-        if agent.is_none() && session != u32::MAX && Instant::now() >= retry_at {
+        if agent.is_none() && may_start_agent(session, Instant::now(), retry_at) {
             match spawn_agent(session, gpu_retry_at.saturating_duration_since(Instant::now())) {
                 Ok(a) => {
                     diag::log!("service: agent started pid={} session={session}", a.pid);
@@ -761,6 +772,19 @@ fn only_the_first_gpu_restart_bypasses_the_crash_backoff() {
     assert_eq!(allowed_at, deadline);
     assert_eq!(agent_retry_at(VIDEO_RESTART_EXIT, deadline, deadline, &mut allowed_at), deadline);
     assert_eq!(allowed_at, deadline + VIDEO_RESTART_COOLDOWN);
+}
+
+#[cfg(test)]
+#[test]
+fn the_agent_follows_the_console_session() {
+    assert!(!session_moved(1, 1));
+    assert!(session_moved(1, 2));
+    // 切换途中先不动
+    assert!(!session_moved(1, u32::MAX));
+    let now = Instant::now();
+    assert!(may_start_agent(2, now, now));
+    assert!(!may_start_agent(u32::MAX, now, now));
+    assert!(!may_start_agent(2, now, now + Duration::from_secs(5)));
 }
 
 #[cfg(test)]

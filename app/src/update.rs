@@ -3,14 +3,17 @@
 //!
 //! 只在窗口程序里跑：启动后过一会儿查一次，之后每天查一次；“关于”页可以手动查。
 //!
-//! 升级流程：下载到 `%TEMP%\ggyc-update`，核对发布时附带的 `.sha256`，然后以
-//! `/SILENT /LaunchApp=1` 运行安装包（会弹 UAC），状态变成 [`UpdateStatus::Launched`]，界面随即退出。
+//! 升级流程：下载后核对发布时附带的 `.sha256`，锁住文件再核对一次，然后以 `/SILENT /LaunchApp=1`
+//! 运行安装包，状态变成 [`UpdateStatus::Launched`]，界面随即退出。界面已经是管理员权限时（平时都是）
+//! 下载到只有管理员能写的目录，启动时不弹 UAC；没提权时下载到 `%TEMP%\ggyc-update`，启动时弹 UAC。
 //! 安装包会停掉系统服务和残留进程、覆盖安装，装完按 `/LaunchApp=1` 把程序重新打开（见 installer/ggyc.iss）。
 //!
 //! 清理：安装日志写进程序自己的日志目录，跟着日志的保留规则（`diag`）过期删除；下载目录在每次
-//! 自动检查（启动 10 秒后和之后每天）时删掉，更新完重新打开程序后安装包不会一直留在 `%TEMP%` 里。
+//! 自动检查（启动 10 秒后和之后每天）时删掉，更新完重新打开程序后安装包不会一直留着。
 
 use std::{
+    fs::File,
+    io::Read as _,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -91,7 +94,7 @@ pub enum UpdateStatus {
     Failed(String),
     /// 正在下载安装包，`total` 是字节数（服务器没给就用发布信息里的大小）
     Downloading { release: Release, done: u64, total: u64 },
-    /// 下载核对完了，正在启动安装包（等用户点 UAC）
+    /// 下载核对完了，正在启动安装包（没提权时等用户点 UAC）
     Starting(Release),
     /// 安装包已经启动：界面应当马上退出，好让安装包覆盖文件
     Launched(Release),
@@ -326,6 +329,8 @@ async fn run(status: Arc<Mutex<UpdateStatus>>, mut commands: mpsc::UnboundedRece
     };
     let current = Version::current();
     let mut wait = FIRST_DELAY;
+    // 安装包启动后一直锁着，直到界面退出
+    let mut _installer_lock = None;
     loop {
         // 定时到了是自动检查；收到的命令都是用户点的
         let (command, manual) = tokio::select! {
@@ -359,7 +364,8 @@ async fn run(status: Arc<Mutex<UpdateStatus>>, mut commands: mpsc::UnboundedRece
             }
             Command::Install(release) => {
                 let next = match install(&client, &release, &status, &wake).await {
-                    Ok(()) => {
+                    Ok(lock) => {
+                        _installer_lock = Some(lock);
                         diag::log!("update: installer for {} launched", release.version);
                         UpdateStatus::Launched(release)
                     }
@@ -375,20 +381,19 @@ async fn run(status: Arc<Mutex<UpdateStatus>>, mut commands: mpsc::UnboundedRece
     }
 }
 
-/// 下载安装包、核对哈希、启动安装包。成功返回时安装包已经在运行。
+/// 下载安装包、核对哈希、启动安装包。成功返回时安装包已经在运行，返回的是锁着它的文件。
 async fn install(
     client: &reqwest::Client,
     release: &Release,
     status: &Mutex<UpdateStatus>,
     wake: &Notify,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<File> {
     let Some(inst) = &release.installer else {
         bail!("这个版本没有附带安装包，请到网页上手动下载");
     };
-    let dir = download_dir();
     // 清掉以前留下的安装包；删不掉（比如上一个安装包还在运行）不影响这次
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).with_context(|| format!("创建 {} 失败", dir.display()))?;
+    clean_downloads();
+    let dir = create_download_dir()?;
 
     let expected = async {
         let resp = client.get(&inst.sha256_url).timeout(API_TIMEOUT).send().await?.error_for_status()?;
@@ -412,28 +417,85 @@ async fn install(
     // /SILENT：不显示安装向导，只显示进度条；出错时的提示框照常弹出
     // /LaunchApp=1：装完以当前用户身份打开程序窗口（installer/ggyc.iss 的 CurStepChanged）
     let params = format!("/SILENT /SP- /NORESTART /LaunchApp=1 /LOG=\"{}\"", log.display());
-    let exe2 = exe.clone();
-    tokio::task::spawn_blocking(move || launch_installer(&exe2, &params))
+    tokio::task::spawn_blocking(move || launch_verified(&exe, &expected, |path| launch_installer(path, &params)))
         .await
-        .context("启动安装程序失败")??;
-    Ok(())
+        .context("启动安装程序失败")?
 }
 
-/// 安装包下载到这里。
-fn download_dir() -> PathBuf {
+/// 锁住安装包（别人不能写、删、改名），按锁住的内容重新核对哈希，通过了才交给 `launch`。
+/// 返回的文件要一直拿着，丢掉就解锁。
+fn launch_verified(exe: &Path, expected: &str, launch: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(target_os = "windows")]
+    std::os::windows::fs::OpenOptionsExt::share_mode(
+        &mut options,
+        windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ,
+    );
+    let mut file = options.open(exe).context("无法锁定安装包")?;
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf).context("读取安装包失败")? {
+            0 => break,
+            n => hash.update(&buf[..n]),
+        }
+    }
+    if to_hex(hash.finish().as_ref()) != expected {
+        bail!("安装包在下载后被改动过，已取消启动");
+    }
+    // 启动锁住的这个文件本身：下载目录的某一级是链接时，链接可能在核对后被改指别处
+    #[cfg(target_os = "windows")]
+    let path = crate::platform::final_path(&file)?;
+    #[cfg(not(target_os = "windows"))]
+    let path = exe.to_path_buf();
+    launch(&path)?;
+    Ok(file)
+}
+
+/// 提权时下载目录的名字前缀，后面是随机数。
+#[cfg(target_os = "windows")]
+const ADMIN_DIR_PREFIX: &str = "ggyc-update-";
+
+/// 没提权时安装包下载到这里。
+fn user_download_dir() -> PathBuf {
     std::env::temp_dir().join("ggyc-update")
+}
+
+/// 建下载目录。已经提权时放到只有管理员能写的新目录里（这时启动安装包不弹 UAC，不能让普通权限的程序碰它）；
+/// 没提权建不出这样的目录，用用户的临时目录，靠启动前锁住文件并重新核对。
+fn create_download_dir() -> anyhow::Result<PathBuf> {
+    #[cfg(target_os = "windows")]
+    if media_win::input::is_elevated() {
+        return crate::platform::create_admin_dir(ADMIN_DIR_PREFIX);
+    }
+    let dir = user_download_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("创建 {} 失败", dir.display()))?;
+    Ok(dir)
 }
 
 /// 删掉上次更新留下的安装包。更新完程序是安装包重新打开的，到第一次自动检查（10 秒后）时安装包早已退出；
 /// 万一还占着删不掉，下次再删。
 fn clean_downloads() {
-    let dir = download_dir();
-    if !dir.exists() {
-        return;
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut dirs = vec![user_download_dir()];
+    #[cfg(target_os = "windows")]
+    if media_win::input::is_elevated()
+        && let Ok(temp) = crate::platform::system_temp_dir()
+        && let Ok(entries) = std::fs::read_dir(temp)
+    {
+        dirs.extend(
+            entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(ADMIN_DIR_PREFIX))
+                .map(|e| e.path()),
+        );
     }
-    match std::fs::remove_dir_all(&dir) {
-        Ok(()) => diag::log!("update: removed {}", dir.display()),
-        Err(e) => diag::log!("update: cannot remove {} yet: {e}", dir.display()),
+    for dir in dirs.iter().filter(|d| d.exists()) {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => diag::log!("update: removed {}", dir.display()),
+            Err(e) => diag::log!("update: cannot remove {} yet: {e}", dir.display()),
+        }
     }
 }
 
@@ -480,12 +542,12 @@ async fn download(
 }
 
 #[cfg(target_os = "windows")]
-fn launch_installer(exe: &PathBuf, params: &str) -> anyhow::Result<()> {
+fn launch_installer(exe: &Path, params: &str) -> anyhow::Result<()> {
     crate::platform::run_installer(exe, params)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn launch_installer(_exe: &PathBuf, _params: &str) -> anyhow::Result<()> {
+fn launch_installer(_exe: &Path, _params: &str) -> anyhow::Result<()> {
     bail!("这个系统暂不支持自动更新")
 }
 
@@ -570,6 +632,52 @@ mod tests {
         assert!(parse_sha256_file("abc  x.exe").is_err());
         let digest = ring::digest::digest(&ring::digest::SHA256, b"abc");
         assert_eq!(to_hex(digest.as_ref()), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    /// 目录名带进程号和序号，测试之间互不影响
+    fn scratch_installer(name: &str, content: &[u8]) -> (PathBuf, PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("ggyc-update-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("setup.exe");
+        std::fs::write(&exe, content).unwrap();
+        let hash = to_hex(ring::digest::digest(&ring::digest::SHA256, content).as_ref());
+        (dir, exe, hash)
+    }
+
+    #[test]
+    fn a_replaced_installer_is_not_launched() {
+        let (dir, exe, hash) = scratch_installer("replaced", b"downloaded");
+        std::fs::write(&exe, b"something else").unwrap();
+        let mut launched = false;
+        let result = launch_verified(&exe, &hash, |_| {
+            launched = true;
+            Ok(())
+        });
+        assert!(result.is_err() && !launched);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_installer_cannot_be_swapped_while_the_guard_is_held() {
+        let (dir, exe, hash) = scratch_installer("locked", b"downloaded");
+        let tamper = |exe: &Path| {
+            assert!(std::fs::write(exe, b"evil").is_err(), "overwrite");
+            assert!(std::fs::remove_file(exe).is_err(), "delete");
+            assert!(std::fs::rename(exe, exe.with_extension("old")).is_err(), "rename");
+            assert!(std::fs::rename(&dir, dir.with_extension("old")).is_err(), "rename directory");
+        };
+        let guard = launch_verified(&exe, &hash, |path| {
+            // 启动安装包时要能读到它
+            assert_eq!(std::fs::read(path).unwrap(), b"downloaded");
+            tamper(path);
+            Ok(())
+        })
+        .unwrap();
+        tamper(&exe);
+        drop(guard);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

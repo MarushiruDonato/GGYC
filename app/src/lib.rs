@@ -424,6 +424,15 @@ fn run_peer_command(cmd: Command) -> Result<()> {
                 }
             })?;
             println!("配对成功，对方已保存为：{saved}");
+            // 装了系统服务时，允许谁连进来以服务那边的列表为准
+            #[cfg(target_os = "windows")]
+            if let Err(err) = service::check_installed().and_then(|installed| match installed {
+                true => rt.block_on(agent::sync_devices(store.devices()?)),
+                false => Ok(()),
+            }) {
+                diag::warn!("pair: syncing to the system service failed: {err:#}");
+                println!("还没能告诉系统服务（{err:#}），以管理员身份打开一次 GG远程 后对方才能连进来。");
+            }
             Ok(())
         }
         Command::Devices => {
@@ -710,8 +719,7 @@ async fn cli_admit_lan(
         peerlink::lan_auth::LanPeer::Unpaired { id, name } => {
             if !allow_unpaired || stream_proto::quic::paired_lan_only(&conn) {
                 diag::warn!("host: refused unpaired LAN connection from {addr}: {name} {id} (pair first, or start with --allow-unpaired-lan)");
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), hs.finish(false, "对方只接受已配对的设备，请先配对"))
-                    .await;
+                let _ = hs.finish(false, "对方只接受已配对的设备，请先配对").await;
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 conn.close(1u32.into(), b"refused");
                 return None;
@@ -719,13 +727,12 @@ async fn cli_admit_lan(
             (format!("{name} ({addr}, unpaired {id})"), false, None)
         }
     };
+    hs.finish(true, "").await.ok()?;
+    // 没配对的传文件连接在上面已经拒绝（它只接受已配对的设备）
     if stream_proto::quic::is_files(&conn) {
-        let device = peer_id.filter(|_| files.supported());
-        hs.finish(device.is_some(), "这台电脑暂不支持传文件").await.ok()?;
-        files.serve(conn, device?, None);
+        files.serve(conn, peer_id?, None);
         return None;
     }
-    hs.finish(true, "").await.ok()?;
     host::open_control(conn, peer, None, false, paired, peer_id).await
 }
 
@@ -1287,6 +1294,8 @@ fn run_macos_command(cmd: Command) -> Result<()> {
                 };
                 rt.block_on(async move {
                     let link = Link::open(&target).await?;
+                    let mut opts = opts;
+                    opts.allow_clipboard = link.paired;
                     let res = run_client_session(&link.endpoint, link.conn.clone(), sink, opts).await;
                     link.close().await;
                     res

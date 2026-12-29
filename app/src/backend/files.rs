@@ -126,22 +126,20 @@ impl Backend {
 
     /// 列出本机的目录。
     pub fn local_list(&self, path: String) -> impl Future<Output = link::Reply<file_transfer::fs::Tree>> + use<> {
-        link::local(self.rt.handle(), move || file_transfer::fs::listing(&file_transfer::fs::abs_path(&path)?))
+        link::local_list(self.rt.handle(), path)
     }
 
     /// 在本机新建文件夹，返回它的路径。
     pub fn local_mkdir(&self, parent: String, name: String) -> impl Future<Output = link::Reply<String>> + use<> {
-        link::local(self.rt.handle(), move || {
-            file_transfer::fs::mkdir(&file_transfer::fs::abs_path(&parent)?, &name).map(|p| p.to_string_lossy().into_owned())
-        })
+        link::local_mkdir(self.rt.handle(), parent, name)
     }
 
     pub fn local_rename(&self, dir: String, name: String, to: String) -> impl Future<Output = link::Reply<()>> + Send + use<> {
-        link::local(self.rt.handle(), move || file_transfer::fs::rename(&file_transfer::fs::abs_path(&dir)?, &name, &to))
+        link::local_rename(self.rt.handle(), dir, name, to)
     }
 
     /// 永久删除本机的文件和文件夹。
     pub fn local_remove(&self, dir: String, names: Vec<String>) -> impl Future<Output = link::Reply<file_transfer::Outcome>> + Send + use<> {
-        link::local(self.rt.handle(), move || Ok(file_transfer::fs::remove(&file_transfer::fs::abs_path(&dir)?, &names)))
+        link::local_remove(self.rt.handle(), dir, names)
     }
 }

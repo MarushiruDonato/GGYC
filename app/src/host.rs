@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     backend::HostStatus,
-    state::{HostConfig, TempCodeRotation},
+    state::HostConfig,
 };
 
 mod paired;
@@ -181,7 +181,6 @@ pub(crate) struct Accepted {
 
 const MAX_PENDING_LAN: usize = 8;
 const LAN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const LAN_VERDICT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(3);
 
 pub(crate) type AcceptFuture = BoxFuture<Result<Option<Accepted>>>;
@@ -350,7 +349,8 @@ async fn serve(
     let mut lan_pending = JoinSet::<Option<Accepted>>::new();
     let mut temp_wait: Option<AcceptFuture> = None;
     let mut retry_temp = tokio::time::Instant::now();
-    let mut refresh = tokio::time::interval(Duration::from_secs(600));
+    // 临时连接码到期最多晚这么久才换
+    let mut refresh = tokio::time::interval(Duration::from_secs(60));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut gpu_check = tokio::time::interval(Duration::from_secs(10));
     gpu_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -366,7 +366,8 @@ async fn serve(
             if attempts.as_ref().is_none_or(|a| a.code() != &code) {
                 temp_wait = None;
                 binding_temp = None;
-                if let Some(ep) = temp.take() { close_endpoint(ep).await; }
+                // 关端点要等对方确认，放到后台，主循环不停
+                if let Some(ep) = temp.take() { tokio::spawn(close_endpoint(ep)); }
                 attempts = Some(Arc::new(peerlink::tunnel::TempAttempts::new(code.clone())));
                 retry_temp = tokio::time::Instant::now();
             }
@@ -465,7 +466,7 @@ async fn serve(
                 match res {
                     Ok(candidate) => candidate,
                     Err(err) => {
-                        if let Some(ep) = temp.take() { close_endpoint(ep).await; }
+                        if let Some(ep) = temp.take() { tokio::spawn(close_endpoint(ep)); }
                         if err.is::<peerlink::tunnel::TempCodeExhausted>() {
                             hooks.rotate_temp_code();
                         } else {
@@ -526,8 +527,8 @@ async fn serve(
             temp_wait = None;
             p2p.cancel_negotiation();
         }
-        // 设置为“每次连接后换”时，用过的临时连接码马上作废：会话进行中别人也能连进来，不能再用同一个码
-        if accepted.via_temp_code && hooks.config().temp_code_rotation == TempCodeRotation::EachSession {
+        // 设置为“每次连接后换”或关掉了确认时，用过的临时连接码马上作废：会话进行中别人也能连进来，不能再用同一个码
+        if accepted.via_temp_code && hooks.config().retires_temp_code_after_use() {
             hooks.rotate_temp_code();
         }
         let config = hooks.config();
@@ -812,12 +813,11 @@ async fn admit_lan(
             conn.close(1u32.into(), b"not paired");
             return None;
         };
-        let supported = files.supported();
-        match hs.finish(supported, if supported { "" } else { "这台电脑暂不支持传文件" }).await {
-            Ok(()) if supported => files.serve(conn, device, None),
-            _ => {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                conn.close(1u32.into(), b"refused");
+        match hs.finish(true, "").await {
+            Ok(()) => files.serve(conn, device, None),
+            Err(err) => {
+                diag::warn!("host: LAN handshake with {addr} failed: {err:#}");
+                conn.close(1u32.into(), b"handshake failed");
             }
         }
         return None;
@@ -825,12 +825,12 @@ async fn admit_lan(
     // 本机不能再接入（比如名额满了）：不弹窗，直接带原因拒绝
     if let Err(reason) = hooks.may_accept().and_then(|()| slots.check(device)) {
         diag::warn!("host: LAN connection from {addr} refused: {reason}");
-        let _ = tokio::time::timeout(LAN_VERDICT_TIMEOUT, hs.finish(false, &reason)).await;
+        let _ = hs.finish(false, &reason).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         conn.close(1u32.into(), b"refused");
         return None;
     }
-    let (ok, reason, label, paired, peer_id) = match &hs.peer {
+    let (mut ok, mut reason, label, paired, peer_id) = match &hs.peer {
         LanPeer::Paired(device) => (true, String::new(), format!("{}（{addr}）", device.name), true, Some(device.id)),
         LanPeer::Unpaired { .. } if stream_proto::quic::paired_lan_only(&conn) => {
             conn.close(1u32.into(), b"not paired");
@@ -844,18 +844,25 @@ async fn admit_lan(
                 UnpairedLan::Ask => match confirm_gate.try_acquire() {
                     Err(_) => (false, "对方电脑正在处理另一个连接请求，请稍后再试".into(), label, false, None),
                     Ok(_permit) => {
-                        let allowed = hooks.ask_allow(label.clone()).await;
+                        // 对方等不及断开了就撤掉弹窗，免得它一直挡着别人
+                        let allowed = tokio::select! {
+                            allowed = hooks.ask_allow(label.clone()) => allowed,
+                            _ = conn.closed() => {
+                                diag::log!("host: {addr} hung up before the prompt was answered");
+                                return None;
+                            }
+                        };
                         (allowed, if allowed { String::new() } else { "对方电脑上的人没有允许".into() }, label, false, None)
                     }
                 },
             }
         }
     };
+    // 等用户点“允许”期间可能已经不能接入了：走下面的拒绝，让答复送到
+    if ok && let Err(why) = hooks.may_accept() {
+        (ok, reason) = (false, why);
+    }
     if ok {
-        if let Err(reason) = hooks.may_accept() {
-            let _ = hs.finish(false, &reason).await;
-            return None;
-        }
         if let Err(err) = hs.finish(true, "").await {
             diag::warn!("host: LAN handshake with {addr} failed: {err:#}");
             conn.close(1u32.into(), b"handshake failed");
@@ -864,7 +871,7 @@ async fn admit_lan(
         return open_control(conn, label, None, false, paired, peer_id).await;
     }
     diag::warn!("host: LAN connection from {addr} refused: {reason}");
-    let _ = tokio::time::timeout(LAN_VERDICT_TIMEOUT, hs.finish(false, &reason)).await;
+    let _ = hs.finish(false, &reason).await;
     // 让答复先送到对方再断开
     tokio::time::sleep(Duration::from_millis(300)).await;
     conn.close(1u32.into(), b"refused");

@@ -36,7 +36,7 @@ impl Reuse {
                 let paired = matches!(this.store.find_by_id(id), Ok(Some(d)) if d.paired_at_ns == paired_at);
                 paired && match purpose {
                     Use::Stream => this.slots.check(Some(id)).is_ok(),
-                    Use::Files => this.files.supported() && !this.slots.testing(),
+                    Use::Files => !this.slots.testing(),
                 }
             }
         };
@@ -171,9 +171,7 @@ impl PairedHost {
                         }
                     };
                     if request.is_files() {
-                        if !self.files.supported() {
-                            request.refuse("failed: 这台电脑暂不支持传文件");
-                        } else if self.file_punching.len() >= MAX_FILE_PUNCHES {
+                        if self.file_punching.len() >= MAX_FILE_PUNCHES {
                             request.refuse("busy");
                         } else {
                             let (files, reuse) = (self.files.clone(), self.reuse.clone());
@@ -204,5 +202,29 @@ impl PairedHost {
     pub fn cancel_negotiation(&mut self) {
         self.negotiating = JoinSet::new();
         self.punching.clear();
+        self.file_punching = JoinSet::new();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_link_test_also_drops_file_punches() {
+        let dir = std::env::temp_dir().join(format!("ggyc-paired-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::at(dir.clone()).unwrap();
+        let slots = Arc::new(Slots::new(String::new()));
+        let files = FileHost::new(store.clone(), Default::default(), CancellationToken::new(), || stream_proto::courtesy::Mode::Free);
+        let sink: Sink = Arc::new(|_| {});
+        let mut p2p = PairedHost::new(store, sink, slots, files, || Box::pin(std::future::pending()));
+        let (mut tx, rx) = tokio::sync::oneshot::channel::<()>();
+        p2p.file_punching.spawn(async move {
+            let _ = rx.await;
+        });
+        p2p.cancel_negotiation();
+        assert!(tokio::time::timeout(Duration::from_secs(2), tx.closed()).await.is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -239,28 +239,17 @@ impl SessionLease {
     fn open_or_create(name: &str) -> (Option<std::os::windows::io::OwnedHandle>, bool) {
         use std::os::windows::io::FromRawHandle;
         use windows_sys::Win32::{
-            Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LocalFree},
-            Security::{
-                Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
-                SECURITY_ATTRIBUTES,
-            },
+            Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
             System::Threading::{CreateMutexExW, SYNCHRONIZATION_SYNCHRONIZE},
         };
         let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
         // 服务以 SYSTEM 运行、界面是普通用户。只放开“持有句柄”的权限，谁先创建都能让另一边也占住它。
-        let sddl = wide("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100000;;;AU)");
+        let descriptor = crate::service::Descriptor::parse("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100000;;;AU)").ok();
+        let sa = descriptor.as_ref().map(crate::service::Descriptor::attributes);
         unsafe {
-            let mut sa = SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: std::ptr::null_mut(),
-                bInheritHandle: 0,
-            };
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(), SDDL_REVISION_1, &mut sa.lpSecurityDescriptor, std::ptr::null_mut(),
-            );
-            let handle = CreateMutexExW(&sa, wide(name).as_ptr(), 0, SYNCHRONIZATION_SYNCHRONIZE);
+            let sa = sa.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+            let handle = CreateMutexExW(sa, wide(name).as_ptr(), 0, SYNCHRONIZATION_SYNCHRONIZE);
             let created = !handle.is_null() && GetLastError() != ERROR_ALREADY_EXISTS;
-            LocalFree(sa.lpSecurityDescriptor);
             let handle = (!handle.is_null()).then(|| std::os::windows::io::OwnedHandle::from_raw_handle(handle));
             (handle, created)
         }

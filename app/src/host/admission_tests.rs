@@ -11,6 +11,10 @@ struct Hooks {
     /// 现在不接受看屏幕，见 [`HostHooks::may_accept`]
     closed: AtomicBool,
     signal: std::sync::OnceLock<iroh::Endpoint>,
+    /// 弹窗一直没人点；弹窗被撤掉时发出通知
+    prompt_waits: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// 点“允许”时本机已经不能接入了
+    closes_on_prompt: AtomicBool,
 }
 
 impl Hooks {
@@ -20,7 +24,7 @@ impl Hooks {
             "ggyc-accept-{}-{}-{}", std::process::id(), now_unix_secs(), NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&dir).unwrap();
-        Arc::new(Self { store: Store::at(dir).unwrap(), prompts: AtomicUsize::new(0), status: Mutex::new(HostStatus::Off), locked, closed: AtomicBool::new(false), signal: Default::default() })
+        Arc::new(Self { store: Store::at(dir).unwrap(), prompts: AtomicUsize::new(0), status: Mutex::new(HostStatus::Off), locked, closed: AtomicBool::new(false), signal: Default::default(), prompt_waits: Default::default(), closes_on_prompt: Default::default() })
     }
 }
 
@@ -49,7 +53,17 @@ impl HostHooks for Hooks {
     fn unpaired_may_stay(&self) -> bool { !self.locked }
     fn ask_allow(&self, _: String) -> BoxFuture<bool> {
         self.prompts.fetch_add(1, Ordering::Relaxed);
-        Box::pin(async { true })
+        if self.closes_on_prompt.load(Ordering::Relaxed) {
+            self.closed.store(true, Ordering::Relaxed);
+        }
+        match self.prompt_waits.lock().unwrap().take() {
+            // 发送端随这个 future 一起丢掉，接收端据此知道弹窗撤了
+            Some(dismissed) => Box::pin(async move {
+                let _dismissed = dismissed;
+                std::future::pending().await
+            }),
+            None => Box::pin(async { true }),
+        }
     }
     fn temp_enabled(&self) -> bool { false }
     fn discovery_enabled(&self) -> bool { false }
@@ -183,6 +197,81 @@ async fn cli_unpaired_requires_opt_in_and_probe_checks_protocol() {
     assert_eq!(admission(false, 1, false, Some(false), PROTOCOL_VERSION).await, (false, false, 0));
     assert_eq!(admission(false, 1, false, Some(true), PROTOCOL_VERSION).await, (true, true, 0));
     assert_eq!(admission(false, 1, true, Some(false), PROTOCOL_VERSION + 1).await, (true, false, 0));
+}
+
+/// 没配对的控制端连局域网：返回被控端任务和控制端这边的连接。
+async fn unpaired_lan(hooks: &Arc<Hooks>, lease: &str) -> (tokio::task::JoinHandle<bool>, quinn::Endpoint, quinn::Connection) {
+    let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = server.local_addr();
+    let (hooks, slots) = (hooks.clone(), Arc::new(Slots::new(test_lease(hooks, lease))));
+    let host = tokio::spawn(async move {
+        let incoming = server.accept().await.unwrap();
+        let admitted = admit_lan(hooks.clone(), slots, file_host(&hooks), Arc::new(Semaphore::new(1)), incoming).await;
+        admitted.is_some()
+    });
+    let (endpoint, conn) = connect_lan(addr).await.unwrap();
+    (host, endpoint, conn)
+}
+
+#[tokio::test]
+async fn a_controller_that_hangs_up_takes_the_prompt_with_it() {
+    let (hooks, client) = (Hooks::new(false), Hooks::new(false));
+    let (dismissed, gone) = tokio::sync::oneshot::channel();
+    *hooks.prompt_waits.lock().unwrap() = Some(dismissed);
+    let (host, _endpoint, conn) = unpaired_lan(&hooks, "Hangup").await;
+    let key = client.store.secret_key().unwrap();
+    let proving = tokio::spawn({
+        let conn = conn.clone();
+        async move { peerlink::lan_auth::prove(&conn, &key, "client").await.map(|_| ()) }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hooks.prompts.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    conn.close(0u32.into(), b"cancelled");
+    assert!(tokio::time::timeout(Duration::from_secs(5), gone).await.is_ok(), "弹窗还留着");
+    assert!(!tokio::time::timeout(Duration::from_secs(5), host).await.unwrap().unwrap());
+    assert!(proving.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn a_refusal_after_allow_still_tells_the_controller_why() {
+    for round in 0..5 {
+        let (hooks, client) = (Hooks::new(false), Hooks::new(false));
+        hooks.closes_on_prompt.store(true, Ordering::Relaxed);
+        let (host, _endpoint, conn) = unpaired_lan(&hooks, "Refusal").await;
+        let proved = peerlink::lan_auth::prove(&conn, &client.store.secret_key().unwrap(), "client").await;
+        let err = proved.expect_err("must be refused");
+        assert_eq!(format!("{err:#}"), "closed", "round {round}");
+        assert!(!host.await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn cli_tells_an_unpaired_controller_to_pair_before_sending_files() {
+    let (hooks, client) = (Hooks::new(false), Hooks::new(false));
+    let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = server.local_addr();
+    let id = hooks.store.secret_key().unwrap().public().to_string();
+    let host = async {
+        let incoming = server.accept().await.unwrap();
+        crate::cli_admit_lan(incoming, true, hooks.store.clone(), file_host(&hooks)).await
+    };
+    let controller = async {
+        let found = [stream_proto::discovery::FoundHost {
+            name: "host".into(), device_id: id.clone(), addrs: vec![addr], platform: String::new(),
+        }];
+        let hint = stream_proto::discovery::LanHint::find(&found, &id, Instant::now());
+        let (_endpoint, conn) = stream_proto::discovery::connect_files_candidate(&id, hint).await.unwrap();
+        peerlink::lan_auth::prove(&conn, &client.store.secret_key().unwrap(), "client").await.map(|_| ())
+    };
+    let (admitted, proved) = tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(host, controller) }).await.unwrap();
+    assert!(admitted.is_none());
+    let err = format!("{:#}", proved.expect_err("must be refused"));
+    assert!(err.contains("配对"), "{err}");
 }
 
 #[tokio::test]

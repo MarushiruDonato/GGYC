@@ -70,6 +70,8 @@ zh.DeleteDataHint=删除后，这台电脑再装上 GG远程就是一台新设�
 zh.DeleteMachineData=仅删除 GG远程 系统服务的设备身份与配对记录
 zh.KeepOtherUserHint=当前提权账户与桌面用户不同或无法核对。将保留所有用户的设置和开机自启项。
 zh.StopFailed=无法确认 GG远程 已正常停止，请稍后重试。为保护服务和正在运行的程序，已取消本次操作。
+zh.InstallingService=正在安装系统服务…
+zh.ServiceFailed=系统服务没有装上：开机未登录、锁屏时远程连不进来。请重启电脑后重新运行安装包。
 zh.UninstallButton=卸载
 zh.CancelButton=取消
 
@@ -91,8 +93,6 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{
 ; 登记“以管理员权限启动”的计划任务：程序普通权限启动时经它换成管理员进程（不弹 UAC），
 ; 否则远程时任务管理器这类管理员窗口收不到键鼠
 Filename: "{app}\{#AppExe}"; Parameters: "elevation-task install"; Flags: runhidden; StatusMsg: "正在设置启动方式…"
-; 注册并启动系统服务（已经装过就更新）
-Filename: "{app}\{#AppExe}"; Parameters: "service install"; Flags: runhidden; StatusMsg: "正在安装系统服务…"
 ; 用当前登录用户的身份启动，不要继承安装程序的管理员权限（程序自己会经计划任务换成管理员进程）
 ; 升级前程序开着的话装完已经自动重启了（见 CurStepChanged），就不再给这个勾选项
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent unchecked runasoriginaluser; Check: OfferLaunchApp
@@ -118,6 +118,8 @@ function ControlService(Service: THandle; Control: LongWord; var Status: TServic
   external 'ControlService@advapi32.dll stdcall';
 function CloseServiceHandle(Handle: THandle): Boolean;
   external 'CloseServiceHandle@advapi32.dll stdcall';
+function StartService(Service: THandle; ArgCount, Args: LongWord): Boolean;
+  external 'StartServiceW@advapi32.dll stdcall';
 function GetShellWindow: HWND;
   external 'GetShellWindow@user32.dll stdcall';
 function GetWindowThreadProcessId(Window: HWND; var Pid: LongWord): LongWord;
@@ -127,6 +129,8 @@ function GetCurrentProcessId: LongWord;
 
 var
   DeleteUserData, SameUser, AppWasRunning: Boolean;
+  { 服务是安装或卸载程序停下的：中途中止时要重新启动，否则重启电脑前远程连不进来 }
+  ServiceStopped: Boolean;
 
 { 直接检查 SCM 数字状态，不依赖系统语言。停止超时或权限不足时中止，
   绝不强杀服务，避免 SCM 在升级途中自动重启它。 }
@@ -162,9 +166,31 @@ begin
           if not ControlService(Service, 1, Status) then
             if DLLGetLastError <> 1062 then exit;
           Sent := True;
+          ServiceStopped := True;
         end;
         Sleep(250);
       end;
+    finally
+      CloseServiceHandle(Service);
+    end;
+  finally
+    CloseServiceHandle(Manager);
+  end;
+end;
+
+{ 服务已经删掉、或者已经在运行时什么都不会发生 }
+procedure RestartStoppedService;
+var
+  Manager, Service: THandle;
+begin
+  if not ServiceStopped then exit;
+  Manager := OpenSCManager(0, 0, 1); { SC_MANAGER_CONNECT }
+  if Manager = 0 then exit;
+  try
+    Service := OpenService(Manager, 'GGYC', $10); { SERVICE_START }
+    if Service = 0 then exit;
+    try
+      if not StartService(Service, 0, 0) then Log('service start: ' + SysErrorMessage(DLLGetLastError));
     finally
       CloseServiceHandle(Service);
     end;
@@ -283,6 +309,7 @@ begin
   if not StopRunningApp then
   begin
     Result := CustomMessage('StopFailed');
+    RestartStoppedService;
     { 自动更新时程序已经自己退出了：装不了就把旧版本重新打开 }
     if LaunchRequested and FileExists(ExpandConstant('{app}\{#AppExe}')) then LaunchApp('');
   end;
@@ -294,14 +321,41 @@ begin
   Result := not AppWasRunning and not LaunchRequested;
 end;
 
-{ 文件、防火墙、计划任务、系统服务都弄好以后（[Run] 里非 postinstall 的项已经跑完），
-  把升级前开着的程序重新拉起来。静默安装也照做；用当前登录用户的身份启动，--tray 只放托盘图标不弹窗口。
+{ 注册并启动系统服务（已经装过就更新）。不放在 [Run] 里：那里拿不到退出码，失败了也显示安装成功 }
+procedure InstallService;
+var
+  ResultCode: Integer;
+begin
+  WizardForm.StatusLabel.Caption := CustomMessage('InstallingService');
+  if not Exec(ExpandConstant('{app}\{#AppExe}'), 'service install', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+    or (ResultCode <> 0) then
+  begin
+    Log('service install failed: ' + IntToStr(ResultCode));
+    SuppressibleMsgBox(CustomMessage('ServiceFailed'), mbError, MB_OK, IDOK);
+  end;
+end;
+
+{ 文件、防火墙、计划任务弄好以后（[Run] 里非 postinstall 的项已经跑完），装系统服务，
+  再把升级前开着的程序重新拉起来。静默安装也照做；用当前登录用户的身份启动，--tray 只放托盘图标不弹窗口。
   程序内自动更新（/LaunchApp=1）时程序已经自己退出了，装完直接打开窗口。 }
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep <> ssPostInstall then exit;
+  InstallService;
   if LaunchRequested then LaunchApp('')
   else if AppWasRunning then LaunchApp('--tray');
+end;
+
+{ 安装结束时（包括出错、取消）都会调用 }
+procedure DeinitializeSetup;
+begin
+  RestartStoppedService;
+end;
+
+{ 卸载结束时（包括取消）都会调用 }
+procedure DeinitializeUninstall;
+begin
+  RestartStoppedService;
 end;
 
 { 卸载前弹一个确认框，带“删除本机数据”的勾选项（默认不勾） }
@@ -317,7 +371,11 @@ begin
   if UninstallSilent then
   begin
     Result := StopRunningApp;
-    if not Result then Log(CustomMessage('StopFailed'));
+    if not Result then
+    begin
+      Log(CustomMessage('StopFailed'));
+      RestartStoppedService;
+    end;
     exit;
   end;
 
@@ -382,7 +440,11 @@ begin
   if Result then
   begin
     Result := StopRunningApp;
-    if not Result then MsgBox(CustomMessage('StopFailed'), mbError, MB_OK);
+    if not Result then
+    begin
+      RestartStoppedService;
+      MsgBox(CustomMessage('StopFailed'), mbError, MB_OK);
+    end;
   end;
 end;
 

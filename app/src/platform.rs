@@ -2,12 +2,13 @@
 
 use std::path::Path;
 
-use anyhow::Result;
 
 #[cfg(target_os = "windows")]
 mod imp {
     use std::{
-        path::Path,
+        ffi::OsString,
+        os::windows::ffi::OsStringExt,
+        path::{Path, PathBuf},
         ptr::{null, null_mut},
         sync::{
             Arc, Mutex,
@@ -19,8 +20,10 @@ mod imp {
     use anyhow::{Context, Result, bail};
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Storage::FileSystem::GetFinalPathNameByHandleW,
         System::{
             LibraryLoader::GetModuleHandleW,
+            SystemInformation::GetSystemWindowsDirectoryW,
             Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
             Registry::{
                 HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
@@ -177,24 +180,31 @@ mod imp {
         use std::os::windows::ffi::OsStrExt;
         let file: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
         let shown = path.display().to_string();
-        let _ = std::thread::Builder::new().name("ggyc-shell-open".into()).spawn(move || unsafe {
-            use windows_sys::Win32::{
-                System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
-                UI::Shell::ShellExecuteW,
-            };
-            let com = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
-            let verb = wide("open");
-            let result = ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL);
+        let _ = std::thread::Builder::new().name("ggyc-shell-open".into()).spawn(move || {
+            let result = shell_execute(&file, null());
             // 返回值大于 32 表示成功
-            if (result as isize) <= 32 {
-                diag::warn!("platform: opening {shown} failed (ShellExecute returned {})", result as isize);
+            if result <= 32 {
+                diag::warn!("platform: opening {shown} failed (ShellExecute returned {result})");
             } else {
                 diag::log!("platform: opened {shown}");
             }
+        });
+    }
+
+    fn shell_execute(file: &[u16], args: *const u16) -> isize {
+        use windows_sys::Win32::{
+            System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
+            UI::Shell::ShellExecuteW,
+        };
+        let verb = wide("open");
+        unsafe {
+            let com = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+            let result = ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), args, null(), SW_SHOWNORMAL);
             if com >= 0 {
                 CoUninitialize();
             }
-        });
+            result as isize
+        }
     }
 
     /// 在资源管理器里打开所在的文件夹并选中这个文件或文件夹。会阻塞，放到后台线程调用；不存在时返回 `false`。
@@ -235,24 +245,15 @@ mod imp {
     }
 
     /// 带参数运行安装包，等到它真正启动（或用户在 UAC 确认框里点了“否”）才返回。
-    /// 安装包的清单要求管理员权限，`ShellExecute` 会弹 UAC；`CreateProcess` 做不到这一点。
+    /// 安装包的清单要求管理员权限：界面没提权时 `ShellExecute` 会弹 UAC（`CreateProcess` 做不到这一点），
+    /// 已经是管理员权限时直接启动、不弹。
     pub fn run_installer(exe: &Path, params: &str) -> anyhow::Result<()> {
         use std::os::windows::ffi::OsStrExt;
         let file: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
         let args = wide(params);
-        let worker = std::thread::Builder::new().name("ggyc-run-installer".into()).spawn(move || unsafe {
-            use windows_sys::Win32::{
-                System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
-                UI::Shell::ShellExecuteW,
-            };
-            let com = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
-            let verb = wide("open");
-            let result = ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL);
-            if com >= 0 {
-                CoUninitialize();
-            }
-            result as isize
-        })?;
+        let worker = std::thread::Builder::new()
+            .name("ggyc-run-installer".into())
+            .spawn(move || shell_execute(&file, args.as_ptr()))?;
         let result = worker.join().map_err(|_| anyhow::anyhow!("启动安装程序的线程异常退出"))?;
         // 返回值大于 32 表示成功；SE_ERR_ACCESSDENIED(5) 通常是 UAC 被拒绝
         match result {
@@ -557,7 +558,7 @@ mod imp {
         }
         // 任务 XML 决定以最高权限运行什么程序，不能放在普通权限进程能改的地方（比如 %TEMP%），
         // 否则在写完到 schtasks 读取之间可以被换掉。放到只有管理员和 SYSTEM 能写的新建目录里。
-        let dir = PrivateDir::create().context("创建临时目录失败")?;
+        let dir = PrivateDir { path: create_admin_dir("ggyc-").context("创建临时目录失败")? };
         let path = dir.path.join("task.xml");
         {
             use std::io::Write;
@@ -579,96 +580,82 @@ mod imp {
         }
     }
 
-    /// 只有 SYSTEM 和管理员组能访问的临时目录（不继承上级权限），用完连同里面的文件一起删掉。
+    /// Windows 目录下的 Temp。不看环境变量：经计划任务提权的进程里，`SystemRoot` 能被同一账号改掉。
+    pub fn system_temp_dir() -> Result<PathBuf> {
+        let mut buf = [0u16; 260];
+        let n = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 || n >= buf.len() {
+            bail!("取不到 Windows 目录");
+        }
+        Ok(PathBuf::from(OsString::from_wide(&buf[..n])).join("Temp"))
+    }
+
+    /// 建一个只有 SYSTEM 和管理员组能访问的新目录（要已经提权），名字是 `prefix` 加随机数。
     ///
     /// 建在 `%SystemRoot%\Temp` 下：普通用户在那里能新建东西，但删不了、改不了名别人的目录；
     /// 放在用户自己的 %TEMP% 下的话，即使目录本身锁住了，同一账号的普通权限进程也能把整个目录改名换掉。
     /// 目录名随机，已经存在（被人抢先占了）就换一个名字，不复用。
-    struct PrivateDir {
-        path: std::path::PathBuf,
+    pub fn create_admin_dir(prefix: &str) -> Result<PathBuf> {
+        use std::hash::{BuildHasher, Hasher};
+        let parent = system_temp_dir()?;
+        for _ in 0..16 {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u32(std::process::id());
+            h.write_u128(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or_default(),
+            );
+            let path = parent.join(format!("{prefix}{:016x}", h.finish()));
+            match crate::service::create_private_dir(&path) {
+                Ok(()) => return Ok(path),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err).with_context(|| format!("创建 {} 失败", path.display())),
+            }
+        }
+        bail!("创建临时目录失败：随机名字一直冲突")
     }
 
-    impl PrivateDir {
-        fn create() -> Result<Self> {
-            use std::hash::{BuildHasher, Hasher};
-            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-            let parent = std::path::Path::new(&root).join("Temp");
-            for _ in 0..16 {
-                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-                h.write_u32(std::process::id());
-                h.write_u128(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos())
-                        .unwrap_or_default(),
-                );
-                let path = parent.join(format!("ggyc-{:016x}", h.finish()));
-                match std::fs::create_dir(&path) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(err) => return Err(err).with_context(|| format!("创建 {} 失败", path.display())),
-                }
-                let dir = Self { path };
-                // 刚建好时继承了上级的权限（普通用户能往里加文件），锁住以后才往里写
-                lock_down_dir(&dir.path)?;
-                return Ok(dir);
-            }
-            bail!("创建临时目录失败：随机名字一直冲突")
+    /// 打开着的文件现在的真实路径（不经过任何链接）。
+    pub fn final_path(file: &std::fs::File) -> Result<PathBuf> {
+        use std::os::windows::io::AsRawHandle;
+        let mut buf = vec![0u16; 32768];
+        let n = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+        if n == 0 || n >= buf.len() {
+            bail!("取不到文件路径：{}", std::io::Error::last_os_error());
         }
+        Ok(plain_path(&String::from_utf16_lossy(&buf[..n])).into())
+    }
+
+    /// `ShellExecute` 不认 `\\?\C:\...` 和 `\\?\UNC\服务器\...` 这种写法，换成普通的。
+    fn plain_path(path: &str) -> String {
+        match path.strip_prefix(r"\\?\") {
+            Some(rest) => rest.strip_prefix("UNC\\").map_or_else(|| rest.into(), |share| format!(r"\\{share}")),
+            None => path.into(),
+        }
+    }
+
+    #[test]
+    fn long_path_prefixes_are_removed() {
+        for (long, plain) in [
+            (r"\\?\C:\下载\a.exe", r"C:\下载\a.exe"),
+            (r"\\?\UNC\nas\home\a.exe", r"\\nas\home\a.exe"),
+            (r"D:\a.exe", r"D:\a.exe"),
+        ] {
+            assert_eq!(plain_path(long), plain);
+        }
+    }
+
+    /// 用完连同里面的文件一起删掉的 [`create_admin_dir`]。
+    struct PrivateDir {
+        path: PathBuf,
     }
 
     impl Drop for PrivateDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
-    }
-
-    /// 把目录的访问权限换成只有 SYSTEM 和管理员组（完全控制，子项继承），不再继承上级目录的权限。
-    fn lock_down_dir(path: &Path) -> Result<()> {
-        use windows_sys::Win32::{
-            Foundation::LocalFree,
-            Security::{
-                ACL, Authorization::{
-                    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
-                    SetNamedSecurityInfoW,
-                },
-                DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
-                PSECURITY_DESCRIPTOR,
-            },
-        };
-        let sddl = wide("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
-        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut())
-        };
-        if ok == 0 || sd.is_null() {
-            bail!("生成目录权限失败");
-        }
-        let mut present = 0;
-        let mut defaulted = 0;
-        let mut dacl: *mut ACL = null_mut();
-        let ok = unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
-        let status = if ok == 0 || present == 0 {
-            u32::MAX
-        } else {
-            let p = wide(&path.to_string_lossy());
-            unsafe {
-                SetNamedSecurityInfoW(
-                    p.as_ptr(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    null_mut(),
-                    null_mut(),
-                    dacl,
-                    null(),
-                )
-            }
-        };
-        unsafe { LocalFree(sd) };
-        if status != 0 {
-            bail!("设置目录权限失败（错误码 {status}）");
-        }
-        Ok(())
     }
 
     const ID_TRAY_SHOW: usize = 1001;
@@ -921,7 +908,7 @@ mod imp {
     pub fn open_directory(path: &Path) {
         let _ = std::fs::create_dir_all(path);
         #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(path).spawn();
+        super::spawn_reaped(std::process::Command::new("open").arg(path));
     }
 
     pub fn claim_single_instance(_data_dir: &Path, _activate: bool) -> bool {
@@ -984,62 +971,29 @@ pub fn hide_own_console() {
     }
 }
 
-pub fn set_auto_start(enabled: bool) -> Result<()> {
-    imp::set_auto_start(enabled)
-}
-
-pub fn set_prevent_sleep(enabled: bool) {
-    imp::set_prevent_sleep(enabled)
-}
-
-pub fn open_directory(path: &Path) {
-    imp::open_directory(path)
-}
-
+pub use imp::{
+    claim_single_instance, open_directory, put_tray_marker, relaunch_elevated, set_auto_start, set_elevated_task,
+    set_prevent_sleep, take_tray_marker, upgrade_auto_start,
+};
 #[cfg(target_os = "windows")]
-pub fn reveal(path: &Path) -> bool {
-    imp::reveal(path)
-}
+pub use imp::{reveal, run_installer};
 
 #[cfg(target_os = "macos")]
 pub fn reveal(path: &Path) -> bool {
     if !path.exists() {
         return false;
     }
-    std::process::Command::new("open").arg("-R").arg(path).spawn().is_ok()
+    spawn_reaped(std::process::Command::new("open").arg("-R").arg(path)).is_some()
 }
 
-/// 同一个数据目录只允许一个主程序（比如按住 Shift 点任务栏图标会再启动一个）。
-/// 已经有一个在运行时返回 false，调用方应直接退出；`activate` 时顺便把它的主窗口叫到前台
-/// （开机自启时不叫，免得弹窗）。
-pub fn claim_single_instance(data_dir: &Path, activate: bool) -> bool {
-    imp::claim_single_instance(data_dir, activate)
-}
-
-/// 旧版本写的开机自启项不带 `--tray`，启动时补上（只改指向本程序的那一项）。
-pub fn upgrade_auto_start() {
-    imp::upgrade_auto_start()
-}
-
-/// 开机自启的进程经计划任务换成管理员进程前留标记，让新进程也只进托盘。
-pub fn put_tray_marker(data_dir: &Path) {
-    imp::put_tray_marker(data_dir)
-}
-
-/// 取走（并删掉）进托盘的标记；有且是 1 分钟内放的才返回 true。
-pub fn take_tray_marker(data_dir: &Path) -> bool {
-    imp::take_tray_marker(data_dir)
-}
-
-/// Windows：普通权限启动时，经安装包登记的计划任务改以管理员权限启动（不弹 UAC），
-/// 这样远程时才能操作任务管理器等管理员窗口。返回 true 表示已交给新进程，调用方应直接退出。
-pub fn relaunch_elevated() -> bool {
-    imp::relaunch_elevated()
-}
-
-/// 登记或删除“以管理员权限启动”的计划任务（安装、卸载时调用）。
-pub fn set_elevated_task(install: bool) -> Result<()> {
-    imp::set_elevated_task(install)
+/// 启动后不关心结果的辅助进程，返回进程号。要有人等它结束，否则一直留到本程序退出。
+#[cfg(target_os = "macos")]
+fn spawn_reaped(command: &mut std::process::Command) -> Option<u32> {
+    let mut child = command.spawn().ok()?;
+    let pid = child.id();
+    // 线程起不来时只是不回收
+    let _ = std::thread::Builder::new().name("ggyc-reap".into()).spawn(move || child.wait());
+    Some(pid)
 }
 
 /// 主窗口的句柄，启动时记下，藏到托盘和恢复时用。
@@ -1144,15 +1098,27 @@ pub fn open_file(path: &Path) {
     #[cfg(target_os = "windows")]
     imp::shell_open(path);
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(path).spawn();
+    spawn_reaped(std::process::Command::new("open").arg(path));
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = path;
 }
 
-/// 带参数运行安装包（会弹 UAC），见 `imp::run_installer`。
 #[cfg(target_os = "windows")]
-pub fn run_installer(exe: &Path, params: &str) -> anyhow::Result<()> {
-    imp::run_installer(exe, params)
+pub use imp::{create_admin_dir, final_path, system_temp_dir};
+
+/// 窗口程序启动失败时弹系统消息框：它没有命令行窗口，只写日志的话用户看到的是双击没反应。
+pub fn show_startup_error(err: &anyhow::Error) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+        let (text, title) = (wide(&format!("GG远程启动失败。\n\n{err:#}")), wide("GG远程"));
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND)
+        };
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = err;
 }
 
 /// 用默认浏览器打开网址。
@@ -1172,6 +1138,24 @@ pub fn third_party_notices_path() -> Option<std::path::PathBuf> {
     }
     let in_repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(NAME);
     beside_exe.into_iter().chain(std::iter::once(in_repo)).find(|p| p.is_file())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn finished_helper_processes_are_reaped() {
+        let pid = super::spawn_reaped(&mut Command::new("/usr/bin/true")).unwrap().to_string();
+        // 已结束但没人等的进程，ps 仍然列得出来
+        let listed = || Command::new("/bin/ps").args(["-p", &pid]).output().unwrap().status.success();
+        let start = Instant::now();
+        while listed() {
+            assert!(start.elapsed() < Duration::from_secs(5), "进程 {pid} 一直没被回收");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "windows"))]

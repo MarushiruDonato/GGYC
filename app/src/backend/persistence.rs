@@ -63,7 +63,9 @@ mod tests {
         drop(writer);
         let path = UiState::file_path(&dir);
         std::fs::write(&path, b"{broken").unwrap();
-        assert!(UiState::load(&dir).is_err());
+        // 启动失败的提示要说得出是哪个文件
+        let err = UiState::load(&dir).unwrap_err();
+        assert!(format!("{err:#}").contains(&path.display().to_string()), "{err:#}");
         assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
         std::fs::remove_dir_all(dir).unwrap();
     }

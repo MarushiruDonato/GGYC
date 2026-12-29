@@ -300,7 +300,7 @@ async fn files_go_through_the_user_worker_process() {
 
     // 只修改本测试创建的目录。管理员运行测试时，普通令牌连列目录都不允许。
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::{Foundation::LocalFree, Security::{DACL_SECURITY_INFORMATION, SetFileSecurityW}};
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, SetFileSecurityW};
     let restricted = root.join("只读");
     std::fs::create_dir(&restricted).unwrap();
     std::fs::write(restricted.join("样本"), b"fixture").unwrap();
@@ -312,10 +312,9 @@ async fn files_go_through_the_user_worker_process() {
     };
     let protect = |p: &Path| {
         let wide: Vec<_> = p.as_os_str().encode_wide().chain(Some(0)).collect();
-        let security = crate::agent::security_attributes(acl).unwrap();
+        let security = crate::service::Descriptor::parse(acl).unwrap();
         unsafe {
-            let ok = SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, security.lpSecurityDescriptor);
-            LocalFree(security.lpSecurityDescriptor);
+            let ok = SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, security.as_ptr());
             assert_ne!(ok, 0);
         }
     };

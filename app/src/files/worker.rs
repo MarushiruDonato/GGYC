@@ -51,7 +51,8 @@ async fn serve(pipe: &str, parent: u32) -> Result<()> {
     };
     let mut first = true;
     loop {
-        let mut security = crate::agent::security_attributes(acl)?;
+        let descriptor = crate::service::Descriptor::parse(acl).context("管道权限描述无效")?;
+        let mut security = descriptor.attributes();
         let created = unsafe {
             ServerOptions::new()
                 .first_pipe_instance(first)
@@ -60,7 +61,6 @@ async fn serve(pipe: &str, parent: u32) -> Result<()> {
                 .out_buffer_size(256 * 1024)
                 .create_with_security_attributes_raw(pipe, &mut security as *mut _ as *mut c_void)
         };
-        unsafe { windows_sys::Win32::Foundation::LocalFree(security.lpSecurityDescriptor) };
         let instance = created.context("创建文件管道失败")?;
         first = false;
         if instance.connect().await.is_err() {

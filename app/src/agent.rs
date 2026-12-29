@@ -13,11 +13,10 @@
 use std::{
     ffi::c_void,
     path::PathBuf,
-    ptr::null_mut,
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -34,7 +33,7 @@ use tokio::{
 use crate::{
     backend::{HostSlot, HostStatus, SignalSlot, TEMP_CONFIRM_SECS},
     host::{BoxFuture, HostHooks},
-    service::{PIPE_NAME, machine_dir},
+    service::{Descriptor, PIPE_NAME, machine_dir},
     state::{HostConfig, TempCodeState},
 };
 
@@ -187,6 +186,20 @@ impl AgentFile {
         }
     }
 
+    /// 代理启动时用。内容损坏时把原件改名留着，按“没开被控”接着跑：直接退出的话服务会一直重启代理，
+    /// 界面永远停在正在连接。界面连上后会把设置发过来。
+    fn load_or_set_aside(path: &std::path::Path) -> Result<Self> {
+        match Self::load(path) {
+            Err(err) if err.downcast_ref::<serde_json::Error>().is_some() => {
+                let kept = path.with_extension("json.bad");
+                std::fs::rename(path, &kept).with_context(|| format!("{err:#}；改名也失败"))?;
+                diag::warn!("agent: {err:#}; moved to {}", kept.display());
+                Ok(Self { config: HostConfig { enabled: false, ..Default::default() }, temp_code: None })
+            }
+            loaded => loaded,
+        }
+    }
+
     fn save(&self, store: &Store) -> Result<()> {
         std::fs::create_dir_all(store.dir())?;
         peerlink::store::write_atomic(&store.dir().join("host-state.json"), &serde_json::to_vec_pretty(self)?)
@@ -252,17 +265,14 @@ impl Agent {
                     self.stop_host();
                     self.start_host();
                 }
-                if old.temp_code_rotation != config.temp_code_rotation {
+                // 关掉确认后码只有 1 小时有效，已经过期的要马上换
+                if (old.temp_code_rotation, old.temp_require_confirm) != (config.temp_code_rotation, config.temp_require_confirm) {
                     self.temp_changed.notify_one();
                 }
             }
-            ToAgent::Devices { devices } | ToAgent::UpsertDevices { devices } => match self.store.upsert_devices(&devices) {
-                Ok(true) => diag::log!("agent: paired devices merged ({} from UI)", devices.len()),
-                Ok(false) => {}
-                Err(err) => diag::warn!("agent: saving device list failed: {err:#}"),
-            },
-            // Removal, prompt registration and playback require per-pipe identity or a reply.
-            ToAgent::RemoveDevices { .. } | ToAgent::PlaybackPid { .. } | ToAgent::PromptCapable => {}
+            // 这几种要写盘、要回执或者跟着单条管道走，由 serve_client 处理
+            ToAgent::Devices { .. } | ToAgent::UpsertDevices { .. } | ToAgent::RemoveDevices { .. }
+            | ToAgent::PlaybackPid { .. } | ToAgent::PromptCapable => {}
             ToAgent::RotateTempCode => self.rotate_temp_code(),
             ToAgent::Disconnect { id } => self.host.disconnect_peer(id),
             ToAgent::AskAnswer { id, allow } => {
@@ -308,8 +318,8 @@ impl HostHooks for Agent {
     fn temp_code(&self) -> ShortCode {
         let (code, fresh) = {
             let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
-            let rotation = f.config.temp_code_rotation;
-            let (code, fresh) = crate::state::ensure_temp_code(&mut f.temp_code, rotation);
+            let (rotation, confirm) = (f.config.temp_code_rotation, f.config.temp_require_confirm);
+            let (code, fresh) = crate::state::ensure_temp_code(&mut f.temp_code, rotation, confirm);
             if fresh && let Err(e) = f.save(&self.store) {
                 diag::warn!("agent: saving temporary code failed: {e:#}");
             }
@@ -392,7 +402,7 @@ impl HostHooks for Agent {
     }
 }
 
-/// 当前接收键鼠输入的桌面名字：平时是 `Default`，锁屏、登录界面、UAC 确认框时是 `Winlogon`。
+/// 在登录用户的会话里起确认框进程问“是否允许”；起不来或出错按拒绝算。
 async fn ask_in_own_window(peer: &str, timeout_secs: u32) -> bool {
     let mut child = match crate::service::start_user_prompt(peer, timeout_secs) {
         Ok(child) => child,
@@ -442,7 +452,7 @@ pub fn run(stop_event: Option<&str>, gpu_cooldown_secs: u64) -> Result<bool> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().context("启动异步运行时失败")?;
     let store = Store::at(machine_dir())?;
     let host_id = store.secret_key()?.public().to_string();
-    let file = AgentFile::load(&state_path())?;
+    let file = AgentFile::load_or_set_aside(&state_path())?;
     let enabled = file.config.enabled;
     let temp_changed = Arc::new(Notify::new());
     let (status, _) = watch::channel(AgentStatus {
@@ -492,29 +502,13 @@ pub fn run(stop_event: Option<&str>, gpu_cooldown_secs: u64) -> Result<bool> {
 }
 
 /// 管道的访问权限：只有 SYSTEM 和管理员能连（界面是以管理员权限运行的）。
-fn pipe_security() -> Result<windows_sys::Win32::Security::SECURITY_ATTRIBUTES> {
+fn pipe_security() -> Result<Descriptor> {
     // 测试时（数据目录指到别处）也让交互登录的普通用户连，方便不用管理员权限试管道协议
     let mut sddl = String::from("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     if crate::service::debug_machine_home().is_some() {
         sddl.push_str("(A;;GA;;;IU)");
     }
-    security_attributes(&sddl)
-}
-
-/// 按描述生成安全属性。用完由调用方用 `LocalFree` 释放描述符。
-pub(crate) fn security_attributes(sddl: &str) -> Result<windows_sys::Win32::Security::SECURITY_ATTRIBUTES> {
-    use windows_sys::Win32::Security::{
-        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
-        PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    };
-    let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
-    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) }
-        == 0
-    {
-        bail!("管道权限描述无效");
-    }
-    Ok(SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 })
+    Descriptor::parse(&sddl).context("管道权限描述无效")
 }
 
 const MAX_PIPE_LINE: usize = 512 * 1024;
@@ -565,6 +559,8 @@ async fn serve_client(
     let mut buf = Vec::new();
     let mut status = agent.status.subscribe();
     status.mark_changed();
+    // 这条管道上有设备列表没存下来的原因，等对方来要回执时用
+    let mut unsaved = None;
     loop {
         tokio::select! {
             changed = status.changed() => {
@@ -577,7 +573,23 @@ async fn serve_client(
                 match serde_json::from_slice::<ToAgent>(&line)? {
                     ToAgent::PromptCapable => client.register(),
                     ToAgent::PlaybackPid { pid } => client.playback(pid),
+                    ToAgent::Devices { devices } | ToAgent::UpsertDevices { devices } => {
+                        let (store, count) = (agent.store.clone(), devices.len());
+                        match tokio::task::spawn_blocking(move || store.upsert_devices(&devices)).await? {
+                            Ok(true) => diag::log!("agent: paired devices merged ({count} from UI)"),
+                            Ok(false) => {}
+                            // 不在这里断开：界面断线会马上重连补发，磁盘一直写不进就会反复断
+                            Err(err) => {
+                                diag::warn!("agent: saving device list failed: {err:#}");
+                                unsaved = Some(err);
+                            }
+                        }
+                    }
                     ToAgent::RemoveDevices { ids, revoked_at } => {
+                        // 空的撤销只用来确认前面的合并都存好了（见 sync_devices_at），没存好就不能给回执
+                        if ids.is_empty() && let Some(err) = unsaved.take() {
+                            return Err(err.context("设备列表没存下来"));
+                        }
                         let store = agent.store.clone();
                         let removed = tokio::task::spawn_blocking(move || {
                             let entries: Vec<_> = ids.iter().enumerate()
@@ -600,12 +612,12 @@ async fn serve_pipe(agent: Arc<Agent>) -> Result<()> {
     let mut first = true;
     loop {
         let server = {
-            let mut sa = pipe_security()?;
+            let security = pipe_security()?;
+            let mut sa = security.attributes();
             let result = unsafe {
                 ServerOptions::new().first_pipe_instance(first).reject_remote_clients(true)
                     .create_with_security_attributes_raw(PIPE_NAME, &mut sa as *mut _ as *mut c_void)
             };
-            unsafe { windows_sys::Win32::Foundation::LocalFree(sa.lpSecurityDescriptor); }
             result.with_context(|| format!("创建管道 {PIPE_NAME} 失败（已经有一个代理在运行？）"))?
         };
         first = false;
@@ -642,13 +654,11 @@ mod pipe_server {
 
     use anyhow::{Result, bail};
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE},
+        Foundation::{CloseHandle, GetLastError, HANDLE},
         Security::{EqualSid, GetTokenInformation, IsWellKnownSid, TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid},
         System::{
             Pipes::GetNamedPipeServerProcessId,
-            RemoteDesktop::ProcessIdToSessionId,
-            Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
-                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+            Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
         },
     };
 
@@ -695,37 +705,18 @@ mod pipe_server {
                 bail!("无法确认管道服务端进程 {pid}（错误 {}）", GetLastError());
             }
             let process = Handle(process);
-            match token_user(process.0) {
-                Ok(user) => {
-                    if IsWellKnownSid(sid_of(&user), WinLocalSystemSid) != 0 {
-                        return Ok(());
-                    }
-                    if allow_current_user && let Ok(me) = token_user(GetCurrentProcess())
-                        && EqualSid(sid_of(&user), sid_of(&me)) != 0 {
-                        return Ok(());
-                    }
-                    bail!("管道服务端进程 {pid} 不是系统服务，拒绝连接");
-                }
-                // SYSTEM 进程的令牌不一定允许查询。普通用户无法在会话 0 里启动进程，会话 0 里
-                // 运行的安装目录（只有管理员能写）中的程序就是服务拉起的代理。命令行是 ggyc-cli.exe，
-                // 代理是 ggyc.exe，所以比的是目录。
-                Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-                    let mut session = u32::MAX;
-                    let in_session_0 = ProcessIdToSessionId(pid, &mut session) != 0 && session == 0;
-                    let mut path = vec![0u16; 1024];
-                    let mut len = path.len() as u32;
-                    let image = (QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len) != 0)
-                        .then(|| std::path::PathBuf::from(String::from_utf16_lossy(&path[..len as usize])));
-                    let ours = std::env::current_exe().ok();
-                    let dir = |p: &std::path::Path| p.parent().map(|d| d.to_string_lossy().to_lowercase());
-                    let same_dir = image.zip(ours).is_some_and(|(a, b)| dir(&a).is_some() && dir(&a) == dir(&b));
-                    if in_session_0 && same_dir {
-                        return Ok(());
-                    }
-                    bail!("管道服务端进程 {pid} 不是系统服务，拒绝连接");
-                }
+            let user = match token_user(process.0) {
+                Ok(user) => user,
                 Err(err) => bail!("无法确认管道服务端进程 {pid} 的身份：{err}"),
+            };
+            if IsWellKnownSid(sid_of(&user), WinLocalSystemSid) != 0 {
+                return Ok(());
             }
+            if allow_current_user && let Ok(me) = token_user(GetCurrentProcess())
+                && EqualSid(sid_of(&user), sid_of(&me)) != 0 {
+                return Ok(());
+            }
+            bail!("管道服务端进程 {pid} 不是系统服务，拒绝连接");
         }
     }
 }
@@ -763,29 +754,52 @@ pub(crate) async fn revoke(ids: Vec<EndpointId>, at: u64) -> Result<()> {
 }
 
 async fn revoke_at(pipe: &str, ids: Vec<EndpointId>, at: u64) -> Result<()> {
+    let cmd = ToAgent::RemoveDevices { ids: ids.clone(), revoked_at: vec![Some(at); ids.len()] };
+    request_at(pipe, &[cmd], &ids, "系统服务尚未确认解除配对").await
+}
+
+/// 把已配对设备合并进服务（命令行配对后用），服务处理完才返回。
+pub(crate) async fn sync_devices(devices: Vec<Device>) -> Result<()> {
+    sync_devices_at(PIPE_NAME, devices).await
+}
+
+async fn sync_devices_at(pipe: &str, devices: Vec<Device>) -> Result<()> {
+    let mut cmds: Vec<_> = devices.chunks(128).map(|batch| ToAgent::UpsertDevices { devices: batch.to_vec() }).collect();
+    // 合并没有回执：跟一条什么都不删的撤销，收到它的回执说明前面的都存好了
+    cmds.push(ToAgent::RemoveDevices { ids: Vec::new(), revoked_at: Vec::new() });
+    request_at(pipe, &cmds, &[], "系统服务没有确认存好设备列表").await
+}
+
+/// 单独开一条管道发命令，等到撤销回执里正好是 `ids`。
+async fn request_at(pipe: &str, cmds: &[ToAgent], ids: &[EndpointId], unanswered: &str) -> Result<()> {
     tokio::time::timeout(PIPE_TIMEOUT, async {
         let client = open_agent_pipe(pipe).context("无法连接系统服务，请检查服务和管理员权限")?;
         let (rd, mut wr) = tokio::io::split(client);
         let mut rd = BufReader::new(rd);
         let mut buf = Vec::new();
-        write_line(&mut wr, &ToAgent::RemoveDevices { ids: ids.clone(), revoked_at: vec![Some(at); ids.len()] }).await?;
+        for cmd in cmds {
+            write_line(&mut wr, cmd).await?;
+        }
         while let Some(line) = read_line(&mut rd, &mut buf).await? {
             if let Reply::Removed { removed } = serde_json::from_slice(&line)? && removed == ids {
                 return Ok(());
             }
         }
-        bail!("系统服务尚未确认解除配对")
-    }).await.context("系统服务确认解除配对超时")?
+        bail!("{unanswered}")
+    }).await.context("等系统服务确认超时")?
 }
 
 #[derive(Clone)]
 pub struct AgentLink {
     tx: mpsc::UnboundedSender<ToAgent>,
+    connected: Arc<AtomicBool>,
 }
 
 impl AgentLink {
-    pub fn send(&self, cmd: ToAgent) {
+    /// 返回现在连没连着服务。没连着时命令会丢掉：设置和设备列表连上后整份补发，其他操作要告诉用户没生效。
+    pub fn send(&self, cmd: ToAgent) -> bool {
         let _ = self.tx.send(cmd);
+        self.connected.load(Ordering::Relaxed)
     }
 
     /// `on_status` 报告连接状态。只有收到代理落盘后的回执才调用 `on_delivered`。
@@ -795,12 +809,24 @@ impl AgentLink {
         on_status: impl Fn(Option<AgentStatus>) + Send + Sync + 'static,
         on_delivered: impl Fn(&ToAgent) + Send + Sync + 'static,
     ) -> Self {
+        Self::start_at(PIPE_NAME.to_string(), rt, on_connect, on_status, on_delivered)
+    }
+
+    fn start_at(
+        pipe: String,
+        rt: &tokio::runtime::Handle,
+        on_connect: impl Fn() -> Vec<ToAgent> + Send + Sync + 'static,
+        on_status: impl Fn(Option<AgentStatus>) + Send + Sync + 'static,
+        on_delivered: impl Fn(&ToAgent) + Send + Sync + 'static,
+    ) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<ToAgent>();
+        let connected = Arc::new(AtomicBool::new(false));
+        let up = connected.clone();
         rt.spawn(async move {
             let mut reported_down = false;
             loop {
                 if rx.is_closed() { return; }
-                let client = match open_agent_pipe(PIPE_NAME) {
+                let client = match open_agent_pipe(&pipe) {
                     Ok(c) => {
                         reported_down = false;
                         c
@@ -808,9 +834,10 @@ impl AgentLink {
                     Err(err) => {
                         if !reported_down {
                             diag::log!("gui: system service agent not reachable yet: {err}");
-                            on_status(None);
                             reported_down = true;
                         }
+                        // 每次都报：连不上的原因会变（服务后来启动了、停了）
+                        on_status(None);
                         // 连不上时攒着的命令没用了（连上时会补发完整的设置和设备列表）
                         if rx.is_closed() { return; }
                         let retry = tokio::time::sleep(Duration::from_secs(1));
@@ -825,6 +852,7 @@ impl AgentLink {
                     }
                 };
                 diag::log!("gui: connected to system service agent");
+                up.store(true, Ordering::Relaxed);
                 let (rd, mut wr) = tokio::io::split(client);
                 let mut rd = BufReader::new(rd);
                 let mut buf = Vec::new();
@@ -853,12 +881,13 @@ impl AgentLink {
                         },
                     }
                 }
+                up.store(false, Ordering::Relaxed);
                 diag::warn!("gui: connection to system service agent lost");
                 on_status(None);
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
-        Self { tx }
+        Self { tx, connected }
     }
 }
 
@@ -1070,6 +1099,96 @@ mod review_regressions {
         assert!(saved.temp_code.is_some());
     }
 
+    #[test]
+    fn a_corrupt_host_state_is_set_aside_instead_of_stopping_the_agent() {
+        let dir = std::env::temp_dir().join(format!("ggyc-agent-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let _scratch = Scratch(dir.clone());
+        let path = dir.join("host-state.json");
+        std::fs::write(&path, b"bad json").unwrap();
+        let file = AgentFile::load_or_set_aside(&path).unwrap();
+        // 不知道用户原来开没开“允许被控”，等界面发设置过来之前按没开
+        assert!(!file.config.enabled && file.temp_code.is_none());
+        assert_eq!(std::fs::read(dir.join("host-state.json.bad")).unwrap(), b"bad json");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_missing_service_keeps_being_reported_and_commands_say_they_were_lost() {
+        let reports = Arc::new(AtomicU64::new(0));
+        let seen = reports.clone();
+        let link = AgentLink::start_at(
+            format!(r"\\.\pipe\ggyc-absent-{}", std::process::id()),
+            &tokio::runtime::Handle::current(),
+            Vec::new,
+            move |status| {
+                assert!(status.is_none());
+                seen.fetch_add(1, Ordering::Relaxed);
+            },
+            |_| {},
+        );
+        // 原因会变（服务后来启动了、停了），只报一次的话界面上一直是旧提示
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while reports.load(Ordering::Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("reported only once");
+        assert!(!link.send(ToAgent::RotateTempCode));
+    }
+
+    #[tokio::test]
+    async fn devices_paired_from_the_command_line_reach_the_service() {
+        let (_scratch, agent, _) = isolated_agent();
+        let name = format!(r"\\.\pipe\ggyc-sync-{}", std::process::id());
+        let key = peerlink::code::ShortCode::generate().endpoint_id(peerlink::code::CodeKind::Pair);
+        let device = Device { name: "pc".into(), id: key, controller_id: None, known_host_id: None, paired_at_ns: 1, platform: None, files: false };
+        let server = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&name).unwrap();
+        let serving = tokio::spawn({
+            let agent = agent.clone();
+            async move {
+                server.connect().await?;
+                serve_client(agent, server).await
+            }
+        });
+        sync_devices_at(&name, vec![device.clone()]).await.unwrap();
+        assert_eq!(agent.store.devices().unwrap(), vec![device]);
+        serving.abort();
+    }
+
+    /// 服务那边存不下设备列表时，命令行不能当成同步好了。
+    #[tokio::test]
+    async fn a_device_list_the_service_could_not_save_is_not_confirmed() {
+        let (scratch, agent, _) = isolated_agent();
+        let name = format!(r"\\.\pipe\ggyc-unsaved-{}", std::process::id());
+        let key = peerlink::code::ShortCode::generate().endpoint_id(peerlink::code::CodeKind::Pair);
+        let device = Device { name: "pc".into(), id: key, controller_id: None, known_host_id: None, paired_at_ns: 1, platform: None, files: false };
+        // 同名目录占着位置，写不进去
+        std::fs::create_dir(scratch.0.join("devices.json")).unwrap();
+        let server = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&name).unwrap();
+        let serving = tokio::spawn(async move {
+            server.connect().await?;
+            serve_client(agent, server).await
+        });
+        let err = sync_devices_at(&name, vec![device]).await.unwrap_err();
+        assert!(format!("{err:#}").contains("没有确认存好"), "{err:#}");
+        assert!(serving.await.unwrap().is_err());
+    }
+
+    /// 关掉或打开确认会改变码的有效期，被控循环要马上重新检查。
+    #[tokio::test]
+    async fn switching_confirmation_rechecks_the_temporary_code() {
+        let (_scratch, agent, _) = isolated_agent();
+        let off = HostConfig { enabled: false, temp_require_confirm: false, ..Default::default() };
+        let on = HostConfig { temp_require_confirm: true, ..off.clone() };
+        for config in [off, on] {
+            agent.apply(ToAgent::Config { config });
+            tokio::time::timeout(Duration::from_secs(1), agent.temp_changed.notified()).await.expect("没有重新检查");
+        }
+    }
+
     #[tokio::test]
     async fn live_private_pipe_acknowledges_only_a_persisted_removal() {
         let (scratch, agent, _) = isolated_agent();
@@ -1095,7 +1214,7 @@ mod review_regressions {
             }
             panic!("missing removal receipt");
         }).await.unwrap();
-        agent.apply(ToAgent::UpsertDevices { devices: old });
+        agent.store.upsert_devices(&old).unwrap();
         assert!(agent.store.devices().unwrap().is_empty());
         drop((rd, wr));
         tokio::time::timeout(Duration::from_secs(2), serving).await.unwrap().unwrap().unwrap();
@@ -1109,7 +1228,7 @@ mod review_regressions {
         let key = agent.store.secret_key().unwrap().public();
         let unpaired_at = peerlink::store::timestamp_ns();
         let newer = Device { name: "pc".into(), id: key, controller_id: None, known_host_id: None, paired_at_ns: unpaired_at + 1, platform: None, files: false };
-        agent.apply(ToAgent::UpsertDevices { devices: vec![newer.clone()] });
+        agent.store.upsert_devices(std::slice::from_ref(&newer)).unwrap();
         let server = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&name).unwrap();
         let serving = tokio::spawn({
             let agent = agent.clone();

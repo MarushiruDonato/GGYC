@@ -26,13 +26,13 @@ serde.workspace = true
 serde_json.workspace = true
 stream-client = { path = "../stream-client" }
 stream-proto = { path = "../stream-proto" }
-tokio = { workspace = true, features = ["net", "process"] }
+tokio = { workspace = true, features = ["net"] }
 tokio-util.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 media-win = { path = "../media-win" }
 stream-host = { path = "../stream-host" }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Com", "Win32_System_Console", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Power", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Services", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Com", "Win32_System_Console", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Power", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Services", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
@@ -42,3 +42,5 @@ stream-host = { path = "../stream-host" }
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dev-dependencies]
 # Isolated loopback signaling in host admission tests.
 iroh = "1.5.0"
+# Mac 上的端到端测试要起子进程
+tokio = { workspace = true, features = ["process"] }

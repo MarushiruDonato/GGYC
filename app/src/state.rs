@@ -16,57 +16,22 @@ use stream_proto::{Codec, LatencyMode, Quality, VideoProfile};
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConnectionPreset {
-    #[serde(default = "default_true")]
     pub follow_host_resolution: bool,
     /// 线路太差、画面出不来时，临时降低分辨率
-    #[serde(default = "default_true")]
     pub auto_resolution: bool,
-    #[serde(default = "default_height")]
     pub height: u16,
-    #[serde(default = "default_fps")]
     pub fps: u8,
-    #[serde(default = "default_quality")]
     pub quality: Quality,
-    #[serde(default)]
     pub codec: Option<Codec>,
-    #[serde(default = "default_true")]
     pub audio: bool,
     /// 延迟模式：低延迟、均衡、流畅（用延迟换画面匀）
-    #[serde(default)]
     pub latency_mode: LatencyMode,
     /// 声音相对画面的偏移（毫秒，正数声音更晚、负数声音更早），5 ms 一档
-    #[serde(default)]
     pub audio_offset_ms: i32,
     /// 会话窗口右下角信息角标的样子（hidden / compact / detailed）；None 为跟上次一样
-    #[serde(default)]
     pub stats_mode: Option<String>,
-}
-
-fn default_true() -> bool {
-    true
-}
-fn default_height() -> u16 {
-    1080
-}
-fn default_fps() -> u8 {
-    60
-}
-fn default_quality() -> Quality {
-    Quality::Standard
-}
-fn default_allow_host() -> bool {
-    cfg!(target_os = "windows")
-}
-
-fn default_host_monitor() -> i32 {
-    -1
-}
-fn default_host_port() -> u16 {
-    crate::DEFAULT_HOST_PORT
-}
-fn default_mac_cmd() -> String {
-    "Win".to_string()
 }
 
 impl Default for ConnectionPreset {
@@ -87,45 +52,6 @@ impl Default for ConnectionPreset {
 }
 
 impl ConnectionPreset {
-    pub fn resolution_label(&self) -> &'static str {
-        if self.follow_host_resolution {
-            "跟随对方屏幕"
-        } else {
-            match self.height {
-                720 => "720p",
-                1080 => "1080p",
-                1440 => "2K",
-                2160 => "4K",
-                _ => "1080p",
-            }
-        }
-    }
-
-    pub fn codec_label(&self) -> &'static str {
-        match self.codec {
-            None => "自动",
-            Some(c) => c.label(),
-        }
-    }
-
-    pub fn summary_label(&self) -> String {
-        let mut label = format!(
-            "{} · {} fps · {} · {}",
-            self.resolution_label(),
-            self.fps,
-            self.quality.label(),
-            self.codec_label()
-        );
-        if self.latency_mode != LatencyMode::LowLatency {
-            label.push_str(" · ");
-            label.push_str(self.latency_mode.label());
-        }
-        if self.audio && self.audio_offset_ms != 0 {
-            label.push_str(&format!(" · 声音 {:+} ms", self.audio_offset_ms));
-        }
-        label
-    }
-
     pub fn to_video_profile(&self) -> VideoProfile {
         VideoProfile {
             height: match self.height {
@@ -143,60 +69,42 @@ impl ConnectionPreset {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     // 常规
-    #[serde(default)]
     pub auto_start: bool,
-    #[serde(default = "default_true")]
     pub prevent_sleep: bool,
-    #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
 
     // 画面和声音
-    #[serde(default)]
     pub default_preset: ConnectionPreset,
-    #[serde(default)]
-    pub adaptive_bitrate: bool,
     /// 会话窗口顶部工具条平时只显示一个小把手（顶边的半圆加向下箭头），点了才出来；
     /// 关着时是鼠标移到顶边中间自动滑出来。
-    #[serde(default)]
     pub toolbar_handle: bool,
 
     // 键盘
-    #[serde(default = "default_mac_cmd")]
-    pub mac_command_key: String,
-    #[serde(default)]
     pub shortcut_prefix: ShortcutPrefix,
 
     // 安全（被控桌面浮条 2026-12-08 按用户要求去掉，旧的 show_controlled_banner 读入时忽略）
     /// 无人操作自动断开分钟数；0 表示关闭。
-    #[serde(default)]
     pub idle_disconnect_mins: u32,
     /// 临时连接码什么时候自动换。
-    #[serde(default)]
     pub temp_code_rotation: TempCodeRotation,
     /// 有人用临时连接码连进来时，是否要本机用户点“允许”。
-    #[serde(default = "default_true")]
     pub temp_require_confirm: bool,
 
     // 本机被控配置
-    #[serde(default = "default_allow_host")]
     // 旧版 Mac 没有启用入口，不能把旧配置或从 Windows 复制来的开关当作授权。
     #[cfg_attr(target_os = "macos", serde(rename = "mac_allow_host"))]
     pub allow_host: bool,
     #[cfg(target_os = "macos")]
-    #[serde(default)]
     pub mac_allow_input: bool,
     /// 不能把主控端是否播放对方声音的预设当作共享本机声音的授权。
     #[cfg(target_os = "macos")]
-    #[serde(default)]
     pub mac_share_audio: bool,
     #[cfg(target_os = "macos")]
-    #[serde(default)]
     pub mac_keep_awake: bool,
-    #[serde(default = "default_host_monitor")]
     pub host_monitor: i32,
-    #[serde(default = "default_host_port")]
     pub host_port: u16,
 }
 
@@ -207,14 +115,13 @@ impl Default for AppSettings {
             prevent_sleep: true,
             minimize_to_tray: true,
             default_preset: ConnectionPreset::default(),
-            adaptive_bitrate: false,
             toolbar_handle: false,
-            mac_command_key: default_mac_cmd(),
             shortcut_prefix: ShortcutPrefix::default(),
             idle_disconnect_mins: 0,
             temp_code_rotation: TempCodeRotation::default(),
             temp_require_confirm: true,
-            allow_host: default_allow_host(),
+            // 旧版 Mac 升上来要用户自己打开
+            allow_host: cfg!(target_os = "windows"),
             #[cfg(target_os = "macos")]
             mac_allow_input: false,
             #[cfg(target_os = "macos")]
@@ -222,7 +129,7 @@ impl Default for AppSettings {
             #[cfg(target_os = "macos")]
             mac_keep_awake: false,
             host_monitor: -1,
-            host_port: default_host_port(),
+            host_port: crate::DEFAULT_HOST_PORT,
         }
     }
 }
@@ -249,32 +156,31 @@ impl AppSettings {
 /// 被控端的设置。没装系统服务时来自界面的 [`AppSettings`]；装了服务时界面把它发给服务，
 /// 服务存在自己的数据目录里，开机还没人登录时也照着用。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HostConfig {
-    #[serde(default = "default_allow_host")]
     pub enabled: bool,
     #[cfg(target_os = "macos")]
-    #[serde(default)]
     pub mac_allow_input: bool,
     #[cfg(target_os = "macos")]
-    #[serde(default)]
     pub mac_keep_awake: bool,
-    #[serde(default = "default_host_monitor")]
     pub monitor: i32,
-    #[serde(default = "default_host_port")]
     pub port: u16,
-    #[serde(default)]
     pub default_preset: ConnectionPreset,
-    #[serde(default)]
     pub idle_disconnect_mins: u32,
-    #[serde(default)]
     pub temp_code_rotation: TempCodeRotation,
-    #[serde(default = "default_true")]
     pub temp_require_confirm: bool,
 }
 
 impl Default for HostConfig {
     fn default() -> Self {
         AppSettings::default().host_config()
+    }
+}
+
+impl HostConfig {
+    /// 这次用过临时连接码的连接接进来后，这个码是不是要马上作废。
+    pub fn retires_temp_code_after_use(&self) -> bool {
+        self.temp_code_rotation == TempCodeRotation::EachSession || !self.temp_require_confirm
     }
 }
 
@@ -320,30 +226,6 @@ pub struct DeviceMeta {
     pub last_punch_rounds: Option<u32>,
     #[serde(default)]
     pub last_connected_at: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionRecord {
-    pub id: u64,
-    /// 设备 ID 字符串，或 `lan:<addr>`
-    pub target_key: String,
-    pub target_name: String,
-    pub started_at: u64,
-    pub duration_secs: u64,
-    pub profile_label: String,
-    #[serde(default)]
-    pub route_kind: Option<RouteKind>,
-    #[serde(default)]
-    pub rtt_ms: Option<f64>,
-    #[serde(default)]
-    pub cap_to_dec_ms: Option<f64>,
-    #[serde(default)]
-    pub net_loss_pct: Option<f64>,
-    #[serde(default)]
-    pub punch_rounds: Option<u32>,
-    pub ok: bool,
-    #[serde(default)]
-    pub detail: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -433,37 +315,19 @@ impl UiState {
         self.device_meta.entry(device_id.to_string()).or_default().preset = Some(preset);
     }
 
-    /// 记下一次会话的结果。连接记录本身不保存，只更新设备页上显示的“上次线路和延迟”。
-    pub fn push_record(&mut self, record: SessionRecord) {
-        // 只有已配对设备有设备页；局域网直连和临时连接不记
-        if record.target_key.starts_with("lan:") || record.target_key == "temp" {
-            return;
-        }
-        if let Some(meta) = self.device_meta.get_mut(&record.target_key) {
-            if record.ok {
-                meta.last_route = record.route_kind;
-                meta.last_rtt_ms = record.rtt_ms;
-                meta.last_punch_rounds = record.punch_rounds;
-                meta.last_connected_at = Some(record.started_at);
-            }
-        } else if !record.target_key.starts_with("lan:") && record.ok {
-            self.device_meta.insert(
-                record.target_key.clone(),
-                DeviceMeta {
-                    preset: None,
-                    last_route: record.route_kind,
-                    last_rtt_ms: record.rtt_ms,
-                    last_punch_rounds: record.punch_rounds,
-                    last_connected_at: Some(record.started_at),
-                },
-            );
-        }
+    /// 记下连上过的设备这次走的线路和延迟，设备页上显示。
+    pub fn remember_link(&mut self, device_id: &str, route: RouteKind, rtt_ms: Option<f64>, punch_rounds: u32, at: u64) {
+        let meta = self.device_meta.entry(device_id.to_string()).or_default();
+        meta.last_route = Some(route);
+        meta.last_rtt_ms = rtt_ms;
+        meta.last_punch_rounds = (punch_rounds > 0).then_some(punch_rounds);
+        meta.last_connected_at = Some(at);
     }
 
-    /// 当前的临时连接码；没有、或者按“每天换”已经过了 24 小时，就换一个新的。
+    /// 当前的临时连接码；没有、或者过期了（见 [`ensure_temp_code`]），就换一个新的。
     /// 返回码，以及是否换了新码（换了就要保存）。
     pub fn ensure_temp_code(&mut self) -> (peerlink::code::ShortCode, bool) {
-        ensure_temp_code(&mut self.temp_code, self.settings.temp_code_rotation)
+        ensure_temp_code(&mut self.temp_code, self.settings.temp_code_rotation, self.settings.temp_require_confirm)
     }
 
     /// 换一个新的临时连接码。
@@ -502,13 +366,18 @@ impl UiState {
     }
 }
 
+/// 关掉“临时连接需要确认”时临时连接码的有效期：这时拿到码就能直接控制本机，不能长期有效。
+const UNCONFIRMED_CODE_SECS: u64 = 3600;
+
 /// 见 [`UiState::ensure_temp_code`]；系统服务那边存在自己的文件里，也用这个。
 pub fn ensure_temp_code(
     slot: &mut Option<TempCodeState>,
     rotation: TempCodeRotation,
+    require_confirm: bool,
 ) -> (peerlink::code::ShortCode, bool) {
     let expired = |st: &TempCodeState| {
-        rotation == TempCodeRotation::Daily && now_unix_secs().saturating_sub(st.created_at) >= 24 * 3600
+        let age = now_unix_secs().saturating_sub(st.created_at);
+        (rotation == TempCodeRotation::Daily && age >= 24 * 3600) || (!require_confirm && age >= UNCONFIRMED_CODE_SECS)
     };
     if let Some(st) = slot.as_ref()
         && !expired(st)
@@ -531,7 +400,6 @@ pub fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// 将 Unix 时间戳格式化为简短的本地/相对可读时间。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,21 +427,7 @@ mod tests {
 
         let mut state = UiState::default();
 
-        state.push_record(SessionRecord {
-            id: 0,
-            target_key: "dev-1".into(),
-            target_name: "书房电脑".into(),
-            started_at: now_unix_secs(),
-            duration_secs: 125,
-            profile_label: "1080p 60 fps · 标准 · HEVC".into(),
-            route_kind: Some(RouteKind::WanDirect),
-            rtt_ms: Some(14.5),
-            cap_to_dec_ms: Some(18.2),
-            net_loss_pct: Some(0.0),
-            punch_rounds: Some(2),
-            ok: true,
-            detail: "ok".into(),
-        });
+        state.remember_link("dev-1", RouteKind::WanDirect, Some(14.5), 2, now_unix_secs());
         state.save(&dir).unwrap();
 
         let loaded = UiState::load(&dir).unwrap();
@@ -603,6 +457,30 @@ mod tests {
         assert_eq!(state.ensure_temp_code(), (second, false));
     }
 
+    /// 关掉确认时，拿到码就能直接控制本机：码 1 小时过期，连过一次就换，和换码设置无关。
+    #[test]
+    fn without_confirmation_a_temp_code_expires_and_is_retired_after_use() {
+        for rotation in [TempCodeRotation::EachSession, TempCodeRotation::Daily, TempCodeRotation::Manual] {
+            let mut state = UiState::default();
+            state.settings.temp_code_rotation = rotation;
+            let (first, _) = state.ensure_temp_code();
+            // 开着确认时照旧
+            state.temp_code.as_mut().unwrap().created_at -= 3601;
+            assert_eq!(state.ensure_temp_code(), (first.clone(), false), "{rotation:?}");
+
+            state.settings.temp_require_confirm = false;
+            let (second, fresh) = state.ensure_temp_code();
+            assert!(fresh && second != first, "{rotation:?}");
+            state.temp_code.as_mut().unwrap().created_at -= 3500;
+            assert_eq!(state.ensure_temp_code(), (second, false), "{rotation:?}");
+
+            let mut config = state.settings.host_config();
+            assert!(config.retires_temp_code_after_use(), "{rotation:?}");
+            config.temp_require_confirm = true;
+            assert_eq!(config.retires_temp_code_after_use(), rotation == TempCodeRotation::EachSession);
+        }
+    }
+
     #[test]
     fn unpaired_ids_are_remembered_and_forgotten() {
         let key = || peerlink::code::ShortCode::generate().endpoint_id(peerlink::code::CodeKind::Pair);
@@ -625,12 +503,36 @@ mod tests {
         state.unpaired_ids.push(other.to_string());
         assert_eq!(state.pending_revocations()[1], (other.to_string(), None));
         state.clear_unpaired(&[other.to_string()]);
-        // 有上限
+        // 超过旧版本的 64 条上限也不丢
         for _ in 0..100 {
             state.remember_unpaired(&peerlink::Device { name: "y".into(), id: key(), controller_id: None, known_host_id: None, paired_at_ns: 0, platform: None, files: false }, 1);
         }
         assert_eq!(state.unpaired_ids.len(), 101);
         assert_eq!(state.unpaired_ids[0], host.to_string(), "未确认的撤销不能因超过 64 条被丢弃");
+    }
+
+    /// 旧版本存下的文件：缺的字段按默认值，已经删掉的字段忽略。
+    #[test]
+    fn files_written_by_older_versions_still_load() {
+        let json = |v: &AppSettings| serde_json::to_value(v).unwrap();
+        assert_eq!(json(&serde_json::from_str("{}").unwrap()), json(&AppSettings::default()));
+        assert_eq!(serde_json::from_str::<ConnectionPreset>("{}").unwrap(), ConnectionPreset::default());
+        assert_eq!(serde_json::from_str::<HostConfig>("{}").unwrap(), HostConfig::default());
+        let old = r#"{
+            "settings": {"auto_start": true, "adaptive_bitrate": true, "mac_command_key": "Win",
+                         "show_controlled_banner": true, "default_preset": {"fps": 120}},
+            "records": [{"id": 1, "target_key": "dev", "target_name": "pc", "started_at": 1,
+                         "duration_secs": 2, "profile_label": "p", "ok": false}],
+            "next_record_id": 2,
+            "lan_history": ["192.168.1.2"],
+            "device_meta": {"dev": {"last_rtt_ms": 3.5}}
+        }"#;
+        let state: UiState = serde_json::from_str(old).unwrap();
+        let s = &state.settings;
+        assert!(s.auto_start && s.prevent_sleep && s.minimize_to_tray && s.temp_require_confirm);
+        assert_eq!((s.host_monitor, s.host_port), (-1, crate::DEFAULT_HOST_PORT));
+        assert_eq!(s.default_preset, ConnectionPreset { fps: 120, ..Default::default() });
+        assert_eq!(state.device_meta["dev"].last_rtt_ms, Some(3.5));
     }
 
     #[test]
