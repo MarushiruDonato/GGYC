@@ -1,4 +1,5 @@
 use super::*;
+use super::mouse_grab::os::MOUSE;
 use stream_proto::VideoProfile;
 
 /// 开真实窗口的测试要先拿这把锁，逐个执行：它们共用全局的键盘钩子和系统焦点，
@@ -316,7 +317,7 @@ fn opening_a_menu_releases_every_held_key() {
     let (tx, mut rx) = stream_client::input_channel();
     *a.shared.input_tx.lock() = Some(tx);
     for hid in [HID_LCTRL, HID_LALT, 0x1A] {
-        a.shared.keyboard.lock().handle_key(hid, true, true, ShortcutPrefix::default());
+        a.shared.keyboard.lock().handle_key(hid, true, true, ShortcutPrefix::default(), false);
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     a.shared.with_menu(|| {
@@ -326,7 +327,7 @@ fn opening_a_menu_releases_every_held_key() {
     });
     assert!(!a.shared.menu_open.load(Ordering::Relaxed));
     // 菜单开着时松开的键收不到，本地不能还当它们按着，否则单按 F 会变成快捷键
-    let next = a.shared.keyboard.lock().handle_key(HID_F, true, true, ShortcutPrefix::default());
+    let next = a.shared.keyboard.lock().handle_key(HID_F, true, true, ShortcutPrefix::default(), false);
     assert_eq!(next.action, KeyAction::ForwardRemote);
 }
 
@@ -491,4 +492,139 @@ async fn dual_stream_keeps_decoding_after_first_window_closes() {
     })
     .await
     .unwrap();
+}
+
+/// 能锁鼠标的会话窗口：640×480 的画面，被控端支持相对位移，正在控制。
+fn open_game(name: &str) -> (WinSessionHandle, stream_client::LocalInputReceiver) {
+    let a = open(name);
+    let (tx, rx) = stream_client::input_channel();
+    *a.shared.input_tx.lock() = Some(tx);
+    a.shared.video_w.store(640, Ordering::Relaxed);
+    a.shared.video_h.store(480, Ordering::Relaxed);
+    a.shared.host_relative_mouse.store(true, Ordering::Relaxed);
+    a.set_stage(SessionStage::Streaming);
+    a.shared.set_control(true);
+    (a, rx)
+}
+
+/// 把假光标放到画面里的某一处，`y` 从画面顶边算起。
+fn put_cursor(a: &WinSessionHandle, y: i32) {
+    let picture = a.shared.video_screen_rect().unwrap();
+    MOUSE.lock().cursor = ((picture.left + picture.right) / 2, picture.top + y);
+}
+
+fn locked(a: &WinSessionHandle) -> bool {
+    a.shared.relative_mouse_locked.load(Ordering::Relaxed)
+}
+
+fn override_mode(a: &WinSessionHandle) -> RelativeMouseOverride {
+    RelativeMouseOverride::from_u8(a.shared.relative_mouse_override.load(Ordering::Relaxed))
+}
+
+#[test]
+fn mouse_lock_hotkey_only_claims_what_really_happened() {
+    let _serial = WINDOW_TESTS.blocking_lock();
+    let (a, _rx) = open_game("A");
+    let press = || {
+        unsafe { SendMessageW(a.shared.hwnd(), WM_APP_HOTKEY, HOTKEY_RELATIVE_MOUSE, 0) };
+        a.shared.toast.lock().clone().unwrap().0
+    };
+
+    a.shared.set_control(false);
+    assert!(press().contains("仅观看"));
+    assert!(!locked(&a));
+    assert_eq!(override_mode(&a), RelativeMouseOverride::Auto);
+
+    a.shared.set_control(true);
+    a.shared.host_relative_mouse.store(false, Ordering::Relaxed);
+    assert!(press().contains("不支持"));
+    assert!(!locked(&a));
+    a.shared.host_relative_mouse.store(true, Ordering::Relaxed);
+
+    // 光标在画面顶上：锁住的位置要让开工具条
+    put_cursor(&a, 2);
+    assert!(press().contains("已锁定"));
+    assert!(locked(&a));
+    assert_eq!(override_mode(&a), RelativeMouseOverride::ForceOn);
+    assert!(MOUSE.lock().cursor.1 >= a.shared.toolbar_screen_bottom());
+    assert!(press().contains("已解锁"));
+    assert!(!locked(&a));
+    assert_eq!(MOUSE.lock().raw_target, 0);
+
+    // 远端光标隐藏、本机光标停在标题栏上：按快捷键照样能锁，仍是自动
+    a.shared.cursor_visible.store(false, Ordering::Relaxed);
+    put_cursor(&a, -10);
+    assert!(press().contains("已锁定"));
+    assert!(locked(&a));
+    assert_eq!(override_mode(&a), RelativeMouseOverride::Auto);
+    press();
+
+    // 系统不让限制光标：不能留下半锁定
+    MOUSE.lock().refuse_clip = true;
+    let msg = press();
+    let raw_target = MOUSE.lock().raw_target;
+    MOUSE.lock().refuse_clip = false;
+    assert!(msg.contains("没能锁定"), "{msg}");
+    assert!(!locked(&a));
+    assert_eq!(raw_target, 0);
+    assert_eq!(override_mode(&a), RelativeMouseOverride::Auto);
+}
+
+/// 切走后要在画面里点一下才重新锁定；菜单开着时临时放开。锁着时点击不带绝对位置。
+#[test]
+fn mouse_lock_follows_focus_clicks_and_menus() {
+    let _serial = WINDOW_TESTS.blocking_lock();
+    let (a, mut rx) = open_game("A");
+    let hwnd = a.shared.hwnd();
+    let video = 300 | (300 << 16);
+    let send = |msg, buttons| unsafe { SendMessageW(hwnd, msg, buttons, video) };
+    a.shared.cursor_visible.store(false, Ordering::Relaxed);
+    put_cursor(&a, 200);
+    send(WM_MOUSEMOVE, 0);
+    assert!(locked(&a));
+
+    for leave in [WM_KILLFOCUS, WM_ACTIVATE] {
+        send(leave, WA_INACTIVE as usize);
+        assert!(!locked(&a));
+        assert!(!MOUSE.lock().clipped);
+        send(WM_MOUSEMOVE, 0);
+        assert!(!locked(&a), "切回来还没点击就锁住了");
+        sent_input(&mut rx);
+        send(WM_LBUTTONDOWN, 0x01);
+        assert!(locked(&a));
+        send(WM_LBUTTONUP, 0);
+        let events = sent_input(&mut rx);
+        assert_eq!(clicks(&events), [(MouseButton::Left, true), (MouseButton::Left, false)]);
+        assert!(!events.iter().any(|e| matches!(e, InputEvent::MouseMove { .. })), "{events:?}");
+    }
+
+    a.shared.with_menu(|| assert!(!locked(&a)));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !locked(&a) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(locked(&a), "菜单关掉后没有重新锁定");
+}
+
+/// 从锁着鼠标的窗口切到另一个窗口：新窗口先锁上，旧窗口才收到失焦，不能把新窗口的一起放掉。
+#[test]
+fn losing_focus_never_releases_a_mouse_locked_by_another_window() {
+    let _serial = WINDOW_TESTS.blocking_lock();
+    let (a, _rx_a) = open_game("A");
+    let (b, _rx_b) = open_game("B");
+    let send = |w: &WinSessionHandle, msg, wparam| unsafe { SendMessageW(w.shared.hwnd(), msg, wparam, 0) };
+    for w in [&a, &b] {
+        put_cursor(w, 200);
+        send(w, WM_APP_HOTKEY, HOTKEY_RELATIVE_MOUSE);
+        assert!(locked(w));
+    }
+    send(&a, WM_KILLFOCUS, 0);
+    assert!(!locked(&a));
+    assert!(locked(&b));
+    assert_eq!(MOUSE.lock().raw_target, b.shared.hwnd() as usize);
+    assert!(MOUSE.lock().clipped);
+
+    send(&b, WM_KILLFOCUS, 0);
+    assert_eq!(MOUSE.lock().raw_target, 0);
+    assert!(!MOUSE.lock().clipped);
 }
