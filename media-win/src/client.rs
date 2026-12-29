@@ -38,8 +38,7 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::{
-            EnableWindow, GetCapture, IsWindowEnabled, ReleaseCapture, SetCapture, TME_LEAVE,
-            TRACKMOUSEEVENT, TrackMouseEvent,
+            GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
         },
         WindowsAndMessaging::*,
     },
@@ -82,7 +81,6 @@ const HOTKEY_MONITOR_2: usize = 6;
 const HOTKEY_MONITOR_3: usize = 7;
 const HOTKEY_MONITOR_4: usize = 8;
 
-const CHILD_TIMER: usize = 1;
 const OVERLAY_TIMER: usize = 2;
 /// 工具条滑入滑出动画的逐帧定时器，只在动画进行中开着。
 const ANIM_TIMER: usize = 3;
@@ -1609,18 +1607,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             unsafe { EndPaint(hwnd, &ps) };
             return 0;
         }
-        WM_TIMER if wparam == CHILD_TIMER => {
-            unsafe {
-                let mut child = GetWindow(hwnd, GW_CHILD);
-                while !child.is_null() {
-                    if IsWindowEnabled(child) != 0 {
-                        EnableWindow(child, 0);
-                    }
-                    child = GetWindow(child, GW_HWNDNEXT);
-                }
-            }
-            return 0;
-        }
         WM_TIMER if wparam == ANIM_TIMER => {
             let now = Instant::now();
             let (shown, settled) = {
@@ -2168,7 +2154,8 @@ fn ui_thread(
             place_centered(hwnd, size);
         }
 
-        // 放视频的子窗口：禁用状态，鼠标消息直接落到主窗口（主窗口负责转发给远端）。
+        // 放视频的子窗口：禁用状态，鼠标消息直接落到主窗口（主窗口负责转发给远端），
+        // 播放组件在它里面建的窗口也一样收不到。
         // 一开始就按主窗口客户区的大小建：窗口以最小化状态打开时，摆放会被跳过（见 layout_video_host），
         // 1×1 的子窗口会让 d3d12videosink 报“Output window was closed”。
         let mut crc: RECT = std::mem::zeroed();
@@ -2268,7 +2255,6 @@ fn ui_thread(
             }
         }).map_err(|err| diag::warn!("win-client: cannot start overlay render thread: {err}")).ok();
         register_keyboard(&shared);
-        SetTimer(hwnd, CHILD_TIMER, 300, None);
         SetTimer(hwnd, OVERLAY_TIMER, 60, None);
         // 单元测试也走真实的窗口过程，保持隐藏以免抢走用户焦点。
         if !cfg!(test) {

@@ -38,8 +38,7 @@ pub enum ControlMessage {
         monitors: Vec<MonitorInfo>,
         active_monitor: i32,
         active_profile: VideoProfile,
-        /// 主机能编码的格式；旧版主机不带这个字段，按只支持 H.264 处理
-        #[serde(default = "legacy_capabilities")]
+        /// 主机能编码的格式
         capabilities: Capabilities,
     },
     StartStream {
@@ -170,10 +169,6 @@ pub enum ControlMessage {
     },
 }
 
-fn legacy_capabilities() -> Capabilities {
-    Capabilities { max_fps: crate::profile::LEGACY_MAX_FPS, ..Default::default() }
-}
-
 impl ControlMessage {
     fn validate(&self) -> Result<()> {
         match self {
@@ -299,11 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_host_and_chain_limits() {
-        let old = serde_json::json!({"type":"host_state", "monitors":[], "active_monitor":0,
-                                     "active_profile": VideoProfile::default()});
-        let ControlMessage::HostState { capabilities, .. } = serde_json::from_value(old).unwrap() else { panic!() };
-        assert_eq!(capabilities.max_fps, 90);
+    fn chain_limits() {
         assert!(crate::chain::check_chain(&vec![ChainHop::default(); 17]).is_err());
         assert_eq!(crate::chain::display_name("A\r\nB\u{202e}"), "A B");
     }
