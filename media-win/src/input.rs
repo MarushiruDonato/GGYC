@@ -106,10 +106,24 @@ struct WorkerQueue(Arc<(Mutex<Commands>, Condvar)>);
 
 impl WorkerQueue {
     fn send(&self, cmd: Command) {
+        if matches!(cmd, Command::Inject(InputEvent::MouseMoveRel { dx: 0, dy: 0 }, _)) {
+            return;
+        }
         let (state, wake) = &*self.0;
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         if state.stopped { return; }
         let pending = &mut state.pending;
+        if let Command::Inject(InputEvent::MouseMoveRel { dx, dy }, _) = cmd
+            && let Some(Command::Inject(InputEvent::MouseMoveRel { dx: ldx, dy: ldy }, _)) = pending.back_mut()
+        {
+            *ldx = ldx.saturating_add(dx);
+            *ldy = ldy.saturating_add(dy);
+            // 来回抵消了就不用再发
+            if (*ldx, *ldy) == (0, 0) {
+                pending.pop_back();
+            }
+            return;
+        }
         if matches!(cmd, Command::Inject(InputEvent::MouseMove { .. }, _))
             && let Some(last @ Command::Inject(InputEvent::MouseMove { .. }, _)) = pending.back_mut()
         {
@@ -181,6 +195,10 @@ impl WinInputInjector {
 
 impl InputInjector for WinInputInjector {
     fn supports_unicode_input(&self) -> bool {
+        true
+    }
+
+    fn supports_relative_mouse(&self) -> bool {
         true
     }
 
@@ -383,6 +401,15 @@ impl Injector {
         self.send(&move_input(x, y));
     }
 
+    fn move_cursor_rel(&mut self, dx: i32, dy: i32) {
+        let mut owner = CURSOR_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+        *owner = self.id;
+        // Clear cached absolute cursor so subsequent clicks/wheels in relative mode
+        // never inject a stray MOUSEEVENTF_ABSOLUTE move back to an old position.
+        self.cursor = None;
+        self.send(&mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE));
+    }
+
     /// 在这个控制端自己的光标位置上点击或滚动。
     fn send_at_cursor(&self, data: i32, flags: u32) {
         let mut owner = CURSOR_OWNER.lock().unwrap_or_else(|e| e.into_inner());
@@ -449,6 +476,11 @@ impl Injector {
                     )
                 };
                 self.move_cursor(px_to_absolute(px, vx, vw), px_to_absolute(py, vy, vh));
+            }
+            InputEvent::MouseMoveRel { dx, dy } => {
+                if dx != 0 || dy != 0 {
+                    self.move_cursor_rel(i32::from(dx), i32::from(dy));
+                }
             }
             InputEvent::MouseButton { button, down } => {
                 // 没按下过的键不发抬起（控制端可能重复发抬起）
@@ -666,6 +698,36 @@ mod tests {
         assert_eq!(q.0.0.lock().unwrap().pending.len(), 1);
         for _ in 0..=MAX_PENDING { q.send(Command::Inject(InputEvent::Key { hid: HID_A, down: true }, target)); }
         assert!(q.0.0.lock().unwrap().pending.len() <= MAX_PENDING);
+        q.stop();
+        assert_eq!(q.recv(), None);
+    }
+
+    #[test]
+    fn worker_queue_coalesces_relative_moves_with_saturation() {
+        let target = InputTarget { monitor_index: 0, video_width: 1, video_height: 1 };
+        let q = WorkerQueue::default();
+        q.send(Command::Inject(InputEvent::MouseMoveRel { dx: 0, dy: 0 }, target));
+        assert!(q.0.0.lock().unwrap().pending.is_empty());
+        q.send(Command::Inject(InputEvent::MouseMoveRel { dx: 3, dy: 0 }, target));
+        q.send(Command::Inject(InputEvent::MouseMoveRel { dx: -3, dy: 0 }, target));
+        assert!(q.0.0.lock().unwrap().pending.is_empty());
+        q.send(Command::Inject(InputEvent::MouseMoveRel { dx: 12, dy: -7 }, target));
+        q.send(Command::Inject(InputEvent::MouseMoveRel { dx: -5, dy: 10 }, target));
+        q.send(Command::Inject(InputEvent::Key { hid: HID_A, down: true }, target));
+        q.send(Command::Inject(InputEvent::MouseMoveRel { dx: i16::MAX, dy: i16::MIN }, target));
+        q.send(Command::Inject(InputEvent::MouseMoveRel { dx: 50, dy: -50 }, target));
+        assert_eq!(
+            q.recv(),
+            Some(Command::Inject(InputEvent::MouseMoveRel { dx: 7, dy: 3 }, target))
+        );
+        assert_eq!(
+            q.recv(),
+            Some(Command::Inject(InputEvent::Key { hid: HID_A, down: true }, target))
+        );
+        assert_eq!(
+            q.recv(),
+            Some(Command::Inject(InputEvent::MouseMoveRel { dx: i16::MAX, dy: i16::MIN }, target))
+        );
         q.stop();
         assert_eq!(q.recv(), None);
     }

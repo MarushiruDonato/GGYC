@@ -487,6 +487,12 @@ pub(crate) struct CursorWatcher {
     stop: Arc<AtomicBool>,
 }
 
+/// 只有系统成功返回、设置了 `CURSOR_SHOWING` 且光标句柄非空时才视为可见。
+/// Unity 等游戏通过 `SetCursor(NULL)` 隐藏光标时，`CURSOR_SHOWING` 标志仍可能为 1。
+fn cursor_is_showing(available: bool, flags: u32, hcursor: HCURSOR) -> bool {
+    available && (flags & CURSOR_SHOWING != 0) && !hcursor.is_null()
+}
+
 impl Drop for CursorWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -518,7 +524,7 @@ pub(crate) fn watch_cursor(
                 ci.cbSize = size_of::<CURSORINFO>() as u32;
                 // 切到安全桌面时可能暂时读不到光标，先隐藏，避免停在上一桌面的位置。
                 let available = unsafe { GetCursorInfo(&mut ci) } != 0;
-                let showing = available && ci.flags & CURSOR_SHOWING != 0;
+                let showing = cursor_is_showing(available, ci.flags, ci.hCursor);
                 if let Some(position) = &position
                     && std::time::Instant::now() >= next_position
                 {
@@ -762,5 +768,14 @@ mod tests {
         assert!(shape.is_valid());
         assert!(shape.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0), "光标不应完全透明");
         assert!(shape.hot_x < shape.width && shape.hot_y < shape.height);
+    }
+
+    #[test]
+    fn cursor_is_hidden_when_handle_is_null_or_unavailable() {
+        let fake = 1usize as HCURSOR;
+        assert!(cursor_is_showing(true, CURSOR_SHOWING, fake));
+        assert!(!cursor_is_showing(true, CURSOR_SHOWING, std::ptr::null_mut()));
+        assert!(!cursor_is_showing(true, 0, fake));
+        assert!(!cursor_is_showing(false, CURSOR_SHOWING, fake));
     }
 }

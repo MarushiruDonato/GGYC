@@ -37,8 +37,12 @@ use windows_sys::Win32::{
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Input::KeyboardAndMouse::{
-            GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+        Input::{
+            GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT,
+            RIM_TYPEMOUSE,
+            KeyboardAndMouse::{
+                GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+            },
         },
         WindowsAndMessaging::*,
     },
@@ -48,7 +52,7 @@ use crate::layered::{Composed, compose, present_handle, render_content};
 use crate::overlay::{
     CaptionButton, caption_buttons, caption_height, paint_caption, window_scale,
     ConnectStep, HitRect, MainButtonKind, STATS_COMPACT_H, STATS_COMPACT_W, SessionStage,
-    SessionWindowEvent, TOOLBAR_HEIGHT, ToolbarDrawInfo, ToolbarItemKind, copy_text_to_clipboard,
+    SessionWindowEvent, TOOLBAR_HEIGHT, TOOLBAR_TOP_MARGIN, ToolbarDrawInfo, ToolbarItemKind, copy_text_to_clipboard,
     paint_stage_screen, paint_stats_badge, paint_toolbar, pt_in_rect, show_quality_menu, show_stats_menu, QualityChoice,
     StatsMode,
     show_special_keys_menu, sync_overlay_positions, update_toolbar_auto_visibility, wide, place_toolbar,
@@ -72,6 +76,7 @@ const WM_APP_HOTKEY: u32 = WM_APP + 5;
 const WM_APP_PRESENT: u32 = WM_APP + 6;
 const WM_APP_ACTIVATE: u32 = WM_APP + 7;
 const WM_APP_CURSOR_POSITION: u32 = WM_APP + 8;
+const WM_APP_RELATIVE_MOUSE: u32 = WM_APP + 9;
 const HOTKEY_CONTROL: usize = 1;
 const HOTKEY_FULLSCREEN: usize = 2;
 const HOTKEY_QUIT: usize = 3;
@@ -80,6 +85,7 @@ const HOTKEY_MONITOR_1: usize = 5;
 const HOTKEY_MONITOR_2: usize = 6;
 const HOTKEY_MONITOR_3: usize = 7;
 const HOTKEY_MONITOR_4: usize = 8;
+const HOTKEY_RELATIVE_MOUSE: usize = 9;
 
 const OVERLAY_TIMER: usize = 2;
 /// 工具条滑入滑出动画的逐帧定时器，只在动画进行中开着。
@@ -147,6 +153,7 @@ const SUGGEST_SHOW: Duration = Duration::from_secs(10);
 const SUGGEST_QUIET: Duration = Duration::from_secs(300);
 
 const HID_F: u16 = 0x09;
+const HID_M: u16 = 0x10;
 const HID_Q: u16 = 0x14;
 const HID_Z: u16 = 0x1D;
 const HID_1: u16 = 0x1E;
@@ -204,9 +211,74 @@ fn hotkey_for_hid(hid: u16) -> Option<usize> {
         HID_4 => Some(HOTKEY_MONITOR_4),
         HID_Z => Some(HOTKEY_CONTROL),
         HID_F => Some(HOTKEY_FULLSCREEN),
+        HID_M => Some(HOTKEY_RELATIVE_MOUSE),
         HID_Q => Some(HOTKEY_QUIT),
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelativeMouseOverride {
+    Auto = 0,
+    ForceOn = 1,
+    ForceOff = 2,
+}
+
+impl RelativeMouseOverride {
+    fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ForceOn,
+            2 => Self::ForceOff,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_lock_relative_mouse(
+    host_supported: bool,
+    streaming: bool,
+    control: bool,
+    active_window: bool,
+    menu_open: bool,
+    in_size_move: bool,
+    rearm: bool,
+    cursor_visible: bool,
+    override_mode: RelativeMouseOverride,
+) -> bool {
+    if !(host_supported && streaming && control && active_window && !menu_open && !in_size_move && !rearm) {
+        return false;
+    }
+    match override_mode {
+        RelativeMouseOverride::Auto => !cursor_visible,
+        RelativeMouseOverride::ForceOn => true,
+        RelativeMouseOverride::ForceOff => false,
+    }
+}
+
+/// 在光标当前位置构造 1×1 的裁剪矩形（先夹到 `bounds` 内），避免把光标强行瞬移到画面中央。
+fn clip_rect_at_cursor(pt: POINT, bounds: RECT) -> Option<RECT> {
+    if bounds.right <= bounds.left || bounds.bottom <= bounds.top {
+        return None;
+    }
+    let x = pt.x.clamp(bounds.left, bounds.right - 1);
+    let y = pt.y.clamp(bounds.top, bounds.bottom - 1);
+    Some(RECT { left: x, top: y, right: x + 1, bottom: y + 1 })
+}
+
+/// 去掉画面顶上会被工具条盖住的一截：光标锁在那里的话，游戏里的点击会点到工具条上。
+/// 画面太矮时至少留最下面一行。
+fn below_toolbar(picture: RECT, toolbar_bottom: i32) -> RECT {
+    RECT { top: picture.top.max(toolbar_bottom.min(picture.bottom - 1)), ..picture }
+}
+
+/// 相对鼠标游戏模式下仍保留长按连发的编辑与导航键。
+fn is_repeat_friendly_key(hid: u16) -> bool {
+    matches!(hid, 0x28 | 0x2A | 0x2B | 0x4B | 0x4C | 0x4E | 0x4F..=0x52 | 0x58)
 }
 
 #[derive(Debug, Default)]
@@ -218,7 +290,14 @@ struct KeyboardState {
 }
 
 impl KeyboardState {
-    fn handle_key(&mut self, hid: u16, down: bool, control: bool, prefix: ShortcutPrefix) -> KeyOutcome {
+    fn handle_key(
+        &mut self,
+        hid: u16,
+        down: bool,
+        control: bool,
+        prefix: ShortcutPrefix,
+        suppress_repeat: bool,
+    ) -> KeyOutcome {
         if !down {
             if is_modifier(hid) {
                 self.modifiers.remove(&hid);
@@ -258,6 +337,8 @@ impl KeyboardState {
         if control {
             if self.local_passed.contains(&hid) {
                 KeyOutcome { release_remote: false, action: KeyAction::PassLocal }
+            } else if suppress_repeat && !is_repeat_friendly_key(hid) && self.remote.contains(&hid) {
+                KeyOutcome { release_remote: false, action: KeyAction::Swallow(None) }
             } else {
                 self.remote.insert(hid);
                 KeyOutcome { release_remote: false, action: KeyAction::ForwardRemote }
@@ -337,6 +418,11 @@ struct Shared {
     hcursor: AtomicUsize,
     system_cursor: AtomicUsize,
     cursor_visible: AtomicBool,
+    host_relative_mouse: AtomicBool,
+    relative_mouse_locked: AtomicBool,
+    relative_mouse_override: AtomicU8,
+    relative_mouse_rearm: AtomicBool,
+    in_size_move: AtomicBool,
     /// 仅观看时的远端光标，独立于本机鼠标和视频解码器。
     view_cursor_hwnd: AtomicUsize,
     view_cursor_position: Mutex<Option<stream_client::RemoteCursorPosition>>,
@@ -449,6 +535,7 @@ impl Shared {
             self.toolbar_visible.store(false, Ordering::Relaxed);
             self.toolbar_anim.lock().jump(false);
         }
+        self.request_relative_mouse_sync();
         self.request_overlay_refresh();
     }
 
@@ -483,9 +570,11 @@ impl Shared {
     /// 弹出菜单，直到它关掉。菜单开着时按键不转发，松开的键远端收不到，所以先全部释放。
     fn with_menu<T>(&self, show: impl FnOnce() -> T) -> T {
         self.menu_open.store(true, Ordering::Relaxed);
+        self.sync_relative_mouse();
         self.release_all();
         let choice = show();
         self.menu_open.store(false, Ordering::Relaxed);
+        self.request_relative_mouse_sync();
         choice
     }
 
@@ -624,15 +713,153 @@ impl Shared {
         });
     }
 
+    fn video_screen_rect(&self) -> Option<RECT> {
+        let (ox, oy, dw, dh) = self.video_rect()?;
+        let hwnd = self.hwnd();
+        let mut tl = POINT { x: ox.round() as i32, y: oy.round() as i32 };
+        let mut br = POINT { x: (ox + dw).round() as i32, y: (oy + dh).round() as i32 };
+        unsafe {
+            if ClientToScreen(hwnd, &mut tl) == 0 || ClientToScreen(hwnd, &mut br) == 0 {
+                return None;
+            }
+        }
+        (br.x > tl.x && br.y > tl.y).then_some(RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y })
+    }
+
+    fn request_relative_mouse_sync(&self) {
+        let hwnd = self.hwnd();
+        if !hwnd.is_null() {
+            unsafe { PostMessageW(hwnd, WM_APP_RELATIVE_MOUSE, 0, 0) };
+        }
+    }
+
+    fn unlock_relative_mouse(&self) {
+        if !self.relative_mouse_locked.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        mouse_grab::release(self.hwnd());
+        refresh_cursor(self);
+    }
+
+    /// 必须在窗口线程上调用：根据远端光标显隐、焦点与菜单状态切换相对鼠标锁定和 Raw Input。
+    fn sync_relative_mouse(&self) {
+        self.update_relative_mouse(false);
+    }
+
+    /// `pull_in`：光标不在画面里时也锁，把它带进画面（用户按快捷键要求锁定时用）。
+    fn update_relative_mouse(&self, pull_in: bool) {
+        let hwnd = self.hwnd();
+        // 测试窗口是隐藏的，不会到前台
+        let active_window = !hwnd.is_null()
+            && (cfg!(test)
+                || unsafe {
+                    GetForegroundWindow() == hwnd && IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0
+                });
+        let override_mode = RelativeMouseOverride::from_u8(self.relative_mouse_override.load(Ordering::Relaxed));
+        let want = should_lock_relative_mouse(
+            self.host_relative_mouse.load(Ordering::Relaxed),
+            self.is_streaming(),
+            self.control.load(Ordering::Relaxed),
+            active_window,
+            self.menu_open.load(Ordering::Relaxed),
+            self.in_size_move.load(Ordering::Relaxed),
+            self.relative_mouse_rearm.load(Ordering::Relaxed),
+            self.cursor_visible.load(Ordering::Relaxed),
+            override_mode,
+        );
+        if !want {
+            self.unlock_relative_mouse();
+            return;
+        }
+        let Some(bounds) = self.video_screen_rect() else {
+            self.unlock_relative_mouse();
+            return;
+        };
+        let Some(pt) = mouse_grab::cursor_pos() else {
+            self.unlock_relative_mouse();
+            return;
+        };
+        let was_locked = self.relative_mouse_locked.load(Ordering::Relaxed);
+        if !was_locked
+            && !pull_in
+            && override_mode == RelativeMouseOverride::Auto
+            && !pt_in_rect(&bounds, pt.x, pt.y)
+        {
+            return;
+        }
+        let Some(clip) = clip_rect_at_cursor(pt, below_toolbar(bounds, self.toolbar_screen_bottom())) else {
+            self.unlock_relative_mouse();
+            return;
+        };
+        if let Err(err) = mouse_grab::grab(hwnd, &clip) {
+            diag::warn!("win-client: cannot lock mouse: {err}");
+            self.unlock_relative_mouse();
+            return;
+        }
+        if !was_locked {
+            self.relative_mouse_locked.store(true, Ordering::Relaxed);
+            unsafe { SetCursor(null_mut()) };
+            if !self.toolbar_pinned.load(Ordering::Relaxed) && self.toolbar_visible.load(Ordering::Relaxed) {
+                self.set_toolbar_target(false);
+                self.sync_overlays();
+            }
+        }
+    }
+
+    /// 工具条完全滑出时的下沿（屏幕坐标），小把手也在它以上。
+    fn toolbar_screen_bottom(&self) -> i32 {
+        let hwnd = self.hwnd();
+        let mut pt = POINT { x: 0, y: caption_height(hwnd) };
+        unsafe { ClientToScreen(hwnd, &mut pt) };
+        pt.y + ((TOOLBAR_TOP_MARGIN + TOOLBAR_HEIGHT) as f32 * window_scale(hwnd)).ceil() as i32
+    }
+
+    /// 快捷键：锁定或解锁游戏鼠标。提示说的是实际结果。
+    fn toggle_relative_mouse(&self) {
+        let set_override = |mode: RelativeMouseOverride| {
+            self.relative_mouse_override.store(mode.to_u8(), Ordering::Relaxed);
+        };
+        let msg = if self.relative_mouse_locked.load(Ordering::Relaxed) {
+            set_override(RelativeMouseOverride::ForceOff);
+            self.sync_relative_mouse();
+            "已解锁鼠标".into()
+        } else if !self.is_streaming() {
+            return;
+        } else if !self.control.load(Ordering::Relaxed) {
+            "仅观看时不能锁定鼠标".into()
+        } else if !self.host_relative_mouse.load(Ordering::Relaxed) {
+            "被控端不支持相对鼠标模式".into()
+        } else {
+            self.relative_mouse_rearm.store(false, Ordering::Relaxed);
+            // 远端光标已经隐藏时用自动：游戏打开菜单、重新显示光标时会自己解锁
+            set_override(if self.cursor_visible.load(Ordering::Relaxed) {
+                RelativeMouseOverride::ForceOn
+            } else {
+                RelativeMouseOverride::Auto
+            });
+            self.update_relative_mouse(true);
+            if self.relative_mouse_locked.load(Ordering::Relaxed) {
+                let prefix = ShortcutPrefix::from_u8(self.shortcut_prefix.load(Ordering::Relaxed));
+                format!("已锁定游戏鼠标（按 {} + M 解锁）", prefix.platform_label())
+            } else {
+                set_override(RelativeMouseOverride::Auto);
+                "没能锁定鼠标，请再试一次".into()
+            }
+        };
+        self.show_toast(msg, Duration::from_secs(2));
+    }
+
     fn set_control(&self, on: bool) {
         diag::log!("win-client: control {}", if on { "on" } else { "off" });
         self.control.store(on, Ordering::Relaxed);
         *self.view_cursor_position.lock() = None;
         if !on {
+            self.relative_mouse_override.store(RelativeMouseOverride::Auto.to_u8(), Ordering::Relaxed);
             self.keyboard.lock().on_control_disabled();
             self.send(InputEvent::ReleaseAll);
         }
         self.push_action(UiAction::SetControl(on));
+        self.request_relative_mouse_sync();
         refresh_cursor(self);
         self.request_overlay_refresh();
     }
@@ -717,6 +944,7 @@ impl Shared {
             }
         }
         drop(saved);
+        self.request_relative_mouse_sync();
         self.request_overlay_refresh();
     }
 
@@ -1046,6 +1274,7 @@ impl Shared {
     }
 }
 
+mod mouse_grab;
 mod overlay_worker;
 mod view_cursor;
 use overlay_worker::{OverlayWorker, RenderJob};
@@ -1425,6 +1654,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if !control {
                 return;
             }
+            if shared.relative_mouse_rearm.swap(false, Ordering::Relaxed)
+                || !shared.relative_mouse_locked.load(Ordering::Relaxed)
+            {
+                shared.sync_relative_mouse();
+            }
             unsafe { SetCapture(hwnd) };
             shared.remote_buttons.fetch_or(bit, Ordering::Relaxed);
         } else {
@@ -1435,7 +1669,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 return;
             }
         }
-        shared.send_mouse_move(lparam);
+        if !shared.relative_mouse_locked.load(Ordering::Relaxed) {
+            shared.send_mouse_move(lparam);
+        }
         shared.send(InputEvent::MouseButton { button, down });
     };
     // 鼠标离开标题栏按钮进到画面里：取消按钮的悬停高亮
@@ -1555,6 +1791,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return 0;
         }
         WM_APP_QUIT => {
+            shared.unlock_relative_mouse();
             *shared.closed_size.lock() = unsafe { normal_logical_size(hwnd, &shared) };
             // 先停掉后台绘制线程（关通道并等它退出），再销毁它会用到的浮层窗口
             shared.stop_overlay_renderer();
@@ -1566,6 +1803,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return 0;
         }
         WM_DESTROY => {
+            shared.unlock_relative_mouse();
             shared.hwnd.store(0, Ordering::Relaxed);
             shared.view_cursor_hwnd.store(0, Ordering::Relaxed);
             *shared.view_cursor_frame.lock() = None;
@@ -1648,9 +1886,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let mut peek = shared.peek_until.lock();
                 let mut leave = shared.leave_since.lock();
                 let mut enter = shared.enter_since.lock();
-                let next_vis = update_toolbar_auto_visibility(
-                    hwnd, pinned, menu_open, handle_mode, center, &mut peek, &mut leave, &mut enter, cur_vis,
-                );
+                let next_vis = if shared.relative_mouse_locked.load(Ordering::Relaxed) {
+                    *enter = None;
+                    pinned || menu_open || peek.is_some_and(|u| now < u)
+                } else {
+                    update_toolbar_auto_visibility(
+                        hwnd, pinned, menu_open, handle_mode, center, &mut peek, &mut leave, &mut enter, cur_vis,
+                    )
+                };
                 drop(peek);
                 drop(leave);
                 drop(enter);
@@ -1682,12 +1925,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             return 0;
         }
-        WM_WINDOWPOSCHANGED => shared.sync_overlays(),
-        WM_SIZE => { unsafe { PostMessageW(hwnd, WM_APP_CURSOR, 0, 0) }; }
+        WM_WINDOWPOSCHANGED => {
+            if shared.relative_mouse_locked.load(Ordering::Relaxed) {
+                shared.sync_relative_mouse();
+            }
+            shared.sync_overlays();
+        }
+        WM_SIZE => {
+            if shared.relative_mouse_locked.load(Ordering::Relaxed) {
+                shared.sync_relative_mouse();
+            }
+            unsafe { PostMessageW(hwnd, WM_APP_CURSOR, 0, 0) };
+        }
         WM_APP_HOTKEY => {
             match wparam {
                 HOTKEY_CONTROL => shared.set_control(!shared.control.load(Ordering::Relaxed)),
                 HOTKEY_FULLSCREEN => shared.toggle_fullscreen(),
+                HOTKEY_RELATIVE_MOUSE => shared.toggle_relative_mouse(),
                 HOTKEY_QUIT => {
                     shared.request_quit();
                 }
@@ -1718,6 +1972,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             shared.sync_view_cursor();
             return 0;
         }
+        WM_APP_RELATIVE_MOUSE => {
+            shared.sync_relative_mouse();
+            return 0;
+        }
         WM_APP_TITLE => {
             let title = wide(&shared.title.lock());
             unsafe { SetWindowTextW(hwnd, title.as_ptr()) };
@@ -1725,6 +1983,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return 0;
         }
         WM_SETCURSOR if (lparam & 0xFFFF) as u32 == HTCLIENT => {
+            if shared.relative_mouse_locked.load(Ordering::Relaxed) {
+                unsafe { SetCursor(null_mut()) };
+                return 1;
+            }
             let remote = match shared.system_cursor.load(Ordering::Relaxed) {
                 0 => shared.hcursor.load(Ordering::Relaxed),
                 system => system,
@@ -1745,7 +2007,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 ctrl.on_focus_gained();
             }
         }
+        WM_ACTIVATE => {
+            if (wparam & 0xFFFF) as u32 == WA_INACTIVE {
+                shared.relative_mouse_rearm.store(true, Ordering::Relaxed);
+                shared.unlock_relative_mouse();
+            }
+        }
+        WM_ENTERSIZEMOVE => {
+            shared.in_size_move.store(true, Ordering::Relaxed);
+            shared.relative_mouse_rearm.store(true, Ordering::Relaxed);
+            shared.unlock_relative_mouse();
+        }
+        WM_EXITSIZEMOVE => {
+            shared.in_size_move.store(false, Ordering::Relaxed);
+            shared.sync_relative_mouse();
+        }
+        WM_CANCELMODE => {
+            shared.unlock_relative_mouse();
+        }
         WM_KILLFOCUS => {
+            shared.relative_mouse_rearm.store(true, Ordering::Relaxed);
+            shared.unlock_relative_mouse();
             // 弹出菜单不会让会话窗口失焦；菜单开着时收到这条就是真的切走了
             if let Some(ctrl) = shared.clipboard_ctrl.lock().as_ref() {
                 ctrl.on_focus_lost();
@@ -1754,6 +2036,31 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let had_remote = shared.keyboard.lock().on_kill_focus();
             if control || had_remote {
                 shared.send(InputEvent::ReleaseAll);
+            }
+        }
+        WM_INPUT => {
+            if control && shared.relative_mouse_locked.load(Ordering::Relaxed) {
+                let mut raw = RAWINPUT::default();
+                let mut size = size_of::<RAWINPUT>() as u32;
+                let got = unsafe {
+                    GetRawInputData(
+                        lparam as HRAWINPUT,
+                        RID_INPUT,
+                        (&raw mut raw).cast(),
+                        &mut size,
+                        size_of::<RAWINPUTHEADER>() as u32,
+                    )
+                };
+                if got != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
+                    let mouse = unsafe { raw.data.mouse };
+                    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
+                        let dx = mouse.lLastX.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                        let dy = mouse.lLastY.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                        if dx != 0 || dy != 0 {
+                            shared.send(InputEvent::MouseMoveRel { dx, dy });
+                        }
+                    }
+                }
             }
         }
         WM_MOUSEMOVE => {
@@ -1768,6 +2075,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 return 0;
             }
             if control {
+                if shared.relative_mouse_locked.load(Ordering::Relaxed) {
+                    return 0;
+                }
+                if !shared.cursor_visible.load(Ordering::Relaxed)
+                    && !shared.relative_mouse_rearm.load(Ordering::Relaxed)
+                {
+                    shared.sync_relative_mouse();
+                    if shared.relative_mouse_locked.load(Ordering::Relaxed) {
+                        return 0;
+                    }
+                }
                 shared.send_mouse_move(lparam);
             }
             return 0;
@@ -1922,7 +2240,8 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     }
     let control = shared.control.load(Ordering::Relaxed);
     let prefix = ShortcutPrefix::from_u8(shared.shortcut_prefix.load(Ordering::Relaxed));
-    let outcome = keyboard.handle_key(hid, down, control, prefix);
+    let suppress_repeat = shared.relative_mouse_locked.load(Ordering::Relaxed);
+    let outcome = keyboard.handle_key(hid, down, control, prefix, suppress_repeat);
     if outcome.release_remote {
         shared.send(InputEvent::ReleaseAll);
     }
@@ -2336,6 +2655,11 @@ impl WinSessionHandle {
             hcursor: AtomicUsize::new(0),
             system_cursor: AtomicUsize::new(0),
             cursor_visible: AtomicBool::new(true),
+            host_relative_mouse: AtomicBool::new(false),
+            relative_mouse_locked: AtomicBool::new(false),
+            relative_mouse_override: AtomicU8::new(RelativeMouseOverride::Auto.to_u8()),
+            relative_mouse_rearm: AtomicBool::new(false),
+            in_size_move: AtomicBool::new(false),
             view_cursor_hwnd: AtomicUsize::new(0),
             view_cursor_position: Mutex::new(None),
             view_cursor_frame: Mutex::new(None),
@@ -3195,9 +3519,21 @@ impl VideoSink for WinVideoSink {
         unsafe { PostMessageW(self.shared.hwnd(), WM_APP_CURSOR, 0, 0) };
     }
 
+    fn set_relative_mouse_supported(&mut self, supported: bool) {
+        self.shared.host_relative_mouse.store(supported, Ordering::Relaxed);
+        self.shared.request_relative_mouse_sync();
+    }
+
     fn set_remote_cursor_visible(&mut self, visible: bool) {
         self.shared.cursor_visible.store(visible, Ordering::Relaxed);
+        if visible
+            && RelativeMouseOverride::from_u8(self.shared.relative_mouse_override.load(Ordering::Relaxed))
+                == RelativeMouseOverride::ForceOff
+        {
+            self.shared.relative_mouse_override.store(RelativeMouseOverride::Auto.to_u8(), Ordering::Relaxed);
+        }
         unsafe { PostMessageW(self.shared.hwnd(), WM_APP_CURSOR_POSITION, 0, 0) };
+        self.shared.request_relative_mouse_sync();
         refresh_cursor(&self.shared);
     }
 
@@ -3210,6 +3546,10 @@ impl VideoSink for WinVideoSink {
         *self.shared.view_cursor_position.lock() = None;
         *self.shared.cursor_src.lock() = None;
         self.shared.cursor_visible.store(true, Ordering::Relaxed);
+        self.shared.host_relative_mouse.store(false, Ordering::Relaxed);
+        self.shared.relative_mouse_override.store(RelativeMouseOverride::Auto.to_u8(), Ordering::Relaxed);
+        self.shared.relative_mouse_rearm.store(false, Ordering::Relaxed);
+        self.shared.request_relative_mouse_sync();
         unsafe { PostMessageW(self.shared.hwnd(), WM_APP_CURSOR, 0, 0) };
         self.audio = None;
         self.clipboard_session = None;
@@ -3253,52 +3593,52 @@ mod hotkey_tests {
     fn ctrl_left_alt_matches_exact_prefix_and_rejects_altgr_and_extra_mods() {
         let mut st = KeyboardState::default();
         // 左 Ctrl + 左 Alt + ~
-        st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlLeftAlt);
-        st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt);
-        let out = st.handle_key(HID_GRAVE, true, true, ShortcutPrefix::CtrlLeftAlt);
+        st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlLeftAlt, false);
+        st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt, false);
+        let out = st.handle_key(HID_GRAVE, true, true, ShortcutPrefix::CtrlLeftAlt, false);
         assert_eq!(out, KeyOutcome { release_remote: true, action: KeyAction::Swallow(Some(HOTKEY_CYCLE_MONITOR)) });
         // 长按只触发一次
-        let repeat = st.handle_key(HID_GRAVE, true, true, ShortcutPrefix::CtrlLeftAlt);
+        let repeat = st.handle_key(HID_GRAVE, true, true, ShortcutPrefix::CtrlLeftAlt, false);
         assert_eq!(repeat, KeyOutcome { release_remote: false, action: KeyAction::Swallow(None) });
         // 即使先松掉修饰键，触发键抬起和修饰键抬起都仍被吞掉，不漏给远端
         assert_eq!(
-            st.handle_key(HID_LALT, false, true, ShortcutPrefix::CtrlLeftAlt),
+            st.handle_key(HID_LALT, false, true, ShortcutPrefix::CtrlLeftAlt, false),
             KeyOutcome { release_remote: false, action: KeyAction::Swallow(None) }
         );
         assert_eq!(
-            st.handle_key(HID_LCTRL, false, true, ShortcutPrefix::CtrlLeftAlt),
+            st.handle_key(HID_LCTRL, false, true, ShortcutPrefix::CtrlLeftAlt, false),
             KeyOutcome { release_remote: false, action: KeyAction::Swallow(None) }
         );
         assert_eq!(
-            st.handle_key(HID_GRAVE, false, true, ShortcutPrefix::CtrlLeftAlt),
+            st.handle_key(HID_GRAVE, false, true, ShortcutPrefix::CtrlLeftAlt, false),
             KeyOutcome { release_remote: false, action: KeyAction::Swallow(None) }
         );
 
         // 右 Ctrl + 左 Alt + 2 同样匹配
-        st.handle_key(HID_RCTRL, true, true, ShortcutPrefix::CtrlLeftAlt);
-        st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt);
+        st.handle_key(HID_RCTRL, true, true, ShortcutPrefix::CtrlLeftAlt, false);
+        st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt, false);
         assert_eq!(
-            st.handle_key(HID_2, true, true, ShortcutPrefix::CtrlLeftAlt).action,
+            st.handle_key(HID_2, true, true, ShortcutPrefix::CtrlLeftAlt, false).action,
             KeyAction::Swallow(Some(HOTKEY_MONITOR_2))
         );
         st.on_kill_focus();
 
         // AltGr（左 Ctrl + 右 Alt）透传给远端
-        st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlLeftAlt);
-        st.handle_key(HID_RALT, true, true, ShortcutPrefix::CtrlLeftAlt);
+        st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlLeftAlt, false);
+        st.handle_key(HID_RALT, true, true, ShortcutPrefix::CtrlLeftAlt, false);
         assert_eq!(
-            st.handle_key(HID_1, true, true, ShortcutPrefix::CtrlLeftAlt),
+            st.handle_key(HID_1, true, true, ShortcutPrefix::CtrlLeftAlt, false),
             KeyOutcome { release_remote: false, action: KeyAction::ForwardRemote }
         );
         st.on_kill_focus();
 
         // 额外按 Shift 或 Win 不匹配默认前缀
         for extra in [HID_LSHIFT, HID_RSHIFT, HID_LGUI, HID_RGUI, HID_RALT] {
-            st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlLeftAlt);
-            st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt);
-            st.handle_key(extra, true, true, ShortcutPrefix::CtrlLeftAlt);
+            st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlLeftAlt, false);
+            st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt, false);
+            st.handle_key(extra, true, true, ShortcutPrefix::CtrlLeftAlt, false);
             assert_eq!(
-                st.handle_key(HID_Q, true, true, ShortcutPrefix::CtrlLeftAlt).action,
+                st.handle_key(HID_Q, true, true, ShortcutPrefix::CtrlLeftAlt, false).action,
                 KeyAction::ForwardRemote,
                 "extra modifier {extra:#x} should prevent CtrlLeftAlt hotkey"
             );
@@ -3312,68 +3652,68 @@ mod hotkey_tests {
         // 普通数字、~ 与小键盘 1..4 照常转发
         for hid in [HID_GRAVE, HID_1, HID_4, 0x59, 0x5A, 0x5B, 0x5C] {
             assert_eq!(
-                st.handle_key(hid, true, true, ShortcutPrefix::CtrlLeftAlt).action,
+                st.handle_key(hid, true, true, ShortcutPrefix::CtrlLeftAlt, false).action,
                 KeyAction::ForwardRemote
             );
             assert_eq!(
-                st.handle_key(hid, false, true, ShortcutPrefix::CtrlLeftAlt).action,
+                st.handle_key(hid, false, true, ShortcutPrefix::CtrlLeftAlt, false).action,
                 KeyAction::ForwardRemote
             );
         }
 
         // 先按 ~ 再按前缀不误触发
-        st.handle_key(HID_GRAVE, true, true, ShortcutPrefix::CtrlLeftAlt);
-        st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlLeftAlt);
+        st.handle_key(HID_GRAVE, true, true, ShortcutPrefix::CtrlLeftAlt, false);
+        st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlLeftAlt, false);
         assert_eq!(
-            st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt).action,
+            st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt, false).action,
             KeyAction::ForwardRemote
         );
         st.on_kill_focus();
 
         // 旧前缀需要 Shift；不带 Shift 的 Ctrl + 左 Alt 透传
-        st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlAltShift);
-        st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlAltShift);
+        st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlAltShift, false);
+        st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlAltShift, false);
         assert_eq!(
-            st.handle_key(HID_Z, true, true, ShortcutPrefix::CtrlAltShift).action,
+            st.handle_key(HID_Z, true, true, ShortcutPrefix::CtrlAltShift, false).action,
             KeyAction::ForwardRemote
         );
         // 未松开已发给远端的 Z 时补按 Shift，Z 的重复按下仍透传远端
-        st.handle_key(HID_LSHIFT, true, true, ShortcutPrefix::CtrlAltShift);
+        st.handle_key(HID_LSHIFT, true, true, ShortcutPrefix::CtrlAltShift, false);
         assert_eq!(
-            st.handle_key(HID_Z, true, true, ShortcutPrefix::CtrlAltShift).action,
+            st.handle_key(HID_Z, true, true, ShortcutPrefix::CtrlAltShift, false).action,
             KeyAction::ForwardRemote
         );
         // 松开 Z 再按，补齐旧前缀后匹配
         assert_eq!(
-            st.handle_key(HID_Z, false, true, ShortcutPrefix::CtrlAltShift).action,
+            st.handle_key(HID_Z, false, true, ShortcutPrefix::CtrlAltShift, false).action,
             KeyAction::ForwardRemote
         );
         assert_eq!(
-            st.handle_key(HID_Z, true, true, ShortcutPrefix::CtrlAltShift).action,
+            st.handle_key(HID_Z, true, true, ShortcutPrefix::CtrlAltShift, false).action,
             KeyAction::Swallow(Some(HOTKEY_CONTROL))
         );
         // 额外按 Win 则不匹配旧前缀
-        st.handle_key(HID_LGUI, true, true, ShortcutPrefix::CtrlAltShift);
+        st.handle_key(HID_LGUI, true, true, ShortcutPrefix::CtrlAltShift, false);
         assert_eq!(
-            st.handle_key(HID_F, true, true, ShortcutPrefix::CtrlAltShift).action,
+            st.handle_key(HID_F, true, true, ShortcutPrefix::CtrlAltShift, false).action,
             KeyAction::ForwardRemote
         );
         st.on_kill_focus();
 
         // 旧前缀支持小键盘以外的 1..4 / ~ / F / Q
-        st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlAltShift);
-        st.handle_key(HID_RALT, true, true, ShortcutPrefix::CtrlAltShift);
-        st.handle_key(HID_RSHIFT, true, true, ShortcutPrefix::CtrlAltShift);
+        st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlAltShift, false);
+        st.handle_key(HID_RALT, true, true, ShortcutPrefix::CtrlAltShift, false);
+        st.handle_key(HID_RSHIFT, true, true, ShortcutPrefix::CtrlAltShift, false);
         assert_eq!(
-            st.handle_key(HID_4, true, true, ShortcutPrefix::CtrlAltShift).action,
+            st.handle_key(HID_4, true, true, ShortcutPrefix::CtrlAltShift, false).action,
             KeyAction::Swallow(Some(HOTKEY_MONITOR_4))
         );
         assert_eq!(
-            st.handle_key(HID_GRAVE, true, true, ShortcutPrefix::CtrlAltShift).action,
+            st.handle_key(HID_GRAVE, true, true, ShortcutPrefix::CtrlAltShift, false).action,
             KeyAction::Swallow(Some(HOTKEY_CYCLE_MONITOR))
         );
         assert_eq!(
-            st.handle_key(0x59, true, true, ShortcutPrefix::CtrlAltShift).action,
+            st.handle_key(0x59, true, true, ShortcutPrefix::CtrlAltShift, false).action,
             KeyAction::ForwardRemote
         );
     }
@@ -3383,72 +3723,142 @@ mod hotkey_tests {
         let mut st = KeyboardState::default();
         // 仅观看模式下按住 Ctrl+左Alt+Z 切到控制：本地已按下的修饰键抬起时必须仍放行给本机，且按住前缀能继续切屏
         assert_eq!(
-            st.handle_key(HID_LCTRL, true, false, ShortcutPrefix::CtrlLeftAlt).action,
+            st.handle_key(HID_LCTRL, true, false, ShortcutPrefix::CtrlLeftAlt, false).action,
             KeyAction::PassLocal
         );
         assert_eq!(
-            st.handle_key(HID_LALT, true, false, ShortcutPrefix::CtrlLeftAlt).action,
+            st.handle_key(HID_LALT, true, false, ShortcutPrefix::CtrlLeftAlt, false).action,
             KeyAction::PassLocal
         );
         assert_eq!(
-            st.handle_key(HID_Z, true, false, ShortcutPrefix::CtrlLeftAlt),
+            st.handle_key(HID_Z, true, false, ShortcutPrefix::CtrlLeftAlt, false),
             KeyOutcome { release_remote: false, action: KeyAction::Swallow(Some(HOTKEY_CONTROL)) }
         );
         assert_eq!(
-            st.handle_key(HID_Z, false, true, ShortcutPrefix::CtrlLeftAlt),
+            st.handle_key(HID_Z, false, true, ShortcutPrefix::CtrlLeftAlt, false),
             KeyOutcome { release_remote: false, action: KeyAction::Swallow(None) }
         );
         // 现已处于 control=true，继续按 ~ 仍能触发切屏
         assert_eq!(
-            st.handle_key(HID_GRAVE, true, true, ShortcutPrefix::CtrlLeftAlt).action,
+            st.handle_key(HID_GRAVE, true, true, ShortcutPrefix::CtrlLeftAlt, false).action,
             KeyAction::Swallow(Some(HOTKEY_CYCLE_MONITOR))
         );
         // 抬起当初放行给本机的修饰键，必须继续 PassLocal
         assert_eq!(
-            st.handle_key(HID_LALT, false, true, ShortcutPrefix::CtrlLeftAlt).action,
+            st.handle_key(HID_LALT, false, true, ShortcutPrefix::CtrlLeftAlt, false).action,
             KeyAction::PassLocal
         );
         assert_eq!(
-            st.handle_key(HID_LCTRL, false, true, ShortcutPrefix::CtrlLeftAlt).action,
+            st.handle_key(HID_LCTRL, false, true, ShortcutPrefix::CtrlLeftAlt, false).action,
             KeyAction::PassLocal
         );
 
         // 控制模式下切到仅观看：远端键被移入 swallowed，抬起吞掉，但前缀仍保留
         assert_eq!(
-            st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlLeftAlt).action,
+            st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlLeftAlt, false).action,
             KeyAction::ForwardRemote
         );
         assert_eq!(
-            st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt).action,
+            st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt, false).action,
             KeyAction::ForwardRemote
         );
         assert!(st.on_control_disabled());
         // 此时 control=false，按住的 Ctrl+左Alt 仍可触发 Z 切回控制
         assert_eq!(
-            st.handle_key(HID_Z, true, false, ShortcutPrefix::CtrlLeftAlt).action,
+            st.handle_key(HID_Z, true, false, ShortcutPrefix::CtrlLeftAlt, false).action,
             KeyAction::Swallow(Some(HOTKEY_CONTROL))
         );
         // 重复按下已释放的修饰键被吞掉，抬起也吞掉
         assert_eq!(
-            st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt).action,
+            st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt, false).action,
             KeyAction::Swallow(None)
         );
         assert_eq!(
-            st.handle_key(HID_LALT, false, true, ShortcutPrefix::CtrlLeftAlt).action,
+            st.handle_key(HID_LALT, false, true, ShortcutPrefix::CtrlLeftAlt, false).action,
             KeyAction::Swallow(None)
         );
         assert_eq!(
-            st.handle_key(HID_LCTRL, false, true, ShortcutPrefix::CtrlLeftAlt).action,
+            st.handle_key(HID_LCTRL, false, true, ShortcutPrefix::CtrlLeftAlt, false).action,
             KeyAction::Swallow(None)
         );
 
         // 失去焦点清空全部集合，返回之前是否有远端键
-        st.handle_key(0x04, true, true, ShortcutPrefix::CtrlLeftAlt);
+        st.handle_key(0x04, true, true, ShortcutPrefix::CtrlLeftAlt, false);
         assert!(st.on_kill_focus());
         assert!(!st.on_kill_focus());
         assert_eq!(
-            st.handle_key(0x04, false, true, ShortcutPrefix::CtrlLeftAlt).action,
+            st.handle_key(0x04, false, true, ShortcutPrefix::CtrlLeftAlt, false).action,
             KeyAction::PassLocal
+        );
+    }
+
+    #[test]
+    fn relative_mouse_policy_and_clip_rect_at_cursor() {
+        assert!(should_lock_relative_mouse(true, true, true, true, false, false, false, false, RelativeMouseOverride::Auto));
+        assert!(!should_lock_relative_mouse(true, true, true, true, false, false, false, true, RelativeMouseOverride::Auto));
+        assert!(should_lock_relative_mouse(true, true, true, true, false, false, false, true, RelativeMouseOverride::ForceOn));
+        assert!(!should_lock_relative_mouse(true, true, true, true, false, false, false, false, RelativeMouseOverride::ForceOff));
+        assert!(!should_lock_relative_mouse(false, true, true, true, false, false, false, false, RelativeMouseOverride::ForceOn));
+        assert!(!should_lock_relative_mouse(true, true, false, true, false, false, false, false, RelativeMouseOverride::ForceOn));
+        assert!(!should_lock_relative_mouse(true, true, true, true, true, false, false, false, RelativeMouseOverride::ForceOn));
+        assert!(!should_lock_relative_mouse(true, true, true, true, false, true, false, false, RelativeMouseOverride::ForceOn));
+        assert!(!should_lock_relative_mouse(true, true, true, true, false, false, true, false, RelativeMouseOverride::ForceOn));
+
+        let bounds = RECT { left: 100, top: 200, right: 500, bottom: 400 };
+        let inside = clip_rect_at_cursor(POINT { x: 250, y: 310 }, bounds).unwrap();
+        assert_eq!((inside.left, inside.top, inside.right, inside.bottom), (250, 310, 251, 311));
+        let outside = clip_rect_at_cursor(POINT { x: 10, y: 999 }, bounds).unwrap();
+        assert_eq!((outside.left, outside.top, outside.right, outside.bottom), (100, 399, 101, 400));
+        assert!(clip_rect_at_cursor(POINT { x: 0, y: 0 }, RECT { left: 10, top: 10, right: 10, bottom: 20 }).is_none());
+
+        assert_eq!(below_toolbar(bounds, 256).top, 256);
+        assert_eq!(below_toolbar(bounds, 150).top, 200);
+        assert_eq!(below_toolbar(bounds, 900).top, 399);
+    }
+
+    #[test]
+    fn relative_mouse_hotkey_and_gameplay_repeat_suppression() {
+        let mut st = KeyboardState::default();
+        // Relative mode suppresses repeated W/A/S/D while keeping initial down and up.
+        for hid in [0x1A, 0x04, 0x16, 0x07] {
+            assert_eq!(
+                st.handle_key(hid, true, true, ShortcutPrefix::CtrlLeftAlt, true).action,
+                KeyAction::ForwardRemote
+            );
+            assert_eq!(
+                st.handle_key(hid, true, true, ShortcutPrefix::CtrlLeftAlt, true).action,
+                KeyAction::Swallow(None)
+            );
+            assert_eq!(
+                st.handle_key(hid, false, true, ShortcutPrefix::CtrlLeftAlt, true).action,
+                KeyAction::ForwardRemote
+            );
+        }
+        // Editing and navigation keys still repeat.
+        for hid in [0x2A, 0x4C, 0x50] {
+            assert_eq!(
+                st.handle_key(hid, true, true, ShortcutPrefix::CtrlLeftAlt, true).action,
+                KeyAction::ForwardRemote
+            );
+            assert_eq!(
+                st.handle_key(hid, true, true, ShortcutPrefix::CtrlLeftAlt, true).action,
+                KeyAction::ForwardRemote
+            );
+            assert_eq!(
+                st.handle_key(hid, false, true, ShortcutPrefix::CtrlLeftAlt, true).action,
+                KeyAction::ForwardRemote
+            );
+        }
+        // Prefix + M toggles relative mouse without leaking M.
+        st.handle_key(HID_LCTRL, true, true, ShortcutPrefix::CtrlLeftAlt, true);
+        st.handle_key(HID_LALT, true, true, ShortcutPrefix::CtrlLeftAlt, true);
+        assert_eq!(
+            st.handle_key(HID_M, true, true, ShortcutPrefix::CtrlLeftAlt, true),
+            KeyOutcome { release_remote: true, action: KeyAction::Swallow(Some(HOTKEY_RELATIVE_MOUSE)) }
+        );
+        assert_eq!(
+            st.handle_key(HID_M, false, true, ShortcutPrefix::CtrlLeftAlt, true),
+            KeyOutcome { release_remote: false, action: KeyAction::Swallow(None) }
         );
     }
 

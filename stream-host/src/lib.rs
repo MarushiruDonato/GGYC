@@ -261,6 +261,11 @@ pub trait InputInjector: Send {
         false
     }
 
+    /// 确实能注入相对鼠标位移（`InputEvent::MouseMoveRel`）时才声明支持。
+    fn supports_relative_mouse(&self) -> bool {
+        false
+    }
+
     fn inject(&mut self, event: InputEvent, target: InputTarget);
 
     /// 抬起所有仍按着的键和鼠标键。会话结束或输入流断开时一定会被调用。

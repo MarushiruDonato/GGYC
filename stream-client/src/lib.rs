@@ -288,6 +288,9 @@ pub trait VideoSink: Send {
     /// 收到主机首条 HostState 后、获取输入队列前通知。旧主机不能接收 Text。
     fn set_unicode_input_supported(&mut self, _supported: bool) {}
 
+    /// 收到主机首条 HostState 后、获取输入队列前通知。旧主机不能接收 MouseMoveRel。
+    fn set_relative_mouse_supported(&mut self, _supported: bool) {}
+
     /// 后端是否支持双向剪贴板同步。
     fn supports_clipboard(&self) -> bool {
         false
