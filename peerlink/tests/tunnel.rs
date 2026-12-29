@@ -1,6 +1,7 @@
 //! 串流隧道的端到端测试：同一台机器上用两个数据目录模拟两台设备。
 //!
-//! 需要能访问信令服务器和 STUN 服务器；环境里设了 HTTP 代理时请先去掉（`http_proxy` 等）。
+//! 联网的几条默认不跑，需要能访问信令服务器和 STUN 服务器，用 `-- --ignored` 运行；
+//! 环境里设了 HTTP 代理时请先去掉（`http_proxy` 等）。
 
 use std::{
     path::PathBuf,
@@ -8,7 +9,12 @@ use std::{
     time::Duration,
 };
 
-use peerlink::{Event, Sink, Store, pair, punch::PunchReport, tunnel};
+use anyhow::Result;
+use peerlink::{
+    Event, EndpointId, Sink, Store, pair,
+    punch::{PunchReport, Tunnel},
+    tunnel::{self, Availability, Listener},
+};
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ggyc-tunnel-test-{}-{name}", std::process::id()));
@@ -31,7 +37,29 @@ fn transport() -> Arc<quinn::TransportConfig> {
     Arc::new(transport)
 }
 
+/// 和被控端主循环一样：接听，对串流请求打洞。
+async fn accept(endpoint: tunnel::Endpoint, store: Store, sink: Sink) -> (peerlink::Device, Tunnel, PunchReport) {
+    let mut listener = Listener::new(endpoint, store, sink);
+    loop {
+        let request = listener.next(|_| Availability::Available).await.unwrap();
+        if let Some(done) = request.establish(transport()).await {
+            return done;
+        }
+    }
+}
+
+/// 按正式的连接入口去连（局域网这条路直接失败）。
+async fn connect(endpoint: &tunnel::Endpoint, store: &Store, id: EndpointId, sink: &Sink) -> Result<(Tunnel, PunchReport)> {
+    let (tunnel, report) = tunnel::connect_prefer_lan_report(
+        store, id, "controller", async { anyhow::bail!("LAN unavailable") },
+        async { Ok(endpoint.clone()) }, transport(), sink,
+    )
+    .await?;
+    Ok((tunnel, report.expect("走信令打洞应当有诊断信息")))
+}
+
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "需要访问外网的信令和 STUN 服务器"]
 async fn paired_devices_get_a_direct_tunnel_and_strangers_are_rejected() {
     let host_store = Store::at(scratch("host")).unwrap();
     let client_store = Store::at(scratch("client")).unwrap();
@@ -67,10 +95,7 @@ async fn paired_devices_get_a_direct_tunnel_and_strangers_are_rejected() {
     // ---- 主机上线等待 ----
     let host_ep = tunnel::bind_host(&host_store).await.unwrap();
     let (host_sink, host_events) = recorder();
-    let accepting = tokio::spawn({
-        let (ep, store) = (host_ep.clone(), host_store.clone());
-        async move { tunnel::accept(&ep, &store, transport(), &host_sink).await }
-    });
+    let accepting = tokio::spawn(accept(host_ep.clone(), host_store.clone(), host_sink));
     tokio::time::timeout(Duration::from_secs(15), host_ep.online()).await.expect("主机没能上线");
 
     // ---- 没配对过的设备被拒绝 ----
@@ -79,9 +104,7 @@ async fn paired_devices_get_a_direct_tunnel_and_strangers_are_rejected() {
     stranger_store.add_device("test-host", host_id).unwrap();
     let stranger_ep = tunnel::bind_client(&stranger_store).await.unwrap();
     let (quiet, _) = recorder();
-    let Err(err) =
-        tunnel::connect(&stranger_ep, &stranger_store, "test-host", transport(), &quiet).await
-    else {
+    let Err(err) = connect(&stranger_ep, &stranger_store, host_id, &quiet).await else {
         panic!("未配对的设备不应该连得上");
     };
     assert!(format!("{err:#}").contains("重新配对"), "错误信息应说明没有配对: {err:#}");
@@ -89,12 +112,10 @@ async fn paired_devices_get_a_direct_tunnel_and_strangers_are_rejected() {
 
     // ---- 已配对的设备打通直连 ----
     let client_ep = tunnel::bind_client(&client_store).await.unwrap();
-    let (device, client_tunnel, report) =
-        tunnel::connect(&client_ep, &client_store, "test-host", transport(), &quiet)
-            .await
-            .unwrap_or_else(|err| panic!("建立隧道失败: {err:#}"));
-    assert_eq!(device.name, "test-host");
-    let (host_device, host_tunnel, host_report) = accepting.await.unwrap().unwrap();
+    let (client_tunnel, report) = connect(&client_ep, &client_store, host_id, &quiet)
+        .await
+        .unwrap_or_else(|err| panic!("建立隧道失败: {err:#}"));
+    let (host_device, host_tunnel, host_report) = accepting.await.unwrap();
     assert_eq!(host_device.name, "test-client");
 
     // 诊断信息：成功时也有双方的地址和各阶段耗时
@@ -135,6 +156,7 @@ async fn paired_devices_get_a_direct_tunnel_and_strangers_are_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "需要访问外网的信令和 STUN 服务器"]
 async fn one_shared_endpoint_keeps_two_device_tunnels_independent() {
     let root = scratch("multi");
     let client = Store::at(root.join("client")).unwrap();
@@ -150,33 +172,35 @@ async fn one_shared_endpoint_keeps_two_device_tunnels_independent() {
     let (sink, _) = recorder();
     tokio::time::timeout(Duration::from_secs(60), async {
         tokio::join!(ep_a.online(), ep_b.online());
-        let (ca, cb, ha, hb) = tokio::try_join!(
+        let (ca, cb, ha, hb) = tokio::join!(
             // An unresponsive LAN candidate must fall back to the authenticated
             // tunnel without waiting on or closing the other device's session.
             tunnel::connect_prefer_lan(
                 &client, ep_a.id(), "client", std::future::pending(),
                 async { Ok(shared.clone()) }, transport(), &sink,
             ),
-            tunnel::connect(&shared, &client, "b", transport(), &sink),
-            tunnel::accept(&ep_a, &a, transport(), &sink),
-            tunnel::accept(&ep_b, &b, transport(), &sink),
-        ).unwrap();
+            connect(&shared, &client, ep_b.id(), &sink),
+            accept(ep_a.clone(), a.clone(), sink.clone()),
+            accept(ep_b.clone(), b.clone(), sink.clone()),
+        );
+        let (ca, (cb, _)) = (ca.unwrap(), cb.unwrap());
         ca.conn.send_datagram(bytes_of(b"first")).unwrap();
-        cb.1.conn.send_datagram(bytes_of(b"second")).unwrap();
+        cb.conn.send_datagram(bytes_of(b"second")).unwrap();
         assert_eq!(&ha.1.conn.read_datagram().await.unwrap()[..], b"first");
         assert_eq!(&hb.1.conn.read_datagram().await.unwrap()[..], b"second");
         ca.close().await;
         drop(ha);
         assert!(!shared.is_closed());
         hb.1.conn.send_datagram(bytes_of(b"still here")).unwrap();
-        assert_eq!(&cb.1.conn.read_datagram().await.unwrap()[..], b"still here");
-        cb.1.close().await;
+        assert_eq!(&cb.conn.read_datagram().await.unwrap()[..], b"still here");
+        cb.close().await;
     }).await.unwrap();
     tokio::join!(shared.close(), ep_a.close(), ep_b.close());
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "需要访问外网的信令和 STUN 服务器"]
 async fn temporary_code_connects_without_pairing_after_approval() {
     let host_store = Store::at(scratch("temp-host")).unwrap();
     let client_store = Store::at(scratch("temp-client")).unwrap();
@@ -198,7 +222,10 @@ async fn temporary_code_connects_without_pairing_after_approval() {
     let (host_sink, _) = recorder();
     let accepting = tokio::spawn({
         let (ep, code) = (temp_ep.clone(), code.clone());
-        async move { tunnel::accept_temp(&ep, &code, &approve, transport(), &host_sink).await }
+        async move {
+            let attempts = tunnel::TempAttempts::new(code);
+            tunnel::accept_temp_with_attempts(&ep, &attempts, &approve, transport(), &host_sink).await
+        }
     });
 
     let client_ep = tunnel::bind_client(&client_store).await.unwrap();

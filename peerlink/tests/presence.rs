@@ -45,6 +45,15 @@ impl Drop for Devices {
     }
 }
 
+/// 按正式的连接入口去连（局域网这条路直接失败），返回错误。
+async fn dial(endpoint: &Endpoint, store: &Store, id: iroh::EndpointId, sink: &Sink) -> anyhow::Error {
+    let connect = tunnel::connect_prefer_lan(
+        store, id, "controller", async { anyhow::bail!("LAN unavailable") },
+        async { Ok(endpoint.clone()) }, Arc::default(), sink,
+    );
+    connect.await.err().expect("不该连上")
+}
+
 #[tokio::test]
 async fn presence_is_authenticated_and_survives_repeated_accept_cancellation() {
     let lookup = MemoryLookup::new();
@@ -60,7 +69,6 @@ async fn presence_is_authenticated_and_survives_repeated_accept_cancellation() {
             let (good, bad) = tokio::join!(probe_presence(&paired, host.id()), probe_presence(&stranger, host.id()));
             assert_eq!(good, Responded(state));
             assert_eq!(bad, NotPaired);
-            assert!(!tunnel::probe_online(&stranger, host.id()).await);
         };
         tokio::select! {
             result = timeout(Duration::from_secs(3), clients) => result.unwrap(),
@@ -93,7 +101,7 @@ async fn explicit_removal_is_distinct_from_unknown_and_repair_supersedes_it() {
         assert_eq!(probe_presence(&client, host.id()).await, NotPaired);
         pair();
         assert_eq!(probe_presence(&client, host.id()).await, Responded(Available));
-        saved.0.remove_device("pc").unwrap();
+        assert_eq!(saved.0.remove_devices(&[service.id()]).unwrap(), 1);
         assert!(saved.0.has_revocations().unwrap());
         for ep in [&client, &service] {
             assert_eq!(probe_presence(ep, host.id()).await, Revoked);
@@ -104,10 +112,7 @@ async fn explicit_removal_is_distinct_from_unknown_and_repair_supersedes_it() {
             matches!(old.closed().await, iroh::endpoint::ConnectionError::ApplicationClosed(close)
             if close.error_code.into_inner() == 1 && close.reason.as_ref() == b"not paired")
         );
-        let err = tunnel::connect_by_id(&client, &remote.0, host.id(), Arc::default(), &quiet)
-            .await
-            .err()
-            .unwrap();
+        let err = dial(&client, &remote.0, host.id(), &quiet).await;
         assert!(format!("{err:#}").contains("对方已取消"), "{err:#}");
         // The caller's local pairing and name survive the remote removal.
         assert_eq!(remote.0.paired_host(host.id()).unwrap().name, "host");
@@ -285,15 +290,25 @@ async fn a_stalled_stream_does_not_block_presence_or_a_busy_rejection() {
         let _ = tx.send(ev);
     });
     let quiet: Sink = Arc::new(|_| {});
-    let serve = tunnel::accept(&host, &devices.0, Arc::default(), &sink);
+    // 和被控端主循环一样：打洞期间接着接听，答复“忙”
+    let mut listener = Listener::new(host.clone(), devices.0.clone(), sink);
+    let serve = async {
+        let request = listener.next(|_| Available).await.unwrap();
+        let establishing = request.establish(Arc::default());
+        tokio::pin!(establishing);
+        loop {
+            tokio::select! {
+                done = &mut establishing => break assert!(done.is_none()),
+                other = listener.next(|_| Busy) => other.unwrap().refuse("not streaming"),
+            }
+        }
+        listener.next(|_| Available).await
+    };
     let verify = async {
         let stalled = first.connect(host.id(), ALPN_STREAM).await.unwrap();
         assert!(matches!(rx.recv().await, Some(Event::Punching)));
         assert_eq!(probe_presence(&other, host.id()).await, Responded(Busy));
-        let err = tunnel::connect(&other, &remote.0, "host", Arc::default(), &quiet)
-            .await
-            .err()
-            .unwrap();
+        let err = dial(&other, &remote.0, host.id(), &quiet).await;
         assert!(format!("{err:#}").contains("请稍后再试"), "{err:#}");
         stalled.close(0u32.into(), b"cancel");
         assert!(matches!(rx.recv().await, Some(Event::TunnelFailed { .. })));

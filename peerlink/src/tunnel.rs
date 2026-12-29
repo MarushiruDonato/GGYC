@@ -1,7 +1,7 @@
 //! 串流隧道：按设备身份找到已配对的对方，打洞建立一条直连的 QUIC 通道。
 //!
-//! 和文件传输一样，iroh 连接只做信令（按设备 ID 找人、用设备密钥互相认证、交换打洞用的
-//! 候选地址，可能经过中继）；串流数据全部走 [`crate::punch`] 打通的直连通道，绝不经过中继。
+//! iroh 连接只做信令（按设备 ID 找人、用设备密钥互相认证、交换打洞用的候选地址，
+//! 可能经过中继）；串流数据全部走 [`crate::punch`] 打通的直连通道，绝不经过中继。
 //! 打洞失败就报错并给出诊断信息，不降级到中继转发。
 //!
 //! 认证链：iroh 连接由双方的设备密钥端到端认证 → 主机只接受设备列表里的设备 →
@@ -59,15 +59,10 @@ pub async fn bind_host(store: &Store) -> Result<Endpoint> {
     net::bind(store.secret_key()?, &[ALPN_STREAM, ALPN_FILES, ALPN_PRESENCE_FEATURES, ALPN_PRESENCE_INFO, ALPN_PRESENCE, ALPN_PING]).await
 }
 
-/// 轻量探测一台已配对设备的主机端是否在线（不触发打洞）。
-pub async fn probe_online(endpoint: &Endpoint, id: iroh::EndpointId) -> bool {
-    matches!(probe_presence(endpoint, id).await, ProbeResult::Responded(_))
-}
-
 /// 常驻程序（图形界面）用的设备端点：主机、发起连接、在线探测、网络诊断、输入配对码全部共用这一个。
 ///
 /// 同一个设备密钥同时开两个端点时，信令服务器只认其中一个，另一个收不到对方的回应，
-/// 表现为“信令超时”；所以常驻程序必须只开一个。没人 `accept` 时，进来的连接握手不会完成，
+/// 表现为“信令超时”；所以常驻程序必须只开一个。没人接听时，进来的连接握手不会完成，
 /// 对方按超时处理（主机没开时无法确认可达）。显示配对码和临时连接码用的是由码推出的
 /// 临时身份，另开端点，不受这个限制。
 pub use bind_host as bind_shared;
@@ -175,6 +170,18 @@ fn load_hints(store: &Store) -> std::collections::HashMap<String, SavedHints> {
         .unwrap_or_default()
 }
 
+/// 加锁改打洞线索，`edit` 返回有没有变化。记不下来不影响本次连接。
+fn update_hints(store: &Store, edit: impl FnOnce(&mut std::collections::HashMap<String, SavedHints>) -> bool) {
+    let Ok(_lock) = store.lock() else { return };
+    let mut all = load_hints(store);
+    if edit(&mut all)
+        && let Ok(data) = serde_json::to_vec_pretty(&all)
+        && let Err(err) = crate::store::write_atomic(&hints_path(store), &data)
+    {
+        diag::warn!("tunnel: failed to persist peer hints: {err:#}");
+    }
+}
+
 /// 上次和这台设备打洞时记下的线索。
 fn peer_hints(store: &Store, device: &Device) -> punch::PeerHints {
     let saved = load_hints(store).remove(&device.id.to_string()).unwrap_or_default();
@@ -196,24 +203,19 @@ fn remember_hints(store: &Store, device: &Device, outcome: &Result<(Tunnel, Punc
         Err(err) => err.downcast_ref::<PunchReport>(),
     };
     let Some((seen, ports)) = observe(connected, report) else { return };
-    let Ok(_lock) = store.lock() else { return };
-    let mut all = load_hints(store);
-    let count = all.len();
-    let key = device.id.to_string();
-    // 顺手去掉已经取消配对的设备的线索，文件不会随配对过的设备越积越多。读不到设备列表时不动。
-    if let Ok(devices) = store.devices() {
-        all.retain(|id, _| *id == key || devices.iter().any(|d| d.id.to_string() == *id));
-    }
-    let pruned = all.len() != count;
-    let entry = all.entry(key).or_default();
-    let before = entry.clone();
-    merge_observation(entry, seen, ports.as_ref(), unix_now());
-    if (pruned || *entry != before)
-        && let Ok(data) = serde_json::to_vec_pretty(&all)
-        && let Err(err) = crate::store::write_atomic(&hints_path(store), &data)
-    {
-        diag::warn!("tunnel: failed to persist peer hints: {err:#}");
-    }
+    update_hints(store, |all| {
+        let count = all.len();
+        let key = device.id.to_string();
+        // 顺手去掉已经取消配对的设备的线索，文件不会随配对过的设备越积越多。读不到设备列表时不动。
+        if let Ok(devices) = store.devices() {
+            all.retain(|id, _| *id == key || devices.iter().any(|d| d.id.to_string() == *id));
+        }
+        let pruned = all.len() != count;
+        let entry = all.entry(key).or_default();
+        let before = entry.clone();
+        merge_observation(entry, seen, ports.as_ref(), unix_now());
+        pruned || *entry != before
+    });
 }
 
 /// 从一次打洞的结果里取出对方的公网 IP（最先出现的排前面）和端口观测。
@@ -258,38 +260,6 @@ fn merge_observation(entry: &mut SavedHints, seen: Vec<Ipv4Addr>, ports: Option<
     }
 }
 
-/// 等下一台已配对的设备连进来并打通直连通道。
-///
-/// 未配对的设备被拒绝（报告 [`Event::Unpaired`]），单次打洞失败报告 [`Event::TunnelFailed`]，
-/// 两种情况都继续等下一次。只有端点关闭时才返回错误。
-pub async fn accept(
-    endpoint: &Endpoint,
-    store: &Store,
-    transport: Arc<quinn::TransportConfig>,
-    sink: &Sink,
-) -> Result<(Device, Tunnel, PunchReport)> {
-    let mut listener = Listener::new(endpoint.clone(), store.clone(), sink.clone());
-    loop {
-        let request = listener.next(|_| Availability::Available).await?;
-        if request.is_files() {
-            request.refuse("not streaming");
-            continue;
-        }
-        let establishing = request.establish(transport.clone());
-        tokio::pin!(establishing);
-        loop {
-            tokio::select! {
-                result = &mut establishing => {
-                    if let Some(done) = result { return Ok(done); }
-                    break;
-                }
-                // 忙的时候只可能是来传文件的
-                other = listener.next(|_| Availability::Busy) => other?.refuse("not streaming"),
-            }
-        }
-    }
-}
-
 impl StreamRequest {
     /// Keep polling the listener while this request negotiates a direct tunnel.
     pub async fn establish(self, transport: Arc<quinn::TransportConfig>) -> Option<(Device, Tunnel, PunchReport)> {
@@ -323,6 +293,14 @@ impl StreamRequest {
     }
 }
 
+/// 在总时限剩下的时间里打一轮。到点时带上之前一轮的诊断，不然只剩一句超时。
+async fn punch_within<T>(left: Duration, round: u32, last: &mut Option<anyhow::Error>, attempt: impl Future<Output = T>) -> Result<T> {
+    tokio::time::timeout(left, attempt).await.map_err(|_| match last.take() {
+        Some(err) => err.context(format!("打洞协商超时：第 {round} 轮没有做完，下面是之前一轮的结果")),
+        None => anyhow::anyhow!("打洞协商超时"),
+    })
+}
+
 /// 被动的一方：对方在同一条信令连接上一轮一轮地试，每轮开一条新的流；
 /// 它放弃或断开时 `accept_bi` 出错，返回给 [`Event::TunnelFailed`] 用的说明。
 async fn answer_rounds(
@@ -341,9 +319,9 @@ async fn answer_rounds(
         let Ok(Ok((mut tx, mut rx))) = tokio::time::timeout(wait, conn.accept_bi()).await else { break };
         rounds += 1;
         diag::log!("tunnel: punch round={rounds}");
-        let Ok(established) = tokio::time::timeout(ROUNDS_BUDGET.saturating_sub(began.elapsed()),
+        let established = punch_within(ROUNDS_BUDGET.saturating_sub(began.elapsed()), rounds, &mut last_err,
             punch::establish_with(&mut tx, &mut rx, false, local_ips, transport.clone(), &hints())).await
-        else { return Err("打洞协商超时".into()) };
+            .map_err(|err| format!("{err:#}"))?;
         remember(&established);
         match established {
             Ok(done) => return Ok(done),
@@ -360,33 +338,11 @@ async fn answer_rounds(
     })
 }
 
-/// 连接一台已配对的设备（按名字或设备 ID 前缀查找），打通直连通道。
-///
-/// 失败时错误里带打洞诊断信息，可以用 `err.downcast_ref::<PunchReport>()` 取出。
-pub async fn connect(
-    endpoint: &Endpoint,
-    store: &Store,
-    device: &str,
-    transport: Arc<quinn::TransportConfig>,
-    sink: &Sink,
-) -> Result<(Device, Tunnel, PunchReport)> {
-    connect_device(endpoint, store, store.find(device)?, ALPN_STREAM, transport, sink).await
-}
-
 fn check_pairing(store: &Store, original: &Device) -> Result<()> {
     if store.paired_host(original.id)?.paired_at_ns != original.paired_at_ns {
         bail!("设备已重新配对，请重新连接");
     }
     Ok(())
-}
-
-/// A UI target has a full host ID. Never resolve this via a display name or
-/// the controller key of another device.
-pub async fn connect_by_id(
-    endpoint: &Endpoint, store: &Store, id: iroh::EndpointId,
-    transport: Arc<quinn::TransportConfig>, sink: &Sink,
-) -> Result<(Device, Tunnel, PunchReport)> {
-    connect_device(endpoint, store, store.paired_host(id)?, ALPN_STREAM, transport, sink).await
 }
 
 /// Desktop and Android share the same routing policy. Neither future is
@@ -433,10 +389,15 @@ async fn prefer_lan(
     let direct = lan::direct(store, &paired, my_name, candidate, alpn == ALPN_FILES);
     let direct = tokio::time::timeout(Duration::from_millis(800), direct).await;
     check_pairing(store, &paired)?;
-    if let Ok(Ok(tunnel)) = direct {
-        diag::log!("tunnel: paired LAN host authenticated at {}", tunnel.peer_addr());
-        lan::remember(store, &paired, tunnel.peer_addr());
-        return Ok((tunnel, None));
+    match direct {
+        Ok(Ok(tunnel)) => {
+            diag::log!("tunnel: paired LAN host authenticated at {}", tunnel.peer_addr());
+            lan::remember(store, &paired, tunnel.peer_addr());
+            return Ok((tunnel, None));
+        }
+        // 走信令找到的还是同一台电脑，没有外网时反而把原因换成“联系不上”
+        Ok(Err(err)) if err.is::<crate::lan_auth::Refused>() => return Err(err),
+        _ => {}
     }
     let endpoint = signaling.await?;
     check_pairing(store, &paired)?;
@@ -526,6 +487,7 @@ async fn initiate_rounds(
 ) -> Result<(Tunnel, PunchReport)> {
     let began = std::time::Instant::now();
     let mut rounds = Rounds::new();
+    let mut last_err = None;
     let established = loop {
         rounds.next();
         let round = rounds.round;
@@ -533,7 +495,7 @@ async fn initiate_rounds(
         diag::log!("tunnel: punch round={round}");
         let mut hints = hints();
         hints.skip_v6 = rounds.skip_v6();
-        let attempt = tokio::time::timeout(ROUNDS_BUDGET.saturating_sub(began.elapsed()), async {
+        let attempt = punch_within(ROUNDS_BUDGET.saturating_sub(began.elapsed()), round, &mut last_err, async {
             // A busy/unpaired host closes the signaling connection immediately.
             // Don't wait for address discovery or tear down a successful direct
             // tunnel when signaling closes normally at the end of a punch.
@@ -548,7 +510,11 @@ async fn initiate_rounds(
                     punch::establish_with(&mut tx, &mut rx, true, local_ips, transport.clone(), &hints).await
                 } => result,
             }
-        }).await.context("打洞协商超时")?;
+        }).await;
+        let attempt = match attempt {
+            Ok(attempt) => attempt,
+            Err(err) => break Err(err),
+        };
         remember(&attempt);
         let err = match attempt {
             Ok(done) => break Ok(done),
@@ -569,6 +535,7 @@ async fn initiate_rounds(
             break Err(err.context(format!("连续试了 {round} 轮（{} 秒）都没有打通", began.elapsed().as_secs())));
         }
         sink(Event::Retrying { error: format!("第 {round} 轮没有打通，换端口再试（最多 {max} 轮）") });
+        last_err = Some(err);
     };
     match established {
         Ok(done) => {
@@ -604,7 +571,7 @@ async fn initiate_rounds(
 // 连上之后控制方先在第一条流上出示口令和自己的名字，被控方核对口令、问过本机用户后回复是否允许，
 // 之后和已配对设备一样一轮一轮打洞。双方都不把对方存进设备列表。
 
-/// 临时连接码连续输错这么多次后，被控方应当换一个新码（[`accept_temp`] 返回 [`TempCodeExhausted`]）。
+/// 临时连接码累计输错这么多次后，被控方应当换一个新码（[`accept_temp_with_attempts`] 返回 [`TempCodeExhausted`]）。
 pub const MAX_TEMP_FAILURES: usize = 5;
 
 /// 控制方等被控方点“允许”的时限。被控方那边的确认框应当比这个短。
@@ -636,13 +603,13 @@ pub struct TempPeer {
 pub type Approver =
     Arc<dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
 
-/// 临时连接码连续输错次数到了上限，调用方应当换一个新码。
+/// 临时连接码累计输错次数到了上限，调用方应当换一个新码。
 #[derive(Debug)]
 pub struct TempCodeExhausted;
 
 impl std::fmt::Display for TempCodeExhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "临时连接码连续 {MAX_TEMP_FAILURES} 次口令不对，需要换一个新码")
+        write!(f, "临时连接码累计 {MAX_TEMP_FAILURES} 次口令不对，需要换一个新码")
     }
 }
 
@@ -651,20 +618,6 @@ impl std::error::Error for TempCodeExhausted {}
 /// 被控方：用临时连接码推出的身份上线。和本机设备端点不冲突。
 pub async fn bind_temp(code: &ShortCode) -> Result<Endpoint> {
     net::bind(code.secret_key(CodeKind::Temp), &[ALPN_STREAM]).await
-}
-
-/// 被控方：等下一个用临时连接码连进来、并经本机用户允许的控制方，打通直连通道。
-///
-/// 口令不对或用户拒绝时继续等；口令连续错到 [`MAX_TEMP_FAILURES`] 次返回 [`TempCodeExhausted`]。
-pub async fn accept_temp(
-    endpoint: &Endpoint,
-    code: &ShortCode,
-    approve: &Approver,
-    transport: Arc<quinn::TransportConfig>,
-    sink: &Sink,
-) -> Result<(TempPeer, Tunnel, PunchReport)> {
-    let attempts = TempAttempts::new(code.clone());
-    accept_temp_with_attempts(endpoint, &attempts, approve, transport, sink).await
 }
 
 /// Wrong attempts belong to a code, even when a competing session cancels
@@ -690,6 +643,9 @@ impl TempAttempts {
     }
 }
 
+/// 被控方：等下一个用临时连接码连进来、并经本机用户允许的控制方，打通直连通道。
+///
+/// 口令不对或用户拒绝时继续等；口令累计错到 [`MAX_TEMP_FAILURES`] 次返回 [`TempCodeExhausted`]。
 pub async fn accept_temp_with_attempts(
     endpoint: &Endpoint,
     attempts: &TempAttempts,
@@ -725,7 +681,15 @@ pub async fn accept_temp_with_attempts(
             TempVerdict { ok: false, reason: "临时连接码不对".into() }
         } else {
             diag::log!("tunnel: {} ({}) connected with temp code, awaiting local approval", peer.name, peer.id);
-            if tokio::time::timeout(APPROVAL_TIMEOUT, approve(peer.name.clone())).await.unwrap_or(false) {
+            // 对方等不及断开了就撤掉弹窗，免得它一直挡着别人
+            let allowed = tokio::select! {
+                allowed = tokio::time::timeout(APPROVAL_TIMEOUT, approve(peer.name.clone())) => allowed.unwrap_or(false),
+                _ = conn.closed() => {
+                    diag::log!("tunnel: {} hung up before the prompt was answered", peer.name);
+                    continue;
+                }
+            };
+            if allowed {
                 TempVerdict { ok: true, reason: String::new() }
             } else {
                 TempVerdict { ok: false, reason: "对方拒绝了这次连接".into() }
@@ -910,6 +874,29 @@ mod tests {
         assert!(observe(Some(lan), None).is_none());
     }
 
+    /// 打洞线索只是缓存：坏了当没有，读的时候不动原文件，下次记线索时写回完整的内容。
+    #[test]
+    fn damaged_hints_are_ignored_and_replaced_with_what_was_just_seen() {
+        let dir = std::env::temp_dir().join(format!("ggyc-hints-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::at(dir.clone()).unwrap();
+        store.add_device("pc", iroh::SecretKey::generate().public()).unwrap();
+        let device = store.devices().unwrap().remove(0);
+        let id = device.id.to_string();
+        let truncated = format!(r#"{{"{id}":{{"ips":["203.0"#);
+        let wrong_type = format!(r#"{{"{id}":{{"ips":"203.0.113.7"}}}}"#);
+        for bad in ["", &truncated, "not json", "[]", &wrong_type] {
+            std::fs::write(hints_path(&store), bad).unwrap();
+            assert!(peer_hints(&store, &device).ips.is_empty(), "{bad}");
+            assert_eq!(std::fs::read_to_string(hints_path(&store)).unwrap(), bad);
+            let seen: Result<(Tunnel, PunchReport)> =
+                Err(anyhow::anyhow!("打洞失败").context(report(punch::NatKind::Fixed, vec![50_000])));
+            remember_hints(&store, &device, &seen);
+            assert_eq!(peer_hints(&store, &device).ips, vec![PEER_IP], "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn failed_round_report_is_found_in_error() {
         let err = anyhow::anyhow!("打洞失败").context(report(punch::NatKind::SymmetricPredictable, vec![41_000, 41_010]));
@@ -949,6 +936,23 @@ mod rounds_tests {
         assert_eq!(run(|round| round >= 24), MAX_ROUNDS);
     }
 
+    #[tokio::test]
+    async fn running_out_of_time_keeps_the_last_diagnostics() {
+        let failed = anyhow::anyhow!("打洞失败").context(PunchReport { stage: "punch", ..Default::default() });
+        let mut last = Some(failed);
+        let err = punch_within(Duration::from_millis(10), 2, &mut last, std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        assert_eq!(err.downcast_ref::<PunchReport>().map(|r| r.stage), Some("punch"), "{err:#}");
+        assert!(format!("{err:#}").contains("超时"), "{err:#}");
+        // 一轮都没做完过：只能报超时
+        let err = punch_within(Duration::from_millis(10), 1, &mut None, std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "打洞协商超时");
+        assert_eq!(punch_within(Duration::from_secs(1), 1, &mut None, async { 7 }).await.unwrap(), 7);
+    }
+
     #[test]
     fn a_failed_ipv6_round_skips_the_next_few() {
         let mut rounds = Rounds::new();
@@ -968,17 +972,103 @@ mod rounds_tests {
 #[cfg(test)]
 mod attempt_tests {
     use super::*;
+    use iroh::{EndpointAddr, address_lookup::memory::MemoryLookup, endpoint::presets};
 
-    #[test]
-    fn retries_survive_accept_cancellation_until_code_rotation() {
-        let budget = Arc::new(TempAttempts::new(ShortCode::generate()));
-        for n in 1..=MAX_TEMP_FAILURES {
-            let attempt = Arc::clone(&budget);
-            assert!(!attempt.exhausted());
-            assert_eq!(attempt.reject(), n);
-            drop(attempt);
+    /// 只走回环的端点，不经信令服务器。
+    async fn local(lookup: &MemoryLookup, key: iroh::SecretKey) -> Endpoint {
+        let ep = Endpoint::builder(presets::Minimal)
+            .secret_key(key)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .address_lookup(lookup.clone())
+            .alpns(vec![ALPN_STREAM.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        lookup.add_endpoint_info(EndpointAddr::new(ep.id()).with_ip_addr(ep.bound_sockets()[0]));
+        ep
+    }
+
+    /// 用错误的口令试一次，读到被控方的答复为止。
+    async fn guess(client: &Endpoint, host: iroh::EndpointId) {
+        let conn = client.connect(host, ALPN_STREAM).await.unwrap();
+        let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+        net::write_frame(&mut tx, &TempHello { token: "wrong".into(), name: "stranger".into() }).await.unwrap();
+        tx.finish().unwrap();
+        let verdict: TempVerdict = net::read_frame(&mut rx).await.unwrap();
+        assert!(!verdict.ok);
+    }
+
+    #[tokio::test]
+    async fn wrong_attempts_add_up_across_cancelled_accepts() {
+        let code = ShortCode::generate();
+        let lookup = MemoryLookup::new();
+        let host = local(&lookup, code.secret_key(CodeKind::Temp)).await;
+        let client = local(&lookup, iroh::SecretKey::generate()).await;
+        let attempts = TempAttempts::new(code);
+        let approve: Approver = Arc::new(|_| Box::pin(async { panic!("口令不对不该问本机用户") }));
+        let sink: Sink = Arc::new(|_| {});
+        let test = async {
+            for _ in 0..MAX_TEMP_FAILURES {
+                // 每次答复完就取消这次等待，下次重新开始
+                tokio::select! {
+                    _ = accept_temp_with_attempts(&host, &attempts, &approve, Arc::default(), &sink) => {
+                        panic!("还没到次数上限就结束了")
+                    }
+                    () = guess(&client, host.id()) => {}
+                }
+            }
+            let again = accept_temp_with_attempts(&host, &attempts, &approve, Arc::default(), &sink).await;
+            assert!(again.err().expect("应当要求换码").is::<TempCodeExhausted>());
+        };
+        tokio::time::timeout(Duration::from_secs(20), test).await.unwrap();
+    }
+
+    /// 对方在本机用户答复之前断开：撤掉弹窗，马上接着等下一个人。
+    #[tokio::test]
+    async fn hanging_up_withdraws_the_prompt_and_lets_the_next_peer_in() {
+        struct Prompt(Arc<tokio::sync::Notify>);
+        impl Drop for Prompt {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
         }
-        assert!(budget.exhausted());
-        assert!(!TempAttempts::new(ShortCode::generate()).exhausted());
+        let code = ShortCode::generate();
+        let token = code.token(CodeKind::Temp);
+        let lookup = MemoryLookup::new();
+        let host = local(&lookup, code.secret_key(CodeKind::Temp)).await;
+        let client = local(&lookup, iroh::SecretKey::generate()).await;
+        let attempts = TempAttempts::new(code);
+        let (shown, withdrawn) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        let approve: Approver = {
+            let (shown, withdrawn) = (shown.clone(), withdrawn.clone());
+            Arc::new(move |_| {
+                let prompt = Prompt(withdrawn.clone());
+                shown.notify_one();
+                Box::pin(async move {
+                    let _prompt = prompt;
+                    std::future::pending().await
+                })
+            })
+        };
+        let sink: Sink = Arc::new(|_| {});
+        let visit = async {
+            let conn = client.connect(host.id(), ALPN_STREAM).await.unwrap();
+            let (mut tx, _rx) = conn.open_bi().await.unwrap();
+            net::write_frame(&mut tx, &TempHello { token, name: "impatient".into() }).await.unwrap();
+            shown.notified().await;
+            conn.close(0u32.into(), b"gave up");
+            withdrawn.notified().await;
+            guess(&client, host.id()).await;
+        };
+        // 比等本机用户答复的时限短得多
+        let test = async {
+            tokio::select! {
+                _ = accept_temp_with_attempts(&host, &attempts, &approve, Arc::default(), &sink) => panic!("没人获准却结束了"),
+                () = visit => {}
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), test).await.unwrap();
     }
 }

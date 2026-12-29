@@ -1,4 +1,4 @@
-//! peerlink 核心库：设备配对、打洞和文件收发。
+//! peerlink 核心库：设备配对、打洞和直连通道。
 //!
 //! 库不读写终端，进度和状态通过 [`events::Sink`] 报告，供命令行和图形界面复用。
 
@@ -7,18 +7,15 @@ pub mod doctor;
 pub mod events;
 pub mod lan_auth;
 pub mod net;
-pub mod node;
 pub mod pair;
 pub mod path;
 mod platform;
 pub mod presence;
 pub mod punch;
 pub mod store;
-pub mod transfer;
 pub mod tunnel;
 
 pub use events::{Event, Sink};
-pub use node::Node;
 pub use iroh::EndpointId;
 pub use platform::Platform;
 pub use store::{Device, Store};
@@ -48,16 +45,4 @@ pub unsafe fn ignore_system_proxy() {
         // SAFETY: 由调用方保证此时没有其他线程。
         unsafe { std::env::remove_var(var) };
     }
-}
-
-/// 把字节数写成 `1.5 MB` 这样的形式。
-pub fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]) }
 }

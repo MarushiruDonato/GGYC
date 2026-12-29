@@ -58,6 +58,18 @@ struct Verdict {
     reason: String,
 }
 
+/// 身份核对过的被控端明确拒绝了这次连接，里面是给用户看的原因。
+#[derive(Debug)]
+pub(crate) struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// 连进来的是谁（被控端视角）。
 #[derive(Debug, Clone)]
 pub enum LanPeer {
@@ -162,7 +174,7 @@ pub async fn prove_expect(
         .context("对方拒绝了连接")?;
     if !verdict.ok {
         let reason = crate::store::clean_label(&verdict.reason, 160);
-        bail!("{}", if reason.is_empty() { "对方拒绝了连接" } else { &reason });
+        return Err(Refused(if reason.is_empty() { "对方拒绝了连接".into() } else { reason }).into());
     }
     Ok(host)
 }
@@ -213,19 +225,11 @@ pub async fn identify(conn: &quinn::Connection, store: &Store, my_name: &str) ->
 
 #[cfg(test)]
 mod tests {
-    use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+    use std::path::PathBuf;
 
-    use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-    use rustls::{
-        DigitallySignedStruct, SignatureScheme,
-        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-        crypto::CryptoProvider,
-        pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
-    };
+    use stream_proto::quic::{LanServer, connect_lan};
 
     use super::*;
-
-    const ALPN: &[u8] = b"ggyc-lan-auth-test";
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("peerlink-lanauth-{}-{name}", std::process::id()));
@@ -263,70 +267,8 @@ mod tests {
         assert_eq!(name.chars().count(), MAX_NAME_CHARS);
     }
 
-    /// 测试用：不认证书，但握手签名照常核对（和 stream-proto 的局域网客户端一致）。
-    #[derive(Debug)]
-    struct AnyCert(Arc<CryptoProvider>);
-
-    impl ServerCertVerifier for AnyCert {
-        fn verify_server_cert(
-            &self,
-            _: &CertificateDer<'_>,
-            _: &[CertificateDer<'_>],
-            _: &ServerName<'_>,
-            _: &[u8],
-            _: UnixTime,
-        ) -> Result<ServerCertVerified, rustls::Error> {
-            Ok(ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            m: &[u8],
-            c: &CertificateDer<'_>,
-            d: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
-        }
-        fn verify_tls13_signature(
-            &self,
-            m: &[u8],
-            c: &CertificateDer<'_>,
-            d: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
-        }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            self.0.signature_verification_algorithms.supported_schemes()
-        }
-    }
-
-    fn server() -> quinn::Endpoint {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let cert = rcgen::generate_simple_self_signed(vec!["ggyc-lan".to_string()]).unwrap();
-        let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
-        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.cert.der().clone()], key.into())
-            .unwrap();
-        tls.alpn_protocols = vec![ALPN.to_vec()];
-        let cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
-        quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).unwrap()
-    }
-
-    async fn connect(addr: SocketAddr) -> (quinn::Endpoint, quinn::Connection) {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
-            .with_no_client_auth();
-        tls.alpn_protocols = vec![ALPN.to_vec()];
-        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap())));
-        let conn = ep.connect(addr, "ggyc-lan").unwrap().await.unwrap();
-        (ep, conn)
+    fn server() -> LanServer {
+        LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap()
     }
 
     /// 被控端核对主控端；主控端核对被控端身份并按 `expect` 检查；`allow` 是被控端的答复。
@@ -337,7 +279,7 @@ mod tests {
         allow: bool,
     ) -> (Option<LanPeer>, Result<LanHost>) {
         let server = server();
-        let addr = server.local_addr().unwrap();
+        let addr = server.local_addr();
         let host = tokio::spawn(async move {
             let conn = server.accept().await.unwrap().await.unwrap();
             let peer = match identify(&conn, &host_store, "被控").await {
@@ -352,7 +294,7 @@ mod tests {
             let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
             peer
         });
-        let (ep, conn) = connect(addr).await;
+        let (ep, conn) = connect_lan(addr).await.unwrap();
         let res = prove_expect(&conn, &controller_key, "主控", expect).await;
         conn.close(0u32.into(), b"done");
         ep.wait_idle().await;
@@ -398,7 +340,7 @@ mod tests {
     #[tokio::test]
     async fn host_without_proof_is_rejected() {
         let server = server();
-        let addr = server.local_addr().unwrap();
+        let addr = server.local_addr();
         let host = tokio::spawn(async move {
             let conn = server.accept().await.unwrap().await.unwrap();
             let (mut send, mut recv) = conn.accept_bi().await.unwrap();
@@ -407,7 +349,7 @@ mod tests {
             send.finish().unwrap();
             let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
         });
-        let (ep, conn) = connect(addr).await;
+        let (ep, conn) = connect_lan(addr).await.unwrap();
         assert!(prove(&conn, &SecretKey::generate(), "主控").await.is_err());
         conn.close(0u32.into(), b"done");
         ep.wait_idle().await;

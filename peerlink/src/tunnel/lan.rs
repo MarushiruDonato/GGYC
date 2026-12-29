@@ -9,8 +9,9 @@ use std::{
 use anyhow::{Context, Result};
 use stream_proto::discovery;
 
-use super::{hints_path, load_hints};
+use super::{load_hints, update_hints};
 use crate::{
+    lan_auth::Refused,
     punch::Tunnel,
     store::{Device, Store},
 };
@@ -54,15 +55,11 @@ pub(super) async fn direct(
         prove(link).await
     };
     tokio::pin!(discovered, saved);
+    // 一条路被对方明确拒绝就到此为止：核对过身份，另一条通向的也是它
+    let settled = |result: &Result<Tunnel>| result.as_ref().map_or_else(|err| err.is::<Refused>(), |_| true);
     tokio::select! {
-        result = &mut discovered => match result {
-            Ok(tunnel) => Ok(tunnel),
-            Err(_) => saved.await,
-        },
-        result = &mut saved => match result {
-            Ok(tunnel) => Ok(tunnel),
-            Err(_) => discovered.await,
-        },
+        result = &mut discovered => if settled(&result) { result } else { saved.await },
+        result = &mut saved => if settled(&result) { result } else { discovered.await },
     }
 }
 
@@ -91,18 +88,12 @@ pub(super) fn remember(store: &Store, device: &Device, addr: SocketAddr) {
     let Some(addr) = lan_v4(addr) else { return };
     let Some(net) = local_net(addr) else { return };
     let saved = Some(SavedLan { addr, net });
-    let Ok(_lock) = store.lock() else { return };
-    let mut all = load_hints(store);
-    let entry = all.entry(device.id.to_string()).or_default();
-    if entry.lan == saved {
-        return;
-    }
-    entry.lan = saved;
-    if let Ok(data) = serde_json::to_vec_pretty(&all)
-        && let Err(err) = crate::store::write_atomic(&hints_path(store), &data)
-    {
-        diag::warn!("tunnel: failed to persist LAN address: {err:#}");
-    }
+    update_hints(store, |all| {
+        let entry = all.entry(device.id.to_string()).or_default();
+        let changed = entry.lan != saved;
+        entry.lan = saved;
+        changed
+    });
 }
 
 /// 经打洞连上、但对方是内网地址（同一局域网的不同网段，广播过不去）：

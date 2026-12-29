@@ -1,7 +1,7 @@
 //! iroh 端点和带长度前缀的控制消息。
 //!
 //! iroh 在这里只负责信令：按设备 ID 找到对方、互相认证，并传递配对和打洞用的
-//! 几条小消息（可能经过中继）。文件数据走 [`crate::punch`] 建立的直连通道。
+//! 几条小消息（可能经过中继）。串流和文件数据走 [`crate::punch`] 建立的直连通道。
 
 use std::{
     net::{IpAddr, Ipv4Addr},
@@ -14,7 +14,6 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const ALPN_PAIR: &[u8] = b"ggyc/pair/1";
-pub const ALPN_XFER: &[u8] = b"ggyc/xfer/1";
 
 /// 控制消息的大小上限。
 const MAX_FRAME: usize = 64 * 1024;

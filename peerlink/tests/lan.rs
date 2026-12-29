@@ -41,6 +41,11 @@ struct Host {
 
 /// 回环上的被控端：谁来都放行，拦人只能靠主控端核对身份。
 fn host(name: &str) -> Host {
+    host_answering(name, "")
+}
+
+/// 同 [`host`]，`refusal` 不为空时核对完身份后带这个原因拒绝。
+fn host_answering(name: &str, refusal: &'static str) -> Host {
     let (dir, store) = store(name);
     let id = store.secret_key().unwrap().public();
     let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -55,7 +60,7 @@ fn host(name: &str) -> Host {
                 let Ok(conn) = next.await else { return };
                 let Ok(handshake) = lan_auth::identify(&conn, &store, "host").await else { return };
                 proven.fetch_add(1, Ordering::SeqCst);
-                let _ = handshake.finish(true, "").await;
+                let _ = handshake.finish(refusal.is_empty(), refusal).await;
                 conn.closed().await;
             });
         }
@@ -207,4 +212,36 @@ async fn re_pairing_while_signaling_stops_before_contacting_the_host() {
     let err = result.err().expect("重新配对后不该连上");
     assert!(format!("{err:#}").contains("重新配对"), "{err:#}");
     assert_eq!(contacted.load(Ordering::SeqCst), 0, "不该再去联系对方");
+}
+
+/// 对方核对完身份后明确拒绝：直接报它给的原因，不再去找信令。
+#[tokio::test]
+async fn a_refusal_on_the_lan_is_reported_without_trying_signaling() {
+    let host = host_answering("refusing-host", "对方正在被别的设备控制");
+    let (_dir, client) = store("refusing-client");
+    client.add_device("host", host.id).unwrap();
+    let quiet: Sink = Arc::new(|_| {});
+    let addr = host.addr;
+    // 一次靠广播找到，一次靠记下的地址（广播这时收不到）
+    for remembered in [false, true] {
+        if remembered {
+            save_lan(&client, host.id, addr, "127.0.0.0");
+        }
+        let signaled = AtomicBool::new(false);
+        let candidate = async move {
+            if remembered { silent().await } else { connect_lan(addr).await }
+        };
+        let signaling = async {
+            signaled.store(true, Ordering::SeqCst);
+            anyhow::bail!("测试里没有信令")
+        };
+        let result = tunnel::connect_prefer_lan(
+            &client, host.id, "controller", candidate, signaling,
+            stream_proto::stream_transport_config(), &quiet,
+        )
+        .await;
+        let err = result.err().expect("被拒绝时不该连上");
+        assert_eq!(err.to_string(), "对方正在被别的设备控制", "remembered={remembered}");
+        assert!(!signaled.load(Ordering::SeqCst), "remembered={remembered}");
+    }
 }

@@ -66,11 +66,6 @@ impl Device {
         })
     }
 
-    /// 这台设备连过来时用的身份。
-    pub fn controller(&self) -> EndpointId {
-        self.controller_id.unwrap_or(self.id)
-    }
-
     /// 对方只能控制别人、不能被连接。
     pub fn controller_only(&self) -> bool {
         self.platform.is_some_and(Platform::controller_only)
@@ -217,11 +212,6 @@ impl Store {
         }
         let key = SecretKey::generate();
         write_atomic(&path, to_hex(&key.to_bytes()).as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        }
         Ok(key)
     }
 
@@ -315,12 +305,7 @@ impl Store {
         devices.retain(|d| !d.is(id) && !controller_id.is_some_and(|c| d.is(c)));
         let name = clean_label(name, 72);
         let base = if name.trim().is_empty() { "device" } else { name.trim() };
-        let mut unique = base.to_string();
-        let mut n = 2;
-        while devices.iter().any(|d| d.name.eq_ignore_ascii_case(&unique)) {
-            unique = format!("{base}-{n}");
-            n += 1;
-        }
+        let unique = unique_name(&devices, base, None);
         // 明确的重新配对一定晚于这些身份之前的撤销，即使墙钟在撤销之后往回调过。
         let revoked = self.revocations()?;
         let last_revoked = std::iter::once(id).chain(controller_id)
@@ -407,10 +392,6 @@ impl Store {
             return Ok(0);
         }
         let _lock = self.lock()?;
-        self.remove_locked(ids)
-    }
-
-    fn remove_locked(&self, ids: &[(EndpointId, Option<u64>)]) -> Result<usize> {
         let mut devices = self.device_records()?;
         let before = devices.len();
         let mut revoked = self.revocations()?;
@@ -441,13 +422,6 @@ impl Store {
         Ok(removed)
     }
 
-    pub fn remove_device(&self, query: &str) -> Result<Device> {
-        let _lock = self.lock()?;
-        let target = self.find(query)?;
-        self.remove_locked(&[(target.id, None)])?;
-        Ok(target)
-    }
-
     /// 修改一台已配对设备的备注名，返回实际保存的名字（与其他设备重名时会加后缀）。
     pub fn rename_device(&self, id: EndpointId, new_name: &str) -> Result<String> {
         let new_name = clean_label(new_name, 72);
@@ -460,16 +434,7 @@ impl Store {
         let Some(pos) = devices.iter().position(|d| d.id == id) else {
             bail!("设备列表里找不到这台设备");
         };
-        let mut unique = base.to_string();
-        let mut n = 2;
-        while devices
-            .iter()
-            .enumerate()
-            .any(|(i, d)| i != pos && d.name.eq_ignore_ascii_case(&unique))
-        {
-            unique = format!("{base}-{n}");
-            n += 1;
-        }
+        let unique = unique_name(&devices, base, Some(pos));
         devices[pos].name = unique.clone();
         self.save_devices(&devices)?;
         Ok(unique)
@@ -503,6 +468,18 @@ impl Store {
     pub fn find_by_id(&self, id: EndpointId) -> Result<Option<Device>> {
         Ok(self.devices()?.into_iter().find(|d| d.is(id)))
     }
+}
+
+/// 和别的设备重名（不区分大小写）时加后缀。`skip` 是正在改名的那一台。
+fn unique_name(devices: &[Device], base: &str, skip: Option<usize>) -> String {
+    let taken = |name: &str| devices.iter().enumerate().any(|(i, d)| Some(i) != skip && d.name.eq_ignore_ascii_case(name));
+    let mut unique = base.to_string();
+    let mut n = 2;
+    while taken(&unique) {
+        unique = format!("{base}-{n}");
+        n += 1;
+    }
+    unique
 }
 
 /// 读取密钥文件，文件不存在时返回 `None`。
@@ -598,13 +575,21 @@ mod tests {
         dir
     }
 
+    /// [`write_atomic`] 没改名成功的临时文件。名字带随机串，只能按后缀找。
+    fn leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
     #[test]
-    fn empty_query_never_matches_or_removes_the_only_device() {
+    fn empty_query_never_matches_the_only_device() {
         let dir = scratch("empty");
         let store = Store::at(dir.clone()).unwrap();
         let name = store.add_device(&format!("a\nb\u{202e}{}", "x".repeat(256)), SecretKey::generate().public()).unwrap();
         assert!(name.starts_with("a b") && name.len() <= 80);
-        assert!(store.remove_device(" \n").is_err());
+        assert!(store.find(" \n").is_err());
         assert!(store.find("").is_err());
         assert_eq!(store.devices().unwrap().len(), 1);
         let _ = fs::remove_dir_all(dir);
@@ -640,7 +625,70 @@ mod tests {
         let store = Store::at(scratch("key")).unwrap();
         let first = store.secret_key().unwrap().public();
         assert_eq!(store.secret_key().unwrap().public(), first);
-        assert!(!store.dir().join("secret.key.tmp").exists());
+        assert_eq!(leftovers(store.dir()), [""; 0]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(store.dir().join("secret.key")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    /// 身份文件坏了只能报错：重新生成的话所有配对都会丢。
+    #[test]
+    fn damaged_secret_key_is_reported_and_left_alone() {
+        let dir = scratch("bad-key");
+        let store = Store::at(dir.clone()).unwrap();
+        let good = to_hex(&SecretKey::generate().to_bytes());
+        let cases: [&[u8]; 6] = [
+            b"",
+            &good.as_bytes()[..40],
+            b"not a key",
+            br#"{"key":"json"}"#,
+            &[0xff, 0xfe, 0, 1],
+            b"00112233",
+        ];
+        let path = dir.join("secret.key");
+        for bad in cases {
+            fs::write(&path, bad).unwrap();
+            assert!(store.secret_key().is_err(), "{bad:?}");
+            assert_eq!(fs::read(&path).unwrap(), bad);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 设备列表、撤销列表坏了时，任何保存都要失败，不能把读不出的内容当成空列表写回去。
+    #[test]
+    fn damaged_lists_are_never_overwritten() {
+        let dir = scratch("bad-lists");
+        let store = Store::at(dir.clone()).unwrap();
+        let (id, other) = (SecretKey::generate().public(), SecretKey::generate().public());
+        store.add_device("pc", id).unwrap();
+        store.remove_devices(&[other]).unwrap();
+        let entry = store.devices().unwrap();
+        for (file, wrong_types) in [
+            ("devices.json", ["{}", r#"[{"name":1,"id":2}]"#]),
+            ("revocations.json", ["[]", r#"{"id":"yesterday"}"#]),
+        ] {
+            let path = dir.join(file);
+            let good = fs::read(&path).unwrap();
+            let cases = [b"".as_slice(), &good[..good.len() / 2], b"not json", wrong_types[0].as_bytes(), wrong_types[1].as_bytes()];
+            for bad in cases {
+                fs::write(&path, bad).unwrap();
+                let shown = String::from_utf8_lossy(bad);
+                assert!(store.devices().is_err(), "{file}: {shown}");
+                assert!(store.add_device("new", other).is_err(), "{file}: {shown}");
+                assert!(store.set_platform(id, Platform::Windows).is_err(), "{file}: {shown}");
+                assert!(store.set_files(id, true).is_err(), "{file}: {shown}");
+                assert!(store.rename_device(id, "renamed").is_err(), "{file}: {shown}");
+                assert!(store.upsert_devices(&entry).is_err(), "{file}: {shown}");
+                assert!(store.remove_devices(&[id]).is_err(), "{file}: {shown}");
+                assert_eq!(fs::read(&path).unwrap(), bad, "{file}: {shown}");
+            }
+            fs::write(&path, good).unwrap();
+            assert_eq!(store.devices().unwrap(), entry);
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// 两个 `Store`（相当于命令行和图形界面）同时加设备，谁也不能覆盖掉谁。
@@ -662,7 +710,7 @@ mod tests {
         }
         let store = Store::at(dir).unwrap();
         assert_eq!(store.devices().unwrap().len(), 80);
-        assert!(!store.dir().join("devices.json.tmp").exists());
+        assert_eq!(leftovers(store.dir()), [""; 0]);
     }
 
     #[test]
@@ -671,7 +719,7 @@ mod tests {
         let (a, b) = (SecretKey::generate().public(), SecretKey::generate().public());
         store.add_device("same", a).unwrap();
         assert_eq!(store.add_device("same", b).unwrap(), "same-2");
-        assert_eq!(store.remove_device(&b.to_string()).unwrap().id, b);
+        assert_eq!(store.remove_devices(&[b]).unwrap(), 1);
         let left = store.devices().unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].id, a);
@@ -698,7 +746,7 @@ mod tests {
             (SecretKey::generate().public(), SecretKey::generate().public(), SecretKey::generate().public());
         store.add_paired("pc", host, Some(ctrl), None).unwrap();
         assert_eq!(store.find_by_id(ctrl).unwrap().unwrap().id, host);
-        assert_eq!(store.find_by_id(host).unwrap().unwrap().controller(), ctrl);
+        assert_eq!(store.find_by_id(host).unwrap().unwrap().controller_id, Some(ctrl));
         // 对方重装了服务，被控身份换了，主控身份没变
         store.add_paired("pc", host2, Some(ctrl), Some(host)).unwrap();
         let all = store.devices().unwrap();
@@ -710,7 +758,7 @@ mod tests {
         assert_eq!(store.find("mac").unwrap().controller_id, None);
         // 旧格式（没有 controller_id）照样能读
         let old: Device = serde_json::from_str(&format!("{{\"name\":\"x\",\"id\":\"{host}\"}}")).unwrap();
-        assert_eq!(old.controller(), host);
+        assert_eq!((old.id, old.controller_id), (host, None));
     }
 
     /// 合并同步：空列表什么都不动；已有的按身份换掉、别的设备保留；删除只删点名的。

@@ -1,6 +1,6 @@
 //! 自建直连通道：STUN 探测 NAT、协调打洞，然后在打通的 UDP 套接字上跑 QUIC。
 //!
-//! iroh 连接只用来传这里的几条协调消息（信令），文件数据全部走本模块建立的通道。
+//! iroh 连接只用来传这里的几条协调消息（信令），串流和文件数据全部走本模块建立的通道。
 //!
 //! 打洞方法（对照 UU 远程的抓包结果实现）：
 //! - 双方各开一个新的 UDP 套接字，向几个 STUN 服务器询问自己的公网地址。
@@ -372,24 +372,8 @@ impl fmt::Display for PunchReport {
     }
 }
 
-/// 通过信令流和对方协调打洞，返回直连通道。`initiator` 是发起信令的一方，
-/// `local_ips` 是本机的局域网地址。
-pub async fn establish<W, R>(
-    tx: &mut W,
-    rx: &mut R,
-    initiator: bool,
-    local_ips: &[Ipv4Addr],
-) -> Result<Tunnel>
-where
-    W: AsyncWrite + Unpin,
-    R: AsyncRead + Unpin,
-{
-    let mut report = PunchReport::default();
-    establish_inner(tx, rx, initiator, local_ips, transport(), &PeerHints::default(), &mut report).await
-}
-
-/// 同 [`establish`]，但直连通道使用调用方给的 QUIC 传输参数（串流需要数据报和更短的保活间隔），
-/// 并返回这次打洞的诊断信息。失败时诊断信息作为错误的上下文，可以 `downcast_ref::<PunchReport>()`。
+/// 通过信令流和对方协调打洞，返回直连通道和这次打洞的诊断信息。`initiator` 是发起信令的一方，
+/// `local_ips` 是本机的局域网地址，`transport` 是直连通道用的 QUIC 传输参数。失败时诊断信息作为错误的上下文，可以 `downcast_ref::<PunchReport>()`。
 ///
 /// `hints` 是上层记住的关于对方的信息（见 [`PeerHints`]），本机做开门方时用。
 pub async fn establish_with<W, R>(
@@ -1014,11 +998,7 @@ async fn probe_v6_on(socket: &UdpSocket) -> Option<SocketAddrV6> {
     for addr in resolve_stun(&V6_STUN_SERVERS, true).await {
         let mut tid = [0u8; 12];
         tid.copy_from_slice(&iroh::SecretKey::generate().to_bytes()[..12]);
-        let mut request = [0u8; 20];
-        request[1] = 1; // Binding Request
-        request[4..8].copy_from_slice(&STUN_MAGIC.to_be_bytes());
-        request[8..].copy_from_slice(&tid);
-        if socket.send_to(&request, addr).await.is_ok() {
+        if socket.send_to(&binding_request(&tid), addr).await.is_ok() {
             tids.push((addr, tid));
         }
     }
@@ -1032,8 +1012,8 @@ async fn probe_v6_on(socket: &UdpSocket) -> Option<SocketAddrV6> {
         if len < 20 {
             continue;
         }
-        if let Some((server, tid)) = tids.iter().find(|(_, tid)| tid[..] == data[8..20])
-            && let Some(mapped) = parse_mapped_address_v6(data, tid)
+        if let Some((server, _)) = tids.iter().find(|(_, tid)| tid[..] == data[8..20])
+            && let Some(SocketAddr::V6(mapped)) = parse_mapped_address(data)
         {
             diag::log!("stun: {server} sees local IPv6 as {mapped}");
             return Some(mapped);
@@ -1050,29 +1030,6 @@ async fn probe_v6_on(socket: &UdpSocket) -> Option<SocketAddrV6> {
         }
         _ => None,
     }
-}
-
-fn parse_mapped_address_v6(data: &[u8], tid: &[u8; 12]) -> Option<SocketAddrV6> {
-    let mut pos = 20;
-    while pos + 4 <= data.len() {
-        let kind = u16::from_be_bytes([data[pos], data[pos + 1]]);
-        let len = usize::from(u16::from_be_bytes([data[pos + 2], data[pos + 3]]));
-        let value = data.get(pos + 4..pos + 4 + len)?;
-        // XOR-MAPPED-ADDRESS，地址族 2 = IPv6
-        if kind == 0x0020 && len >= 20 && value[1] == 2 {
-            let port = u16::from_be_bytes([value[2], value[3]]) ^ (STUN_MAGIC >> 16) as u16;
-            let mut mask = [0u8; 16];
-            mask[..4].copy_from_slice(&STUN_MAGIC.to_be_bytes());
-            mask[4..].copy_from_slice(tid);
-            let mut ip = [0u8; 16];
-            for (i, byte) in ip.iter_mut().enumerate() {
-                *byte = value[4 + i] ^ mask[i];
-            }
-            return Some(SocketAddrV6::new(Ipv6Addr::from(ip), port, 0, 0));
-        }
-        pos += 4 + len + (4 - len % 4) % 4;
-    }
-    None
 }
 
 /// 两组局域网地址里有没有在同一个 /24 网段的。
@@ -1687,14 +1644,6 @@ async fn dial(
     Ok(Tunnel { conn, endpoint })
 }
 
-fn transport() -> Arc<quinn::TransportConfig> {
-    let mut transport = quinn::TransportConfig::default();
-    // 保活间隔要短于常见 NAT 的 UDP 映射超时（约 30 秒）。
-    transport.keep_alive_interval(Some(Duration::from_secs(5)));
-    transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
-    Arc::new(transport)
-}
-
 /// 只接受指纹与信令中一致的那张证书。
 #[derive(Debug)]
 struct PinnedCert {
@@ -1773,11 +1722,7 @@ async fn stun_probe(socket: &UdpSocket) -> Result<Seen> {
         let mut tid = [0u8; 12];
         tid[0] = i as u8;
         tid[1..].copy_from_slice(&iroh::SecretKey::generate().to_bytes()[..11]);
-        let mut request = [0u8; 20];
-        request[1] = 1; // Binding Request
-        request[4..8].copy_from_slice(&STUN_MAGIC.to_be_bytes());
-        request[8..].copy_from_slice(&tid);
-        pending.push((addr, tid, request));
+        pending.push((addr, tid, binding_request(&tid)));
     }
 
     let mut answers: Vec<Option<SocketAddrV4>> = vec![None; pending.len()];
@@ -1801,7 +1746,10 @@ async fn stun_probe(socket: &UdpSocket) -> Result<Seen> {
                 continue;
             }
             if let Some(i) = pending.iter().position(|(_, tid, _)| tid[..] == data[8..20]) {
-                answers[i] = parse_mapped_address(data);
+                answers[i] = match parse_mapped_address(data) {
+                    Some(SocketAddr::V4(mapped)) => Some(mapped),
+                    _ => None,
+                };
             }
             if answers.iter().flatten().count() >= ENOUGH {
                 deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(150));
@@ -1837,21 +1785,37 @@ fn without_proxied(answers: Vec<(SocketAddr, SocketAddrV4)>) -> Vec<SocketAddrV4
     answers.into_iter().filter(|(server, _)| !enough || !proxied(server)).map(|(_, seen)| seen).collect()
 }
 
-fn parse_mapped_address(data: &[u8]) -> Option<SocketAddrV4> {
+/// STUN Binding Request。
+fn binding_request(tid: &[u8; 12]) -> [u8; 20] {
+    let mut request = [0u8; 20];
+    request[1] = 1; // Binding Request
+    request[4..8].copy_from_slice(&STUN_MAGIC.to_be_bytes());
+    request[8..].copy_from_slice(tid);
+    request
+}
+
+/// 从 STUN 回应里取本机的公网地址。调用方先按回应里的事务 ID 认出这是自己问的。
+fn parse_mapped_address(data: &[u8]) -> Option<SocketAddr> {
+    // XOR-MAPPED-ADDRESS 的掩码：固定的 magic 接事务 ID
+    let mut mask = [0u8; 16];
+    mask[..4].copy_from_slice(&STUN_MAGIC.to_be_bytes());
+    mask[4..].copy_from_slice(data.get(8..20)?);
     let mut pos = 20;
     while pos + 4 <= data.len() {
         let kind = u16::from_be_bytes([data[pos], data[pos + 1]]);
-        let len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        let len = usize::from(u16::from_be_bytes([data[pos + 2], data[pos + 3]]));
         let value = data.get(pos + 4..pos + 4 + len)?;
-        if (kind == 0x0020 || kind == 0x0001) && len >= 8 && value[1] == 1 {
-            let mut port = u16::from_be_bytes([value[2], value[3]]);
-            let mut ip = u32::from_be_bytes([value[4], value[5], value[6], value[7]]);
-            if kind == 0x0020 {
-                // XOR-MAPPED-ADDRESS
-                port ^= (STUN_MAGIC >> 16) as u16;
-                ip ^= STUN_MAGIC;
+        if (kind == 0x0020 || kind == 0x0001) && len >= 8 {
+            // 只有 XOR-MAPPED-ADDRESS 带掩码
+            let key = |i: usize| if kind == 0x0020 { mask[i] } else { 0 };
+            let port = u16::from_be_bytes([value[2] ^ key(0), value[3] ^ key(1)]);
+            match value[1] {
+                1 => return Some((std::array::from_fn::<u8, 4, _>(|i| value[4 + i] ^ key(i)), port).into()),
+                2 if kind == 0x0020 && len >= 20 => {
+                    return Some((std::array::from_fn::<u8, 16, _>(|i| value[4 + i] ^ key(i)), port).into());
+                }
+                _ => {}
             }
-            return Some(SocketAddrV4::new(Ipv4Addr::from(ip), port));
         }
         pos += 4 + len + (4 - len % 4) % 4;
     }
@@ -1860,9 +1824,15 @@ fn parse_mapped_address(data: &[u8]) -> Option<SocketAddrV4> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use super::*;
+
+    fn transport() -> Arc<quinn::TransportConfig> {
+        let mut transport = quinn::TransportConfig::default();
+        // 保活间隔要短于常见 NAT 的 UDP 映射超时（约 30 秒）。
+        transport.keep_alive_interval(Some(Duration::from_secs(5)));
+        transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+        Arc::new(transport)
+    }
 
     #[tokio::test]
     async fn growing_the_receive_buffer_keeps_the_socket() {
@@ -1903,9 +1873,9 @@ mod tests {
     fn likely_ports_cover_a_near_hint_base() {
         let hints = PeerHints { min_port: Some(40_000), ..Default::default() };
         let likely = likely_ports(40_100, &hints);
-        // 起点往下 8 个一直到最小端口往上 64 个
+        // 起点往下 8 个一直到最小端口往上 96 个
         assert!(likely.contains(&39_992));
-        assert!(likely.contains(&40_164));
+        assert!(likely.contains(&40_196));
         assert!(likely.len() <= MAX_FIRST_TIER);
     }
 
@@ -1965,6 +1935,42 @@ mod tests {
             let on = |ip: Ipv4Addr| tier.targets.iter().filter(|a| a.ip() == ip).count();
             assert_eq!(on(other), on(moving.ip), "{}", tier.label);
         }
+    }
+
+    /// 拼一个只带一条地址属性的 STUN 回应。
+    fn stun_response(kind: u16, family: u8, port: [u8; 2], ip: &[u8], tid: &[u8; 12]) -> Vec<u8> {
+        let mut data = vec![1, 1, 0, 0];
+        data.extend(STUN_MAGIC.to_be_bytes());
+        data.extend(tid);
+        data.extend(kind.to_be_bytes());
+        data.extend((ip.len() as u16 + 4).to_be_bytes());
+        data.extend([0, family]);
+        data.extend(port);
+        data.extend(ip);
+        data
+    }
+
+    #[test]
+    fn mapped_addresses_are_unmasked_for_both_families() {
+        let tid = *b"0123456789ab";
+        let mut mask = STUN_MAGIC.to_be_bytes().to_vec();
+        mask.extend(tid);
+        let xor = |bytes: &[u8]| bytes.iter().zip(&mask).map(|(a, b)| a ^ b).collect::<Vec<_>>();
+        let port = 34764u16.to_be_bytes();
+        let masked_port: [u8; 2] = xor(&port).try_into().unwrap();
+        let v4 = Ipv4Addr::new(203, 0, 113, 7);
+        let v6: Ipv6Addr = "2001:db8::7".parse().unwrap();
+
+        let want4 = Some(SocketAddr::from((v4, 34764)));
+        let data = stun_response(0x0020, 1, masked_port, &xor(&v4.octets()), &tid);
+        assert_eq!(parse_mapped_address(&data), want4);
+        // 老服务器只回不掩码的 MAPPED-ADDRESS
+        assert_eq!(parse_mapped_address(&stun_response(0x0001, 1, port, &v4.octets(), &tid)), want4);
+
+        let data = stun_response(0x0020, 2, masked_port, &xor(&v6.octets()), &tid);
+        assert_eq!(parse_mapped_address(&data), Some(SocketAddr::from((v6, 34764))));
+        assert_eq!(parse_mapped_address(&stun_response(0x0001, 2, port, &v6.octets(), &tid)), None);
+        assert_eq!(parse_mapped_address(&data[..24]), None);
     }
 
     #[test]
@@ -2161,27 +2167,6 @@ mod tests {
         assert_eq!(early, Some(Signal::Ready));
         // 以前要等满 V6_ACCEPT_TIMEOUT（8 秒）
         assert!(started.elapsed() < Duration::from_secs(4), "用了 {:?}", started.elapsed());
-    }
-
-    #[tokio::test]
-    async fn abort_on_drop_stops_task() {
-        let ticks = Arc::new(AtomicUsize::new(0));
-        let guard = AbortOnDropHandle::new(tokio::spawn({
-            let ticks = ticks.clone();
-            async move {
-                loop {
-                    ticks.fetch_add(1, Ordering::Relaxed);
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
-        }));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        drop(guard);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let stopped_at = ticks.load(Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(stopped_at > 0);
-        assert_eq!(ticks.load(Ordering::Relaxed), stopped_at);
     }
 
     /// 开门方只猜中其中一个套接字的端口：不等"已开门"通知，就该换用被猜中的那个。

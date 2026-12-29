@@ -5,8 +5,6 @@
 //! 和名字。输入方用自己的设备端点去连，所以显示方从 TLS 拿到的就是输入方真正的设备 ID；
 //! 显示方的设备 ID 由它在回复里告诉输入方（只有知道短码的人才能冒充那个临时身份）。
 //!
-//! [`crate::Node`]（文件传输）还在用旧的长配对码 `<设备ID>:<口令>`，见 [`join_direct`]。
-//!
 //! 装了系统服务的 Windows 机器有两个身份（见 [`crate::Device`]）：配对时双方都用主控身份
 //! （用户数据目录里的密钥）出面，另外把被控身份（`host_id`）告诉对方。没装服务时被控身份
 //! 就是主控身份，传 `None`。旧版本不认识新字段，对它来说两个身份就是同一个。
@@ -14,7 +12,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use iroh::{Endpoint, EndpointId, SecretKey, endpoint::Connection};
+use iroh::{Endpoint, EndpointId, endpoint::Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -22,11 +20,11 @@ use crate::{
     code::{CodeKind, ShortCode},
     events::{Event, Sink},
     net::{self, ALPN_PAIR},
-    store::{Store, to_hex},
+    store::Store,
 };
 
 /// 口令输错这么多次后停止配对。
-pub(crate) const MAX_ATTEMPTS: usize = 5;
+const MAX_ATTEMPTS: usize = 5;
 
 /// 一个配对码的有效期，过期后自动换一个新的。
 pub const PAIR_CODE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -50,7 +48,7 @@ struct PairRequest {
 struct PairReply {
     ok: bool,
     name: String,
-    /// 显示方的被控身份（输入方以后连它）。用短码配对时必有；旧的长配对码里本来就带着 ID，不需要。
+    /// 显示方的被控身份（输入方以后连它）。
     #[serde(default)]
     id: Option<String>,
     /// 显示方的主控身份（它以后连输入方时用的）；和 `id` 相同时不填。
@@ -77,7 +75,7 @@ fn save_peer(
 
 /// 本机在配对里出示的身份。
 #[derive(Clone, Copy)]
-pub(crate) struct Me {
+struct Me {
     /// 主控身份：用户数据目录里的密钥
     controller: EndpointId,
     /// 被控身份：对方以后连这个
@@ -138,7 +136,7 @@ async fn serve_code(
             conn.close(1u32.into(), b"pairing only");
             continue;
         }
-        match answer(store, &conn, &token, my_name, Some(me)).await {
+        match answer(store, &conn, &token, my_name, me).await {
             Ok(Some(saved)) => {
                 let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
                 return Ok(saved);
@@ -154,37 +152,32 @@ async fn serve_code(
     bail!("口令错误次数过多，已停止配对，请重新生成配对码")
 }
 
-/// 生成一次性口令（旧的长配对码用）。借用密钥生成器取 5 字节随机数。
-pub(crate) fn new_secret() -> String {
-    to_hex(&SecretKey::generate().to_bytes()[..5])
-}
-
 /// 处理一次配对请求。口令正确时保存对方并返回保存的名字。
 ///
-/// `me` 是要告诉对方的本机身份（短码配对时对方不知道它）。
-pub(crate) async fn answer(
+/// `me` 是要告诉对方的本机身份（对方不知道它）。
+async fn answer(
     store: &Store,
     conn: &Connection,
     secret: &str,
     my_name: &str,
-    me: Option<Me>,
+    me: Me,
 ) -> Result<Option<String>> {
     let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await.context("配对握手超时")??;
     let req: PairRequest = tokio::time::timeout(Duration::from_secs(10), net::read_frame(&mut recv)).await.context("配对握手超时")??;
     let remote = conn.remote_id();
     // 自己输入自己的配对码时不保存，回复里的 ID 让对方认出来
-    let ok = req.secret == secret && me.is_none_or(|me| remote != me.controller);
+    let ok = req.secret == secret && remote != me.controller;
     let saved = if ok {
         let peer_host = parse_id(req.host_id.as_deref()).unwrap_or(remote);
-        Some(save_peer(store, &req.name, peer_host, Some(remote), me.map(|me| me.host), req.platform)?)
+        Some(save_peer(store, &req.name, peer_host, Some(remote), Some(me.host), req.platform)?)
     } else {
         None
     };
     let reply = PairReply {
         ok,
         name: crate::store::clean_label(my_name, 72),
-        id: me.map(|me| me.host.to_string()),
-        controller_id: me.filter(|me| me.controller != me.host).map(|me| me.controller.to_string()),
+        id: Some(me.host.to_string()),
+        controller_id: (me.controller != me.host).then(|| me.controller.to_string()),
         platform: Platform::current(),
     };
     tokio::time::timeout(Duration::from_secs(10), net::write_frame(&mut send, &reply)).await.context("配对握手超时")??;
@@ -245,26 +238,61 @@ pub async fn join_with(
     save_peer(store, &reply.name, id, parse_id(reply.controller_id.as_deref()), Some(my_host), reply.platform)
 }
 
-/// 用旧的长配对码 `<设备ID>:<口令>` 配对（[`crate::Node`] 用）：直接连对方的设备端点。
-pub(crate) async fn join_direct(endpoint: &Endpoint, store: &Store, code: &str, my_name: &str) -> Result<String> {
-    let (id, secret) = code.trim().split_once(':').context("配对码格式不对")?;
-    let id: EndpointId = id.parse().ok().context("配对码里的设备 ID 无效")?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::{EndpointAddr, SecretKey, address_lookup::memory::MemoryLookup, endpoint::presets};
 
-    if id == endpoint.id() {
-        bail!("这是本机自己的配对码");
+    /// 只走回环的端点，不经信令服务器。
+    async fn local(lookup: &MemoryLookup, alpns: &[&[u8]]) -> Endpoint {
+        let ep = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .address_lookup(lookup.clone())
+            .alpns(alpns.iter().map(|a| a.to_vec()).collect())
+            .bind()
+            .await
+            .unwrap();
+        lookup.add_endpoint_info(EndpointAddr::new(ep.id()).with_ip_addr(ep.bound_sockets()[0]));
+        ep
     }
-    let conn = tokio::time::timeout(FIND_TIMEOUT, endpoint.connect(id, ALPN_PAIR))
-        .await.context("等待配对连接超时")?
-        .context("连接不上对方，确认对方正在等待配对")?;
-    let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(10), conn.open_bi()).await.context("配对握手超时")??;
-    let req = PairRequest { secret: secret.to_string(), name: crate::store::clean_label(my_name, 72), host_id: None, platform: Platform::current() };
-    tokio::time::timeout(Duration::from_secs(10), net::write_frame(&mut send, &req)).await.context("配对握手超时")??;
-    send.finish()?;
-    let reply: PairReply = tokio::time::timeout(Duration::from_secs(10), net::read_frame(&mut recv)).await.context("配对握手超时")??;
-    conn.close(0u32.into(), b"done");
 
-    if !reply.ok {
-        bail!("对方拒绝了配对：口令不对");
+    /// 带着错误口令请求一次配对，返回对方是否接受。
+    async fn ask(client: &Endpoint, host: EndpointId) -> bool {
+        let conn = client.connect(host, ALPN_PAIR).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let req = PairRequest { secret: "wrong".into(), name: "stranger".into(), host_id: None, platform: None };
+        net::write_frame(&mut send, &req).await.unwrap();
+        send.finish().unwrap();
+        let reply: PairReply = net::read_frame(&mut recv).await.unwrap();
+        conn.close(0u32.into(), b"done");
+        reply.ok
     }
-    save_peer(store, &reply.name, id, None, None, reply.platform)
+
+    #[tokio::test]
+    async fn wrong_tokens_are_refused_and_stop_the_code() {
+        let dir = std::env::temp_dir().join(format!("peerlink-pair-{}-wrong", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::at(dir.clone()).unwrap();
+        let lookup = MemoryLookup::new();
+        let host = local(&lookup, &[ALPN_PAIR]).await;
+        let client = local(&lookup, &[]).await;
+        let code = ShortCode::generate();
+        let me_id = SecretKey::generate().public();
+        let me = Me { controller: me_id, host: me_id };
+        let sink: Sink = std::sync::Arc::new(|_| {});
+        let guesses = async {
+            for _ in 0..MAX_ATTEMPTS {
+                assert!(!ask(&client, host.id()).await);
+            }
+        };
+        let serving = serve_code(&host, &store, &code, me, "host", &sink);
+        let (served, ()) = tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(serving, guesses) })
+            .await
+            .unwrap();
+        assert!(served.unwrap_err().to_string().contains("次数过多"));
+        assert!(store.devices().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
