@@ -2942,6 +2942,7 @@ fn render_shortcuts_block(prefix: ShortcutPrefix) -> impl IntoElement {
     let cycle_keys = keys_for("~");
     let slot_keys = keys_for("1～4");
     let control_keys = keys_for("Z");
+    let mouse_keys = keys_for("M");
     let settings_keys = keys_for("S");
     let pin_keys = keys_for("T");
     let full_keys = keys_for("F");
@@ -2994,6 +2995,13 @@ fn render_shortcuts_block(prefix: ShortcutPrefix) -> impl IntoElement {
             "切换控制 / 仅观看",
             &control_keys,
         ))
+        .when(cfg!(target_os = "windows"), |el| {
+            el.child(shortcut_row(
+                IconName::Mouse,
+                "锁定 / 解锁游戏鼠标",
+                &mouse_keys,
+            ))
+        })
         .when(cfg!(target_os = "macos"), |el| {
             el.child(shortcut_row(
                 IconName::Settings,
