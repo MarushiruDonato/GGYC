@@ -2,19 +2,19 @@
 
 use std::time::Duration;
 
-use file_transfer::{Direction, TaskState, queue::TaskView};
+use file_transfer::{Direction, TaskState, queue::{TaskView, now_ms}};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder as _, *};
 
 use super::{
     ABOVE_FOOT, FilesView, Side,
-    logic::{format_ago, format_remaining, format_size},
+    logic::{self, format_ago, format_remaining, format_size},
     motion,
     pane::file_icon,
     tinted_icon,
 };
 use crate::gui::{
     c_amber, c_amber_soft, c_amber_text, c_block, c_block_hover, c_blue, c_blue_hover, c_blue_soft, c_card, c_green, c_green_text,
-    c_hairline, c_ink, c_ink_muted, c_ink_sub, c_rose, c_rose_soft, c_seg_track,
+    c_hairline, c_ink, c_ink_muted, c_ink_sub, c_rose, c_rose_soft, c_seg_track, icon_box,
     pixel::{pixel_accent_bar, pixel_dot, pixel_p2p_bridge},
 };
 
@@ -335,7 +335,7 @@ impl FilesView {
         let id = task.id;
         let pct = percent(task.fraction());
         let (bar, status_color, mut status): (Hsla, Hsla, String) = match &task.state {
-            TaskState::Running if task.speed == 0 && self.snap.conflict.is_some() => {
+            TaskState::Running if task.speed == 0 && logic::waits_for_answer(id, self.snap.conflict.as_ref()) => {
                 (c_blue(), c_ink_sub(), "等待确认同名文件".into())
             }
             TaskState::Running => {
@@ -557,10 +557,6 @@ impl FilesView {
     }
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
-}
-
 fn name(task: &TaskView) -> Div {
     div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(task.name.clone())
 }
@@ -592,13 +588,7 @@ fn route(task: &TaskView) -> Div {
 
 /// 任务行里的图标按钮；`danger` 是取消、移除这类，悬停时变红。
 fn row_btn(id: impl Into<ElementId>, icon: IconName, danger: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .size(px(28.0))
-        .rounded(px(6.0))
-        .flex()
-        .items_center()
-        .justify_center()
+    icon_box(id, 28.0, 6.0)
         .cursor_pointer()
         .text_color(if danger { c_ink_muted() } else { c_ink_sub() })
         .hover(move |s| if danger { s.bg(c_rose_soft()).text_color(c_rose()) } else { s.bg(c_block_hover()).text_color(c_ink()) })

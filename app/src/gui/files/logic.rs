@@ -5,7 +5,7 @@
 pub(super) use crate::gui::format_size;
 use std::{collections::HashSet, time::Duration};
 
-use file_transfer::{DirAccess, Entry};
+use file_transfer::{DirAccess, Entry, fs::READ_ONLY, queue::Conflict};
 
 fn is_unix(path: &str) -> bool {
     path.starts_with('/')
@@ -151,6 +151,28 @@ pub(super) fn target_access(path: &str, access: DirAccess, entries: &[Entry], de
     }
     entries.iter().find(|e| e.dir && join(path, &e.name) == dest)
         .map(|e| e.access.unwrap_or(DirAccess::WRITABLE)).unwrap_or_default()
+}
+
+/// 任务停着不动，是不是在等用户回答它的同名询问。
+pub(super) fn waits_for_answer(task: u64, conflict: Option<&Conflict>) -> bool {
+    conflict.is_some_and(|c| c.task == task)
+}
+
+/// `dest` 不接收时的原因。
+pub(super) fn target_refusal(current: &str, access: Option<DirAccess>, failed: bool, dest: &str) -> &'static str {
+    if failed && same_path(current, dest) {
+        return "这个文件夹打不开";
+    }
+    // 列出来以前不知道权限
+    if access.is_none() && same_path(current, dest) { "这个文件夹还没读取出来，请稍后再试" } else { READ_ONLY }
+}
+
+/// 确认删除后不能删的原因。
+pub(super) fn delete_refusal(same_dir: bool, may_edit: bool) -> Option<&'static str> {
+    if !same_dir {
+        return Some("已经换到别的文件夹，没有删除");
+    }
+    (!may_edit).then_some(READ_ONLY)
 }
 
 /// 当前目录或选中项中有只读文件夹时，整组禁用删除和重命名，复制不受影响。
@@ -366,6 +388,26 @@ pub(super) fn time_in_column(ms: i64, width: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompts_name_the_real_reason() {
+        use file_transfer::{Direction, proto::FileInfo};
+        let info = FileInfo { size: 1, mtime: 0, exec: false };
+        let ask = Conflict { id: 9, task: 1, direction: Direction::Upload, rel: "a".into(), source: info, existing: info };
+        assert!(waits_for_answer(1, Some(&ask)));
+        assert!(!waits_for_answer(2, Some(&ask)), "别的任务在问，不是它在等");
+        assert!(!waits_for_answer(1, None));
+
+        // 对面的目录还没读出来
+        assert_ne!(target_refusal("D:\\a", None, false, "D:\\a"), READ_ONLY);
+        assert_eq!(target_refusal("D:\\a", Some(DirAccess::default()), false, "D:\\a"), READ_ONLY);
+        assert_eq!(target_refusal("D:\\a", None, false, "D:\\a\\子"), READ_ONLY);
+        assert!(target_refusal("D:\\a", None, true, "D:\\a").contains("打不开"));
+
+        assert_eq!(delete_refusal(true, true), None);
+        assert_eq!(delete_refusal(true, false), Some(READ_ONLY));
+        assert_ne!(delete_refusal(false, true).unwrap(), READ_ONLY, "只是换了目录");
+    }
 
     #[test]
     fn paths_drive_unc_and_this_pc() {

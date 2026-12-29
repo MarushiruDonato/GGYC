@@ -262,7 +262,7 @@ pub(crate) struct LogDir {
 }
 
 /// 界面和命令行写在用户自己的数据目录；装了系统服务时，服务写在公用数据目录，只有管理员能读。
-fn log_dirs(snap: &BackendSnapshot) -> Vec<LogDir> {
+fn log_dirs(logs_dir: std::path::PathBuf, _service_mode: bool) -> Vec<LogDir> {
     let at = |label, dir: std::path::PathBuf| {
         let size = match diag::dir_size(&dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(0),
@@ -271,9 +271,9 @@ fn log_dirs(snap: &BackendSnapshot) -> Vec<LogDir> {
         LogDir { label, dir, size }
     };
     #[allow(unused_mut)]
-    let mut dirs = vec![at("界面日志", snap.logs_dir.clone())];
+    let mut dirs = vec![at("界面日志", logs_dir)];
     #[cfg(target_os = "windows")]
-    if snap.service_mode {
+    if _service_mode {
         dirs.push(at("系统服务日志", crate::service::machine_dir().join("logs")));
     }
     dirs
@@ -301,6 +301,8 @@ pub struct GgycApp {
     // 设备页“···”更多操作菜单与取消配对确认
     pub(crate) device_more_open: bool,
     pub(crate) confirm_unpair: Option<String>,
+    // 安全页点了“移除”、等确认的设备
+    pub(crate) confirm_remove: Option<String>,
 
     // 本机页上的临时连接码是否明文显示
     pub(crate) show_temp_code: bool,
@@ -339,7 +341,6 @@ impl GgycApp {
     fn new(backend: Arc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let last_version = backend.version();
         let snap = backend.snapshot();
-        let logs = log_dirs(&snap);
         let initial_nav = snap
             .devices
             .first()
@@ -551,10 +552,7 @@ impl GgycApp {
                             && view.settings_tab == SettingsTab::General
                             && view.last_log_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
                         {
-                            view.last_log_scan = Some(Instant::now());
-                            let logs = log_dirs(&view.snap);
-                            changed |= logs != view.logs;
-                            view.logs = logs;
+                            view.scan_logs(cx);
                         }
                         // 配对码显示中：每秒刷新一次倒计时
                         if matches!(view.snap.host_status, HostStatus::Controlled { .. })
@@ -602,7 +600,7 @@ impl GgycApp {
         })
         .detach();
 
-        Self {
+        let mut view = Self {
             backend,
             snap,
             last_version,
@@ -616,12 +614,13 @@ impl GgycApp {
             rename_input,
             device_more_open: false,
             confirm_unpair: None,
+            confirm_remove: None,
             show_temp_code: false,
             temp_input,
             last_tick_sec: 0,
             lan_manual_open: false,
             last_lan_scan: None,
-            logs,
+            logs: Vec::new(),
             last_log_scan: None,
             hidden: false,
             local_toast: None,
@@ -631,7 +630,25 @@ impl GgycApp {
             wide: false,
             offset_nudge: None,
             _tray: tray,
-        }
+        };
+        view.scan_logs(cx);
+        view
+    }
+
+    /// 读日志目录大小。在后台线程读，磁盘慢时界面不卡。
+    fn scan_logs(&mut self, cx: &mut Context<Self>) {
+        self.last_log_scan = Some(Instant::now());
+        let (dir, service) = (self.snap.logs_dir.clone(), self.snap.service_mode);
+        cx.spawn(async move |this, cx| {
+            let logs = cx.background_executor().spawn(async move { log_dirs(dir, service) }).await;
+            let _ = this.update(cx, |view, cx| {
+                if logs != view.logs {
+                    view.logs = logs;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn show_toast(&mut self, msg: impl Into<String>) {
@@ -901,15 +918,9 @@ impl GgycApp {
                                     }),
                             )
                             .child(
-                                div()
-                                    .id("refresh-online-btn")
-                                    .size(px(22.0))
-                                    .rounded(px(6.0))
+                                icon_box("refresh-online-btn", 22.0, 6.0)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(c_glass_hover()))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
                                     .child(icon_el(IconName::RefreshCw, 12.0, c_ink_muted()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.backend.refresh_devices();
@@ -1129,6 +1140,8 @@ impl GgycApp {
                         cx.listener(|this, _, _, cx| {
                             this.nav = NavPage::Settings;
                             this.device_more_open = false;
+                            // 上次离开时没答的删除确认不留着
+                            this.confirm_remove = None;
                             cx.notify();
                         }),
                     )),
@@ -1248,6 +1261,11 @@ impl GgycApp {
             )
             .on_click(on_click)
     }
+}
+
+/// 图标按钮的底子：固定大小的圆角方块，内容居中。颜色、悬停和点击由用的地方接。
+pub(crate) fn icon_box(id: impl Into<ElementId>, size: f32, radius: f32) -> Stateful<Div> {
+    div().id(id).size(px(size)).rounded(px(radius)).flex().items_center().justify_center()
 }
 
 pub(crate) fn seg_track() -> Div {
@@ -1552,7 +1570,7 @@ fn window_on_screen(window: &Window) -> bool {
 /// `start_in_tray`：只显示 Windows 托盘或 Mac 菜单栏图标，点图标再打开主窗口。
 pub fn run_gui(start_in_tray: bool) -> Result<()> {
     let start_hidden = start_in_tray && cfg!(any(target_os = "windows", target_os = "macos"));
-    let backend = Backend::new()?;
+    let backend = Backend::new().inspect_err(crate::platform::show_startup_error)?;
     let backend_for_app = backend.clone();
 
     let application = gpui_kit::application().with_assets(AppAssets);

@@ -9,8 +9,8 @@ use crate::{
     gui::{
         GgycApp, c_amber, c_amber_soft, c_amber_text, c_blue, c_block, c_green, c_green_soft, c_green_text,
         c_hairline, c_ink, c_ink_muted, c_ink_sub, c_rose, c_rose_soft, c_violet, icon_el, modal_backdrop,
-        pages::{danger_btn, primary_btn, soft_btn, tonal_block},
-        pixel::{pixel_accent_bar, pixel_dot},
+        pages::{danger_btn, modal_card, modal_close, modal_header, modal_title, primary_btn, soft_btn, tonal_block},
+        pixel::pixel_dot,
     },
 };
 
@@ -36,62 +36,26 @@ impl GgycApp {
 
         modal_backdrop("link-test-modal", is_maximized)
             .child(
-                div()
-                    .w(px(580.0))
-                    .rounded(px(16.0))
-                    .bg(rgba(0xfffffff5))
-                    .border_1()
-                    .border_color(rgba(0x0f172a14))
-                    .flex()
-                    .flex_col()
+                modal_card(580.0)
                     // 标题行
                     .child(
-                        div()
-                            .px(px(24.0))
-                            .pt(px(22.0))
-                            .pb(px(12.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(10.0))
-                                            .child(icon_el(IconName::Activity, 18.0, c_blue()))
-                                            .child(
-                                                div()
-                                                    .text_lg()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(c_ink())
-                                                    .child(format!("网络测试 · {}", test.device_name)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("close-link-test")
-                                            .size(px(28.0))
-                                            .rounded(px(8.0))
-                                            .hover(|s| s.bg(c_block()))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(icon_el(IconName::X, 16.0, c_ink_sub()))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.backend.close_link_test();
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(pixel_accent_bar())
-                            .child(render_status(test))
-                            .child(render_phase_chips(test)),
+                        modal_header(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(icon_el(IconName::Activity, 18.0, c_blue()))
+                                .child(modal_title(format!("网络测试 · {}", test.device_name))),
+                            Some(modal_close("close-link-test").on_click(cx.listener(|this, _, _, cx| {
+                                this.backend.close_link_test();
+                                cx.notify();
+                            }))),
+                        )
+                        .px(px(24.0))
+                        .pt(px(22.0))
+                        .pb(px(12.0))
+                        .child(render_status(test))
+                        .child(render_phase_chips(test)),
                     )
                     // 报表正文（可滚动）
                     .child(

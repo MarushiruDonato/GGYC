@@ -18,7 +18,7 @@ use crate::{
         GgycApp, NavPage, PairTab, SettingsTab, c_amber, c_amber_soft, c_amber_text, c_block,
         c_block_hover, c_blue, c_blue_border, c_blue_hover, c_blue_soft, c_card, c_green,
         c_green_soft, c_green_text, c_hairline, c_ice_block, c_ink, c_ink_muted, c_ink_sub, c_rose,
-        c_rose_hover, c_rose_soft, c_seg_track, icon_el, modal_backdrop, status_colors,
+        c_rose_hover, c_rose_soft, c_seg_track, icon_box, icon_el, modal_backdrop, status_colors,
         pixel::{
             pixel_accent_bar, pixel_corner_ornament, pixel_dot, pixel_monitor_badge,
             pixel_p2p_bridge, pixel_signal_bars,
@@ -34,6 +34,37 @@ const FORM_WIDTH: f32 = 920.0;
 
 pub(super) fn tonal_block() -> Div {
     div().p(px(16.0)).rounded(px(12.0)).bg(c_block())
+}
+
+/// 主窗口弹窗的白卡。内边距和间距由各个弹窗自己定。
+pub(super) fn modal_card(width: f32) -> Div {
+    div()
+        .w(px(width))
+        .rounded(px(16.0))
+        .bg(rgba(0xfffffff5))
+        .border_1()
+        .border_color(rgba(0x0f172a14))
+        .flex()
+        .flex_col()
+}
+
+pub(super) fn modal_title(text: impl Into<SharedString>) -> Div {
+    div().text_lg().font_weight(FontWeight::BOLD).text_color(c_ink()).child(text.into())
+}
+
+/// 弹窗顶上的标题行和像素条，关闭按钮靠右。
+pub(super) fn modal_header(title: impl IntoElement, close: Option<Stateful<Div>>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(div().flex().items_center().justify_between().child(title).children(close))
+        .child(pixel_accent_bar())
+}
+
+/// 弹窗右上角的叉，点击由用的地方接。
+pub(super) fn modal_close(id: &'static str) -> Stateful<Div> {
+    icon_box(id, 28.0, 8.0).hover(|s| s.bg(c_block())).cursor_pointer().child(icon_el(IconName::X, 16.0, c_ink_sub()))
 }
 
 /// 色块里的次要按钮：白底小按钮（同“诊断日志 · 打开目录”）
@@ -91,34 +122,31 @@ fn short_encoder_name(raw: &str) -> (&'static str, bool) {
     }
 }
 
+/// 带图标的大号文字按钮，底色和点击由用的地方接。
+fn text_btn(id: SharedString, icon: Option<IconName>, label: SharedString, ink: Hsla) -> Stateful<Div> {
+    div()
+        .id(id)
+        .py(px(9.0))
+        .rounded(px(9.0))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(7.0))
+        .when_some(icon, |el, ic| el.child(icon_el(ic, 15.0, ink)))
+        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(ink).child(label))
+}
+
 pub(super) fn primary_btn(
     id: impl Into<SharedString>,
     icon: Option<IconName>,
     label: impl Into<SharedString>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let id: SharedString = id.into();
-    let label: SharedString = label.into();
-    div()
-        .id(id)
+    text_btn(id.into(), icon, label.into(), rgb(0xffffff).into())
         .px(px(16.0))
-        .py(px(9.0))
-        .rounded(px(9.0))
         .bg(c_blue())
         .hover(|s| s.bg(c_blue_hover()))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(7.0))
-        .when_some(icon, |el, ic| el.child(icon_el(ic, 15.0, rgb(0xffffff).into())))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0xffffff))
-                .child(label),
-        )
         .on_click(on_click)
 }
 
@@ -128,29 +156,24 @@ pub(super) fn soft_btn(
     label: impl Into<SharedString>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let id: SharedString = id.into();
-    let label: SharedString = label.into();
-    div()
-        .id(id)
+    text_btn(id.into(), icon, label.into(), c_ink())
         .px(px(15.0))
-        .py(px(9.0))
-        .rounded(px(9.0))
         .bg(c_block())
         .hover(|s| s.bg(c_block_hover()))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(7.0))
-        .when_some(icon, |el, ic| el.child(icon_el(ic, 15.0, c_ink())))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(c_ink())
-                .child(label),
-        )
         .on_click(on_click)
+}
+
+/// “远程控制”和“仅观看”两个按钮，`ids` 和点击依次对应。
+fn connect_btns(
+    ids: [SharedString; 2],
+    control: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    view: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> [AnyElement; 2] {
+    let [control_id, view_id] = ids;
+    [
+        primary_btn(control_id, Some(IconName::MousePointer), "远程控制", control).into_any_element(),
+        soft_btn(view_id, Some(IconName::Eye), "仅观看", view).into_any_element(),
+    ]
 }
 
 pub(super) fn danger_btn(
@@ -181,17 +204,11 @@ fn icon_square_btn(
     wide: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let id: SharedString = id.into();
-    div()
-        .id(id)
-        .size(px(if wide { 36.0 } else { 32.0 }))
-        .rounded(px(if wide { 10.0 } else { 9.0 }))
+    let (size, radius) = if wide { (36.0, 10.0) } else { (32.0, 9.0) };
+    icon_box(id.into(), size, radius)
         .bg(c_block())
         .hover(|s| s.bg(c_block_hover()))
         .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
         .child(icon_el(icon, 15.0, c_ink_sub()))
         .on_click(on_click)
 }
@@ -557,16 +574,17 @@ impl GgycApp {
             .map(|c| c.display())
             .filter(|_| host_running);
         let temp_hint = format!(
-            "把码告诉对方，对方在“临时连接”里输入 · {} · {}",
-            match settings.temp_code_rotation {
-                TempCodeRotation::EachSession => "每次连接后换码",
-                TempCodeRotation::Daily => "每天换码",
-                TempCodeRotation::Manual => "只在手动时换码",
-            },
+            "把码告诉对方，对方在“临时连接”里输入 · {}",
             if settings.temp_require_confirm {
-                "连进来时要你点“允许”"
+                let rotation = match settings.temp_code_rotation {
+                    TempCodeRotation::EachSession => "每次连接后换码",
+                    TempCodeRotation::Daily => "每天换码",
+                    TempCodeRotation::Manual => "只在手动时换码",
+                };
+                format!("{rotation} · 连进来时要你点“允许”")
             } else {
-                "不用确认，拿到码就能直接连"
+                // 关掉确认后，换码规则固定
+                "每次连接后换码，1 小时有效 · 不用确认，拿到码就能直接连".to_owned()
             }
         );
         let show_temp = self.show_temp_code;
@@ -1163,16 +1181,8 @@ impl GgycApp {
                                     "confirm-unpair-yes",
                                     "确认移除",
                                     cx.listener(move |this, _, _, cx| {
-                                        if let Ok(removed) =
-                                            this.backend.unpair_device(&id_for_unpair)
-                                        {
-                                            this.show_toast(format!(
-                                                "已取消配对：{}",
-                                                removed.name
-                                            ));
+                                        if this.unpair(&id_for_unpair, "已取消配对", cx) {
                                             this.nav = NavPage::LocalHost;
-                                            #[cfg(any(target_os = "windows", target_os = "macos"))]
-                                            super::files::close_window(&removed.id.to_string(), cx);
                                         }
                                         this.confirm_unpair = None;
                                         this.device_more_open = false;
@@ -1326,7 +1336,7 @@ impl GgycApp {
                         div()
                             .text_xs()
                             .text_color(c_ink_muted())
-                            .child("确认对方开着“允许远程控制”，并且和本机连在同一个路由器上"),
+                            .child("确认对方开着“允许远程控制”（Mac 上叫“允许共享这台 Mac 的屏幕”），并且和本机连在同一个路由器上"),
                     )
                 })
                 .into_any_element()
@@ -1403,19 +1413,12 @@ impl GgycApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(primary_btn(
-                                    SharedString::from(format!("lan-found-ctrl-{i}")),
-                                    Some(IconName::MousePointer),
-                                    "远程控制",
+                                .children(connect_btns(
+                                    [format!("lan-found-ctrl-{i}").into(), format!("lan-found-view-{i}").into()],
                                     cx.listener(move |this, _, _, cx| {
                                         this.backend.connect_found(h_ctrl.clone(), pc.clone(), true);
                                         cx.notify();
                                     }),
-                                ))
-                                .child(soft_btn(
-                                    SharedString::from(format!("lan-found-view-{i}")),
-                                    Some(IconName::Eye),
-                                    "仅观看",
                                     cx.listener(move |this, _, _, cx| {
                                         this.backend.connect_found(h_view.clone(), pv.clone(), false);
                                         cx.notify();
@@ -1447,7 +1450,7 @@ impl GgycApp {
             .max_w(px(FORM_WIDTH))
             .child(self.page_header(
                 self.page_title("局域网"),
-                "自动列出同一网络里开着“允许远程控制”的电脑，不用填地址。",
+                "自动列出同一网络里开着“允许远程控制”的电脑（Mac 上叫“允许共享这台 Mac 的屏幕”），不用填地址。",
                 Some(rescan.into_any_element()),
             ))
             .child(list)
@@ -1477,20 +1480,13 @@ impl GgycApp {
                                 .items_center()
                                 .gap(px(10.0))
                                 .child(div().flex_1().child(Input::new(&self.lan_input)))
-                                .child(primary_btn(
-                                    "lan-connect-ctrl",
-                                    Some(IconName::MousePointer),
-                                    "远程控制",
+                                .children(connect_btns(
+                                    ["lan-connect-ctrl".into(), "lan-connect-view".into()],
                                     cx.listener(move |this, _, _, cx| {
                                         let addr = this.lan_input.read(cx).value().to_string();
                                         this.backend.connect_lan(addr, p_ctrl.clone(), true);
                                         cx.notify();
                                     }),
-                                ))
-                                .child(soft_btn(
-                                    "lan-connect-view",
-                                    Some(IconName::Eye),
-                                    "仅观看",
                                     cx.listener(move |this, _, _, cx| {
                                         let addr = this.lan_input.read(cx).value().to_string();
                                         this.backend.connect_lan(addr, p_view.clone(), false);
@@ -1521,7 +1517,7 @@ impl GgycApp {
             .max_w(px(FORM_WIDTH))
             .child(self.page_header(
                 self.page_title("临时连接"),
-                "不用配对，连一次就断。请对方在本机页上把“临时连接码”告诉你，连上前对方要点一次“允许”。两边都不会保存对方。",
+                "不用配对，连一次就断。请对方在本机页上把“临时连接码”告诉你，对方默认要点一次“允许”才连得上，对方也可以关掉这项确认。两边都不会保存对方。",
                 None,
             ))
             .child(
@@ -1530,20 +1526,13 @@ impl GgycApp {
                     .items_center()
                     .gap(px(10.0))
                     .child(div().flex_1().child(Input::new(&self.temp_input)))
-                    .child(primary_btn(
-                        "temp-connect-ctrl",
-                        Some(IconName::MousePointer),
-                        "远程控制",
+                    .children(connect_btns(
+                        ["temp-connect-ctrl".into(), "temp-connect-view".into()],
                         cx.listener(move |this, _, _, cx| {
                             let code = this.temp_input.read(cx).value().to_string();
                             this.backend.connect_temp(code, p_ctrl.clone(), true);
                             cx.notify();
                         }),
-                    ))
-                    .child(soft_btn(
-                        "temp-connect-view",
-                        Some(IconName::Eye),
-                        "仅观看",
                         cx.listener(move |this, _, _, cx| {
                             let code = this.temp_input.read(cx).value().to_string();
                             this.backend.connect_temp(code, p_view.clone(), false);
@@ -1727,7 +1716,7 @@ impl GgycApp {
                                 .items_center()
                                 .gap(px(14.0))
                                 .child(pixel_corner_ornament())
-                                .child(icon_el(IconName::CircleCheck, 24.0, verdict_fg))
+                                .child(icon_el(verdict_icon(&rep.nat), 24.0, verdict_fg))
                                 .child(
                                     div()
                                         .flex()
@@ -1815,6 +1804,7 @@ impl GgycApp {
             let active = self.settings_tab == tab;
             seg_face(format!("set-tab-{tab:?}"), label, active, 14.0).on_click(cx.listener(move |this, _, _, cx| {
                 this.settings_tab = tab;
+                this.confirm_remove = None;
                 cx.notify();
             }))
         }));
@@ -2076,33 +2066,13 @@ impl GgycApp {
                     cx.notify();
                 }))
                 .child(
-                    div()
+                    modal_card(420.0)
                         .id("update-modal")
-                        .w(px(420.0))
                         .p(px(24.0))
-                        .rounded(px(16.0))
-                        .bg(rgba(0xfffffff5))
-                        .border_1()
-                        .border_color(rgba(0x0f172a14))
-                        .flex()
-                        .flex_col()
                         .gap(px(14.0))
                         // 点框内不关闭
                         .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .text_lg()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(c_ink())
-                                        .child(format!("更新到 {}", release.version)),
-                                )
-                                .child(pixel_accent_bar()),
-                        )
+                        .child(modal_header(modal_title(format!("更新到 {}", release.version)), None))
                         .child(
                             div()
                                 .text_sm()
@@ -2479,20 +2449,7 @@ impl GgycApp {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .child(icon_el(IconName::Clock, 16.0, c_ink_sub()))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(c_ink())
-                                            .child("超时自动断开"),
-                                    ),
-                            )
+                            .child(setting_label(IconName::Clock, "超时自动断开"))
                             .child(seg_track().children(
                                 [(0u32, "关闭"), (15, "15 分"), (30, "30 分"), (60, "60 分")]
                                     .into_iter()
@@ -2526,7 +2483,16 @@ impl GgycApp {
                         false,
                         move |v| b_confirm.update_settings(|st| st.temp_require_confirm = v),
                     ))
-                    .child(
+                    .when(!s.temp_require_confirm, |el| el.child(
+                        div()
+                            .px(px(16.0))
+                            .pb(px(12.0))
+                            .text_xs()
+                            .text_color(c_rose())
+                            .child("关闭后，拿到临时连接码的人不用你同意就能控制这台电脑。临时连接码改为每次连接后更换，1 小时后失效。"),
+                    ))
+                    // 关掉确认时固定每次连接后更换，这个设置不起作用
+                    .when(s.temp_require_confirm, |el| el.child(
                         div()
                             .px(px(16.0))
                             .py(px(12.0))
@@ -2535,20 +2501,7 @@ impl GgycApp {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .child(icon_el(IconName::Ticket, 16.0, c_ink_sub()))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(c_ink())
-                                            .child("临时连接码自动更换"),
-                                    ),
-                            )
+                            .child(setting_label(IconName::Ticket, "临时连接码自动更换"))
                             .child(seg_track().children(
                                 [
                                     TempCodeRotation::EachSession,
@@ -2568,7 +2521,7 @@ impl GgycApp {
                                     )
                                 }),
                             )),
-                    ),
+                    )),
             ))
             // 已信任设备列表
             .child(
@@ -2624,30 +2577,36 @@ impl GgycApp {
                                                     .child(short),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("sec-rm-{id_str}")))
-                                            .px(px(10.0))
-                                            .py(px(4.0))
-                                            .rounded(px(7.0))
-                                            .bg(c_card())
-                                            .hover(|s| s.bg(c_rose_soft()).text_color(c_rose()))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(c_ink_sub())
-                                            .child("移除")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Ok(r) = this.backend.unpair_device(&id_rm) {
-                                                    this.show_toast(format!(
-                                                        "已移除：{}",
-                                                        r.name
-                                                    ));
-                                                    #[cfg(any(target_os = "windows", target_os = "macos"))]
-                                                    super::files::close_window(&r.id.to_string(), cx);
-                                                }
+                                    .map(|row| if self.confirm_remove.as_deref() == Some(id_str.as_str()) {
+                                        row.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(danger_btn(
+                                                    SharedString::from(format!("sec-rm-yes-{id_str}")),
+                                                    "确认移除",
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.unpair(&id_rm, "已移除", cx);
+                                                        this.confirm_remove = None;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(remove_btn(format!("sec-rm-no-{id_str}"), "取消").on_click(
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.confirm_remove = None;
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        )
+                                    } else {
+                                        row.child(remove_btn(format!("sec-rm-{id_str}"), "移除").on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.confirm_remove = Some(id_rm.clone());
                                                 cx.notify();
-                                            })),
-                                    )
+                                            },
+                                        )))
+                                    })
                             }))
                             .into_any_element()
                     }),
@@ -2656,134 +2615,73 @@ impl GgycApp {
 
     // ─── 6. 透明磨玻璃「添加设备」模态框（glass_04_pair_modal） ──────────────
 
+    /// 取消和一台设备的配对，成败都提示。返回是否成功。
+    fn unpair(&mut self, id: &str, done: &str, cx: &mut Context<Self>) -> bool {
+        match self.backend.unpair_device(id) {
+            Ok(removed) => {
+                self.show_toast(format!("{done}：{}", removed.name));
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                super::files::close_window(&removed.id.to_string(), cx);
+                true
+            }
+            Err(err) => {
+                self.show_toast(format!("取消配对失败：{err:#}"));
+                false
+            }
+        }
+    }
+
     pub(crate) fn render_pair_modal(&self, is_maximized: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let is_show = self.pair_tab == PairTab::ShowCode;
 
         modal_backdrop("pair-modal", is_maximized)
             .child(
-                div()
-                    .w(px(440.0))
+                modal_card(440.0)
                     .p(px(24.0))
-                    .rounded(px(16.0))
-                    .bg(rgba(0xfffffff5))
-                    .border_1()
-                    .border_color(rgba(0x0f172a14))
-                    .flex()
-                    .flex_col()
                     .gap(px(18.0))
                     // 标题行（带像素 P2P 桥接图示与品牌像素条）
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(10.0))
-                                            .child(
-                                                div()
-                                                    .text_lg()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(c_ink())
-                                                    .child("添加设备"),
-                                            )
-                                            .child(pixel_p2p_bridge(true)),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("close-pair-modal")
-                                            .size(px(28.0))
-                                            .rounded(px(8.0))
-                                            .hover(|s| s.bg(c_block()))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(icon_el(IconName::X, 16.0, c_ink_sub()))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.close_pair_modal(cx);
-                                            })),
-                                    ),
-                            )
-                            .child(pixel_accent_bar()),
-                    )
+                    .child(modal_header(
+                        div().flex().items_center().gap(px(10.0)).child(modal_title("添加设备")).child(pixel_p2p_bridge(true)),
+                        Some(modal_close("close-pair-modal").on_click(cx.listener(|this, _, _, cx| {
+                            this.close_pair_modal(cx);
+                        }))),
+                    ))
                     // 双段切换
-                    .child(
+                    .child({
+                        let tab = |id: &'static str, label: &'static str, active: bool| {
+                            div()
+                                .id(id)
+                                .flex_1()
+                                .py(px(7.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .bg(if active { c_card() } else { gpui_kit::transparent_black() })
+                                .text_xs()
+                                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                .text_color(if active { c_ink() } else { c_ink_sub() })
+                                .flex()
+                                .justify_center()
+                                .child(label)
+                        };
                         div()
                             .p(px(3.0))
                             .rounded(px(10.0))
                             .bg(c_seg_track())
                             .flex()
                             .gap(px(2.0))
-                            .child(
-                                div()
-                                    .id("pair-tab-show")
-                                    .flex_1()
-                                    .py(px(7.0))
-                                    .rounded(px(8.0))
-                                    .cursor_pointer()
-                                    .bg(if is_show {
-                                        c_card()
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .text_xs()
-                                    .font_weight(if is_show {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_show { c_ink() } else { c_ink_sub() })
-                                    .flex()
-                                    .justify_center()
-                                    .child("本机配对码")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pair_tab = PairTab::ShowCode;
-                                        if matches!(
-                                            this.snap.pair_listen,
-                                            PairListenStatus::Idle | PairListenStatus::Error(_)
-                                        ) {
-                                            this.backend.start_pair_listen();
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("pair-tab-enter")
-                                    .flex_1()
-                                    .py(px(7.0))
-                                    .rounded(px(8.0))
-                                    .cursor_pointer()
-                                    .bg(if !is_show {
-                                        c_card()
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .text_xs()
-                                    .font_weight(if !is_show {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if !is_show { c_ink() } else { c_ink_sub() })
-                                    .flex()
-                                    .justify_center()
-                                    .child("输入对方配对码")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pair_tab = PairTab::EnterCode;
-                                        this.backend.cancel_pair_listen();
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
+                            .child(tab("pair-tab-show", "本机配对码", is_show).on_click(cx.listener(|this, _, _, cx| {
+                                this.pair_tab = PairTab::ShowCode;
+                                if matches!(this.snap.pair_listen, PairListenStatus::Idle | PairListenStatus::Error(_)) {
+                                    this.backend.start_pair_listen();
+                                }
+                                cx.notify();
+                            })))
+                            .child(tab("pair-tab-enter", "输入对方配对码", !is_show).on_click(cx.listener(|this, _, _, cx| {
+                                this.pair_tab = PairTab::EnterCode;
+                                this.backend.cancel_pair_listen();
+                                cx.notify();
+                            })))
+                    })
                     // 页签内容
                     .child(if is_show {
                         match &self.snap.pair_listen {
@@ -2985,6 +2883,31 @@ fn diag_tile(
         )
 }
 
+/// 安全页设备行右侧的小按钮。
+fn remove_btn(id: String, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(7.0))
+        .bg(c_card())
+        .hover(|s| s.bg(c_rose_soft()).text_color(c_rose()))
+        .cursor_pointer()
+        .text_xs()
+        .text_color(c_ink_sub())
+        .child(label)
+}
+
+/// 设置行左侧的图标和名称。
+fn setting_label(icon: IconName, title: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(icon_el(icon, 16.0, c_ink_sub()))
+        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(c_ink()).child(title))
+}
+
 fn setting_toggle_row(
     id: &'static str,
     icon: IconName,
@@ -3001,20 +2924,7 @@ fn setting_toggle_row(
         .items_center()
         .justify_between()
         .gap(px(12.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .child(icon_el(icon, 16.0, c_ink_sub()))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(c_ink())
-                        .child(title),
-                ),
-        )
+        .child(setting_label(icon, title))
         .child(
             Switch::new(id)
                 .checked(checked)
@@ -3158,6 +3068,14 @@ fn lan_tag(label: &'static str, bg: Hsla, fg: Hsla) -> impl IntoElement {
         .child(label)
 }
 
+/// 诊断结论左边的图标：没探测出来的不能打勾。
+fn verdict_icon(nat: &peerlink::doctor::Nat) -> IconName {
+    match nat {
+        peerlink::doctor::Nat::Unknown { .. } => IconName::CircleAlert,
+        peerlink::doctor::Nat::Probed { .. } => IconName::CircleCheck,
+    }
+}
+
 fn elapsed_label(secs: u64) -> String {
     if secs >= 3600 { format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60) }
     else { format!("{:02}:{:02}", secs / 60, secs % 60) }
@@ -3165,7 +3083,20 @@ fn elapsed_label(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::short_encoder_name;
+    use super::{short_encoder_name, verdict_icon};
+
+    #[test]
+    fn a_failed_diagnosis_shows_no_check_mark() {
+        use gpui_kit::assets::IconName;
+        let failed = peerlink::doctor::Nat::Unknown { error: "超时".into() };
+        assert!(!matches!(verdict_icon(&failed), IconName::CircleCheck));
+        let fine = peerlink::doctor::Nat::Probed {
+            public_ip: "1.2.3.4".parse().unwrap(),
+            ports: vec![1],
+            kind: peerlink::punch::NatKind::Fixed,
+        };
+        assert!(matches!(verdict_icon(&fine), IconName::CircleCheck));
+    }
 
     /// 后台四种硬件编码器的说明都要认成“有硬编”，不可用的几种说明不能因为带着厂商名被认错。
     #[test]

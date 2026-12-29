@@ -4,7 +4,7 @@
 
 use std::{collections::HashSet, future::Future};
 
-use file_transfer::{Code, DirAccess, Direction, Entry, fs::{READ_ONLY, Tree}, proto::{Place, Reply}, queue::Item};
+use file_transfer::{DirAccess, Direction, Entry, fs::{READ_ONLY, Tree}, proto::{Place, Reply}, queue::Item};
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -26,7 +26,7 @@ use crate::{
     files::link::LinkState,
     gui::{
         c_amber, c_amber_soft, c_amber_text, c_block, c_blue, c_blue_hover, c_blue_soft, c_card, c_hairline, c_ink, c_ink_muted, c_ink_sub,
-        c_rose, c_rose_soft,
+        c_rose, c_rose_soft, icon_box,
         pages::{primary_btn, soft_btn},
         pixel::{pixel_corner_ornament, pixel_dot},
     },
@@ -48,7 +48,7 @@ const GAP: f32 = 8.0;
 enum Load {
     Ready,
     Loading,
-    Failed(Code, String),
+    Failed(String),
 }
 
 pub(super) struct Pane {
@@ -215,6 +215,11 @@ impl Pane {
 
     pub(super) fn may_edit(&self) -> bool {
         logic::may_edit(self.access(), &self.entries, &self.selected)
+    }
+
+    /// `accepts` 为假时给用户的原因。
+    pub(super) fn refusal(&self, dest: &str) -> &'static str {
+        logic::target_refusal(&self.path, self.access, matches!(self.load, Load::Failed(_)), dest)
     }
 
     pub(super) fn accepts(&self, dest: &str, items: &[Item]) -> bool {
@@ -427,7 +432,7 @@ impl FilesView {
                 pane.access = None;
                 pane.entries.clear();
                 pane.rebuild("");
-                pane.load = Load::Failed(failure.code, failure.message);
+                pane.load = Load::Failed(failure.message);
             }
         }
         if !pane.access().folders {
@@ -555,7 +560,7 @@ impl FilesView {
     /// 把 `from` 一侧的这些文件传到对面的 `dest`。
     pub(super) fn enqueue(&mut self, from: Side, items: Vec<Item>, dest: &str, cx: &mut Context<Self>) {
         if !self.pane(from.other()).accepts(dest, &items) {
-            return self.show_toast(READ_ONLY, cx);
+            return self.show_toast(self.pane(from.other()).refusal(dest), cx);
         }
         let direction = if from == Side::Local { Direction::Upload } else { Direction::Download };
         self.session.queue().add(direction, items, dest);
@@ -722,14 +727,8 @@ fn icon_action(
     id: impl Into<ElementId>, icon: IconName, enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .size(px(26.0))
+    icon_box(id, 26.0, 7.0)
         .flex_shrink_0()
-        .rounded(px(7.0))
-        .flex()
-        .items_center()
-        .justify_center()
         .text_color(c_ink_sub())
         .child(tinted_icon(icon, 14.0))
         .when(enabled, |el| el.cursor_pointer().hover(|s| s.bg(c_card()).text_color(c_ink())).on_click(on_click))
@@ -1244,14 +1243,8 @@ impl FilesView {
                 .child(div().flex_shrink_0().max_w(px(120.0)).truncate().font_weight(FontWeight::MEDIUM).child(logic::leaf(path)))
                 .child(div().flex_1().min_w_0().truncate().text_color(c_ink_muted()).child(path.clone()))
                 .child(
-                    div()
-                        .id(SharedString::from(format!("ft-unfav-{}-{i}", side.ix())))
-                        .size(px(20.0))
+                    icon_box(SharedString::from(format!("ft-unfav-{}-{i}", side.ix())), 20.0, 5.0)
                         .flex_shrink_0()
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
                         .invisible()
                         .group_hover("ft-place", |s| s.visible())
                         .hover(|s| s.bg(c_rose_soft()).text_color(c_rose()))
@@ -1445,13 +1438,9 @@ impl FilesView {
             .child(div().flex_1().min_w_0().flex().justify_end().child(label("ft-sort-size", "大小", SortKey::Size)));
 
         let body = match &pane.load {
-            Load::Failed(code, message) => {
-                let (title, detail) = if *code == Code::Locked {
-                    ("对方电脑已锁屏，解锁后才能浏览".to_owned(), String::new())
-                } else {
-                    ("打不开这个文件夹".to_owned(), message.clone())
-                };
-                notice(small_icon(IconName::CircleAlert, 28.0, rgb(0xcbd5e1).into()), title, detail)
+            Load::Failed(message) => {
+                let title = "打不开这个文件夹".to_owned();
+                notice(small_icon(IconName::CircleAlert, 28.0, rgb(0xcbd5e1).into()), title, message.clone())
                     .child(soft_btn(
                         if side == Side::Local { "ft-retry-local" } else { "ft-retry-remote" },
                         Some(IconName::RefreshCw),

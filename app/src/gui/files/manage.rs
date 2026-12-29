@@ -24,7 +24,7 @@ use crate::{
     files::link::{BoxFuture, LinkState},
     gui::{
         c_amber_soft, c_amber_text, c_block, c_block_hover, c_blue, c_blue_hover, c_card, c_hairline, c_ink, c_ink_muted,
-        c_ink_sub, c_rose, c_rose_hover, c_rose_soft,
+        c_ink_sub, c_rose, c_rose_hover, c_rose_soft, icon_box,
         pixel::{pixel_accent_bar, pixel_dot},
     },
 };
@@ -279,7 +279,7 @@ impl FilesView {
             return self.enqueue(from, items, &dest, cx);
         }
         if !self.pane(side).accepts(&dest, &clip.items) {
-            return self.show_toast(READ_ONLY, cx);
+            return self.show_toast(self.pane(side).refusal(&dest), cx);
         }
         let first = clip.items[0].name.clone();
         let names: Vec<String> = clip.items.iter().map(|i| i.name.clone()).collect();
@@ -436,14 +436,8 @@ impl FilesView {
     /// 改名时代替文件名的输入框和两个按钮。
     pub(super) fn render_rename(&self, side: Side, cx: &mut Context<Self>) -> AnyElement {
         let button = |id: &'static str, icon: IconName, ink: Hsla, bg: Hsla, hover: Hsla| {
-            div()
-                .id((id, side.ix()))
-                .size(px(22.0))
+            icon_box((id, side.ix()), 22.0, 5.0)
                 .flex_shrink_0()
-                .rounded(px(5.0))
-                .flex()
-                .items_center()
-                .justify_center()
                 .cursor_pointer()
                 .bg(bg)
                 .hover(move |s| s.bg(hover))
@@ -509,8 +503,9 @@ impl FilesView {
     fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Deletion { side, dir, items }) = self.deleting.take() else { return };
         window.focus(&self.focus, cx);
-        if !logic::same_path(&self.pane(side).path, &dir) || !self.pane(side).may_edit() {
-            return self.show_toast(READ_ONLY, cx);
+        let pane = self.pane(side);
+        if let Some(why) = logic::delete_refusal(logic::same_path(&pane.path, &dir), pane.may_edit()) {
+            return self.show_toast(why, cx);
         }
         let first = items[0].name.clone();
         let names: Vec<String> = items.into_iter().map(|e| e.name).collect();
