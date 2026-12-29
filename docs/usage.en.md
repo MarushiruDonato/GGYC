@@ -17,6 +17,7 @@ Windows and Android are the released versions. The Mac version has no installer 
 - **LAN**: the "LAN" page lists other computers on the same network that have "Allow remote control" on. You can also enter an IPv4 / IPv6 address manually (port optional).
 - **Multiple sessions**: a Windows controller can connect to several devices at once, each in its own window. A host accepts up to 4 controllers simultaneously; reconnecting from the same device replaces its old session. The "This device" page shows who is controlling and can disconnect them individually. The network test needs exclusive access and cannot run while someone is controlling.
 - **Cursor sync**: when both controller and host are recent versions, cursor shape and position sync separately and are drawn locally on the controller. With an older version or a CLI host, the cursor travels with the video.
+- **Game mouse lock**: available when both controller and host run Windows with a version later than 0.2.0. When a 3D game hides the cursor, the local mouse is locked inside the picture automatically, so you can keep turning in one direction. It unlocks when the game shows the cursor again, for example in a menu. Press `Ctrl + Left Alt + M` to lock or unlock manually; the prefix can be changed under Settings → Keyboard (“设置 → 键盘”). Switching to another window unlocks it; click inside the picture after switching back to lock it again. It is not available in view-only mode.
 
 ## File transfer
 
