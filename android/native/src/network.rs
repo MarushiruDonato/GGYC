@@ -386,10 +386,12 @@ impl Network {
                     .filter_map(|d| Some((d.id.to_string(), d.platform?))).collect();
                 let mut files: std::collections::HashMap<_, _> = devices.iter().map(|d| (d.id.to_string(), d.files)).collect();
                 let snapshot = |platforms: &std::collections::HashMap<String, peerlink::Platform>, files: &std::collections::HashMap<String, bool>| {
-                    let mut states = self.presence.lock().statuses(Instant::now());
+                    let presence = self.presence.lock();
+                    let mut states = presence.statuses(Instant::now());
+                    let first: Vec<_> = presence.online_first().iter().map(|id| id.to_string()).collect();
                     // The UI owns the session phase and first-frame signal.
                     if let Some(id) = &active { states.remove(id); }
-                    json!({"kind":"presence","states":states,"platforms":platforms,"files":files})
+                    json!({"kind":"presence","states":states,"online_first":first,"platforms":platforms,"files":files})
                 };
                 // 删除最后一台电脑后，重新打开设备页仍能向它确认配对已被取消。
                 if force && devices.is_empty() && self.endpoint.get().is_none() && self.store.has_revocations()? {

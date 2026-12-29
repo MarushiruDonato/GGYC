@@ -61,6 +61,9 @@ internal class MainModel(app: Application) : AndroidViewModel(app) {
     var devices by mutableStateOf(emptyList<Device>())
         private set
     private var states by mutableStateOf<Map<String, DevicePresence>>(emptyMap())
+    /** 设备列表里排在前面的设备，查完一轮才更新，见 peerlink::presence::Presence::online_first。 */
+    var onlineFirst by mutableStateOf(emptySet<String>())
+        private set
     val activeDevice: String? get() = ggyc.session.state?.takeUnless { it.terminal }?.target?.device
         ?: probe?.takeIf { it.running }?.device?.id
 
@@ -168,6 +171,7 @@ internal class MainModel(app: Application) : AndroidViewModel(app) {
                             devices = devices.map { it.copy(files = known.optBoolean(it.id, it.files)) }
                         }
                         states = devices.associate { it.id to DevicePresence.fromWire(snapshot.text(it.id)) }
+                        data.optJSONArray("online_first")?.let { ids -> onlineFirst = List(ids.length(), ids::getString).toSet() }
                     }
                     if (reload) refreshing = true
                     attempt({ message ->
