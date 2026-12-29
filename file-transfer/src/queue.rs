@@ -22,7 +22,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    body::Progress,
+    body::{Blocking, Progress},
     fs,
     proto::{Code, Entry, Failure, FileInfo, Policy, Reply, Saved, Target, TaskRoot},
     remote::Remote,
@@ -224,7 +224,7 @@ pub struct PastTask {
 pub struct SavedQueue {
     #[serde(default)]
     pub tasks: Vec<SavedTask>,
-    /// 已取消、但当时没连着对方，还没清掉未完成部分的上传任务
+    /// 已取消、对方的未完成部分还没确认清掉的上传任务
     #[serde(default)]
     pub discards: Vec<SavedTask>,
     /// 最近结束的记录
@@ -339,7 +339,8 @@ struct State {
     conflicts: VecDeque<(Conflict, oneshot::Sender<Decision>)>,
     /// 用户选了“均按此方式处理”
     decision: Option<Decision>,
-    notices: Vec<String>,
+    /// 接不上进度、从头传了的文件名，还没提示过
+    restarted: Vec<String>,
     discards: Vec<SavedTask>,
     ticking: bool,
 }
@@ -347,6 +348,13 @@ struct State {
 impl State {
     fn task(&mut self, id: u64) -> Option<&mut Task> {
         self.tasks.iter_mut().find(|t| t.id == id)
+    }
+
+    /// 上传任务要清的部分在对方电脑上：清掉之前一直记着，中途退出下次接着清。
+    fn remember_discard(&mut self, task: &SavedTask) {
+        if task.direction == Direction::Upload && !task.partial.is_empty() && !self.discards.contains(task) {
+            self.discards.push(task.clone());
+        }
     }
 }
 
@@ -411,9 +419,15 @@ impl Queue {
         }
     }
 
-    /// 取走要显示的一次性提示。
+    /// 取走要显示的一次性提示。界面一次只显示一条，同时从头传的几个文件合成一句。
     pub fn take_notices(&self) -> Vec<String> {
-        std::mem::take(&mut self.0.state.lock().notices)
+        let names = std::mem::take(&mut self.0.state.lock().restarted);
+        let what = match names.as_slice() {
+            [] => return Vec::new(),
+            [one] => format!("“{one}”"),
+            [one, ..] => format!("“{one}”等 {} 个文件", names.len()),
+        };
+        vec![format!("{what}已变化，无法接续上次进度，已重新开始")]
     }
 
     /// 连上了，或者断开了（`None`）。
@@ -421,7 +435,7 @@ impl Queue {
         let discards = {
             let mut state = self.0.state.lock();
             state.remote = remote.clone();
-            if remote.is_some() { std::mem::take(&mut state.discards) } else { Vec::new() }
+            if remote.is_some() { state.discards.clone() } else { Vec::new() }
         };
         for task in discards {
             self.discard(task);
@@ -561,8 +575,10 @@ impl Queue {
             let mut state = self.0.state.lock();
             for task in state.tasks.iter_mut().filter(|t| which(t)) {
                 if let Some((token, stop)) = &task.cancel {
-                    // 状态在任务真正停下后更新
-                    *stop.lock() = how;
+                    // 状态在任务真正停下后更新。停下之前又点了暂停的，仍按取消算
+                    if how == Stop::Cancel {
+                        *stop.lock() = how;
+                    }
                     token.cancel();
                 } else if how == Stop::Pause {
                     task.settle(TaskState::Paused);
@@ -572,6 +588,10 @@ impl Queue {
                 }
             }
             state.tasks.retain(|t| t.state != TaskState::Cancelled || !t.untouched());
+            // 和改状态在同一把锁里，关窗时的保存不会漏掉
+            for task in &discards {
+                state.remember_discard(task);
+            }
         }
         for task in discards {
             self.discard(task);
@@ -586,7 +606,11 @@ impl Queue {
             return;
         }
         let queue = self.clone();
-        let remote = self.0.state.lock().remote.clone();
+        let remote = {
+            let mut state = self.0.state.lock();
+            state.remember_discard(&task);
+            state.remote.clone()
+        };
         self.0.rt.spawn(async move {
             let parts: Vec<_> = task.partial.keys().map(|rel| (rel.clone(), part_id(&task.uuid, rel))).collect();
             let result = match (task.direction, remote) {
@@ -600,13 +624,15 @@ impl Queue {
                 },
                 (Direction::Upload, None) => Err(Failure::link("未连接")),
             };
-            if let Err(e) = result {
+            if let Err(e) = &result {
                 diag::warn!("files: leftover parts not removed yet: {:?}", e.code);
-                if task.direction == Direction::Upload && matches!(e.code, Code::Link | Code::Locked | Code::NoUser) {
-                    queue.0.state.lock().discards.push(task);
-                    queue.save();
+                // 连不上的下次再清
+                if matches!(e.code, Code::Link | Code::NoUser) {
+                    return;
                 }
             }
+            queue.0.state.lock().discards.retain(|t| *t != task);
+            queue.save();
         });
     }
 
@@ -763,6 +789,9 @@ impl Queue {
             if nothing {
                 state.tasks.retain(|t| t.id != id);
             }
+            if let Some(task) = &discard {
+                state.remember_discard(task);
+            }
             discard
         };
         if let Some(task) = discard {
@@ -782,8 +811,8 @@ impl Queue {
         let tree = match core.direction {
             Direction::Download => remote.walk(&core.uuid, &core.source).await?,
             Direction::Upload => {
-                let (source, cancel) = (PathBuf::from(&core.source), Arc::new(AtomicBool::new(false)));
-                blocking(move || fs::walk(&source, &cancel)).await?
+                let source = PathBuf::from(&core.source);
+                Blocking::new().run(move |cancel| fs::walk(&source, cancel)).await??
             }
         };
         let mut failed: Vec<Failure> =
@@ -832,7 +861,7 @@ impl Queue {
                 Some(joined) = copies.join_next(), if !copies.is_empty() => {
                     match joined.unwrap_or_else(|e| Err(Failure::new(Code::Other, format!("内部错误：{e}")))) {
                         Ok(()) => {}
-                        Err(e) if matches!(e.code, Code::Link | Code::NoUser | Code::Locked | Code::DiskFull) => return Err(e),
+                        Err(e) if matches!(e.code, Code::Link | Code::NoUser | Code::DiskFull) => return Err(e),
                         Err(e) => failed.push(e),
                     }
                 }
@@ -991,7 +1020,7 @@ impl Queue {
             task.restarted = true;
         }
         let name = rel.rsplit('/').next().unwrap_or(rel);
-        state.notices.push(format!("“{name}”已变化，无法接续上次进度，已重新开始"));
+        state.restarted.push(name.to_owned());
         drop(state);
         self.0.bump();
     }
@@ -1030,7 +1059,8 @@ fn root(task: &SavedTask) -> TaskRoot {
     }
 }
 
-fn now_ms() -> i64 {
+/// 现在的 Unix 毫秒，和 [`TaskView::at`] 同一个钟。
+pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
@@ -1042,4 +1072,20 @@ fn random_id() -> String {
 
 fn part_id(uuid: &str, rel: &str) -> String {
     blake3::hash(format!("{uuid}/{rel}").as_bytes()).to_hex()[..32].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn files_restarting_together_are_all_counted() {
+        let queue = Queue::new(tokio::runtime::Handle::current(), SavedQueue::default(), |_| {});
+        queue.restarted(1, "a/first.bin");
+        queue.restarted(1, "a/second.bin");
+        let notices = queue.take_notices();
+        assert_eq!(notices.len(), 1, "界面一次只显示一条");
+        assert!(notices[0].contains("first.bin") && notices[0].contains("2 个文件"), "{notices:?}");
+        assert!(queue.take_notices().is_empty());
+    }
 }

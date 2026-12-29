@@ -23,8 +23,6 @@ const BATCH_BYTES: usize = 40 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Code {
-    /// 对方锁屏了。只有旧版被控端会这样答复
-    Locked,
     /// 对方还没有人登录
     NoUser,
     NotFound,
@@ -275,9 +273,6 @@ pub struct Answer {
     pub offset: u64,
     /// 已有部分的 BLAKE3
     pub hash: String,
-    /// 旧版本只凭大小和时间认定上次已经传完，这是保存的名字
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub done: Option<String>,
     /// 核对的是目标位置的完整文件，不是未完成部分。对不上只说明那是别的文件，不算续传失败
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub whole: bool,

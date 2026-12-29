@@ -874,3 +874,228 @@ fn names_and_paths_from_the_peer_are_checked() {
         assert!(abs_path(good).is_ok(), "{good:?}");
     }
 }
+
+/// 很多层空文件夹，展开要花一阵。返回展开一遍的时间。
+fn slow_tree(root: &Path) -> Duration {
+    for i in 0..3000 {
+        std::fs::create_dir_all(root.join(format!("{}/{i}", i % 30))).unwrap();
+    }
+    let walk = || {
+        let began = std::time::Instant::now();
+        file_transfer::fs::walk(root, &AtomicBool::new(false)).unwrap();
+        began.elapsed()
+    };
+    walk();
+    walk()
+}
+
+/// 只有一个阻塞线程，列目录不停下，后面的任务就排不上。
+fn one_blocking_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(1).enable_all().build().unwrap()
+}
+
+/// 取消以后多久空出阻塞线程。
+async fn freed_after(cancel: impl FnOnce()) -> Duration {
+    let began = std::time::Instant::now();
+    cancel();
+    tokio::task::spawn_blocking(|| {}).await.unwrap();
+    began.elapsed()
+}
+
+/// 列到五分之一时取消，剩下的不再列。`cancel` 返回空出线程的时间，已经列完了就返回 `None`。
+/// 机器忙的时候计时会偏长，多试几次；没停下的话每次都至少要剩下的五分之四。
+fn assert_stops_listing(whole: Duration, mut cancel: impl FnMut(Duration) -> Option<Duration>) {
+    let mut tries = Vec::new();
+    for _ in 0..5 {
+        let took = cancel(whole / 5);
+        if took.is_some_and(|t| t < whole / 2) {
+            return;
+        }
+        tries.push(took);
+    }
+    panic!("列目录还在继续：{tries:?} / {whole:?}");
+}
+
+#[test]
+fn cancelling_an_upload_stops_listing_the_folder() {
+    let dir = Dir::new();
+    let (src, dst) = (dir.sub("src"), dir.sub("dst"));
+    let whole = slow_tree(&src);
+    assert_stops_listing(whole, |wait| {
+        one_blocking_thread().block_on(async {
+            let (q, _) = queue();
+            q.set_remote(Some(Peer::new().remote()));
+            q.add(Direction::Upload, vec![item(&src)], dst.to_str().unwrap());
+            tokio::time::sleep(wait).await;
+            let listing = first(&q).state == TaskState::Preparing;
+            let took = freed_after(|| q.cancel(first(&q).id)).await;
+            listing.then_some(took)
+        })
+    });
+}
+
+#[test]
+fn cancelling_a_copy_stops_listing_the_folder() {
+    let dir = Dir::new();
+    let src = dir.sub("src");
+    let whole = slow_tree(&src.join("多"));
+    let mut tries = 0;
+    assert_stops_listing(whole, |wait| {
+        tries += 1;
+        let dst = dir.sub(&format!("dst{tries}"));
+        one_blocking_thread().block_on(async {
+            let copy = tokio::spawn(file_transfer::fs::copy_until_dropped(
+                src.to_str().unwrap().into(), vec!["多".into()], dst.to_str().unwrap().into(), (),
+            ));
+            tokio::time::sleep(wait).await;
+            let listing = visible(&dst).is_empty();
+            let took = freed_after(|| copy.abort()).await;
+            assert!(!listing || visible(&dst).is_empty());
+            listing.then_some(took)
+        })
+    });
+}
+
+/// 单线程运行时：两次操作之间任务来不及停下。
+#[tokio::test]
+async fn pausing_right_after_cancelling_still_cancels() {
+    for all in [false, true] {
+        let dir = Dir::new();
+        let (src, dst) = (dir.sub("src"), dir.sub("dst"));
+        std::fs::write(src.join("big.bin"), data(2_000_000, 3)).unwrap();
+        let peer = Peer::new();
+        peer.budget.store(500_000, Ordering::SeqCst);
+        let (q, _) = queue();
+        q.set_remote(Some(peer.remote()));
+        q.add(Direction::Upload, vec![item(&src.join("big.bin"))], dst.to_str().unwrap());
+        until("传到一半", || first(&q).done > 0).await;
+        let id = first(&q).id;
+        q.cancel(id);
+        if all { q.pause_all() } else { q.pause(id) }
+        peer.budget.store(u64::MAX, Ordering::SeqCst);
+        until("停下", || !first(&q).state.is_active()).await;
+        assert_eq!(first(&q).state, TaskState::Cancelled);
+    }
+}
+
+/// 清理对方的未完成部分还没做完就退出程序，下次连上要接着清。取消运行中的和停着的任务都一样。
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_during_cleanup_still_removes_the_partial_file_later() {
+    for running in [true, false] {
+        let dir = Dir::new();
+        let (src, dst) = (dir.sub("src"), dir.sub("dst"));
+        std::fs::write(src.join("big.bin"), data(2_000_000, 4)).unwrap();
+        let peer = Peer::new();
+        peer.budget.store(500_000, Ordering::SeqCst);
+        let (q, saved) = queue();
+        q.set_remote(Some(peer.remote()));
+        q.add(Direction::Upload, vec![item(&src.join("big.bin"))], dst.to_str().unwrap());
+        until("传到一半", || first(&q).done > 0).await;
+        let id = first(&q).id;
+        if !running {
+            q.pause(id);
+            wait_state(&q, TaskState::Paused).await;
+        }
+        // 清理请求发不出去
+        peer.budget.store(0, Ordering::SeqCst);
+        q.cancel(id);
+        q.shutdown().await;
+        // 程序退出，连接跟着断
+        peer.disconnect();
+        assert!(!visible(&dst).is_empty());
+
+        let saved = saved.lock().clone();
+        let q = Queue::new(tokio::runtime::Handle::current(), saved, |_| {});
+        q.set_remote(Some(Peer::new().remote()));
+        until("清掉未完成部分", || visible(&dst).is_empty()).await;
+    }
+}
+
+/// 选了“本次会话均按此方式处理”：排着队的询问和之后加的任务都照办，重新打开窗口后恢复询问。
+#[tokio::test(flavor = "multi_thread")]
+async fn answering_for_all_covers_queued_and_later_files_until_the_window_reopens() {
+    for decision in [Decision::Skip, Decision::Overwrite] {
+        let dir = Dir::new();
+        let (src, dst) = (dir.sub("src"), dir.sub("dst"));
+        let names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+        for name in names {
+            std::fs::write(src.join(name), b"new").unwrap();
+            std::fs::write(dst.join(name), b"old").unwrap();
+        }
+        let expected: &[u8] = if decision == Decision::Skip { b"old" } else { b"new" };
+        let send = |q: &Queue, name: &str| q.add(Direction::Upload, vec![item(&src.join(name))], dst.to_str().unwrap());
+        let settled = |q: &Queue| q.snapshot().tasks.iter().all(|t| t.state == TaskState::Done);
+
+        let (q, saved) = queue();
+        q.set_remote(Some(Peer::new().remote()));
+        // 超过同时运行的任务数，最后一个还没轮到
+        for name in &names[..4] {
+            send(&q, name);
+        }
+        until("询问", || q.snapshot().conflict.is_some()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        q.resolve(q.snapshot().conflict.unwrap().id, decision, true);
+        until("都处理完", || settled(&q)).await;
+        send(&q, names[4]);
+        until("后加的也照办", || settled(&q)).await;
+        assert!(q.snapshot().conflict.is_none());
+        for name in names {
+            assert_eq!(std::fs::read(dst.join(name)).unwrap(), expected, "{decision:?} {name}");
+        }
+        q.shutdown().await;
+
+        std::fs::write(dst.join("a.txt"), b"old").unwrap();
+        let reopened = Queue::new(tokio::runtime::Handle::current(), saved.lock().clone(), |_| {});
+        reopened.set_remote(Some(Peer::new().remote()));
+        send(&reopened, "a.txt");
+        until("重新询问", || reopened.snapshot().conflict.is_some()).await;
+    }
+}
+
+/// 中断以后本机或对方的残片被改坏、截短，接着传完也要和源文件一致。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_partial_file_never_ends_up_in_the_result() {
+    for direction in [Direction::Upload, Direction::Download] {
+        for truncate in [false, true] {
+            let dir = Dir::new();
+            let (src, dst) = (dir.sub("src"), dir.sub("dst"));
+            let file = src.join("big.bin");
+            std::fs::write(&file, data(6_000_000, 1)).unwrap();
+            let peer = Peer::new();
+            let (q, _) = queue();
+            peer.budget.store(3_000_000, Ordering::SeqCst);
+            q.set_remote(Some(peer.remote()));
+            q.add(direction, vec![item(&file)], dst.to_str().unwrap());
+            until("预算用完", || peer.budget.load(Ordering::SeqCst) < 20_000).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            peer.disconnect();
+            wait_state(&q, TaskState::Interrupted).await;
+            until("连接两头都停下", || !first(&q).state.is_active()).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let part = dst.join(&visible(&dst)[0]);
+            let mut content = std::fs::read(&part).unwrap();
+            assert!(content.len() > 1_000_000);
+            if truncate {
+                content.truncate(content.len() / 2);
+            } else {
+                let at = content.len() / 2;
+                content[at] ^= 0xff;
+            }
+            // 隐藏文件不能整个重建，原地改
+            let mut damaged = std::fs::File::options().write(true).open(&part).unwrap();
+            std::io::Write::write_all(&mut damaged, &content).unwrap();
+            damaged.set_len(content.len() as u64).unwrap();
+            drop(damaged);
+
+            peer.budget.store(u64::MAX, Ordering::SeqCst);
+            q.set_remote(Some(peer.remote()));
+            q.resume_all();
+            let task = wait_state(&q, TaskState::Done).await;
+            // 改坏的要从头传，只是短了一截的接着传
+            assert_eq!(task.restarted, !truncate, "{direction:?}");
+            assert!(std::fs::read(dst.join("big.bin")).unwrap() == data(6_000_000, 1), "{direction:?} {truncate}");
+            assert_eq!(visible(&dst), ["big.bin"]);
+        }
+    }
+}

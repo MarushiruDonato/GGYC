@@ -39,14 +39,14 @@ const REASON_WAIT: Duration = Duration::from_secs(1);
 pub type OnProgress<'a> = &'a (dyn Fn(Progress) + Send + Sync);
 
 /// 丢弃时通知阻塞线程停下，取消传输后不会继续读几十 GB 做哈希。
-struct Blocking(Arc<AtomicBool>);
+pub(crate) struct Blocking(Arc<AtomicBool>);
 
 impl Blocking {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Arc::default())
     }
 
-    async fn run<T: Send + 'static>(&self, f: impl FnOnce(&AtomicBool) -> T + Send + 'static) -> Reply<T> {
+    pub(crate) async fn run<T: Send + 'static>(&self, f: impl FnOnce(&AtomicBool) -> T + Send + 'static) -> Reply<T> {
         let flag = self.0.clone();
         tokio::task::spawn_blocking(move || f(&flag)).await.map_err(|e| Failure::new(Code::Other, format!("内部错误：{e}")))
     }
@@ -85,11 +85,6 @@ where
     };
     write_frame::<_, Reply<Offer>>(tx, &Ok(offer)).await?;
     let answer: Answer = read_reply(rx).await?;
-    if let Some(rel) = answer.done {
-        on(Progress::Started { offset: offer.size, restarted: false });
-        return Ok(Saved { rel });
-    }
-
     // 核对上次的部分。一致时哈希状态直接接着用，整文件校验不用再读一遍
     let have = answer.offset.min(offer.size);
     if have > 0 {
@@ -197,7 +192,7 @@ where
     };
     let (mut partial, start): (_, Start) = match ready {
         Ready::Complete { name, hash } => {
-            let answer = Answer { offset: offer.size, hash: hash.clone(), done: None, whole: true };
+            let answer = Answer { offset: offer.size, hash: hash.clone(), whole: true };
             write_frame::<_, Reply<Answer>>(tx, &Ok(answer)).await?;
             let start: Start = read_frame(rx).await?;
             if start.offset == offer.size {
@@ -223,7 +218,7 @@ where
         }
         Ready::Receive(partial) => {
             let hash = partial.hasher.finalize().to_hex().to_string();
-            write_frame::<_, Reply<Answer>>(tx, &Ok(Answer { offset: partial.have, hash, done: None, whole: false })).await?;
+            write_frame::<_, Reply<Answer>>(tx, &Ok(Answer { offset: partial.have, hash, whole: false })).await?;
             (partial, read_frame(rx).await?)
         }
     };

@@ -12,14 +12,8 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicI32, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
-#[cfg(windows)]
-use std::time::Instant;
-
-#[cfg(not(windows))]
-use std::time::Instant;
 
 use crate::proto::{Code, DirAccess, Entry, Failure, FileInfo, Outcome, Place, Places, Policy, Reply, Target, VERSION};
 
@@ -214,11 +208,6 @@ fn dir_access(path: &Path) -> DirAccess {
     }
 }
 
-#[cfg(all(not(windows), not(unix)))]
-fn dir_access(_: &Path) -> DirAccess {
-    DirAccess::WRITABLE
-}
-
 pub fn places() -> Places {
     let mut places = Vec::new();
     let mut add = |label: &str, path: Option<PathBuf>| {
@@ -399,10 +388,14 @@ pub struct Tree {
 /// 展开一个文件或文件夹。单个文件只有一项，相对路径为空。
 /// 会跟随指向目录的链接，但跳过指回上层的，不会无限递归。系统自带的联接点也跳过。
 pub fn walk(root: &Path, cancel: &AtomicBool) -> Reply<Tree> {
-    reading(root, || walk_here(root, cancel))
+    walk_until(root, &|| cancel.load(Ordering::Relaxed))
 }
 
-fn walk_here(root: &Path, cancel: &AtomicBool) -> Reply<Tree> {
+fn walk_until(root: &Path, cancelled: &dyn Fn() -> bool) -> Reply<Tree> {
+    reading(root, || walk_here(root, cancelled))
+}
+
+fn walk_here(root: &Path, cancelled: &dyn Fn() -> bool) -> Reply<Tree> {
     let meta = match open_provided(root) {
         Some(file) => file.and_then(|f| f.metadata()),
         None => std::fs::metadata(root),
@@ -425,16 +418,20 @@ fn walk_here(root: &Path, cancel: &AtomicBool) -> Reply<Tree> {
         });
         return Ok(tree);
     }
-    fn visit(dir: &Path, prefix: &str, above: &mut HashSet<PathBuf>, tree: &mut Tree, cancel: &AtomicBool) -> io::Result<()> {
-        if cancel.load(Ordering::Relaxed) {
+    fn visit(dir: &Path, prefix: &str, above: &mut HashSet<PathBuf>, tree: &mut Tree, cancelled: &dyn Fn() -> bool) -> io::Result<()> {
+        if cancelled() {
             return Ok(());
         }
         let real = std::fs::canonicalize(dir)?;
         if !above.insert(real.clone()) {
             return Ok(());
         }
-        let items = std::fs::read_dir(dir).map(|items| items.flatten().collect::<Vec<_>>());
+        let items = std::fs::read_dir(dir).map(|items| items.flatten().take_while(|_| !cancelled()).collect::<Vec<_>>());
         for item in items.iter().flatten() {
+            // 一个文件夹里可能有几十万个文件，逐个看也要很久
+            if cancelled() {
+                return Ok(());
+            }
             let Ok(name) = item.file_name().into_string() else {
                 tree.unreadable.push(format!("{prefix}{}", item.file_name().to_string_lossy()));
                 continue;
@@ -455,14 +452,14 @@ fn walk_here(root: &Path, cancel: &AtomicBool) -> Reply<Tree> {
                 continue;
             }
             tree.entries.push(e);
-            if is_dir && visit(&item.path(), &format!("{rel}/"), above, tree, cancel).is_err() {
+            if is_dir && visit(&item.path(), &format!("{rel}/"), above, tree, cancelled).is_err() {
                 tree.unreadable.push(rel);
             }
         }
         above.remove(&real);
         items.map(|_| ())
     }
-    visit(root, "", &mut HashSet::new(), &mut tree, cancel).map_err(|e| failure(&e, root))?;
+    visit(root, "", &mut HashSet::new(), &mut tree, cancelled).map_err(|e| failure(&e, root))?;
     Ok(tree)
 }
 
@@ -642,7 +639,11 @@ pub fn copy(dir: &Path, names: &[String], to: &Path, cancel: &AtomicI32) -> Repl
 
 fn copy_one(from: &Path, name: &str, to: &Path, cancel: &AtomicI32) -> Reply<()> {
     // 先列完再动手：复制到自己里面时不会没完没了
-    let tree = walk(from, &AtomicBool::new(false))?;
+    let tree = walk_until(from, &|| cancel.load(Ordering::Relaxed) != 0)?;
+    // 没列完的清单不能拿去复制
+    if cancel.load(Ordering::Relaxed) != 0 {
+        return Err(Failure::new(Code::Other, "已取消复制"));
+    }
     let total: u64 = tree.entries.iter().map(|e| e.size).sum();
     if reading(to, || lacks_space(to, total)) {
         return Err(Failure::new(Code::DiskFull, format!("{} 所在磁盘空间不足", to.display())));
@@ -1024,15 +1025,20 @@ impl Partial {
         #[cfg(unix)]
         set_runnable(&file, offer.exec);
         drop(file);
-        unhide(&part);
+        // 放到正式名字以后才取消隐藏，没放成的部分不该露出来
         if policy == Policy::Overwrite {
             let target = folder.join(&name);
-            return move_file(&part, &target, true).map(|()| name).map_err(|e| write_failure(&e, &target));
+            move_file(&part, &target, true).map_err(|e| write_failure(&e, &target))?;
+            unhide(&target);
+            return Ok(name);
         }
         for candidate in names(&name) {
             let target = folder.join(&candidate);
             match move_file(&part, &target, false) {
-                Ok(()) => return Ok(candidate),
+                Ok(()) => {
+                    unhide(&target);
+                    return Ok(candidate);
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     // 传输期间冒出来的同名文件。内容已经收完，用户选好后不用重传
                     if policy == Policy::Ask && let Ok(meta) = std::fs::metadata(&target) {
@@ -1541,5 +1547,69 @@ mod tests {
         assert!(refused(home.to_str().unwrap()) && refused(home.parent().unwrap().to_str().unwrap()));
         assert!(!refused(home.join("Desktop").join("x").to_str().unwrap()));
         assert!(!refused(&format!("{windows}.old")));
+    }
+
+    #[test]
+    fn listing_stops_in_the_middle_of_one_big_folder() {
+        let dir = std::env::temp_dir().join(format!("ggyc-flat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..200 {
+            std::fs::write(dir.join(format!("{i}.txt")), b"x").unwrap();
+        }
+        // 问到第 n 次时取消
+        let listed = |n: u32| {
+            let asked = std::cell::Cell::new(0);
+            walk_until(&dir, &|| { asked.set(asked.get() + 1); asked.get() > n }).unwrap().entries.len()
+        };
+        assert_eq!(listed(u32::MAX), 200);
+        assert_eq!(listed(50), 0);
+        assert!((1..150).contains(&listed(250)), "{}", listed(250));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parts_stay_hidden_until_they_get_their_final_name() {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN: u32 = 2;
+        let dir = std::env::temp_dir().join(format!("ggyc-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hidden = |name: &str| std::fs::metadata(dir.join(name)).unwrap().file_attributes() & HIDDEN != 0;
+        let offer = FileInfo { size: 3, mtime: 1_700_000_000_000, exec: false };
+        let target = |rel: &str, policy| Target {
+            dir: dir.to_str().unwrap().into(),
+            rel: rel.into(),
+            part: "0011".into(),
+            policy,
+            resumed: false,
+        };
+        let receive = |rel: &str, policy| match prepare(&target(rel, policy), offer, &AtomicBool::new(false)).unwrap() {
+            Ready::Receive(mut partial) => {
+                partial.restart().unwrap();
+                std::io::Write::write_all(&mut partial.file, b"new").unwrap();
+                partial
+            }
+            Ready::Complete { .. } => unreachable!(),
+        };
+
+        // 收完时冒出同名文件，要等用户决定
+        let partial = receive("a.txt", Policy::Ask);
+        std::fs::write(dir.join("a.txt"), "old").unwrap();
+        assert_eq!(partial.publish(offer, Policy::Ask).unwrap_err().code, Code::Exists);
+        assert!(hidden(".ggyc-0011.part"), "等待确认时露出来了");
+
+        // 改名失败
+        let partial = receive("b", Policy::Overwrite);
+        std::fs::create_dir(dir.join("b")).unwrap();
+        assert!(partial.publish(offer, Policy::Overwrite).is_err());
+        assert!(hidden(".ggyc-0011.part"), "改名失败后露出来了");
+
+        assert_eq!(receive("c", Policy::Ask).publish(offer, Policy::Ask).unwrap(), "c");
+        assert!(!hidden("c"));
+        std::fs::write(dir.join("d"), "old").unwrap();
+        assert_eq!(receive("d", Policy::Overwrite).publish(offer, Policy::Overwrite).unwrap(), "d");
+        assert!(!hidden("d"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! 传输前先登记任务，之后的读写都不能超出登记的范围。
 
-use std::{collections::HashMap, path::Path, sync::atomic::AtomicBool};
+use std::{collections::HashMap, path::Path};
 
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -114,9 +114,7 @@ impl FileServer {
             Request::Walk { task, path } => {
                 let walked = match self.may_read(&task, &path) {
                     Ok(()) => {
-                        let cancel = std::sync::Arc::new(AtomicBool::new(false));
-                        let _stop = StopOnDrop(cancel.clone());
-                        blocking(move || fs::walk(&fs::abs_path(&path)?, &cancel)).await
+                        body::Blocking::new().run(move |cancel| fs::walk(&fs::abs_path(&path)?, cancel)).await.and_then(|walked| walked)
                     }
                     Err(e) => Err(e),
                 };
@@ -150,14 +148,6 @@ impl FileServer {
                 answer(&mut tx, done).await
             }
         }
-    }
-}
-
-struct StopOnDrop(std::sync::Arc<AtomicBool>);
-
-impl Drop for StopOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

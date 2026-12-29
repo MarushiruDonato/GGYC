@@ -15,7 +15,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use file_transfer::{
-    Code, Failure, Outcome, Places, Queue, Remote, fs::Tree,
+    Code, Failure, Outcome, Places, Queue, Remote,
+    fs::{self, Tree},
     proto::{LinkSignal, STREAM_LINK, VERSION, write_frame},
     queue::SavedQueue,
 };
@@ -26,13 +27,22 @@ use stream_proto::courtesy::{Courtesy, Mode};
 use tokio::{io::AsyncWriteExt, sync::Notify};
 use tokio_util::{sync::CancellationToken, task::{AbortOnDropHandle, TaskTracker}};
 
+#[cfg(test)]
+mod tests;
 mod traffic;
 pub use traffic::{TRAFFIC_CHECK, TrafficLog};
 
 /// 断开后自动重连的间隔，用完就等用户操作。
+#[cfg(not(test))]
 const RETRY: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(4), Duration::from_secs(10)];
 /// 连上后一直没断这么久，才重新给满自动重连的次数。
+#[cfg(not(test))]
 const STABLE: Duration = Duration::from_secs(30);
+// 测试里把时间调快
+#[cfg(test)]
+const RETRY: [Duration; 3] = [Duration::from_millis(20), Duration::from_millis(40), Duration::from_millis(60)];
+#[cfg(test)]
+const STABLE: Duration = Duration::from_millis(500);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -204,16 +214,19 @@ impl FileSession {
         let mut tries = 0;
         loop {
             self.set(LinkState::Connecting("正在联系对方…".into()));
-            let began = Instant::now();
+            // 只从连上起算，连接失败得再慢也要用掉次数
+            let mut up = None;
             let reason = match self.connect().await {
                 Ok((tunnel, remote)) => {
                     diag::log!("files: connected to {}", tunnel.peer_addr());
                     *self.remote.lock() = Some(remote.clone());
                     self.set(LinkState::Connected);
                     self.queue.set_remote(Some(remote));
+                    let connected = Instant::now();
                     // 程序退出或关窗时整个 future 被丢弃，连接跟着关
                     let closed = CloseOnDrop(tunnel.conn.clone());
                     let reason = self.keep(&tunnel).await;
+                    up = Some(connected.elapsed());
                     drop(closed);
                     *self.remote.lock() = None;
                     self.queue.set_remote(None);
@@ -225,7 +238,7 @@ impl FileSession {
                     shown_reason(&err)
                 }
             };
-            if began.elapsed() > STABLE {
+            if up.is_some_and(|up| up > STABLE) {
                 tries = 0;
             }
             let wait = RETRY.get(tries).copied();
@@ -395,8 +408,33 @@ fn run_on<T: Send + 'static>(
     async move { task.await.unwrap_or_else(|e| Err(Failure::new(Code::Other, format!("内部错误：{e}")))) }
 }
 
+/// 列出本机的目录。以下几个本机一侧的操作桌面和安卓共用。
+pub fn local_list(rt: &tokio::runtime::Handle, path: String) -> impl Future<Output = Reply<Tree>> + Send + use<> {
+    local(rt, move || fs::listing(&fs::abs_path(&path)?))
+}
+
+/// 在本机新建文件夹，返回它的路径。
+pub fn local_mkdir(
+    rt: &tokio::runtime::Handle, parent: String, name: String,
+) -> impl Future<Output = Reply<String>> + Send + use<> {
+    local(rt, move || fs::mkdir(&fs::abs_path(&parent)?, &name).map(|p| p.to_string_lossy().into_owned()))
+}
+
+pub fn local_rename(
+    rt: &tokio::runtime::Handle, dir: String, name: String, to: String,
+) -> impl Future<Output = Reply<()>> + Send + use<> {
+    local(rt, move || fs::rename(&fs::abs_path(&dir)?, &name, &to))
+}
+
+/// 永久删除本机的文件和文件夹。
+pub fn local_remove(
+    rt: &tokio::runtime::Handle, dir: String, names: Vec<String>,
+) -> impl Future<Output = Reply<Outcome>> + Send + use<> {
+    local(rt, move || Ok(fs::remove(&fs::abs_path(&dir)?, &names)))
+}
+
 /// 在后台线程读写本机文件。
-pub fn local<T: Send + 'static, F: FnOnce() -> Reply<T> + Send + 'static>(
+fn local<T: Send + 'static, F: FnOnce() -> Reply<T> + Send + 'static>(
     rt: &tokio::runtime::Handle, f: F,
 ) -> impl Future<Output = Reply<T>> + Send + use<T, F> {
     let task = rt.spawn_blocking(f);
