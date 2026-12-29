@@ -76,8 +76,6 @@ enum
   PROP_IDLE_REPEAT,
   PROP_RATE_TOLERANCE,
   PROP_MIN_GAP,
-  PROP_STATS,
-  PROP_AGE_LOG,
 };
 
 typedef enum
@@ -106,16 +104,6 @@ gst_lan_capture_mode_get_type (void)
 
   return type;
 }
-
-/* per emitted frame record kept for diagnostics */
-#define LAN_LOG_SIZE 4096
-typedef struct
-{
-  gint32 age_us;                /* now - content time at emission, -1 unknown */
-  gint32 gap_us;                /* time since previous emission */
-  gint32 wait_us;               /* emission time - content time (fresh), -1 unknown */
-  guint8 repeat;
-} GstLanFrameRecord;
 
 typedef enum
 {
@@ -278,18 +266,6 @@ struct _GstLanScreenCaptureSrc
   HANDLE timer;                 /* high resolution waitable timer */
   HANDLE wake_event;            /* signalled by unlock() */
   gboolean winmm_period;
-
-  /* diagnostics */
-  GMutex stats_lock;
-  guint64 n_frames;
-  guint64 n_fresh;
-  guint64 n_repeat;
-  gint64 last_age_us;
-  gboolean last_repeat;
-  gint64 last_wait_us;
-  GstClockTime last_stat_emit;
-  GstLanFrameRecord *log;
-  guint log_pos;
 };
 
 static void gst_lan_screen_capture_src_dispose (GObject * object);
@@ -520,33 +496,6 @@ gst_lan_screen_capture_src_class_init (GstLanScreenCaptureSrcClass * klass)
           (GParamFlags) (G_PARAM_READWRITE | GST_PARAM_MUTABLE_READY |
               G_PARAM_STATIC_STRINGS)));
 
-  /**
-   * GstLanScreenCaptureSrc:stats:
-   *
-   * Cumulative counters: frames, fresh, repeats, last-age-us (age of the
-   * content of the last emitted frame at emission, -1 unknown) and
-   * last-repeat.
-   */
-  g_object_class_install_property (gobject_class, PROP_STATS,
-      g_param_spec_boxed ("stats", "Stats", "Capture statistics",
-          GST_TYPE_STRUCTURE,
-          (GParamFlags) (G_PARAM_READABLE | G_PARAM_STATIC_STRINGS)));
-
-  /**
-   * GstLanScreenCaptureSrc:age-log:
-   *
-   * The last 4096 emitted frames as space separated
-   * "age_us:F|R:gap_us:wait_us" records, oldest first (F fresh content, R
-   * repeat of the previous frame; age_us is now (after the copy) minus DXGI
-   * LastPresentTime / WGC SystemRelativeTime, gap_us the time since the
-   * previous emission, wait_us the time from content presentation to the
-   * moment the frame was acquired/stamped, -1 for repeats / unknown).
-   */
-  g_object_class_install_property (gobject_class, PROP_AGE_LOG,
-      g_param_spec_string ("age-log", "Age Log",
-          "Per frame content age at emission", "",
-          (GParamFlags) (G_PARAM_READABLE | G_PARAM_STATIC_STRINGS)));
-
   element_class->set_context =
       GST_DEBUG_FUNCPTR (gst_lan_screen_capture_src_set_context);
 
@@ -606,8 +555,6 @@ gst_lan_screen_capture_src_init (GstLanScreenCaptureSrc * self)
   if (!self->timer)
     self->timer = CreateWaitableTimerW (nullptr, FALSE, nullptr);
   self->wake_event = CreateEventW (nullptr, TRUE, FALSE, nullptr);
-  g_mutex_init (&self->stats_lock);
-  self->log = g_new0 (GstLanFrameRecord, LAN_LOG_SIZE);
 
   InitializeCriticalSection (&self->lock);
 }
@@ -633,8 +580,6 @@ gst_lan_screen_capture_src_finalize (GObject * object)
     CloseHandle (self->timer);
   if (self->wake_event)
     CloseHandle (self->wake_event);
-  g_mutex_clear (&self->stats_lock);
-  g_free (self->log);
 
   G_OBJECT_CLASS (parent_class)->finalize (object);
 }
@@ -759,38 +704,6 @@ gst_lan_screen_capture_src_get_property (GObject * object, guint prop_id,
     case PROP_MIN_GAP:
       g_value_set_uint (value, self->min_gap_us);
       break;
-    case PROP_STATS:{
-      GstStructure *st;
-
-      g_mutex_lock (&self->stats_lock);
-      st = gst_structure_new ("lanscreencapsrc-stats",
-          "frames", G_TYPE_UINT64, self->n_frames,
-          "fresh", G_TYPE_UINT64, self->n_fresh,
-          "repeats", G_TYPE_UINT64, self->n_repeat,
-          "last-age-us", G_TYPE_INT64, self->last_age_us,
-          "last-wait-us", G_TYPE_INT64, self->last_wait_us,
-          "last-repeat", G_TYPE_BOOLEAN, self->last_repeat, nullptr);
-      g_mutex_unlock (&self->stats_lock);
-      g_value_take_boxed (value, st);
-      break;
-    }
-    case PROP_AGE_LOG:{
-      GString *str = g_string_new (nullptr);
-      guint64 n;
-      guint start;
-
-      g_mutex_lock (&self->stats_lock);
-      n = MIN (self->n_frames, (guint64) LAN_LOG_SIZE);
-      start = (self->log_pos + LAN_LOG_SIZE - (guint) n) % LAN_LOG_SIZE;
-      for (guint64 i = 0; i < n; i++) {
-        const GstLanFrameRecord *r = &self->log[(start + i) % LAN_LOG_SIZE];
-        g_string_append_printf (str, "%s%d:%c:%d:%d", i ? " " : "", r->age_us,
-            r->repeat ? 'R' : 'F', r->gap_us, r->wait_us);
-      }
-      g_mutex_unlock (&self->stats_lock);
-      g_value_take_string (value, g_string_free (str, FALSE));
-      break;
-    }
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -1255,14 +1168,6 @@ gst_lan_screen_capture_src_start (GstBaseSrc * bsrc)
   self->last_fresh_emit = self->last_emit = self->last_sched = GST_CLOCK_TIME_NONE;
   self->last_was_repeat = FALSE;
   self->last_pts = GST_CLOCK_TIME_NONE;
-  g_mutex_lock (&self->stats_lock);
-  self->n_frames = self->n_fresh = self->n_repeat = 0;
-  self->last_age_us = -1;
-  self->last_repeat = FALSE;
-  self->last_wait_us = -1;
-  self->last_stat_emit = GST_CLOCK_TIME_NONE;
-  self->log_pos = 0;
-  g_mutex_unlock (&self->stats_lock);
 #ifdef HAVE_WINMM
   if (self->capture_mode == GST_LAN_CAPTURE_MODE_EVENT && !self->winmm_period) {
     /* 1 ms timer resolution for AcquireNextFrame timeouts and waits */
@@ -1414,51 +1319,6 @@ gst_lan_screen_capture_src_src_query (GstBaseSrc * bsrc, GstQuery * query)
 static GstFlowReturn gst_lan_screen_capture_src_create_event (GstBaseSrc * bsrc,
     guint64 offset, guint size, GstBuffer ** buf);
 
-static void
-gst_lan_screen_capture_src_record (GstLanScreenCaptureSrc * self,
-    const GstLanCaptureInfo * info, GstClockTime emit_time,
-    gint64 acquire_qpc)
-{
-  gint64 age_us = -1;
-  gint64 wait_us = -1;
-  gint64 gap_us = 0;
-  gboolean repeat = !info->fresh;
-
-  if (info->content_qpc > 0) {
-    gint64 d = gst_lan_qpc_now () - info->content_qpc;
-    age_us = d * 1000000 / gst_lan_qpc_freq ();
-    if (age_us < 0)
-      age_us = 0;
-    if (!repeat && acquire_qpc > 0) {
-      wait_us = (acquire_qpc - info->content_qpc) * 1000000 /
-          gst_lan_qpc_freq ();
-      if (wait_us < 0)
-        wait_us = 0;
-    }
-  }
-
-  g_mutex_lock (&self->stats_lock);
-  if (GST_CLOCK_TIME_IS_VALID (self->last_stat_emit))
-    gap_us = (gint64) (emit_time - self->last_stat_emit) / 1000;
-  self->last_stat_emit = emit_time;
-
-  GstLanFrameRecord *r = &self->log[self->log_pos];
-  r->age_us = (gint32) MIN (age_us, (gint64) G_MAXINT32);
-  r->gap_us = (gint32) MIN (gap_us, (gint64) G_MAXINT32);
-  r->wait_us = (gint32) MIN (wait_us, (gint64) G_MAXINT32);
-  r->repeat = repeat;
-  self->log_pos = (self->log_pos + 1) % LAN_LOG_SIZE;
-  self->n_frames++;
-  if (repeat)
-    self->n_repeat++;
-  else
-    self->n_fresh++;
-  self->last_age_us = age_us;
-  self->last_repeat = repeat;
-  self->last_wait_us = wait_us;
-  g_mutex_unlock (&self->stats_lock);
-}
-
 static GstFlowReturn
 gst_lan_screen_capture_src_create_tick (GstBaseSrc * bsrc, guint64 offset,
     guint size, GstBuffer ** buf);
@@ -1482,8 +1342,7 @@ gst_lan_screen_capture_src_create_tick (GstBaseSrc * bsrc, guint64 offset,
     guint size, GstBuffer ** buf)
 {
   GstLanScreenCaptureSrc *self = GST_LAN_SCREEN_CAPTURE_SRC (bsrc);
-  GstLanCaptureInfo cap_info = { FALSE, 0 };
-  gint64 tick_acquire_qpc = 0;
+  GstLanCaptureInfo cap_info = { FALSE };
   ID3D11Texture2D *texture;
   ID3D11RenderTargetView *rtv = NULL;
   gint fps_n, fps_d;
@@ -1645,7 +1504,6 @@ again:
 
   texture = (ID3D11Texture2D *) info.data;
   before_capture = gst_clock_get_time (clock);
-  tick_acquire_qpc = gst_lan_qpc_now ();
   ret = gst_lan_screen_capture_do_capture (self->capture, self->device,
       texture, rtv, &self->resource, &self->crop_box, draw_mouse, &cap_info);
   gst_memory_unmap (mem, &info);
@@ -1705,7 +1563,6 @@ again:
   GST_BUFFER_DURATION (buffer) = dur;
 
   after_capture = gst_clock_get_time (clock);
-  gst_lan_screen_capture_src_record (self, &cap_info, after_capture, tick_acquire_qpc);
   latency = after_capture - before_capture;
   if (!GST_CLOCK_TIME_IS_VALID (self->min_latency)) {
     self->min_latency = self->max_latency = latency;
@@ -1958,9 +1815,8 @@ gst_lan_screen_capture_src_create_event (GstBaseSrc * bsrc, guint64 offset,
   GstClockTime latency;
   GstFlowReturn ret;
   GstBuffer *buffer = nullptr;
-  GstLanCaptureInfo cap_info = { FALSE, 0 };
+  GstLanCaptureInfo cap_info = { FALSE };
   gint fps_n, fps_d;
-  gint64 acquire_qpc;
   gboolean update_latency = FALSE;
   GstClockTime sched = GST_CLOCK_TIME_NONE;
 
@@ -1990,7 +1846,8 @@ gst_lan_screen_capture_src_create_event (GstBaseSrc * bsrc, guint64 offset,
   if (!self->have_emitted) {
     /* First frame: wait (bounded) for the initial desktop image */
     GstLanCaptureInfo wi;
-    ret = gst_lan_screen_capture_wait_frame (self->capture, 500 * 1000, &wi);
+    ret = gst_lan_screen_capture_wait_frame (self->capture, 500 * 1000,
+        self->wake_event, &wi);
     if (ret != GST_FLOW_OK && ret != GST_LAN_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR
         && ret != GST_LAN_SCREEN_CAPTURE_FLOW_UNSUPPORTED
         && ret != GST_LAN_SCREEN_CAPTURE_FLOW_SIZE_CHANGED)
@@ -2023,7 +1880,8 @@ gst_lan_screen_capture_src_create_event (GstBaseSrc * bsrc, guint64 offset,
         timeout_us = (gint64) ((limit - now) / 1000);
       }
 
-      ret = gst_lan_screen_capture_wait_frame (self->capture, timeout_us, &wi);
+      ret = gst_lan_screen_capture_wait_frame (self->capture, timeout_us,
+          self->wake_event, &wi);
       if (ret == GST_FLOW_FLUSHING)
         goto out;
       if (ret != GST_FLOW_OK)
@@ -2063,7 +1921,6 @@ gst_lan_screen_capture_src_create_event (GstBaseSrc * bsrc, guint64 offset,
   }
 
   acquire = gst_clock_get_time (clock);
-  acquire_qpc = gst_lan_qpc_now ();
 
   ret = gst_lan_screen_capture_src_grab (self, offset, size, &buffer, &cap_info, clock);
   if (ret != GST_FLOW_OK)
@@ -2098,8 +1955,6 @@ gst_lan_screen_capture_src_create_event (GstBaseSrc * bsrc, guint64 offset,
     self->last_was_repeat = TRUE;
   }
   self->have_emitted = TRUE;
-
-  gst_lan_screen_capture_src_record (self, &cap_info, after, acquire_qpc);
 
   /* The frame is stamped when acquired, the copy completes `latency` later;
    * repeated content can be up to one interval older than the stamp. */

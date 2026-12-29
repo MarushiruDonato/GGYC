@@ -91,7 +91,7 @@ fn read_bitmap(hbm: HBITMAP) -> Option<(usize, usize, Vec<u8>)> {
 ///   AND=1 且 XOR=1 表示"反色"（I 形光标、系统的"反色"指针样式就是这样画的）。控制端画不出反色，
 ///   这里画成白色并在外圈补一圈黑边：带黑描边的反色箭头就成了普通的白箭头，
 ///   在深色和浅色背景上都看得见。
-pub fn compose_cursor(color: Option<&[u8]>, mask: &[u8], w: usize, h: usize) -> Vec<u8> {
+pub(crate) fn compose_cursor(color: Option<&[u8]>, mask: &[u8], w: usize, h: usize) -> Vec<u8> {
     let mut out = vec![0u8; w * h * 4];
     match color {
         Some(color) => {
@@ -193,7 +193,7 @@ fn read_cursor_base_size(root: HKEY) -> u32 {
 }
 
 /// 光标在屏幕上实际显示的宽度（物理像素）= 指针大小设置 × 光标所在显示器的缩放比例。
-pub fn displayed_cursor_px(base_size: u32, dpi: u32) -> u32 {
+pub(crate) fn displayed_cursor_px(base_size: u32, dpi: u32) -> u32 {
     (base_size * dpi.max(96) + 48) / 96
 }
 
@@ -261,18 +261,21 @@ fn show_for_one_less(hiding: &mut usize, draw: impl FnOnce(bool) -> bool) {
 }
 
 /// 存在期间系统不画光标，坐在这台电脑前的人也看不到。最后一个丢弃后恢复。
-struct HiddenCursor(());
+struct HiddenCursor {
+    hiding: &'static Mutex<usize>,
+    draw: fn(bool) -> bool,
+}
 
 impl HiddenCursor {
-    fn new() -> Self {
-        hide_for_one_more(&mut HIDING.lock().unwrap_or_else(|e| e.into_inner()), draw_system_cursor);
-        Self(())
+    fn new(hiding: &'static Mutex<usize>, draw: fn(bool) -> bool) -> Self {
+        hide_for_one_more(&mut hiding.lock().unwrap_or_else(|e| e.into_inner()), draw);
+        Self { hiding, draw }
     }
 }
 
 impl Drop for HiddenCursor {
     fn drop(&mut self) {
-        show_for_one_less(&mut HIDING.lock().unwrap_or_else(|e| e.into_inner()), draw_system_cursor);
+        show_for_one_less(&mut self.hiding.lock().unwrap_or_else(|e| e.into_inner()), self.draw);
     }
 }
 
@@ -344,7 +347,7 @@ fn resample_area(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<
 /// 3. 按面积平均缩到目标大小，边缘得到半透明的过渡。
 ///
 /// 结果的缩放比例是 100%，控制端不用再放大。
-pub fn smooth_monochrome(shape: &CursorShape) -> CursorShape {
+pub(crate) fn smooth_monochrome(shape: &CursorShape) -> CursorShape {
     let (w, h) = (usize::from(shape.width), usize::from(shape.height));
     let scale = f64::from(shape.scale_percent.max(100)) / 100.0;
     // 协议允许的最大边长
@@ -392,12 +395,7 @@ pub fn smooth_monochrome(shape: &CursorShape) -> CursorShape {
     }
 }
 
-/// 读取一个光标句柄的形状。过大的光标（超过协议上限）返回 None。
-pub fn read_cursor_shape(hcursor: HCURSOR) -> Option<CursorShape> {
-    read_cursor(hcursor).map(|(shape, _)| shape)
-}
-
-/// 同上，另外返回这是不是单色光标。
+/// 读取一个光标句柄的形状，另外返回它是不是单色光标。过大的光标（超过协议上限）返回 None。
 fn read_cursor(hcursor: HCURSOR) -> Option<(CursorShape, bool)> {
     unsafe {
         let mut info: ICONINFO = std::mem::zeroed();
@@ -455,7 +453,7 @@ fn read_cursor(hcursor: HCURSOR) -> Option<(CursorShape, bool)> {
 }
 
 /// 系统标准光标和它们在 Windows 里的编号（`IDC_*`）。主机和控制端共用这张表。
-pub const SYSTEM_CURSOR_IDS: [(SystemCursor, u16); 14] = [
+pub(crate) const SYSTEM_CURSOR_IDS: [(SystemCursor, u16); 14] = [
     (SystemCursor::Arrow, 32512),
     (SystemCursor::IBeam, 32513),
     (SystemCursor::Wait, 32514),
@@ -473,19 +471,19 @@ pub const SYSTEM_CURSOR_IDS: [(SystemCursor, u16); 14] = [
 ];
 
 /// 取一个系统标准光标的句柄（系统共享的，不能销毁）。
-pub fn system_cursor_handle(which: SystemCursor) -> HCURSOR {
+pub(crate) fn system_cursor_handle(which: SystemCursor) -> HCURSOR {
     let id = SYSTEM_CURSOR_IDS.iter().find(|(c, _)| *c == which).map_or(32512, |(_, id)| *id);
     // 标准光标用"整数资源号"来指定：把编号直接当作指针传进去
     unsafe { LoadCursorW(std::ptr::null_mut(), id as usize as *const u16) }
 }
 
 /// 一个光标句柄是不是系统标准光标之一。应用用标准光标时拿到的就是系统共享的那个句柄，比较句柄即可。
-pub fn identify_system_cursor(hcursor: HCURSOR) -> Option<SystemCursor> {
+pub(crate) fn identify_system_cursor(hcursor: HCURSOR) -> Option<SystemCursor> {
     SYSTEM_CURSOR_IDS.iter().map(|(c, _)| *c).find(|c| system_cursor_handle(*c) == hcursor)
 }
 
 /// 光标监视线程的句柄：丢弃后线程退出。
-pub struct CursorWatcher {
+pub(crate) struct CursorWatcher {
     stop: Arc<AtomicBool>,
 }
 
@@ -496,7 +494,7 @@ impl Drop for CursorWatcher {
 }
 
 /// 启动光标监视线程：立刻发送当前状态，之后只在变化时发送。
-pub fn watch_cursor(
+pub(crate) fn watch_cursor(
     tx: mpsc::Sender<CursorUpdate>,
     position: Option<CursorPositionSender>,
 ) -> Option<CursorWatcher> {
@@ -559,7 +557,7 @@ pub fn watch_cursor(
                         }
                     }
                     if (as_service && drawn_into_desktop(px, custom_px)) != hidden.is_some() {
-                        hidden = hidden.is_none().then(HiddenCursor::new);
+                        hidden = hidden.is_none().then(|| HiddenCursor::new(&HIDING, draw_system_cursor));
                     }
                     if last_showing != Some(showing) {
                         last_showing = Some(showing);
@@ -605,6 +603,28 @@ mod tests {
         assert_eq!(*calls.borrow(), [false, true]);
     }
 
+    #[test]
+    fn a_session_thread_that_dies_gives_up_its_share_of_the_hidden_cursor() {
+        static HIDING: Mutex<usize> = Mutex::new(0);
+        static CALLS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+        fn draw(on: bool) -> bool {
+            CALLS.lock().unwrap().push(on);
+            true
+        }
+        let other = HiddenCursor::new(&HIDING, draw);
+        let died = std::thread::spawn(|| {
+            let _hidden = HiddenCursor::new(&HIDING, draw);
+            // 不经 panic 钩子，免得测试输出里多一段堆栈
+            std::panic::resume_unwind(Box::new(()));
+        })
+        .join();
+        assert!(died.is_err());
+        // 还有一路在控制：不能恢复，否则它会看到两个光标
+        assert_eq!(*CALLS.lock().unwrap(), [false]);
+        drop(other);
+        assert_eq!(*CALLS.lock().unwrap(), [false, true]);
+    }
+
     /// 只保证接口调得通、发给控制端的形状和显隐照样读得到。画面里还有没有光标要靠截屏看。
     #[test]
     #[ignore = "会让本机的鼠标指针消失约 1 秒"]
@@ -628,7 +648,7 @@ mod tests {
                 continue;
             }
             tried += 1;
-            let hidden = HiddenCursor::new();
+            let hidden = HiddenCursor::new(&HIDING, draw_system_cursor);
             std::thread::sleep(Duration::from_millis(50));
             let during = read();
             drop(hidden);
@@ -738,7 +758,7 @@ mod tests {
         if unsafe { GetCursorInfo(&mut ci) } == 0 || ci.hCursor.is_null() {
             return; // 没有交互式桌面（例如 CI），跳过
         }
-        let shape = read_cursor_shape(ci.hCursor).expect("读取当前光标失败");
+        let (shape, _) = read_cursor(ci.hCursor).expect("读取当前光标失败");
         assert!(shape.is_valid());
         assert!(shape.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0), "光标不应完全透明");
         assert!(shape.hot_x < shape.width && shape.hot_y < shape.height);

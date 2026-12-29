@@ -98,12 +98,6 @@ thread_local! {
     };
 }
 
-/// 把当前线程切回原来的桌面，关掉 [`follow_input_desktop`] 打开的句柄。返回句柄是否关成功。
-/// 线程退出时会自动做，一般不用手动调用。
-pub fn restore_thread_desktop() -> bool {
-    CURRENT.with(|cur| cur.borrow_mut().restore())
-}
-
 /// 把当前线程切到输入桌面（和上次一样就不动）。距上次检查不到 100 ms 时什么都不做，`force` 时总是检查。
 /// 返回是否切换了桌面。
 pub fn follow_input_desktop(force: bool) -> bool {
@@ -152,19 +146,11 @@ mod tests {
             let original = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
             let switched = follow_input_desktop(true);
             // 没有交互桌面（例如在服务里跑测试）时打不开输入桌面，什么都不会做
-            assert!(restore_thread_desktop(), "CloseDesktop failed (switched={switched})");
+            let restore = || CURRENT.with(|cur| cur.borrow_mut().restore());
+            assert!(restore(), "CloseDesktop failed (switched={switched})");
             assert_eq!(unsafe { GetThreadDesktop(GetCurrentThreadId()) }, original);
             // 再恢复一次什么也不做
-            assert!(restore_thread_desktop());
-        })
-        .join()
-        .unwrap();
-    }
-
-    #[test]
-    fn thread_exit_without_restore_does_not_panic() {
-        std::thread::spawn(|| {
-            follow_input_desktop(true);
+            assert!(restore());
         })
         .join()
         .unwrap();

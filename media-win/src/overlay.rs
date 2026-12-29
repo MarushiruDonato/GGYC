@@ -1,4 +1,4 @@
-//! Windows 会话窗口的原生叠加界面：连接进度 / 失败诊断页、居中悬浮磨玻璃风格胶囊工具条与右下角状态角标。
+//! Windows 会话窗口的原生叠加界面：连接进度 / 失败诊断页、居中悬浮胶囊工具条与右下角状态角标。
 //!
 //! 顶部工具条和右下角角标作为会话窗口的 owned `WS_POPUP | WS_EX_LAYERED | WS_EX_NOACTIVATE`
 //! 顶层浮窗运行，浮在 D3D12 / D3D11 视频子窗口之上，不干扰硬件解码与零额外上屏延迟。
@@ -11,7 +11,7 @@ use std::{
 use stream_client::{HudSnapshot, ProfileChange, RouteKind, UiAction};
 use stream_proto::{Codec, InputEvent, LatencyMode, Quality, VideoProfile};
 use windows_sys::Win32::{
-    Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT, RECT},
+    Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::{
         BitBlt, CLEARTYPE_QUALITY, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateRectRgn,
         CreateFontW, CreatePen, CreateSolidBrush, GM_ADVANCED, MWT_IDENTITY, ModifyWorldTransform,
@@ -20,12 +20,11 @@ use windows_sys::Win32::{
         DeleteObject, DrawTextW, FillRect, HDC, HFONT, HGDIOBJ, LineTo, MoveToEx, PS_SOLID, RoundRect,
         SRCCOPY, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
     },
-    System::{
-        DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
-        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
-    },
+    System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard},
     UI::WindowsAndMessaging::*,
 };
+
+use crate::clipboard::set_global_bytes;
 
 const CF_UNICODETEXT: u32 = 13;
 
@@ -102,30 +101,13 @@ pub fn route_color(route: RouteKind) -> u32 {
 }
 
 pub fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
-    let utf16 = wide(text);
-    let byte_len = utf16.len() * 2;
+    let bytes: Vec<u8> = wide(text).iter().flat_map(|c| c.to_le_bytes()).collect();
     unsafe {
         if OpenClipboard(hwnd) == 0 {
             return false;
         }
         EmptyClipboard();
-        let hmem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, byte_len);
-        if hmem.is_null() {
-            CloseClipboard();
-            return false;
-        }
-        let ptr = GlobalLock(hmem).cast::<u16>();
-        if ptr.is_null() {
-            GlobalFree(hmem);
-            CloseClipboard();
-            return false;
-        }
-        std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
-        GlobalUnlock(hmem);
-        let ok = !SetClipboardData(CF_UNICODETEXT, hmem as HANDLE).is_null();
-        if !ok {
-            GlobalFree(hmem);
-        }
+        let ok = set_global_bytes(CF_UNICODETEXT, &bytes);
         CloseClipboard();
         ok
     }
@@ -209,7 +191,8 @@ fn draw_text_in(hdc: HDC, text: &str, mut rc: RECT, color: u32, flags: u32) {
     let w = wide(text);
     unsafe {
         SetTextColor(hdc, color);
-        DrawTextW(hdc, w.as_ptr(), -1, &mut rc, flags);
+        // 设备名、错误原因里的 & 按原样显示，不当成助记符
+        DrawTextW(hdc, w.as_ptr(), -1, &mut rc, flags | DT_NOPREFIX);
     }
 }
 
@@ -288,6 +271,64 @@ fn draw_pixel_card_accents(hdc: HDC, card: RECT) {
     }
 }
 
+/// 进度页正中的白色圆角卡片。`w`、`h` 是整页大小。
+fn stage_card(hdc: HDC, (w, h): (i32, i32), (card_w, card_h): (i32, i32), border: u32) -> RECT {
+    let left = (w - card_w) / 2;
+    let top = (h - card_h) / 2;
+    let card = RECT { left, top, right: left + card_w, bottom: top + card_h };
+    fill_round_rect(hdc, card, 20, rgb(255, 255, 255), border);
+    card
+}
+
+/// 卡片里左右各缩进 `pad`、离卡片顶部 `top` 到 `bottom` 的一行。
+fn card_row(card: RECT, pad: i32, top: i32, bottom: i32) -> RECT {
+    RECT { left: card.left + pad, top: card.top + top, right: card.right - pad, bottom: card.top + bottom }
+}
+
+/// 卡片底部正中的单个按钮。
+fn bottom_center_button(page_w: i32, card: RECT, btn_w: i32) -> RECT {
+    let top = card.bottom - 52;
+    RECT { left: (page_w - btn_w) / 2, top, right: (page_w + btn_w) / 2, bottom: top + 34 }
+}
+
+#[derive(Clone, Copy)]
+enum ButtonStyle {
+    /// 蓝底白字
+    Primary,
+    /// 浅灰底带描边
+    Outlined,
+    /// 浅灰底无描边
+    Flat,
+    /// 同上，灰字
+    Quiet,
+}
+
+/// 画一个进度页按钮并记下命中区域。字体由调用方选好。
+fn stage_button(
+    hdc: HDC,
+    rc: RECT,
+    (kind, label, style): (MainButtonKind, &str, ButtonStyle),
+    hover: Option<MainButtonKind>,
+    hits: &mut Vec<HitRect<MainButtonKind>>,
+) {
+    let hovered = hover == Some(kind);
+    let grey = if hovered { rgb(235, 240, 246) } else { rgb(244, 246, 249) };
+    let dark = rgb(24, 24, 27);
+    let (fill, border, fg) = match style {
+        ButtonStyle::Primary => (
+            if hovered { rgb(29, 78, 216) } else { rgb(37, 99, 235) },
+            rgb(37, 99, 235),
+            rgb(255, 255, 255),
+        ),
+        ButtonStyle::Outlined => (grey, rgb(226, 232, 240), dark),
+        ButtonStyle::Flat => (grey, rgb(244, 246, 249), dark),
+        ButtonStyle::Quiet => (grey, rgb(244, 246, 249), rgb(113, 113, 122)),
+    };
+    fill_round_rect(hdc, rc, 12, fill, border);
+    draw_text_in(hdc, label, rc, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    hits.push(HitRect { rect: rc, kind });
+}
+
 /// 在双缓冲 HDC 上绘制主窗口遮罩层（浅色柔光连接进度 / 断线重连 / 连接失败页），返回按钮命中区域。
 ///
 /// 按 `scale`（窗口 DPI / 96）放大绘制；返回的命中区域是逻辑像素，相对 `rc` 的左上角。
@@ -329,18 +370,15 @@ pub fn paint_stage_screen(
         match stage {
             SessionStage::Connecting { step, round, detail } => {
                 let card_w = 560.min(w - 48).max(320);
-                let card_h = 276;
-                let left = (w - card_w) / 2;
-                let top = (h - card_h) / 2;
-                let card = RECT { left, top, right: left + card_w, bottom: top + card_h };
-                fill_round_rect(mem_dc, card, 20, rgb(255, 255, 255), rgb(226, 232, 240));
+                let card = stage_card(mem_dc, (w, h), (card_w, 276), rgb(226, 232, 240));
+                let RECT { left, top, .. } = card;
                 draw_pixel_card_accents(mem_dc, card);
 
                 SelectObject(mem_dc, f_title);
                 draw_text_in(
                     mem_dc,
                     &format!("正在连接 {device_name}"),
-                    RECT { left: left + 28, top: top + 28, right: card.right - 28, bottom: top + 58 },
+                    card_row(card, 28, 28, 58),
                     rgb(24, 24, 27),
                     DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
@@ -355,7 +393,7 @@ pub fn paint_stage_screen(
                 draw_text_in(
                     mem_dc,
                     &sub,
-                    RECT { left: left + 28, top: top + 62, right: card.right - 28, bottom: top + 84 },
+                    card_row(card, 28, 62, 84),
                     rgb(113, 113, 122),
                     DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
@@ -403,12 +441,7 @@ pub fn paint_stage_screen(
                 }
 
                 // 实时状态详情轻色条
-                let detail_rc = RECT {
-                    left: left + 36,
-                    top: top + 170,
-                    right: card.right - 36,
-                    bottom: top + 202,
-                };
+                let detail_rc = card_row(card, 36, 170, 202);
                 fill_round_rect(mem_dc, detail_rc, 10, rgb(244, 246, 249), rgb(244, 246, 249));
                 SelectObject(mem_dc, f_body);
                 draw_text_in(
@@ -424,32 +457,9 @@ pub fn paint_stage_screen(
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
 
-                // 取消按钮
-                let btn_w = 104;
-                let btn_h = 34;
-                let btn_rc = RECT {
-                    left: (w - btn_w) / 2,
-                    top: card.bottom - 52,
-                    right: (w + btn_w) / 2,
-                    bottom: card.bottom - 52 + btn_h,
-                };
-                let hovered = hover_btn == Some(MainButtonKind::Cancel);
-                fill_round_rect(
-                    mem_dc,
-                    btn_rc,
-                    12,
-                    if hovered { rgb(235, 240, 246) } else { rgb(244, 246, 249) },
-                    rgb(226, 232, 240),
-                );
                 SelectObject(mem_dc, f_btn);
-                draw_text_in(
-                    mem_dc,
-                    "取消",
-                    btn_rc,
-                    rgb(24, 24, 27),
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-                hits.push(HitRect { rect: btn_rc, kind: MainButtonKind::Cancel });
+                let rect = bottom_center_button(w, card, 104);
+                stage_button(mem_dc, rect, (MainButtonKind::Cancel, "取消", ButtonStyle::Outlined), hover_btn, &mut hits);
             }
             SessionStage::Reconnecting { .. } | SessionStage::Recovering { .. } => {
                 let (heading, subheading, detail) = match stage {
@@ -460,18 +470,14 @@ pub fn paint_stage_screen(
                     _ => unreachable!(),
                 };
                 let card_w = 460.min(w - 48).max(300);
-                let card_h = 204;
-                let left = (w - card_w) / 2;
-                let top = (h - card_h) / 2;
-                let card = RECT { left, top, right: left + card_w, bottom: top + card_h };
-                fill_round_rect(mem_dc, card, 20, rgb(255, 255, 255), rgb(253, 230, 138));
+                let card = stage_card(mem_dc, (w, h), (card_w, 204), rgb(253, 230, 138));
                 draw_pixel_card_accents(mem_dc, card);
 
                 SelectObject(mem_dc, f_title);
                 draw_text_in(
                     mem_dc,
                     heading,
-                    RECT { left: left + 24, top: top + 28, right: card.right - 24, bottom: top + 58 },
+                    card_row(card, 24, 28, 58),
                     rgb(180, 83, 9),
                     DT_CENTER | DT_SINGLELINE,
                 );
@@ -479,7 +485,7 @@ pub fn paint_stage_screen(
                 draw_text_in(
                     mem_dc,
                     &subheading,
-                    RECT { left: left + 24, top: top + 66, right: card.right - 24, bottom: top + 90 },
+                    card_row(card, 24, 66, 90),
                     rgb(24, 24, 27),
                     DT_CENTER | DT_SINGLELINE,
                 );
@@ -487,44 +493,20 @@ pub fn paint_stage_screen(
                 draw_text_in(
                     mem_dc,
                     detail,
-                    RECT { left: left + 24, top: top + 98, right: card.right - 24, bottom: top + 124 },
+                    card_row(card, 24, 98, 124),
                     rgb(113, 113, 122),
                     DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
 
-                let btn_w = 108;
-                let btn_h = 34;
-                let btn_rc = RECT {
-                    left: (w - btn_w) / 2,
-                    top: card.bottom - 52,
-                    right: (w + btn_w) / 2,
-                    bottom: card.bottom - 52 + btn_h,
-                };
-                let hovered = hover_btn == Some(MainButtonKind::Cancel);
-                fill_round_rect(
-                    mem_dc,
-                    btn_rc,
-                    12,
-                    if hovered { rgb(235, 240, 246) } else { rgb(244, 246, 249) },
-                    rgb(226, 232, 240),
-                );
                 SelectObject(mem_dc, f_btn);
-                draw_text_in(
-                    mem_dc,
-                    "断开退出",
-                    btn_rc,
-                    rgb(24, 24, 27),
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-                hits.push(HitRect { rect: btn_rc, kind: MainButtonKind::Cancel });
+                let rect = bottom_center_button(w, card, 108);
+                stage_button(mem_dc, rect, (MainButtonKind::Cancel, "断开退出", ButtonStyle::Outlined), hover_btn, &mut hits);
             }
             SessionStage::Failed { reason, diagnostics } => {
                 let card_w = 640.min(w - 48).max(380);
                 let card_h = 408.min(h - 48).max(280);
-                let left = (w - card_w) / 2;
-                let top = (h - card_h) / 2;
-                let card = RECT { left, top, right: left + card_w, bottom: top + card_h };
-                fill_round_rect(mem_dc, card, 20, rgb(255, 255, 255), rgb(254, 205, 211));
+                let card = stage_card(mem_dc, (w, h), (card_w, card_h), rgb(254, 205, 211));
+                let RECT { left, top, .. } = card;
 
                 draw_dot(mem_dc, left + 36, top + 40, 8, rgb(225, 29, 72));
                 SelectObject(mem_dc, f_title);
@@ -540,7 +522,7 @@ pub fn paint_stage_screen(
                 draw_text_in(
                     mem_dc,
                     reason,
-                    RECT { left: left + 28, top: top + 64, right: card.right - 28, bottom: top + 102 },
+                    card_row(card, 28, 64, 102),
                     rgb(82, 82, 91),
                     DT_LEFT | DT_WORDBREAK,
                 );
@@ -575,36 +557,20 @@ pub fn paint_stage_screen(
                 let btn_y = card.bottom - 52;
                 let btn_h = 34;
                 let btns = [
-                    (MainButtonKind::Retry, "重试", 92, true),
-                    (MainButtonKind::OpenDiagnostics, "网络诊断", 104, false),
+                    (MainButtonKind::Retry, "重试", 92, ButtonStyle::Primary),
+                    (MainButtonKind::OpenDiagnostics, "网络诊断", 104, ButtonStyle::Flat),
                     (
                         MainButtonKind::CopyDiagnostics,
                         if copied_notice { "已复制 ✓" } else { "复制诊断" },
                         104,
-                        false,
+                        ButtonStyle::Flat,
                     ),
                 ];
                 let mut bx = left + 28;
                 SelectObject(mem_dc, f_btn);
-                for (kind, label, bw, primary) in btns {
+                for (kind, label, bw, style) in btns {
                     let brc = RECT { left: bx, top: btn_y, right: bx + bw, bottom: btn_y + btn_h };
-                    let hovered = hover_btn == Some(kind);
-                    let (fill, border, fg) = if primary {
-                        (
-                            if hovered { rgb(29, 78, 216) } else { rgb(37, 99, 235) },
-                            rgb(37, 99, 235),
-                            rgb(255, 255, 255),
-                        )
-                    } else {
-                        (
-                            if hovered { rgb(235, 240, 246) } else { rgb(244, 246, 249) },
-                            rgb(244, 246, 249),
-                            rgb(24, 24, 27),
-                        )
-                    };
-                    fill_round_rect(mem_dc, brc, 12, fill, border);
-                    draw_text_in(mem_dc, label, brc, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                    hits.push(HitRect { rect: brc, kind });
+                    stage_button(mem_dc, brc, (kind, label, style), hover_btn, &mut hits);
                     bx += bw + 10;
                 }
 
@@ -614,32 +580,15 @@ pub fn paint_stage_screen(
                     right: card.right - 28,
                     bottom: btn_y + btn_h,
                 };
-                let hovered = hover_btn == Some(MainButtonKind::Cancel);
-                fill_round_rect(
-                    mem_dc,
-                    close_rc,
-                    12,
-                    if hovered { rgb(235, 240, 246) } else { rgb(244, 246, 249) },
-                    rgb(244, 246, 249),
-                );
-                draw_text_in(
-                    mem_dc,
-                    "关闭",
-                    close_rc,
-                    rgb(113, 113, 122),
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-                hits.push(HitRect { rect: close_rc, kind: MainButtonKind::Cancel });
+                stage_button(mem_dc, close_rc, (MainButtonKind::Cancel, "关闭", ButtonStyle::Quiet), hover_btn, &mut hits);
             }
             SessionStage::Ended { reason } => {
                 // 对方主动结束：一句话加“关闭”，不提供重试
                 let _ = device_name;
                 let card_w = 360.min(w - 48).max(280);
                 let card_h = if reason.is_empty() { 132 } else { 172 };
-                let left = (w - card_w) / 2;
-                let top = (h - card_h) / 2;
-                let card = RECT { left, top, right: left + card_w, bottom: top + card_h };
-                fill_round_rect(mem_dc, card, 20, rgb(255, 255, 255), rgb(226, 232, 240));
+                let card = stage_card(mem_dc, (w, h), (card_w, card_h), rgb(226, 232, 240));
+                let RECT { left, top, .. } = card;
 
                 draw_dot(mem_dc, left + 32, top + 38, 7, rgb(161, 161, 170));
                 SelectObject(mem_dc, f_title);
@@ -663,16 +612,7 @@ pub fn paint_stage_screen(
 
                 SelectObject(mem_dc, f_btn);
                 let brc = RECT { left: card.right - 24 - 96, top: card.bottom - 52, right: card.right - 24, bottom: card.bottom - 18 };
-                let hovered = hover_btn == Some(MainButtonKind::Cancel);
-                fill_round_rect(
-                    mem_dc,
-                    brc,
-                    12,
-                    if hovered { rgb(29, 78, 216) } else { rgb(37, 99, 235) },
-                    rgb(37, 99, 235),
-                );
-                draw_text_in(mem_dc, "关闭", brc, rgb(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                hits.push(HitRect { rect: brc, kind: MainButtonKind::Cancel });
+                stage_button(mem_dc, brc, (MainButtonKind::Cancel, "关闭", ButtonStyle::Primary), hover_btn, &mut hits);
             }
             SessionStage::Streaming => {}
         }
@@ -899,7 +839,7 @@ pub struct ToolbarDrawInfo<'a> {
 }
 
 /// 绘制顶部居中胶囊工具条，返回命中矩形。直接画在 `hdc` 上，坐标是 96 DPI 下的逻辑像素
-/// （由 [`crate::layered::render_layered`] 负责放大、抗锯齿和透明度）。
+/// （放大、抗锯齿和透明度由 [`crate::layered`] 负责）。
 pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitRect<ToolbarItemKind>> {
     let w = (rc.right - rc.left).max(1);
     let h = (rc.bottom - rc.top).max(1);
@@ -908,7 +848,7 @@ pub fn paint_toolbar(hdc: HDC, rc: RECT, info: &ToolbarDrawInfo<'_>) -> Vec<HitR
     unsafe {
         SetBkMode(hdc, TRANSPARENT as i32);
 
-        // 底板（毛玻璃）和外轮廓描边由 layered::compose 合成，这里只画内容
+        // 底板由 layered::compose 合成，这里只画内容
 
         // 丢掉时换回 DC 原来的字体再删（提前返回的分支也一样）
         let fonts = ScopedFonts::new(hdc, [(13, 600), (12, 500)]);
@@ -1082,7 +1022,7 @@ fn paint_toolbar_right(hdc: HDC, w: i32, h: i32, lx: i32, info: &ToolbarDrawInfo
                 rgb(24, 24, 27),
             ),
         };
-        // 普通按钮平时透明，露出毛玻璃；悬停时才有底
+        // 普通按钮平时透明，露出底板；悬停时才有底
         if style != 0 || hovered {
             fill_round_rect(hdc, brc, pill_r, fill, border);
         }
@@ -1094,12 +1034,15 @@ fn paint_toolbar_right(hdc: HDC, w: i32, h: i32, lx: i32, info: &ToolbarDrawInfo
 
 /// 绘制状态角标。和工具条一样直接画在 `hdc` 上，逻辑像素坐标。
 ///
-/// 一共四行加一条细折线（2026-12-08 精简）：
-/// 1. 线路 · 分辨率 帧率 编码，右边是已连接时长
-/// 2. 画面延迟（采集到解码）和网络往返
-/// 3. 各环节耗时：采集、编码、解码
-/// 4. 码率和丢包（网络丢包 / 补发后仍丢）
-/// 5. 最近 30 秒往返延迟的走势
+/// 一行一项加一条细折线：
+/// 1. 线路 · 分辨率 帧率 编码
+/// 2. 已连接时长
+/// 3. 画面延迟（采集到解码）
+/// 4. 网络往返
+/// 5. 采集、编码、解码耗时
+/// 6. 码率
+/// 7. 丢包（网络丢包 / 补发后仍丢）
+/// 8. 最近 30 秒往返延迟的走势
 ///
 /// 这是“详细”的样子；`mode` 是精简时改画一行（见 [`paint_stats_compact`]），隐藏时角标窗口不显示、不会画。
 pub fn paint_stats_badge(hdc: HDC, rc: RECT, hud: Option<&HudSnapshot>, mode: StatsMode) {
@@ -1312,90 +1255,65 @@ pub fn show_quality_menu(
     let auto_resolution = hud.is_none_or(|h| h.auto_resolution);
     let codecs = hud.map_or_else(|| vec![Codec::H264, Codec::Hevc], |h| h.available_codecs.clone());
 
-    const ID_FOLLOW: usize = 100;
-    const ID_H_720: usize = 101;
-    const ID_H_1080: usize = 102;
-    const ID_H_1440: usize = 103;
-    const ID_H_2160: usize = 104;
-    const ID_AUTO_RESOLUTION: usize = 105;
-    const ID_FPS_30: usize = 201;
-    const ID_FPS_60: usize = 202;
-    const ID_FPS_90: usize = 203;
-    const ID_FPS_120: usize = 204;
-    const ID_FPS_144: usize = 205;
-    const ID_Q_STD: usize = 301;
-    const ID_Q_HIGH: usize = 302;
-    const ID_C_H264: usize = 401;
-    const ID_C_HEVC: usize = 402;
-    const ID_LAT_BASE: usize = 500;
-    // 声音偏移：提前、延后一档，归零
-    const ID_AUDIO_EARLIER: usize = 901;
-    const ID_AUDIO_LATER: usize = 902;
-    const ID_AUDIO_RESET: usize = 903;
     let audio_offset = hud.map_or(0, |h| h.audio_offset_ms);
     let latency = hud.map_or(LatencyMode::LowLatency, |h| h.latency_mode);
-    const ID_LIMIT_BASE: usize = 600;
-    const ID_LIMIT_QUEUE: usize = 620;
-    const ID_SIM_BASE: usize = 630;
-    const ID_DELAY_BASE: usize = 640;
-    const ID_LOSS_BASE: usize = 650;
     let sim = hud.map_or_else(Default::default, |h| h.network_sim);
     let limit = sim.limit_kbps;
     let limit_idx = BANDWIDTH_LIMITS.iter().position(|&(k, _)| k == limit).unwrap_or(0);
-    // 主机的编码器：700 是自动，701.. 是列表里的第几个
-    const ID_ENC_AUTO: usize = 700;
     let encoders = hud.map_or_else(Vec::new, |h| h.host_encoders.clone());
     let chosen_encoder = hud.and_then(|h| h.chosen_encoder.clone());
     let actual_encoder = hud.and_then(|h| h.host_encoder.clone());
-    // 本机解码显卡：800 是默认，801.. 是列表里的第几个
-    const ID_DEC_AUTO: usize = 800;
     let decoders = crate::gpus::available_decoders();
 
-    let cmd = unsafe {
+    // 菜单项的编号就是它在这里的位置加一，0 表示没选
+    let mut choices = Vec::new();
+    let choice = unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return None;
         }
-        let add = |id: usize, text: &str, checked: bool| {
+        let mut add = |to: HMENU, text: &str, checked: bool, choice: QualityChoice| {
+            choices.push(choice);
             let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
-            AppendMenuW(menu, flags, id, wide(text).as_ptr());
+            AppendMenuW(to, flags, choices.len(), wide(text).as_ptr());
         };
+        let act = QualityChoice::Action;
+        let change = |change| QualityChoice::Action(UiAction::ChangeProfile(change));
         AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, wide("分辨率").as_ptr());
-        add(ID_FOLLOW, "跟随对方屏幕", follow);
-        add(ID_H_720, "720p (1280×720)", !follow && profile.height == 720);
-        add(ID_H_1080, "1080p (1920×1080)", !follow && profile.height == 1080);
-        add(ID_H_1440, "2K (2560×1440)", !follow && profile.height == 1440);
-        add(ID_H_2160, "4K (3840×2160)", !follow && profile.height == 2160);
-        add(ID_AUTO_RESOLUTION, "线路太差时自动降低", auto_resolution);
+        add(menu, "跟随对方屏幕", follow, act(UiAction::SetFollowHostResolution(true)));
+        for (height, label) in
+            [(720, "720p (1280×720)"), (1080, "1080p (1920×1080)"), (1440, "2K (2560×1440)"), (2160, "4K (3840×2160)")]
+        {
+            add(menu, label, !follow && profile.height == height, change(ProfileChange::height(height)));
+        }
+        add(menu, "线路太差时自动降低", auto_resolution, act(UiAction::SetAutoResolution(!auto_resolution)));
 
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, wide("帧率").as_ptr());
-        add(ID_FPS_30, "30 fps", profile.fps == 30);
-        add(ID_FPS_60, "60 fps", profile.fps == 60);
-        add(ID_FPS_90, "90 fps", profile.fps == 90);
-        add(ID_FPS_120, "120 fps", profile.fps == 120);
-        add(ID_FPS_144, "144 fps", profile.fps == 144);
+        for fps in [30, 60, 90, 120, 144] {
+            add(menu, &format!("{fps} fps"), profile.fps == fps, change(ProfileChange::fps(fps)));
+        }
 
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, wide("画质").as_ptr());
-        add(ID_Q_STD, "标准", profile.quality == Quality::Standard);
-        add(ID_Q_HIGH, "高清", profile.quality == Quality::High);
+        for (quality, label) in [(Quality::Standard, "标准"), (Quality::High, "高清")] {
+            add(menu, label, profile.quality == quality, change(ProfileChange::quality(quality)));
+        }
 
         if !codecs.is_empty() {
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, wide("视频编码").as_ptr());
-            if codecs.contains(&Codec::Hevc) {
-                add(ID_C_HEVC, "HEVC (H.265)", profile.codec == Codec::Hevc);
-            }
-            if codecs.contains(&Codec::H264) {
-                add(ID_C_H264, "H.264", profile.codec == Codec::H264);
+            for (codec, label) in [(Codec::Hevc, "HEVC (H.265)"), (Codec::H264, "H.264")] {
+                if codecs.contains(&codec) {
+                    add(menu, label, profile.codec == codec, act(UiAction::SetCodec(codec)));
+                }
             }
         }
 
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, wide("延迟模式").as_ptr());
-        for (i, mode) in LatencyMode::ALL.into_iter().enumerate() {
-            add(ID_LAT_BASE + i, latency_menu_label(mode), latency == mode);
+        for mode in LatencyMode::ALL {
+            add(menu, latency_menu_label(mode), latency == mode, act(UiAction::SetLatencyMode(mode)));
         }
 
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -1406,20 +1324,21 @@ pub fn show_quality_menu(
         };
         AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, wide(&head).as_ptr());
         let step = stream_client::AUDIO_OFFSET_STEP_MS;
-        add(ID_AUDIO_EARLIER, &format!("声音提前 {step} ms"), false);
-        add(ID_AUDIO_LATER, &format!("声音延后 {step} ms"), false);
-        add(ID_AUDIO_RESET, "声音偏移归零", false);
+        let offset = |ms| act(UiAction::SetAudioOffset(ms));
+        add(menu, &format!("声音提前 {step} ms"), false, offset(audio_offset - step));
+        add(menu, &format!("声音延后 {step} ms"), false, offset(audio_offset + step));
+        add(menu, "声音偏移归零", false, offset(0));
 
         // 测试用：在本机模拟限速线路，看自动调码率的表现
+        let network = |sim| act(UiAction::SetNetworkSim(sim));
         let sub = CreatePopupMenu();
         if !sub.is_null() {
-            for (i, &(_, label)) in BANDWIDTH_LIMITS.iter().enumerate() {
-                let flags = MF_STRING | if i == limit_idx { MF_CHECKED } else { MF_UNCHECKED };
-                AppendMenuW(sub, flags, ID_LIMIT_BASE + i, wide(label).as_ptr());
+            for (i, &(kbps, label)) in BANDWIDTH_LIMITS.iter().enumerate() {
+                add(sub, label, i == limit_idx, network(NetworkSim { limit_kbps: kbps, ..sim }));
             }
             AppendMenuW(sub, MF_SEPARATOR, 0, null());
-            let flags = MF_STRING | if sim.limit_queues { MF_CHECKED } else { MF_UNCHECKED };
-            AppendMenuW(sub, flags, ID_LIMIT_QUEUE, wide("超出时先排队，不直接丢包").as_ptr());
+            let queued = NetworkSim { limit_queues: !sim.limit_queues, ..sim };
+            add(sub, "超出时先排队，不直接丢包", sim.limit_queues, network(queued));
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let title = if limit_idx == 0 { "限制带宽（测试）".to_string() } else {
                 format!("限制带宽（测试）：{}", BANDWIDTH_LIMITS[limit_idx].1)
@@ -1430,15 +1349,14 @@ pub fn show_quality_menu(
         // 测试用：在本机模拟延迟和丢包，键鼠和声音也一起受影响
         let (sub, delays, losses) = (CreatePopupMenu(), CreatePopupMenu(), CreatePopupMenu());
         if !sub.is_null() && !delays.is_null() && !losses.is_null() {
-            let flags = |checked: bool| MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
             for (i, (label, _)) in NetworkSim::PRESETS.iter().enumerate() {
-                AppendMenuW(sub, flags(sim.preset() == Some(i)), ID_SIM_BASE + i, wide(label).as_ptr());
+                add(sub, label, sim.preset() == Some(i), network(sim.with_preset(i)));
             }
-            for (i, ms) in NetworkSim::DELAYS_MS.iter().enumerate() {
-                AppendMenuW(delays, flags(sim.delay_ms == *ms), ID_DELAY_BASE + i, wide(&format!("{ms} ms")).as_ptr());
+            for ms in NetworkSim::DELAYS_MS {
+                add(delays, &format!("{ms} ms"), sim.delay_ms == ms, network(sim.with_delay(ms)));
             }
-            for (i, loss) in NetworkSim::LOSSES_PERMILLE.iter().enumerate() {
-                AppendMenuW(losses, flags(sim.loss_permille == *loss), ID_LOSS_BASE + i, wide(&netsim::loss_label(*loss)).as_ptr());
+            for loss in NetworkSim::LOSSES_PERMILLE {
+                add(losses, &netsim::loss_label(loss), sim.loss_permille == loss, network(sim.with_loss(loss)));
             }
             AppendMenuW(sub, MF_SEPARATOR, 0, null());
             AppendMenuW(sub, MF_STRING | MF_POPUP, delays as usize, wide("增加延迟").as_ptr());
@@ -1451,7 +1369,7 @@ pub fn show_quality_menu(
         if !encoders.is_empty() {
             let sub = CreatePopupMenu();
             if !sub.is_null() {
-                let flags = |checked: bool| MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+                let encoder = |id| act(UiAction::SetEncoder(id));
                 let auto_label = match actual_encoder.as_ref().filter(|_| chosen_encoder.is_none()) {
                     Some(id) => match encoders.iter().find(|e| &e.id == id) {
                         Some(e) => format!("自动（{}）", e.label),
@@ -1459,12 +1377,12 @@ pub fn show_quality_menu(
                     },
                     None => "自动".to_string(),
                 };
-                AppendMenuW(sub, flags(chosen_encoder.is_none()), ID_ENC_AUTO, wide(&auto_label).as_ptr());
-                for (i, e) in encoders.iter().enumerate() {
+                add(sub, &auto_label, chosen_encoder.is_none(), encoder(None));
+                for e in &encoders {
                     let codecs = e.codecs.iter().map(|c| c.label()).collect::<Vec<_>>().join("/");
                     let text = format!("{}（{codecs}）", e.label);
                     let checked = chosen_encoder.as_ref() == Some(&e.id);
-                    AppendMenuW(sub, flags(checked), ID_ENC_AUTO + 1 + i, wide(&text).as_ptr());
+                    add(sub, &text, checked, encoder(Some(e.id.clone())));
                 }
                 // 选了但主机没用上（起不来、退回自动了）
                 let title = match &chosen_encoder {
@@ -1483,11 +1401,10 @@ pub fn show_quality_menu(
         if decoders.len() > 1 {
             let sub = CreatePopupMenu();
             if !sub.is_null() {
-                let flags = |checked: bool| MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
                 let default_label = format!("默认（{}）", decoders[0].adapter);
-                AppendMenuW(sub, flags(decoder.is_none()), ID_DEC_AUTO, wide(&default_label).as_ptr());
-                for (i, d) in decoders.iter().enumerate() {
-                    AppendMenuW(sub, flags(decoder == Some(d.device)), ID_DEC_AUTO + 1 + i, wide(&d.adapter).as_ptr());
+                add(sub, &default_label, decoder.is_none(), QualityChoice::Decoder(None));
+                for d in decoders {
+                    add(sub, &d.adapter, decoder == Some(d.device), QualityChoice::Decoder(Some(d.device)));
                 }
                 let title = match decoders.iter().find(|d| Some(d.device) == decoder) {
                     Some(d) => format!("解码显卡（测试）：{}", d.adapter),
@@ -1509,57 +1426,7 @@ pub fn show_quality_menu(
         DestroyMenu(menu);
         res
     };
-
-    if cmd == ID_ENC_AUTO {
-        return Some(QualityChoice::Action(UiAction::SetEncoder(None)));
-    }
-    if let Some(e) = cmd.checked_sub(ID_ENC_AUTO + 1).and_then(|i| encoders.get(i)).filter(|_| cmd < ID_DEC_AUTO) {
-        return Some(QualityChoice::Action(UiAction::SetEncoder(Some(e.id.clone()))));
-    }
-    if cmd == ID_DEC_AUTO {
-        return Some(QualityChoice::Decoder(None));
-    }
-    if let Some(d) = cmd.checked_sub(ID_DEC_AUTO + 1).and_then(|i| decoders.get(i)).filter(|_| cmd < ID_DEC_AUTO + 100) {
-        return Some(QualityChoice::Decoder(Some(d.device)));
-    }
-    let action = match cmd {
-        ID_FOLLOW => Some(UiAction::SetFollowHostResolution(true)),
-        ID_H_720 => Some(UiAction::ChangeProfile(ProfileChange::height(720))),
-        ID_H_1080 => Some(UiAction::ChangeProfile(ProfileChange::height(1080))),
-        ID_H_1440 => Some(UiAction::ChangeProfile(ProfileChange::height(1440))),
-        ID_H_2160 => Some(UiAction::ChangeProfile(ProfileChange::height(2160))),
-        ID_AUTO_RESOLUTION => Some(UiAction::SetAutoResolution(!auto_resolution)),
-        ID_FPS_30 => Some(UiAction::ChangeProfile(ProfileChange::fps(30))),
-        ID_FPS_60 => Some(UiAction::ChangeProfile(ProfileChange::fps(60))),
-        ID_FPS_90 => Some(UiAction::ChangeProfile(ProfileChange::fps(90))),
-        ID_FPS_120 => Some(UiAction::ChangeProfile(ProfileChange::fps(120))),
-        ID_FPS_144 => Some(UiAction::ChangeProfile(ProfileChange::fps(144))),
-        ID_Q_STD => Some(UiAction::ChangeProfile(ProfileChange::quality(Quality::Standard))),
-        ID_Q_HIGH => Some(UiAction::ChangeProfile(ProfileChange::quality(Quality::High))),
-        ID_C_H264 => Some(UiAction::SetCodec(Codec::H264)),
-        ID_C_HEVC => Some(UiAction::SetCodec(Codec::Hevc)),
-        ID_AUDIO_EARLIER => Some(UiAction::SetAudioOffset(audio_offset - stream_client::AUDIO_OFFSET_STEP_MS)),
-        ID_AUDIO_LATER => Some(UiAction::SetAudioOffset(audio_offset + stream_client::AUDIO_OFFSET_STEP_MS)),
-        ID_AUDIO_RESET => Some(UiAction::SetAudioOffset(0)),
-        id if (ID_LAT_BASE..ID_LAT_BASE + LatencyMode::ALL.len()).contains(&id) => {
-            Some(UiAction::SetLatencyMode(LatencyMode::ALL[id - ID_LAT_BASE]))
-        }
-        id if (ID_LIMIT_BASE..ID_LIMIT_BASE + BANDWIDTH_LIMITS.len()).contains(&id) => {
-            Some(UiAction::SetNetworkSim(NetworkSim { limit_kbps: BANDWIDTH_LIMITS[id - ID_LIMIT_BASE].0, ..sim }))
-        }
-        ID_LIMIT_QUEUE => Some(UiAction::SetNetworkSim(NetworkSim { limit_queues: !sim.limit_queues, ..sim })),
-        id if (ID_SIM_BASE..ID_SIM_BASE + NetworkSim::PRESETS.len()).contains(&id) => {
-            Some(UiAction::SetNetworkSim(sim.with_preset(id - ID_SIM_BASE)))
-        }
-        id if (ID_DELAY_BASE..ID_DELAY_BASE + NetworkSim::DELAYS_MS.len()).contains(&id) => {
-            Some(UiAction::SetNetworkSim(sim.with_delay(NetworkSim::DELAYS_MS[id - ID_DELAY_BASE])))
-        }
-        id if (ID_LOSS_BASE..ID_LOSS_BASE + NetworkSim::LOSSES_PERMILLE.len()).contains(&id) => {
-            Some(UiAction::SetNetworkSim(sim.with_loss(NetworkSim::LOSSES_PERMILLE[id - ID_LOSS_BASE])))
-        }
-        _ => None,
-    };
-    action.map(QualityChoice::Action)
+    choice.checked_sub(1).and_then(|i| choices.into_iter().nth(i))
 }
 
 /// 画质菜单里延迟模式的说明文字。
@@ -1927,6 +1794,39 @@ mod gdi_tests {
 
     fn gdi_count() -> u32 {
         unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) }
+    }
+
+    #[test]
+    fn ampersands_in_names_are_drawn() {
+        use windows_sys::Win32::Graphics::Gdi::{BITMAPINFO, CreateDIBSection, DIB_RGB_COLORS, GdiFlush};
+        const SIZE: (i32, i32) = (80, 24);
+        let render = |draw: &dyn Fn(HDC, RECT)| unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader.biSize = size_of_val(&info.bmiHeader) as u32;
+            (info.bmiHeader.biWidth, info.bmiHeader.biHeight) = SIZE;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!bitmap.is_null());
+            let old = SelectObject(dc, bitmap);
+            SetBkMode(dc, TRANSPARENT as i32);
+            draw(dc, RECT { left: 0, top: 0, right: SIZE.0, bottom: SIZE.1 });
+            GdiFlush();
+            let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), (SIZE.0 * SIZE.1) as usize).to_vec();
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            pixels
+        };
+        let shown = render(&|dc, rc| draw_text_in(dc, "R&D", rc, rgb(255, 255, 255), DT_SINGLELINE));
+        // 按系统的助记符规则，“&&”画出来就是一个字面的 &
+        let expected = render(&|dc, mut rc| unsafe {
+            SetTextColor(dc, rgb(255, 255, 255));
+            DrawTextW(dc, wide("R&&D").as_ptr(), -1, &mut rc, DT_SINGLELINE);
+        });
+        assert!(shown == expected, "& 没有按原样画出来");
     }
 
     #[test]

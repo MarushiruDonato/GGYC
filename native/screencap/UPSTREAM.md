@@ -19,11 +19,11 @@ select a different SDK. The default Release build writes the plugins to
   plugin. The local `lanutils.*` helpers replace the plugin utility layer.
   The device provider is omitted.
 * The source supports tick and event capture, idle repeats, minimum frame
-  spacing, rate tolerance, statistics and age logging. Capture backends
-  expose frame readiness and content timing. The source retains its clock
-  while sampling timestamps and bounds running time at zero.
+  spacing and rate tolerance. Capture backends expose frame readiness. The
+  source retains its clock while sampling timestamps and bounds running
+  time at zero.
 * DXGI releases the device lock before waiting. Idle polling backs off
-  until a fresh frame arrives.
+  until a fresh frame arrives. Each streaming thread waits on its own timer.
 * WGC uses a three-buffer event pool. Resizing marks the old generation
   stale, drains callbacks and recreates the pool outside the capture lock.
   A post-resize read handles a static desktop. The timer period is released

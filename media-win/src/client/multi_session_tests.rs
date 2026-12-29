@@ -161,6 +161,154 @@ fn progress_buttons_only_react_to_a_press_that_started_on_them() {
     assert!(cancelled());
 }
 
+/// 窗口发给远端的输入，一次取完。
+fn sent_input(rx: &mut stream_client::LocalInputReceiver) -> Vec<InputEvent> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let mut all = Vec::new();
+    while let Ok(Some(batch)) = rt.block_on(async { tokio::time::timeout(Duration::from_millis(50), rx.recv()).await }) {
+        all.extend(batch);
+    }
+    all
+}
+
+fn clicks(events: &[InputEvent]) -> Vec<(MouseButton, bool)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            InputEvent::MouseButton { button, down } => Some((*button, *down)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 在标题栏按钮上按下、拖到画面里松手：远端没收到过按下，不能收到松开；之后也不能算点了按钮。
+#[test]
+fn a_press_on_a_caption_button_never_reaches_the_remote() {
+    let _serial = WINDOW_TESTS.blocking_lock();
+    let a = open("A");
+    let hwnd = a.shared.hwnd();
+    let (tx, mut rx) = stream_client::input_channel();
+    *a.shared.input_tx.lock() = Some(tx);
+    a.set_stage(SessionStage::Streaming);
+    a.shared.set_control(true);
+    let mut rc: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(hwnd, &mut rc) };
+    let (_, close) = caption_buttons(rc.right, caption_height(hwnd), window_scale(hwnd))
+        .into_iter()
+        .find(|(kind, _)| *kind == CaptionButton::Close)
+        .unwrap();
+    let on_close = ((close.left + close.right) / 2) as isize | (((close.top + close.bottom) / 2) as isize) << 16;
+    let video = 300 | (300 << 16);
+    let send = |msg, buttons, at: isize| unsafe { SendMessageW(hwnd, msg, buttons, at) };
+    let pressed = || *a.shared.caption_pressed.lock();
+    sent_input(&mut rx);
+
+    send(WM_LBUTTONDOWN, 0x01, on_close);
+    assert_eq!(pressed(), Some(CaptionButton::Close));
+    send(WM_LBUTTONUP, 0, video);
+    assert_eq!(pressed(), None);
+    assert_eq!(clicks(&sent_input(&mut rx)), []);
+
+    // 拖出窗口、切走之后，在外面按下再拖回来松手不能关掉会话
+    for gone in [WM_MOUSELEAVE, WM_KILLFOCUS] {
+        send(WM_LBUTTONDOWN, 0x01, on_close);
+        send(gone, 0, 0);
+        assert_eq!(pressed(), None);
+        send(WM_LBUTTONUP, 0, on_close);
+    }
+    assert_eq!(a.poll_event(), None);
+    assert_eq!(clicks(&sent_input(&mut rx)), []);
+
+    // 在画面里按着时失焦、或者画面中断，都已经让远端全部松开过，之后松手不能再多发一次松开
+    let lose_focus = || {
+        send(WM_KILLFOCUS, 0, 0);
+        send(WM_LBUTTONUP, 0, video);
+    };
+    let interrupt = || {
+        a.set_stage(SessionStage::Recovering { detail: "" });
+        send(WM_LBUTTONUP, 0, video);
+        a.set_stage(SessionStage::Streaming);
+    };
+    for released in [&lose_focus as &dyn Fn(), &interrupt] {
+        send(WM_LBUTTONDOWN, 0x01, video);
+        released();
+        let events = sent_input(&mut rx);
+        assert_eq!(clicks(&events), [(MouseButton::Left, true)]);
+        assert!(events.contains(&InputEvent::ReleaseAll));
+        send(WM_LBUTTONDOWN, 0x01, on_close);
+        send(WM_LBUTTONUP, 0, video);
+        assert_eq!(clicks(&sent_input(&mut rx)), []);
+    }
+
+    // 画面里的点击照常发，按着拖到标题栏上松手也要告诉远端
+    for release_at in [video, on_close] {
+        send(WM_LBUTTONDOWN, 0x01, video);
+        send(WM_LBUTTONUP, 0, release_at);
+        assert_eq!(clicks(&sent_input(&mut rx)), [(MouseButton::Left, true), (MouseButton::Left, false)]);
+    }
+    assert_eq!(a.poll_event(), None);
+}
+
+/// 菜单开着时切走，也要通知剪贴板并松开远端的按键；画面恢复期间切回来，剪贴板照样要知道。
+#[test]
+fn focus_changes_are_reported_with_a_menu_open_and_without_video() {
+    let _serial = WINDOW_TESTS.blocking_lock();
+    let a = open("A");
+    let (hub, queued) = crate::clipboard::detached_hub();
+    let (clipboard, _session) = hub.register_session();
+    *a.shared.clipboard_ctrl.lock() = Some(clipboard);
+    queued();
+    let hwnd = a.shared.hwnd();
+    let (tx, mut rx) = stream_client::input_channel();
+    *a.shared.input_tx.lock() = Some(tx);
+    a.set_stage(SessionStage::Streaming);
+    a.shared.set_control(true);
+    a.shared.with_menu(|| {
+        sent_input(&mut rx);
+        unsafe { SendMessageW(hwnd, WM_KILLFOCUS, 0, 0) };
+        assert!(sent_input(&mut rx).contains(&InputEvent::ReleaseAll));
+        assert_eq!(queued(), ["focus lost"]);
+    });
+    a.set_stage(SessionStage::Recovering { detail: "" });
+    unsafe { SendMessageW(hwnd, WM_SETFOCUS, 0, 0) };
+    assert_eq!(queued(), ["focus gained"]);
+}
+
+/// 最大化时进出全屏，再还原要回到最大化之前的大小。
+#[test]
+#[ignore = "会显示并最大化一个真实窗口"]
+fn leaving_fullscreen_keeps_the_size_from_before_maximizing() {
+    let _serial = WINDOW_TESTS.blocking_lock();
+    let a = open("A");
+    let hwnd = a.shared.hwnd();
+    let rect = || unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        GetWindowRect(hwnd, &mut rc);
+        (rc.left, rc.top, rc.right, rc.bottom)
+    };
+    let toggle = || unsafe { SendMessageW(hwnd, WM_APP_HOTKEY, HOTKEY_FULLSCREEN, 0) };
+    unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    let normal = rect();
+    toggle();
+    let full = rect();
+    assert_ne!(full, normal);
+    toggle();
+    assert_eq!(rect(), normal);
+
+    unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+    let maximized = rect();
+    for _ in 0..2 {
+        toggle();
+        assert_eq!(rect(), full);
+        assert_eq!(unsafe { IsZoomed(hwnd) }, 0);
+        toggle();
+        assert_eq!(rect(), maximized);
+        assert_ne!(unsafe { IsZoomed(hwnd) }, 0);
+    }
+    unsafe { ShowWindow(hwnd, SW_RESTORE) };
+    assert_eq!(rect(), normal);
+}
+
 #[test]
 fn opening_a_menu_releases_every_held_key() {
     let _serial = WINDOW_TESTS.blocking_lock();

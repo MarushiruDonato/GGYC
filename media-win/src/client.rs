@@ -45,7 +45,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::layered::{Backdrop, Composed, Content, compose, present_handle, render_content};
+use crate::layered::{Composed, compose, present_handle, render_content};
 use crate::overlay::{
     CaptionButton, caption_buttons, caption_height, paint_caption, window_scale,
     ConnectStep, HitRect, MainButtonKind, STATS_COMPACT_H, STATS_COMPACT_W, SessionStage,
@@ -295,6 +295,8 @@ struct Shared {
     video_host: AtomicUsize,
     /// 鼠标正停在哪个标题栏按钮上。
     caption_hover: Mutex<Option<CaptionButton>>,
+    /// 在哪个标题栏按钮上按下了左键
+    caption_pressed: Mutex<Option<CaptionButton>>,
     /// 标题栏里设备名后面的灰字（档位、延迟、码率、控制状态），串流时更新。
     caption_sub: Mutex<String>,
     toolbar_hwnd: AtomicUsize,
@@ -346,15 +348,15 @@ struct Shared {
     shortcut_prefix: AtomicU8,
     /// 最近手动切屏的目标和发起时刻：在主机回传新状态前，避免 250 ms 的 HUD 刷新把按钮高亮滚回去。
     pending_monitor: Mutex<Option<(i32, Instant)>>,
-    windowed: Mutex<Option<(isize, RECT)>>,
+    windowed: Mutex<Option<(isize, RECT, RECT)>>,
+    /// 已经告诉远端按下、还没告诉它松开的鼠标键（按 [`MouseButton`] 的序号占位）
+    remote_buttons: AtomicU8,
     scan_to_hid: HashMap<(u16, bool), u16>,
     main_hits: Mutex<Vec<HitRect<MainButtonKind>>>,
     main_hover: Mutex<Option<MainButtonKind>>,
     /// 在进度页哪个按钮上按下的，松开时还在它上面才算点击
     main_pressed: Mutex<Option<MainButtonKind>>,
     toolbar_hits: Mutex<Vec<HitRect<ToolbarItemKind>>>,
-    /// 工具条上次画好的内容（字和按钮），毛玻璃刷新时复用。
-    toolbar_content: Mutex<Option<Content>>,
     /// 工具条上次重画时的内容摘要，没变就不重画。
     toolbar_key: Mutex<String>,
     /// 每个浮层至多保留一个待绘制请求。窗口销毁前停止工作线程。
@@ -453,6 +455,10 @@ impl Shared {
     }
 
     fn send(&self, ev: InputEvent) {
+        if matches!(ev, InputEvent::ReleaseAll) {
+            // 远端会把鼠标键也全松开，之后本机真正松手时不用再发
+            self.remote_buttons.store(0, Ordering::Relaxed);
+        }
         if let Some(tx) = self.input_tx.lock().as_ref() {
             tx.send(ev);
         }
@@ -464,6 +470,11 @@ impl Shared {
 
     fn push_window_event(&self, ev: SessionWindowEvent) {
         self.window_events.lock().push_back(ev);
+    }
+
+    fn request_quit(&self) {
+        self.push_action(UiAction::Quit);
+        self.push_window_event(SessionWindowEvent::CancelOrClose);
     }
 
     fn release_all(&self) {
@@ -605,8 +616,8 @@ impl Shared {
         let Some((ox, oy, dw, dh)) = self.video_rect() else {
             return;
         };
-        let px = f64::from((lparam & 0xFFFF) as u16 as i16);
-        let py = f64::from(((lparam >> 16) & 0xFFFF) as u16 as i16);
+        let (px, py) = lparam_point(lparam);
+        let (px, py) = (f64::from(px), f64::from(py));
         let fx = ((px - ox) / dw).clamp(0.0, 1.0);
         let fy = ((py - oy) / dh).clamp(0.0, 1.0);
         self.send(InputEvent::MouseMove {
@@ -656,7 +667,18 @@ impl Shared {
         let mut saved = self.windowed.lock();
         unsafe {
             match saved.take() {
-                Some((style, rc)) => {
+                // 最大化时进的全屏：全屏期间系统记的还原大小变成了整个屏幕，只还原样式的话，
+                // 之后再点“还原”窗口仍是满屏。连同最大化之前的大小一起重新摆一次
+                Some((style, _, normal)) if style as u32 & WS_MAXIMIZE != 0 => {
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_MAXIMIZE as isize));
+                    SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+                    let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
+                    placement.length = size_of::<WINDOWPLACEMENT>() as u32;
+                    placement.showCmd = SW_SHOWMAXIMIZED as u32;
+                    placement.rcNormalPosition = normal;
+                    SetWindowPlacement(hwnd, &placement);
+                }
+                Some((style, rc, _)) => {
                     SetWindowLongPtrW(hwnd, GWL_STYLE, style);
                     SetWindowPos(
                         hwnd,
@@ -677,7 +699,11 @@ impl Shared {
                     if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
                         return;
                     }
-                    *saved = Some((style, rc));
+                    // 最大化时进全屏，rc 是铺满屏幕的大小；记窗口大小要用最大化之前的
+                    let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
+                    placement.length = size_of::<WINDOWPLACEMENT>() as u32;
+                    let normal = if GetWindowPlacement(hwnd, &mut placement) == 0 { rc } else { placement.rcNormalPosition };
+                    *saved = Some((style, rc, normal));
                     SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
                     let m = mi.rcMonitor;
                     SetWindowPos(
@@ -860,24 +886,9 @@ impl Shared {
         unsafe { GetClientRect(tb, &mut rc) };
         let hud = self.hud.lock().clone();
         let hover = *self.toolbar_hover.lock();
-        let toast = {
-            let mut t = self.toast.lock();
-            match t.as_ref() {
-                Some((text, until)) if Instant::now() < *until => Some(text.clone()),
-                Some(_) => {
-                    *t = None;
-                    None
-                }
-                None => None,
-            }
-        };
-        let suggest = {
-            let mut sg = self.suggest.lock();
-            if sg.as_ref().is_some_and(|(_, _, until)| Instant::now() >= *until) {
-                *sg = None;
-            }
-            sg.as_ref().map(|(_, label, _)| label.clone())
-        };
+        // 过期的提示由 OVERLAY_TIMER 清掉
+        let toast = self.toast.lock().as_ref().map(|(text, _)| text.clone());
+        let suggest = self.suggest.lock().as_ref().map(|(_, label, _)| label.clone());
         let info = ToolbarDrawInfo {
             device_name: &self.device_name,
             hud: hud.as_ref(),
@@ -892,7 +903,7 @@ impl Shared {
         };
         let scale = overlay_scale(self);
         // 工具条上显示的东西没变（只是窗口挪了、统计数字变了）就不重画：
-        // 重画在窗口线程上做，太频繁会让视频子窗口跟着卡
+        // 重画费时，没必要做
         let key = format!(
             "{}x{}@{scale}|{}{}{}{}{}|{:?}|{:?}|{:?}|{}",
             rc.right,
@@ -912,45 +923,24 @@ impl Shared {
                 h.monitors.iter().map(|m| m.index.to_string()).collect::<Vec<_>>().join(",")
             )),
         );
-        {
-            let last = self.toolbar_key.lock();
-            if *last == key && self.toolbar_content.lock().is_some() { return; }
+        if *self.toolbar_key.lock() == key {
+            return;
         }
         let began = Instant::now();
         if let Some((content, hits)) =
             render_content(rc.right, rc.bottom, scale, |hdc, logical| paint_toolbar(hdc, logical, &info))
         {
             *self.toolbar_hits.lock() = hits;
-            *self.toolbar_content.lock() = Some(content);
             *self.toolbar_key.lock() = key;
-            self.refresh_toolbar_glass();
+            // 几乎不透明的浅色底，不描边：圆角边缘只靠逐像素透明度抗锯齿，深色画面上不再有白边
+            if let Some(frame) = compose(&content, scale, (TOOLBAR_HEIGHT / 2) as f32, (248, 250, 253), 0.94) {
+                *self.toolbar_frame.lock() = Some(frame);
+                self.post_present();
+            }
         }
         let ms = began.elapsed().as_secs_f64() * 1000.0;
         if ms > 15.0 {
             diag::log!("win-client: toolbar repaint took {ms:.1} ms ({}x{})", rc.right, rc.bottom);
-        }
-    }
-
-    /// 把画好的内容叠到半透明浅色底板上，交给窗口线程贴出去；底板后面的模糊由系统做（见 `enable_system_blur`）。
-    /// 在后台绘制线程上执行。
-    fn refresh_toolbar_glass(&self) {
-        let frame = {
-            let content = self.toolbar_content.lock();
-            let Some(content) = content.as_ref() else {
-                return;
-            };
-            compose(
-                content,
-                overlay_scale(self),
-                (TOOLBAR_HEIGHT / 2) as f32,
-                // 几乎不透明的浅色底，不描边：圆角边缘只靠逐像素透明度抗锯齿，深色画面上不再有白边
-                Backdrop::Tint { rgb: (248, 250, 253), alpha: 0.94 },
-                None,
-            )
-        };
-        if let Some(frame) = frame {
-            *self.toolbar_frame.lock() = Some(frame);
-            self.post_present();
         }
     }
 
@@ -1012,9 +1002,8 @@ impl Shared {
         let began = Instant::now();
         if let Some((content, ())) =
             render_content(rc.right, rc.bottom, scale, |hdc, logical| paint_stats_badge(hdc, logical, hud.as_ref(), mode))
-            // 80% 透明的黑底，不画边框
-            && let Some(frame) =
-                compose(&content, scale, 12.0, Backdrop::Tint { rgb: (0, 0, 0), alpha: 0.2 }, None)
+            // 80% 透明的黑底
+            && let Some(frame) = compose(&content, scale, 12.0, (0, 0, 0), 0.2)
         {
             *self.stats_frame.lock() = Some(frame);
             *self.stats_key.lock() = (key, Some(Instant::now()));
@@ -1067,17 +1056,32 @@ fn overlay_scale(shared: &Shared) -> f32 {
     window_scale(shared.hwnd())
 }
 
+/// 鼠标消息的 lparam 里带的坐标。
+fn lparam_point(lparam: LPARAM) -> (i32, i32) {
+    (i32::from((lparam & 0xFFFF) as u16 as i16), i32::from(((lparam >> 16) & 0xFFFF) as u16 as i16))
+}
+
+/// 鼠标离开 `hwnd` 时发 `WM_MOUSELEAVE`。
+fn track_mouse_leave(hwnd: HWND) {
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    unsafe { TrackMouseEvent(&mut tme) };
+}
+
 /// 浮层窗口收到的鼠标坐标（物理像素）换算成绘制用的逻辑像素。
 fn overlay_point(shared: &Shared, lparam: LPARAM) -> (i32, i32) {
     let scale = overlay_scale(shared);
-    let x = (lparam & 0xFFFF) as u16 as i16 as i32;
-    let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+    let (x, y) = lparam_point(lparam);
     ((x as f32 / scale) as i32, (y as f32 / scale) as i32)
 }
 
 /// 客户区坐标（来自鼠标消息的 lparam）是否落在自绘标题栏上。按住鼠标拖动画面时不算（那是在操作远端）。
 fn in_caption(hwnd: HWND, lparam: LPARAM) -> bool {
-    let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+    let (_, y) = lparam_point(lparam);
     y >= 0 && y < caption_height(hwnd) && unsafe { GetCapture() } != hwnd
 }
 
@@ -1158,9 +1162,6 @@ fn cursor_bitmap(shape: &CursorShape, dw: usize, dh: usize) -> Vec<u8> {
 }
 
 fn make_cursor(shape: &CursorShape, scale: f64) -> usize {
-    if !shape.is_valid() {
-        return 0;
-    }
     let (dw, dh) = cursor_size(shape, scale);
     let bgra = cursor_bitmap(shape, dw, dh);
     unsafe {
@@ -1204,15 +1205,13 @@ unsafe extern "system" fn toolbar_proc(
     let Some(shared) = current() else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
+    let hit_at = |lparam| {
+        let (x, y) = overlay_point(&shared, lparam);
+        shared.toolbar_hits.lock().iter().find(|h| pt_in_rect(&h.rect, x, y)).cloned()
+    };
     match msg {
         WM_MOUSEMOVE => {
-            let (x, y) = overlay_point(&shared, lparam);
-            let hit = shared
-                .toolbar_hits
-                .lock()
-                .iter()
-                .find(|h| pt_in_rect(&h.rect, x, y))
-                .map(|h| h.kind);
+            let hit = hit_at(lparam).map(|h| h.kind);
             let mut hov = shared.toolbar_hover.lock();
             if *hov != hit {
                 *hov = hit;
@@ -1222,14 +1221,14 @@ unsafe extern "system" fn toolbar_proc(
             return 0;
         }
         WM_LBUTTONUP => {
-            let (x, y) = overlay_point(&shared, lparam);
-            let hit = shared
-                .toolbar_hits
-                .lock()
-                .iter()
-                .find(|h| pt_in_rect(&h.rect, x, y))
-                .cloned();
-            if let Some(hit) = hit {
+            if let Some(hit) = hit_at(lparam) {
+                // 弹出菜单的位置：按钮左下角
+                let menu_anchor = || {
+                    let k = overlay_scale(&shared);
+                    let mut pt = POINT { x: (hit.rect.left as f32 * k) as i32, y: (hit.rect.bottom as f32 * k) as i32 };
+                    unsafe { ClientToScreen(hwnd, &mut pt) };
+                    pt
+                };
                 match hit.kind {
                     ToolbarItemKind::Monitor(idx) => {
                         shared.select_monitor(idx);
@@ -1243,9 +1242,7 @@ unsafe extern "system" fn toolbar_proc(
                         shared.set_audio(next);
                     }
                     ToolbarItemKind::Quality => {
-                        let k = overlay_scale(&shared);
-                        let mut pt = POINT { x: (hit.rect.left as f32 * k) as i32, y: (hit.rect.bottom as f32 * k) as i32 };
-                        unsafe { ClientToScreen(hwnd, &mut pt) };
+                        let pt = menu_anchor();
                         let hud = shared.hud.lock().clone();
                         let decoder = *shared.decoder_device.lock();
                         let choice = shared.with_menu(|| show_quality_menu(shared.hwnd(), pt, hud.as_ref(), decoder));
@@ -1257,9 +1254,7 @@ unsafe extern "system" fn toolbar_proc(
                         }
                     }
                     ToolbarItemKind::Stats => {
-                        let k = overlay_scale(&shared);
-                        let mut pt = POINT { x: (hit.rect.left as f32 * k) as i32, y: (hit.rect.bottom as f32 * k) as i32 };
-                        unsafe { ClientToScreen(hwnd, &mut pt) };
+                        let pt = menu_anchor();
                         let choice = shared.with_menu(|| show_stats_menu(shared.hwnd(), pt, shared.stats_mode()));
                         if let Some(mode) = choice {
                             diag::log!("win-client: stats badge {mode:?}");
@@ -1267,9 +1262,7 @@ unsafe extern "system" fn toolbar_proc(
                         }
                     }
                     ToolbarItemKind::SpecialKeys => {
-                        let k = overlay_scale(&shared);
-                        let mut pt = POINT { x: (hit.rect.left as f32 * k) as i32, y: (hit.rect.bottom as f32 * k) as i32 };
-                        unsafe { ClientToScreen(hwnd, &mut pt) };
+                        let pt = menu_anchor();
                         let events = shared.with_menu(|| show_special_keys_menu(shared.hwnd(), pt));
                         for ev in events {
                             shared.send(ev);
@@ -1298,8 +1291,7 @@ unsafe extern "system" fn toolbar_proc(
                         }
                     }
                     ToolbarItemKind::Disconnect => {
-                        shared.push_action(UiAction::Quit);
-                        shared.push_window_event(SessionWindowEvent::CancelOrClose);
+                        shared.request_quit();
                     }
                 }
             }
@@ -1331,13 +1323,7 @@ unsafe extern "system" fn handle_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         }
         WM_MOUSEMOVE => {
             if !shared.handle_hover.swap(true, Ordering::Relaxed) {
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                unsafe { TrackMouseEvent(&mut tme) };
+                track_mouse_leave(hwnd);
                 shared.sync_handle();
             }
             if unsafe { GetCapture() } != hwnd {
@@ -1408,31 +1394,6 @@ unsafe extern "system" fn handle_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-unsafe extern "system" fn stats_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let Some(shared) = current() else {
-        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-    };
-    match msg {
-        WM_LBUTTONUP => {
-            // 角标一般不接鼠标；能点到时在详细和精简之间切换
-            let next = match shared.stats_mode() {
-                StatsMode::Detailed => StatsMode::Compact,
-                _ => StatsMode::Detailed,
-            };
-            shared.set_stats_mode(next);
-            return 0;
-        }
-        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
-        _ => {}
-    }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-}
-
 fn no_mouse_buttons(flags: usize) -> bool {
     // MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2
     flags & 0x73 == 0
@@ -1441,8 +1402,9 @@ fn no_mouse_buttons(flags: usize) -> bool {
 /// 鼠标消息落在进度页的哪个按钮上。按钮位置是逻辑像素、相对标题栏下沿。
 fn main_button_at(shared: &Shared, hwnd: HWND, lparam: LPARAM) -> Option<MainButtonKind> {
     let k = window_scale(hwnd);
-    let x = ((lparam & 0xFFFF) as u16 as i16 as f32 / k) as i32;
-    let y = ((((lparam >> 16) & 0xFFFF) as u16 as i16 as i32 - caption_height(hwnd)) as f32 / k) as i32;
+    let (px, py) = lparam_point(lparam);
+    let x = (px as f32 / k) as i32;
+    let y = ((py - caption_height(hwnd)) as f32 / k) as i32;
     shared.main_hits.lock().iter().find(|h| pt_in_rect(&h.rect, x, y)).map(|h| h.kind)
 }
 
@@ -1460,16 +1422,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
     };
     let button = |button: MouseButton, down: bool| {
-        if !down {
-            release_capture();
-        }
-        if control {
-            if down {
-                unsafe { SetCapture(hwnd) };
+        let bit = 1u8 << button as u8;
+        if down {
+            if !control {
+                return;
             }
-            shared.send_mouse_move(lparam);
-            shared.send(InputEvent::MouseButton { button, down });
+            unsafe { SetCapture(hwnd) };
+            shared.remote_buttons.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            release_capture();
+            // 在标题栏按钮、工具条或别的窗口上按下、拖到画面里才松手的，远端没收到过按下，也就不发松开
+            let held = shared.remote_buttons.fetch_and(!bit, Ordering::Relaxed) & bit != 0;
+            if !control || !held {
+                return;
+            }
         }
+        shared.send_mouse_move(lparam);
+        shared.send(InputEvent::MouseButton { button, down });
     };
     // 鼠标离开标题栏按钮进到画面里：取消按钮的悬停高亮
     if msg == WM_MOUSEMOVE && !in_caption(hwnd, lparam) && shared.caption_hover.lock().take().is_some() {
@@ -1492,10 +1461,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if hit != HTCLIENT as LRESULT {
                 return hit;
             }
-            let mut pt = POINT {
-                x: (lparam & 0xFFFF) as u16 as i16 as i32,
-                y: ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32,
-            };
+            let (x, y) = lparam_point(lparam);
+            let mut pt = POINT { x, y };
             let mut rc: RECT = unsafe { std::mem::zeroed() };
             unsafe {
                 ScreenToClient(hwnd, &mut pt);
@@ -1522,8 +1489,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             return HTCLIENT as LRESULT;
         }
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK if in_caption(hwnd, lparam) => {
-            let (x, y) = ((lparam & 0xFFFF) as u16 as i16 as i32, ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32);
+        // 其余按键也在这里吞掉，不能让标题栏按钮上的右键、中键传给远端
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP
+        | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MBUTTONDBLCLK | WM_XBUTTONDOWN | WM_XBUTTONUP
+        | WM_XBUTTONDBLCLK
+            if in_caption(hwnd, lparam) =>
+        {
+            let (x, y) = lparam_point(lparam);
             let mut rc: RECT = unsafe { std::mem::zeroed() };
             unsafe { GetClientRect(hwnd, &mut rc) };
             let hit = caption_buttons(rc.right, caption_height(hwnd), window_scale(hwnd))
@@ -1538,16 +1510,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         drop(hover);
                         shared.invalidate_caption();
                         // 鼠标直接移出窗口时也要收到通知，好取消高亮
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        unsafe { TrackMouseEvent(&mut tme) };
+                        track_mouse_leave(hwnd);
                     }
                 }
-                WM_LBUTTONUP => match hit {
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => *shared.caption_pressed.lock() = hit,
+                // 按下和松开在同一个按钮上才算点击，在画面里按下拖过来松手不能关掉会话
+                WM_LBUTTONUP => match hit.filter(|_| shared.caption_pressed.lock().take() == hit) {
                     Some(CaptionButton::Minimize) => unsafe {
                         ShowWindow(hwnd, SW_MINIMIZE);
                     },
@@ -1564,6 +1532,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return 0;
         }
         WM_MOUSELEAVE => {
+            // 之后在别的窗口里松手，这边收不到
+            *shared.caption_pressed.lock() = None;
             if shared.caption_hover.lock().take().is_some() {
                 shared.invalidate_caption();
             }
@@ -1574,8 +1544,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return 1;
         }
         WM_CLOSE => {
-            shared.push_action(UiAction::Quit);
-            shared.push_window_event(SessionWindowEvent::CancelOrClose);
+            shared.request_quit();
             return 0;
         }
         WM_APP_ACTIVATE => {
@@ -1591,25 +1560,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             *shared.closed_size.lock() = unsafe { normal_logical_size(hwnd, &shared) };
             // 先停掉后台绘制线程（关通道并等它退出），再销毁它会用到的浮层窗口
             shared.stop_overlay_renderer();
-            let tb = shared.toolbar_hwnd.swap(0, Ordering::Relaxed) as HWND;
-            let st = shared.stats_hwnd.swap(0, Ordering::Relaxed) as HWND;
-            let hd = shared.handle_hwnd.swap(0, Ordering::Relaxed) as HWND;
-            let cursor = shared.view_cursor_hwnd.swap(0, Ordering::Relaxed) as HWND;
-            unsafe {
-                if !cursor.is_null() {
-                    DestroyWindow(cursor);
-                }
-                if !hd.is_null() {
-                    DestroyWindow(hd);
-                }
-                if !tb.is_null() {
-                    DestroyWindow(tb);
-                }
-                if !st.is_null() {
-                    DestroyWindow(st);
-                }
-                DestroyWindow(hwnd);
+            // 浮层归主窗口所有，随它一起销毁。先清掉句柄，销毁过程中不再去摆它们。
+            for overlay in [&shared.toolbar_hwnd, &shared.stats_hwnd, &shared.handle_hwnd, &shared.view_cursor_hwnd] {
+                overlay.store(0, Ordering::Relaxed);
             }
+            unsafe { DestroyWindow(hwnd) };
             return 0;
         }
         WM_DESTROY => {
@@ -1748,8 +1703,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 HOTKEY_CONTROL => shared.set_control(!shared.control.load(Ordering::Relaxed)),
                 HOTKEY_FULLSCREEN => shared.toggle_fullscreen(),
                 HOTKEY_QUIT => {
-                    shared.push_action(UiAction::Quit);
-                    shared.push_window_event(SessionWindowEvent::CancelOrClose);
+                    shared.request_quit();
                 }
                 HOTKEY_CYCLE_MONITOR => shared.cycle_monitor(),
                 HOTKEY_MONITOR_1 => shared.select_monitor_slot(1),
@@ -1800,18 +1754,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return 1;
         }
         WM_SETFOCUS => {
-            if streaming && !shared.menu_open.load(Ordering::Relaxed)
-                && let Some(ctrl) = shared.clipboard_ctrl.lock().as_ref()
-            {
+            // 恢复画面期间切回来也要通知远端，剪贴板不依赖视频
+            if let Some(ctrl) = shared.clipboard_ctrl.lock().as_ref() {
                 ctrl.on_focus_gained();
             }
         }
         WM_KILLFOCUS => {
-            if !shared.menu_open.load(Ordering::Relaxed)
-                && let Some(ctrl) = shared.clipboard_ctrl.lock().as_ref()
-            {
+            // 弹出菜单不会让会话窗口失焦；菜单开着时收到这条就是真的切走了
+            if let Some(ctrl) = shared.clipboard_ctrl.lock().as_ref() {
                 ctrl.on_focus_lost();
             }
+            *shared.caption_pressed.lock() = None;
             let had_remote = shared.keyboard.lock().on_kill_focus();
             if control || had_remote {
                 shared.send(InputEvent::ReleaseAll);
@@ -1834,6 +1787,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return 0;
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            *shared.caption_pressed.lock() = None;
             // 串流时按下的记成没有，画面中断后松手不会点到进度页的按钮
             *shared.main_pressed.lock() = if streaming { None } else { main_button_at(&shared, hwnd, lparam) };
             if streaming {
@@ -1842,6 +1796,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return 0;
         }
         WM_LBUTTONUP => {
+            *shared.caption_pressed.lock() = None;
             if !streaming {
                 release_capture();
                 let pressed = shared.main_pressed.lock().take();
@@ -1849,8 +1804,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     match kind {
                         MainButtonKind::Cancel => {
                             // 等首帧和恢复画面时会话仍在运行，单发窗口事件不能中断串流。
-                            shared.push_action(UiAction::Quit);
-                            shared.push_window_event(SessionWindowEvent::CancelOrClose);
+                            shared.request_quit();
                         }
                         MainButtonKind::Retry => {
                             shared.push_window_event(SessionWindowEvent::Retry);
@@ -1878,20 +1832,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             button(MouseButton::Left, false);
             return 0;
         }
-        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
-            button(MouseButton::Right, true);
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_RBUTTONUP => {
+            button(MouseButton::Right, msg != WM_RBUTTONUP);
             return 0;
         }
-        WM_RBUTTONUP => {
-            button(MouseButton::Right, false);
-            return 0;
-        }
-        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
-            button(MouseButton::Middle, true);
-            return 0;
-        }
-        WM_MBUTTONUP => {
-            button(MouseButton::Middle, false);
+        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK | WM_MBUTTONUP => {
+            button(MouseButton::Middle, msg != WM_MBUTTONUP);
             return 0;
         }
         WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_XBUTTONUP => {
@@ -2060,10 +2006,9 @@ fn spawn_keyboard_hook() -> Option<(u32, std::thread::JoinHandle<()>)> {
 
 /// 窗口的普通大小（最大化、全屏时取还原后的大小），按 96 DPI 折算成逻辑像素。
 unsafe fn normal_logical_size(hwnd: HWND, shared: &Shared) -> Option<(u32, u32)> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
     unsafe {
-        let rc = if let Some((_, rc)) = *shared.windowed.lock() {
-            rc
+        let rc = if let Some((_, _, normal)) = *shared.windowed.lock() {
+            normal
         } else {
             let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
             wp.length = size_of::<WINDOWPLACEMENT>() as u32;
@@ -2168,7 +2113,7 @@ fn ui_thread(
             for (name, proc) in [
                 (&tb_cls, toolbar_proc as _),
                 (&hd_cls, handle_proc as _),
-                (&st_cls, stats_proc as _),
+                (&st_cls, DefWindowProcW as _),
                 (&cursor_cls, DefWindowProcW as _),
             ] {
                 RegisterClassW(&WNDCLASSW {
@@ -2373,6 +2318,7 @@ impl WinSessionHandle {
             hwnd: AtomicUsize::new(0),
             video_host: AtomicUsize::new(0),
             caption_hover: Mutex::new(None),
+            caption_pressed: Mutex::new(None),
             caption_sub: Mutex::new(String::new()),
             toolbar_hwnd: AtomicUsize::new(0),
             stats_hwnd: AtomicUsize::new(0),
@@ -2412,12 +2358,12 @@ impl WinSessionHandle {
             shortcut_prefix: AtomicU8::new(ShortcutPrefix::default().to_u8()),
             pending_monitor: Mutex::new(None),
             windowed: Mutex::new(None),
+            remote_buttons: AtomicU8::new(0),
             scan_to_hid,
             main_hits: Mutex::new(Vec::new()),
             main_hover: Mutex::new(None),
             main_pressed: Mutex::new(None),
             toolbar_hits: Mutex::new(Vec::new()),
-            toolbar_content: Mutex::new(None),
             toolbar_key: Mutex::new(String::new()),
             renderer: Mutex::new(None),
             toolbar_frame: Mutex::new(None),
@@ -2542,10 +2488,6 @@ impl WinSessionHandle {
             unsafe { PostMessageW(hwnd, WM_APP_QUIT, 0, 0) };
         }
         let _ = ui.join();
-        let old = self.shared.hcursor.swap(0, Ordering::Relaxed);
-        if old != 0 {
-            unsafe { DestroyIcon(old as HICON) };
-        }
     }
 
     /// 这台设备记住的角标样子（会话开始前调用，不触发通知）。
@@ -2941,9 +2883,9 @@ impl WinVideoSink {
         let (dec, tail) = self
             .direct_output(codec, &d3d11_dec)
             .unwrap_or_else(|| (d3d11_dec, sink_tail(self.recovery.prefer_d3d11).to_string()));
+        let src = crate::decoder::video_appsrc(media);
         let desc = format!(
-            "appsrc name=src is-live=true format=time \
-             caps=\"{media},stream-format=byte-stream,alignment=au\" ! \
+            "{src} ! \
              {parser} ! {dec} name=decoder {dec_props} ! {tail}"
         );
         let pipeline = gst::parse::launch(&desc)
@@ -3069,14 +3011,7 @@ impl VideoSink for WinVideoSink {
     }
 
     fn supported_codecs(&self) -> Vec<Codec> {
-        [Codec::H264, Codec::Hevc]
-            .into_iter()
-            .filter(|c| {
-                decode_elements(*c).is_some_and(|(_, parser, dec, _)| {
-                    gst::ElementFactory::find(parser).is_some() && gst::ElementFactory::find(dec).is_some()
-                })
-            })
-            .collect()
+        crate::decoder::supported_decode_codecs()
     }
 
     fn push_encoded(&mut self, frame: &CompletedFrame) -> Result<()> {

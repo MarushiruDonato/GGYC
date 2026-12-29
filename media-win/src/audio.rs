@@ -18,6 +18,9 @@
 //! 2026-12-09 试过 5 ms 一帧：整条声音链路只快约 5 ms，音质（频谱偏差）略差，包数翻倍，已改回。
 
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -32,6 +35,17 @@ const AUDIO_BITRATE_BPS: u32 = 128_000;
 /// 告诉编码器线路可能丢包：每帧的音量少依赖前一帧，丢了以后马上恢复，否则之后几十毫秒都失真。
 /// 用类似音乐的信号实测，丢一包后的恢复时间从 50 ms 降到 10 ms，不丢包时信噪比只低 0.14 dB。
 const AUDIO_EXPECTED_LOSS: u32 = 10;
+/// 管线出错后隔这么久重建一次
+const AUDIO_RETRY: Duration = Duration::from_secs(1);
+
+/// 声音编码器和它的参数；测试也用它，避免各抄一份。
+/// restricted-lowdelay：降低编码器自身的延迟。
+pub(crate) fn opus_encoder() -> String {
+    format!(
+        "opusenc bitrate={AUDIO_BITRATE_BPS} frame-size={AUDIO_FRAME_MS} audio-type=restricted-lowdelay \
+         bitrate-type=cbr packet-loss-percentage={AUDIO_EXPECTED_LOSS}"
+    )
+}
 
 /// 负责播放远程声音的进程；0 表示就是本进程（界面里的被控端和播放在同一个进程）。
 static PLAYBACK_PID: AtomicU32 = AtomicU32::new(0);
@@ -59,11 +73,9 @@ pub fn process_loopback_supported() -> bool {
 
 /// 采集管线的句柄：丢弃后停止采集。
 pub struct WinAudioCapture {
-    pipeline: gst::Pipeline,
-    /// 采集时排除了哪个进程播放的声音（退回普通环回时为 None）
-    excluding: Option<u32>,
+    _capture: Supervised,
     /// 见 [`play_silence`]
-    silence: Option<gst::Pipeline>,
+    _silence: Option<Supervised>,
 }
 
 impl WinAudioCapture {
@@ -76,10 +88,9 @@ impl WinAudioCapture {
         let target = process_loopback_supported()
             .then(|| if relay_playback { SYSTEM_PID } else { playback_pid() });
         let (mut capture, excluding) = select_loopback(target, |source| Self::start_with(source, tx.clone()))?;
-        capture.excluding = excluding;
         // 普通环回自己会垫静音
         if excluding.is_some() {
-            capture.silence = play_silence()
+            capture._silence = supervise("静音播放（短促的声音可能丢开头）", AUDIO_RETRY, play_silence)
                 .inspect_err(|err| diag::warn!("host-audio: short sounds may lose their beginning: {err:#}"))
                 .ok();
         }
@@ -87,64 +98,135 @@ impl WinAudioCapture {
     }
 
     fn start_with(source: &str, tx: mpsc::Sender<Bytes>) -> Result<Self> {
-        // restricted-lowdelay：编码器自身的延迟从 6.5 ms 降到 2.5 ms
-        let desc = format!(
-            "{source} ! \
-             audioconvert ! audioresample ! \
-             audio/x-raw,rate={AUDIO_SAMPLE_RATE},channels={AUDIO_CHANNELS} ! \
-             opusenc bitrate={AUDIO_BITRATE_BPS} frame-size={AUDIO_FRAME_MS} audio-type=restricted-lowdelay \
-             bitrate-type=cbr packet-loss-percentage={AUDIO_EXPECTED_LOSS} ! \
-             appsink name=sink sync=false async=false max-buffers=8 drop=true emit-signals=false"
-        );
-        let pipeline = gst::parse::launch(&desc)
-            .with_context(|| format!("创建系统声音采集管线失败: {desc}"))?
-            .downcast::<gst::Pipeline>()
-            .map_err(|_| anyhow::anyhow!("launch 结果不是 GstPipeline"))?;
-        let sink = pipeline
-            .by_name("sink")
-            .context("找不到音频 appsink")?
-            .downcast::<gst_app::AppSink>()
-            .map_err(|_| anyhow::anyhow!("sink 不是 AppSink"))?;
+        let source = source.to_string();
+        // 出错（例如播放设备被拔掉）时重建：没有声音不应该影响画面和键鼠
+        let capture = supervise("系统声音采集", AUDIO_RETRY, move || capture_pipeline(&source, tx.clone()))
+            .context("启动系统声音采集失败")?;
+        Ok(Self { _capture: capture, _silence: None })
+    }
+}
 
-        sink.set_callbacks(
-            gst_app::AppSinkCallbacks::builder()
-                .new_sample(move |sink| {
-                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                    if let Some(buffer) = sample.buffer()
-                        && let Ok(map) = buffer.map_readable()
-                        && !map.is_empty()
-                    {
-                        // 会话已经结束（接收端关闭）时停止这条流
-                        if let Err(mpsc::error::TrySendError::Closed(_)) =
-                            tx.try_send(Bytes::copy_from_slice(&map))
-                        {
-                            return Err(gst::FlowError::Eos);
-                        }
+/// 建好采集管线，还没启动。
+fn capture_pipeline(source: &str, tx: mpsc::Sender<Bytes>) -> Result<gst::Pipeline> {
+    let desc = format!(
+        "{source} ! \
+         audioconvert ! audioresample ! \
+         audio/x-raw,rate={AUDIO_SAMPLE_RATE},channels={AUDIO_CHANNELS} ! \
+         {} ! \
+         appsink name=sink sync=false async=false max-buffers=8 drop=true emit-signals=false",
+        opus_encoder()
+    );
+    let pipeline = gst::parse::launch(&desc)
+        .with_context(|| format!("创建系统声音采集管线失败: {desc}"))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow::anyhow!("launch 结果不是 GstPipeline"))?;
+    let sink = pipeline
+        .by_name("sink")
+        .context("找不到音频 appsink")?
+        .downcast::<gst_app::AppSink>()
+        .map_err(|_| anyhow::anyhow!("sink 不是 AppSink"))?;
+
+    sink.set_callbacks(
+        gst_app::AppSinkCallbacks::builder()
+            .new_sample(move |sink| {
+                let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                if let Some(buffer) = sample.buffer()
+                    && let Ok(map) = buffer.map_readable()
+                    && !map.is_empty()
+                {
+                    // 会话已经结束（接收端关闭）时停止这条流
+                    if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(Bytes::copy_from_slice(&map)) {
+                        return Err(gst::FlowError::Eos);
                     }
-                    Ok(gst::FlowSuccess::Ok)
-                })
-                .build(),
-        );
+                }
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
+    Ok(pipeline)
+}
 
-        // 出错（例如播放设备被拔掉）时只打日志：没有声音不应该影响画面和键鼠
+/// 出错后会自动重建的管线；丢弃时停止。
+struct Supervised {
+    events: Sender<PipelineEvent>,
+    thread: Option<JoinHandle<()>>,
+}
+
+enum PipelineEvent {
+    /// 第几次建的管线出错了，以及原因
+    Failed(u32, String),
+    Stop,
+}
+
+impl Drop for Supervised {
+    fn drop(&mut self) {
+        let _ = self.events.send(PipelineEvent::Stop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// 启动 `build` 建出的管线；运行中出错就停掉，每隔 `retry` 重建一次直到成功。第一次启动失败直接返回错误。
+fn supervise(
+    what: &'static str,
+    retry: Duration,
+    mut build: impl FnMut() -> Result<gst::Pipeline> + Send + 'static,
+) -> Result<Supervised> {
+    let (events, rx) = channel();
+    let failures = events.clone();
+    let mut launch = move |generation: u32| -> Result<gst::Pipeline> {
+        let pipeline = build()?;
+        let failures = failures.clone();
         if let Some(bus) = pipeline.bus() {
-            bus.set_sync_handler(|_, msg| {
+            bus.set_sync_handler(move |_, msg| {
                 if let gst::MessageView::Error(e) = msg.view() {
                     let src = e.src().map(|s| s.name().to_string()).unwrap_or_default();
-                    diag::warn!("host: 系统声音采集出错 [{src}]: {}", e.error());
+                    // 这里是管线自己的线程，停止和重建交给看护线程
+                    let _ = failures.send(PipelineEvent::Failed(generation, format!("[{src}]: {}", e.error())));
                 }
                 gst::BusSyncReply::Drop
             });
         }
-
-        crate::start_pipeline(&pipeline).context("启动系统声音采集失败")?;
-        Ok(Self { pipeline, excluding: None, silence: None })
-    }
-
-    /// 采集时排除了哪个进程播放的声音；退回普通环回（可能回声）时为 None。
-    pub fn excluding(&self) -> Option<u32> {
-        self.excluding
-    }
+        crate::start_pipeline(&pipeline)?;
+        Ok(pipeline)
+    };
+    let mut generation = 0;
+    let mut pipeline = Some(launch(generation)?);
+    let mut started = Instant::now();
+    let mut logged = false;
+    let thread = std::thread::Builder::new().name("ggyc-audio-watch".into()).spawn(move || {
+        loop {
+            // 在跑时等出错，停着时到点重建
+            let event = match pipeline {
+                Some(_) => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                None => rx.recv_timeout(retry),
+            };
+            match event {
+                Ok(PipelineEvent::Failed(failed, reason)) if failed == generation => {
+                    if let Some(old) = pipeline.take() {
+                        // 设备一直不可用时每次重建都会出错，只记第一次和稳定运行过之后的
+                        if !logged || started.elapsed() > Duration::from_secs(10) {
+                            diag::warn!("host-audio: {what}出错，稍后重建 {reason}");
+                            logged = true;
+                        }
+                        let _ = old.set_state(gst::State::Null);
+                    }
+                }
+                Ok(PipelineEvent::Failed(..)) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    generation += 1;
+                    pipeline = launch(generation).ok();
+                    started = Instant::now();
+                }
+                Ok(PipelineEvent::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if let Some(pipeline) = pipeline {
+            let _ = pipeline.set_state(gst::State::Null);
+        }
+    })?;
+    Ok(Supervised { events, thread: Some(thread) })
 }
 
 /// Windows 的 System 进程，固定是 4，从不播放声音。排除它就等于采集全部声音。
@@ -170,15 +252,6 @@ fn select_loopback<T>(target: Option<u32>, mut launch: impl FnMut(&str) -> Resul
         diag::warn!("host-audio: process loopback unavailable, using plain loopback");
     }
     Ok((launch(LOOPBACK)?, None))
-}
-
-impl Drop for WinAudioCapture {
-    fn drop(&mut self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
-        if let Some(silence) = &self.silence {
-            let _ = silence.set_state(gst::State::Null);
-        }
-    }
 }
 
 /// 在默认播放设备上一直播放静音，让声音引擎不进入空闲。
@@ -209,15 +282,6 @@ fn play_silence() -> Result<gst::Pipeline> {
             })
             .build(),
     );
-    if let Some(bus) = pipeline.bus() {
-        bus.set_sync_handler(|_, msg| {
-            if let gst::MessageView::Error(e) = msg.view() {
-                diag::warn!("host-audio: silence stopped, short sounds may lose their beginning: {}", e.error());
-            }
-            gst::BusSyncReply::Drop
-        });
-    }
-    crate::start_pipeline(&pipeline).context("启动静音播放失败")?;
     Ok(pipeline)
 }
 
@@ -234,8 +298,9 @@ mod tests {
             return;
         }
         let (tx, _rx) = mpsc::channel(8);
-        let capture = WinAudioCapture::start(tx, false).unwrap();
-        assert_eq!(capture.excluding(), Some(std::process::id()));
+        let (_capture, excluding) =
+            select_loopback(Some(playback_pid()), |source| WinAudioCapture::start_with(source, tx.clone())).unwrap();
+        assert_eq!(excluding, Some(std::process::id()));
     }
 
     /// 解码收到的全部 Opus 帧，得到单声道采样。
@@ -360,8 +425,8 @@ mod tests {
         let desc = format!(
             "audiotestsrc num-buffers=50 samplesperbuffer=480 ! \
              audio/x-raw,rate={AUDIO_SAMPLE_RATE},channels={AUDIO_CHANNELS} ! \
-             opusenc bitrate={AUDIO_BITRATE_BPS} frame-size={AUDIO_FRAME_MS} audio-type=restricted-lowdelay \
-             bitrate-type=cbr packet-loss-percentage={AUDIO_EXPECTED_LOSS} ! appsink name=sink sync=false"
+             {} ! appsink name=sink sync=false",
+            opus_encoder()
         );
         let pipeline = gst::parse::launch(&desc).unwrap().downcast::<gst::Pipeline>().unwrap();
         let sink = pipeline.by_name("sink").unwrap().downcast::<gst_app::AppSink>().unwrap();
@@ -376,6 +441,34 @@ mod tests {
         // 输入 50 个 10 ms 的缓冲（共 0.5 秒），应得到 500 / AUDIO_FRAME_MS 帧左右
         let want = (500 / AUDIO_FRAME_MS) as i32;
         assert!((want - 2..=want + 2).contains(&frames), "编码出 {frames} 帧，应为 {want} 左右");
+    }
+
+    #[test]
+    fn a_failed_pipeline_is_rebuilt() {
+        gst::init().unwrap();
+        let (flow, flowed) = channel();
+        let mut builds = 0;
+        let _running = supervise("测试管线", Duration::from_millis(20), move || {
+            // 第一条管线送几个缓冲后出错，重建的正常
+            builds += 1;
+            let first = builds == 1;
+            let pipeline = gst::parse::launch(&format!(
+                "fakesrc is-live=true ! identity sleep-time=5000 error-after={} ! fakesink name=sink signal-handoffs=true",
+                if first { 3 } else { -1 }
+            ))?
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            let flow = flow.clone();
+            pipeline.by_name("sink").unwrap().connect("handoff", false, move |_| {
+                if !first {
+                    let _ = flow.send(());
+                }
+                None
+            });
+            Ok(pipeline)
+        })
+        .unwrap();
+        flowed.recv_timeout(Duration::from_secs(5)).expect("出错后没有重建");
     }
 
     #[test]

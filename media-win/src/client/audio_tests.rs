@@ -20,8 +20,8 @@ fn pull_all(p: &gst::Pipeline) -> Vec<gst::Sample> {
 fn encode(packets: u32, volume: f64) -> Vec<Vec<u8>> {
     let p = pipeline(&format!(
         "audiotestsrc freq={FREQ} volume={volume} num-buffers={packets} samplesperbuffer=480 ! \
-         audio/x-raw,rate=48000,channels=2 ! opusenc bitrate=128000 frame-size=10 \
-         audio-type=restricted-lowdelay bitrate-type=cbr ! appsink name=out sync=false"
+         audio/x-raw,rate=48000,channels=2 ! {} ! appsink name=out sync=false",
+        crate::audio::opus_encoder()
     ));
     p.set_state(gst::State::Playing).unwrap();
     pull_all(&p).iter().map(|s| s.buffer().unwrap().map_readable().unwrap().to_vec()).collect()

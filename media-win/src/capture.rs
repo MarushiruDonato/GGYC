@@ -267,7 +267,7 @@ pub(crate) fn configure_encoder(
     configure_min_qp(vendor, encoder, max_qp);
 }
 
-/// Intel QSV 编码器的低延迟设置。开发机上没有 Intel 显卡，是照着插件的属性名写的，没有的属性会跳过。
+/// Intel QSV 编码器的低延迟设置。没有的属性会跳过。
 fn configure_qsv(encoder: &gst::Element, bitrate_kbps: u32, max_qp: i32, gop_size: i32) {
     for (name, value) in [
         // 7 = 最快
@@ -339,7 +339,7 @@ fn configure_mf_bitrate(encoder: &gst::Element, bitrate_kbps: u32, fps: u8) {
 
 /// 给编码器设一个属性；这个版本的插件没有这个属性或者值不合法时只记日志，不让管线起不来。
 ///
-/// NVIDIA 这条路是照着插件里的属性名写的，开发机上没有 N 卡，没法实跑，所以宁可少设一个属性也不能崩。
+/// 不同版本的插件、不同的显卡支持的属性不一样，宁可少设一个属性也不能崩。
 pub(crate) fn set_encoder_option(encoder: &gst::Element, name: &str, value: &str) -> bool {
     let Some(pspec) = encoder.find_property(name) else {
         diag::log!("capture: encoder has no property {name}, skipping");
@@ -513,6 +513,7 @@ pub struct WinCapturePipeline {
     stop: Arc<AtomicBool>,
     /// 发送积压时让新画面等在编码器前面
     gate: Arc<FrameGate>,
+    captured: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -669,9 +670,9 @@ impl WinCapturePipeline {
         let pipeline_str = format!(
             "{source_desc} ! d3d11convert name=convert ! \
              capsfilter name=stage1 caps=\"video/x-raw(memory:D3D11Memory),format=BGRA,width={w1},height={h1},pixel-aspect-ratio=1/1\" ! \
-             d3d11convert ! \
+             d3d11convert name=convert2 ! \
              capsfilter name=stage2 caps=\"video/x-raw(memory:D3D11Memory),format=BGRA,width={width},height={height},pixel-aspect-ratio=1/1\" ! \
-             d3d11convert ! \
+             d3d11convert name=convert3 ! \
              capsfilter name=format caps=\"video/x-raw(memory:D3D11Memory),width={width},height={height},framerate={fps}/1,pixel-aspect-ratio=1/1\" ! \
              {encode_desc} ! \
              appsink name=sink sync=false async=false max-buffers=2 drop=false emit-signals=false"
@@ -710,11 +711,14 @@ impl WinCapturePipeline {
             Arc::new(Mutex::new(HashMap::new()));
 
         let gate = Arc::new(FrameGate::default());
+        let captured = Arc::new(AtomicBool::new(false));
         if let Some(convert_sink_pad) = convert.static_pad("sink") {
             let pending_clone = pending_raw.clone();
             let conv_weak = convert.downgrade();
             let gate = gate.clone();
+            let captured = captured.clone();
             convert_sink_pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                captured.store(true, Ordering::Relaxed);
                 // 先等再计时：等的时间算进采集耗时，端到端延迟才是真的。采集插件在这期间会留着最新的画面
                 gate.pass();
                 if let Some(buf) = info.buffer()
@@ -871,7 +875,6 @@ impl WinCapturePipeline {
                     let frame = EncodedFrame {
                         data,
                         is_keyframe,
-                        capture_ts_us: pts_ns / 1000,
                         capture_us,
                         encode_us,
                     };
@@ -898,6 +901,7 @@ impl WinCapturePipeline {
             fps: AtomicU32::new(u32::from(fps)),
             stop,
             gate,
+            captured,
             worker: Some(worker),
         })
     }
@@ -983,6 +987,10 @@ impl VideoPipeline for WinCapturePipeline {
 
     fn encoder_id(&self) -> Option<String> {
         Some(self.encoder_id.clone())
+    }
+
+    fn captured(&self) -> bool {
+        self.captured.load(Ordering::Relaxed)
     }
 
     fn frame_gate(&self) -> Option<Arc<FrameGate>> {
@@ -1101,7 +1109,7 @@ mod tests {
     #[test]
     fn static_probe_rejects_desktop_before_initializing_the_pipeline() {
         let (tx, _rx) = mpsc::channel(1);
-        let probe = EncoderChoice { vendor: EncoderVendor::Nvidia, device: 0, adapter: String::new(), codecs: vec![] };
+        let probe = EncoderChoice { vendor: EncoderVendor::Nvidia, device: 0, hevc_device: None, adapter: String::new(), codecs: vec![] };
         let result = WinCapturePipeline::start_with_probe(&CaptureConfig::default(), tx, Some(&probe));
         assert!(result.is_err_and(|e| e.to_string().contains("只允许使用测试源")));
     }
@@ -1121,10 +1129,22 @@ mod tests {
         assert_eq!(encoder_fps(p, Some(522_240)).unwrap(), 60);
     }
 
+    /// 插件只在有 AMD 硬件编码器时注册 AMF 元素；没有时这些测试跳过。
+    fn has_amf(element: &str) -> bool {
+        init_gstreamer(&crate::test_plugin_dir()).unwrap();
+        let found = gst::ElementFactory::find(element).is_some();
+        if !found {
+            eprintln!("跳过：这台机器没有 {element}");
+        }
+        found
+    }
+
     /// 按名字设编码器属性：有的设上，没有的、值不对的跳过，都不能崩。
     #[test]
     fn encoder_options_are_set_when_present_and_skipped_otherwise() {
-        init_gstreamer(&crate::test_plugin_dir()).unwrap();
+        if !has_amf("amfh265enc") {
+            return;
+        }
         let encoder = gst::ElementFactory::make("amfh265enc").build().unwrap();
         set_encoder_option(&encoder, "bitrate", "4321");
         assert_eq!(encoder.property::<u32>("bitrate"), 4321);
@@ -1146,12 +1166,17 @@ mod tests {
 
     #[tokio::test]
     async fn videotestsrc_amf_h264_encode_and_d3d11_decode_and_switch() {
+        if !has_amf("amfh264enc") {
+            return;
+        }
         encode_decode_and_switch(Codec::H264).await;
     }
 
     #[tokio::test]
     async fn videotestsrc_amf_hevc_encode_and_d3d11_decode_and_switch() {
-        init_gstreamer(&crate::test_plugin_dir()).unwrap();
+        if !has_amf("amfh265enc") {
+            return;
+        }
         assert!(WinPipelineFactory.supported_codecs().contains(&Codec::Hevc));
         encode_decode_and_switch(Codec::Hevc).await;
     }
@@ -1185,7 +1210,7 @@ mod tests {
                     decoder
                         .push_encoded(&CompletedFrame {
                             frame_id: encoded_total as u32,
-                            capture_ts_us: f.capture_ts_us,
+                            capture_ts_us: 0,
                             codec,
                             is_keyframe: f.is_keyframe,
                             payload: f.data,

@@ -216,7 +216,7 @@ mod tests {
                 frame_id += 1;
                 sink.push_encoded(&CompletedFrame {
                     frame_id,
-                    capture_ts_us: f.capture_ts_us,
+                    capture_ts_us: 0,
                     codec: cfg.profile.codec,
                     is_keyframe: f.is_keyframe,
                     payload: f.data,

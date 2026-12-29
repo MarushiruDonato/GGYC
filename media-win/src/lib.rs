@@ -231,12 +231,6 @@ fn remove_stale_registry_caches(dir: &Path, current: &Path) {
     }
 }
 
-/// 初始化 GStreamer，并确保从 `plugin_dir` 加载自建的 `lanscreencap` 和打过补丁的 `amfcodec`。
-///
-/// GStreamer 官方包自带未打补丁的 `gstamfcodec.dll`；这里会先从注册表移除已有同名插件，
-/// 再显式加载 `plugin_dir` 中的版本，保证 `amfh264enc` / `amfh265enc` 指向自建插件。
-///
-/// 可以重复调用；内部加锁，多个线程同时调用时不会重复替换插件。
 /// 10 分钟里最多转这么多行 GStreamer 日志进诊断日志：出问题时管线每秒重建几次，不限的话会刷屏。
 const GST_LOG_LINES_PER_WINDOW: u32 = 300;
 const GST_LOG_WINDOW_SECS: u64 = 600;
@@ -308,6 +302,12 @@ fn load_gpu_plugins_in_order() {
     diag::log!("media-win: GPU plugins loaded in {} ms", started.elapsed().as_millis());
 }
 
+/// 初始化 GStreamer，并确保从 `plugin_dir` 加载自建的 `lanscreencap` 和打过补丁的 `amfcodec`。
+///
+/// GStreamer 官方包自带未打补丁的 `gstamfcodec.dll`；这里会先从注册表移除已有同名插件，
+/// 再显式加载 `plugin_dir` 中的版本，保证 `amfh264enc` / `amfh265enc` 指向自建插件。
+///
+/// 可以重复调用；内部加锁，多个线程同时调用时不会重复替换插件。
 pub fn init_gstreamer(plugin_dir: &Path) -> Result<()> {
     static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());

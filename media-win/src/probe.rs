@@ -129,7 +129,6 @@ fn dump_properties(element_name: &str) {
     }
 }
 
-/// 用真正的采集编码管线跑一个编码器，返回统计结果。
 /// 还没出帧就结束或出错时最多试几次（正式会话里管线会自动重建，这里也照样重试）
 const MAX_ATTEMPTS: u32 = 3;
 
@@ -148,6 +147,7 @@ fn report(source: ProbeSource, label: &str, result: std::fmt::Arguments<'_>) {
     }
 }
 
+/// 用真正的采集编码管线跑一个编码器，打印统计结果。
 fn run_encoder(choice: &EncoderChoice, codec: Codec, source: ProbeSource, height: u16, fps: u8, secs: u64) {
     run_encoder_attempt(choice, codec, source, height, fps, secs, 1);
 }

@@ -45,6 +45,23 @@ pub(crate) fn decode_elements(codec: Codec) -> Option<(&'static str, &'static st
     }
 }
 
+/// 本机插件齐全、能解的格式。
+pub(crate) fn supported_decode_codecs() -> Vec<Codec> {
+    [Codec::H264, Codec::Hevc]
+        .into_iter()
+        .filter(|c| {
+            decode_elements(*c).is_some_and(|(_, parser, dec, _)| {
+                gst::ElementFactory::find(parser).is_some() && gst::ElementFactory::find(dec).is_some()
+            })
+        })
+        .collect()
+}
+
+/// 解码管线开头的 `appsrc`：吃一帧一段的 Annex B 码流。
+pub(crate) fn video_appsrc(media: &str) -> String {
+    format!("appsrc name=src is-live=true format=time caps=\"{media},stream-format=byte-stream,alignment=au\"")
+}
+
 impl WinVideoDecoder {
     pub fn new() -> Result<Self> {
         let mut decoder = Self {
@@ -62,9 +79,9 @@ impl WinVideoDecoder {
     fn build_chain(&self, codec: Codec) -> Result<DecodeChain> {
         let (media, parser, dec, dec_props) =
             decode_elements(codec).with_context(|| format!("Windows 端不支持解码 {codec}"))?;
+        let src = video_appsrc(media);
         let pipe_str = format!(
-            "appsrc name=src is-live=true format=time \
-             caps=\"{media},stream-format=byte-stream,alignment=au\" ! \
+            "{src} ! \
              {parser} ! {dec} name=decoder {dec_props} ! \
              appsink name=sink sync=false async=false max-buffers=4 drop=false emit-signals=false"
         );
@@ -193,14 +210,7 @@ impl Drop for DecodeChain {
 
 impl VideoSink for WinVideoDecoder {
     fn supported_codecs(&self) -> Vec<Codec> {
-        [Codec::H264, Codec::Hevc]
-            .into_iter()
-            .filter(|c| {
-                decode_elements(*c).is_some_and(|(_, parser, dec, _)| {
-                    gst::ElementFactory::find(parser).is_some() && gst::ElementFactory::find(dec).is_some()
-                })
-            })
-            .collect()
+        supported_decode_codecs()
     }
 
     fn take_keyframe_request(&mut self) -> bool {

@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::{
         KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
         MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
         MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-        MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+        MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VK_PAUSE,
     },
     WindowsAndMessaging::{
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -39,6 +39,7 @@ use crate::displays::monitor_rects;
 const HID_L: u16 = 0x0F;
 const HID_LEFT_GUI: u16 = 0xE3;
 const HID_NUM_LOCK: u16 = 0x53;
+const HID_PAUSE: u16 = 0x48;
 const HID_RIGHT_GUI: u16 = 0xE7;
 /// 没有分配用途的虚拟键（0xE8），用来打断“单独按了一下 Win 键”
 const VK_MASK: u16 = 0xE8;
@@ -62,7 +63,7 @@ type Rect = (i32, i32, i32, i32);
 ///
 /// 显示器按比例缩放后居中放进视频帧（比例不一致时带黑边），所以要先减掉黑边；
 /// 落在黑边上的位置收到最近的屏幕边缘。
-pub fn video_to_monitor_px(x: u16, y: u16, video: (u16, u16), mon: Rect) -> (i32, i32) {
+pub(crate) fn video_to_monitor_px(x: u16, y: u16, video: (u16, u16), mon: Rect) -> (i32, i32) {
     let (left, top, right, bottom) = mon;
     let mw = f64::from((right - left).max(1));
     let mh = f64::from((bottom - top).max(1));
@@ -79,7 +80,7 @@ pub fn video_to_monitor_px(x: u16, y: u16, video: (u16, u16), mon: Rect) -> (i32
 }
 
 /// 虚拟桌面像素坐标 → `SendInput` 的绝对坐标（0..=65535，取像素中心，系统换算回来不会偏一个像素）。
-pub fn px_to_absolute(px: i32, origin: i32, extent: i32) -> i32 {
+pub(crate) fn px_to_absolute(px: i32, origin: i32, extent: i32) -> i32 {
     let extent = f64::from(extent.max(1));
     (((f64::from(px - origin) + 0.5) * 65536.0 / extent) as i32).clamp(0, 65535)
 }
@@ -155,13 +156,8 @@ fn spawn_worker(
 }
 
 pub struct WinInputInjector {
-    backend: Backend,
-}
-
-enum Backend {
-    Thread { tx: WorkerQueue, thread: Option<JoinHandle<()>> },
-    /// 注入线程起不来时退回到在调用线程上直接注入（不跟随输入桌面）
-    Inline(Injector),
+    tx: WorkerQueue,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Default for WinInputInjector {
@@ -172,20 +168,13 @@ impl Default for WinInputInjector {
 
 impl WinInputInjector {
     pub fn new() -> Self {
-        let mut injector = Injector::new(true);
+        let mut injector = Injector::new();
         match spawn_worker("ggyc-input-inject", move |cmd| injector.run(cmd)) {
-            Ok((tx, thread)) => Self { backend: Backend::Thread { tx, thread: Some(thread) } },
+            Ok((tx, thread)) => Self { tx, thread: Some(thread) },
             Err(err) => {
-                diag::warn!("input: cannot start injection thread, injecting inline: {err}");
-                Self { backend: Backend::Inline(Injector::new(false)) }
+                diag::warn!("input: cannot start injection thread, remote input is ignored: {err}");
+                Self { tx: WorkerQueue::default(), thread: None }
             }
-        }
-    }
-
-    fn submit(&mut self, cmd: Command) {
-        match &mut self.backend {
-            Backend::Thread { tx, .. } => tx.send(cmd),
-            Backend::Inline(injector) => injector.run(cmd),
         }
     }
 }
@@ -196,31 +185,25 @@ impl InputInjector for WinInputInjector {
     }
 
     fn inject(&mut self, event: InputEvent, target: InputTarget) {
-        self.submit(Command::Inject(event, target));
+        self.tx.send(Command::Inject(event, target));
     }
 
-    /// 抬起所有按着的键。投递到注入线程（排在之前的事件后面）；
-    /// 注入器随后被丢掉时，线程会先处理完它再退出。
+    /// 抬起所有按着的键。投递到注入线程（排在之前的事件后面）。
     fn release_all(&mut self) {
-        self.submit(Command::ReleaseAll);
+        self.tx.send(Command::ReleaseAll);
     }
 }
 
-/// 丢掉注入器时最多等注入线程这么久，让排着的事件（通常是最后的“抬起所有键”）注入完。
+/// 丢掉注入器时停掉注入线程：排着的事件丢弃，退出前抬起所有键。在 Tokio 里放到阻塞线程上等它退出。
 impl Drop for WinInputInjector {
     fn drop(&mut self) {
-        match &mut self.backend {
-            Backend::Thread { tx, thread } => {
-                tx.stop();
-                if let Some(worker) = thread.take() {
-                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                        rt.spawn_blocking(move || { let _ = worker.join(); });
-                    } else {
-                        let _ = worker.join();
-                    }
-                }
+        self.tx.stop();
+        if let Some(worker) = self.thread.take() {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(move || { let _ = worker.join(); });
+            } else {
+                let _ = worker.join();
             }
-            Backend::Inline(injector) => injector.release_all(),
         }
     }
 }
@@ -343,8 +326,6 @@ struct Injector {
     id: u64,
     /// 这个控制端最后把光标移到哪里（`SendInput` 的绝对坐标）
     cursor: Option<(i32, i32)>,
-    /// 是否跟随输入桌面（只在专用注入线程上为真）
-    follow_desktop: bool,
     keys: KeyState,
     pressed_buttons: HashSet<MouseButton>,
     monitors: Vec<Rect>,
@@ -352,12 +333,11 @@ struct Injector {
 }
 
 impl Injector {
-    fn new(follow_desktop: bool) -> Self {
+    fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             cursor: None,
-            follow_desktop,
             keys: KeyState::default(),
             pressed_buttons: HashSet::new(),
             monitors: Vec::new(),
@@ -389,11 +369,9 @@ impl Injector {
     }
 
     fn send_inputs(&self, inputs: &[INPUT]) {
-        if self.follow_desktop {
-            crate::desktop::follow_input_desktop(false);
-        }
+        crate::desktop::follow_input_desktop(false);
         let send = || unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
-        if send() == 0 && self.follow_desktop && crate::desktop::follow_input_desktop(true) {
+        if send() == 0 && crate::desktop::follow_input_desktop(true) {
             send();
         }
     }
@@ -416,29 +394,10 @@ impl Injector {
     }
 
     fn send_key(&self, hid: u16, down: bool) {
-        let Some((scancode, extended)) = injected_scancode(hid) else {
+        let Some(ki) = key_input(hid, down) else {
             return;
         };
-        let mut flags = KEYEVENTF_SCANCODE;
-        if extended {
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
-        if !down {
-            flags |= KEYEVENTF_KEYUP;
-        }
-        let input = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: 0,
-                    wScan: scancode,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        self.send(&input);
+        self.send(&INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } });
     }
 
     fn send_vk(&self, vk: u16, down: bool) {
@@ -551,6 +510,20 @@ impl Injector {
 }
 
 
+fn key_input(hid: u16, down: bool) -> Option<KEYBDINPUT> {
+    let up = if down { 0 } else { KEYEVENTF_KEYUP };
+    // Pause 是带 E1 前缀的序列，扫描码注入表达不了（只发 0x45 会变成 Num Lock），按虚拟键发
+    if hid == HID_PAUSE {
+        return Some(KEYBDINPUT { wVk: VK_PAUSE, wScan: 0, dwFlags: up, time: 0, dwExtraInfo: 0 });
+    }
+    let (scancode, extended) = injected_scancode(hid)?;
+    let mut flags = KEYEVENTF_SCANCODE | up;
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    Some(KEYBDINPUT { wVk: 0, wScan: scancode, dwFlags: flags, time: 0, dwExtraInfo: 0 })
+}
+
 /// 注入用的扫描码。按下 Num Lock 时系统报的是 0x45 带扩展标志，共用表照此记录；
 /// 注入时带这个标志系统却不认，要去掉。
 fn injected_scancode(hid: u16) -> Option<(u16, bool)> {
@@ -611,6 +584,17 @@ mod tests {
                 assert_ne!(key(scan), 0, "HID {hid:#x}");
             }
         }
+    }
+
+    /// 只看要发的结构，不注入按键。
+    #[test]
+    fn pause_is_injected_by_virtual_key_not_as_num_lock() {
+        for (down, up) in [(true, 0), (false, KEYEVENTF_KEYUP)] {
+            let key = key_input(0x48, down).unwrap();
+            assert_eq!((key.wVk, key.wScan, key.dwFlags), (VK_PAUSE, 0, up));
+        }
+        let num_lock = key_input(HID_NUM_LOCK, true).unwrap();
+        assert_eq!((num_lock.wVk, num_lock.wScan, num_lock.dwFlags), (0, 0x45, KEYEVENTF_SCANCODE));
     }
 
     #[test]

@@ -274,13 +274,11 @@ public:
     return GST_FLOW_OK;
   }
 
-  /* lan-stream: timeout_ms is passed to AcquireNextFrame.  The D3D11 device
-   * lock is only taken once a frame was acquired (ProcessFrame needs the
-   * immediate context), so a blocking acquire never starves other users of
-   * the device.  Content that is acquired is remembered in fresh_/content_qpc_
-   * until the output copy consumes it (TakeFreshness) */
+  /* lan-stream: non-blocking poll holding the device lock for the whole call.
+   * Content that is acquired is remembered in fresh_ until the output copy
+   * consumes it (TakeFreshness) */
   GstFlowReturn
-  Capture (UINT timeout_ms = 0, bool * got = nullptr)
+  Capture (bool * got = nullptr)
   {
     if (got)
       *got = false;
@@ -292,48 +290,29 @@ public:
     DXGI_OUTDUPL_FRAME_INFO frame_info;
 
     GST_TRACE ("Capturing");
-    /* a non-blocking poll keeps the stock behaviour of holding the device
-     * lock for the whole call; only a blocking acquire runs unlocked */
-    const bool hold = timeout_ms == 0;
-    if (hold)
-      gst_d3d11_device_lock (device_);
-    ret = GetFrame (&texture, &move_count, &dirty_count, &frame_info, &timeout,
-        timeout_ms);
-    if (ret != GST_FLOW_OK || timeout) {
-      if (hold)
-        gst_d3d11_device_unlock (device_);
+    GstD3D11DeviceLockGuard device_lk (device_);
+    ret = GetFrame (&texture, &move_count, &dirty_count, &frame_info, &timeout);
+    if (ret != GST_FLOW_OK || timeout)
       return ret;
-    }
-
-    gint64 acquired_qpc = gst_lan_qpc_now ();
 
     GST_TRACE ("Getting mouse pointer info");
     ret = GetMouse (&ptr_info_, &frame_info);
     if (ret != GST_FLOW_OK) {
       GST_WARNING ("Couldn't get mouse pointer info");
       dupl_->ReleaseFrame ();
-      if (hold)
-        gst_d3d11_device_unlock (device_);
       return ret;
     }
 
-    gst_d3d11_device_lock (device_);
     ret = ProcessFrame (texture.Get(), shared_texture_.Get(),
         &output_desc_, move_count, dirty_count, &frame_info);
 
     if (ret != GST_FLOW_OK) {
       dupl_->ReleaseFrame ();
-      gst_d3d11_device_unlock (device_);
-      if (hold)
-        gst_d3d11_device_unlock (device_);
       GST_WARNING ("Couldn't process frame");
       return ret;
     }
 
     HRESULT hr = dupl_->ReleaseFrame ();
-    gst_d3d11_device_unlock (device_);
-    if (hold)
-      gst_d3d11_device_unlock (device_);
     if (!gst_d3d11_result (hr, device_)) {
       GST_WARNING ("Couldn't release frame");
       return gst_lan_dxgi_capture_return_from_hr (nullptr, hr, FrameInfoExpectedErrors);
@@ -342,11 +321,6 @@ public:
     if (got)
       *got = true;
     fresh_ = true;
-    /* LastPresentTime is 0 when only the pointer was updated */
-    gint64 present = frame_info.LastPresentTime.QuadPart;
-    content_qpc_ = present ? present :
-        (frame_info.LastMouseUpdateTime.QuadPart ?
-         frame_info.LastMouseUpdateTime.QuadPart : acquired_qpc);
 
     GST_TRACE ("Capture done");
 
@@ -356,10 +330,8 @@ public:
   void
   TakeFreshness (GstLanCaptureInfo * info, bool consume = true)
   {
-    if (info) {
+    if (info)
       info->fresh = fresh_;
-      info->content_qpc = content_qpc_;
-    }
     if (consume)
       fresh_ = false;
   }
@@ -783,14 +755,14 @@ private:
 
   GstFlowReturn
   GetFrame (ID3D11Texture2D ** texture, UINT * move_count, UINT * dirty_count,
-      DXGI_OUTDUPL_FRAME_INFO * frame_info, bool* timeout, UINT timeout_ms)
+      DXGI_OUTDUPL_FRAME_INFO * frame_info, bool* timeout)
   {
     ComPtr<IDXGIResource> resource;
     ComPtr<ID3D11Texture2D> acquired_texture;
     ID3D11Device *device_handle = gst_d3d11_device_get_device_handle (device_);
 
     /* Get new frame */
-    HRESULT hr = dupl_->AcquireNextFrame(timeout_ms, frame_info, &resource);
+    HRESULT hr = dupl_->AcquireNextFrame(0, frame_info, &resource);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
       GST_TRACE ("Timeout");
 
@@ -1460,7 +1432,6 @@ private:
   UINT metadata_buffer_size_;
 
   bool fresh_ = false;
-  gint64 content_qpc_ = 0;
 
   /* vertex buffers */
   BYTE *vertex_buffer_;
@@ -1490,8 +1461,6 @@ struct _GstLanDxgiCapture
   RECT desktop_coordinates;
   gboolean prepared;
   gint64 adapter_luid;
-  gint flushing;
-  HANDLE poll_timer;
 
   CRITICAL_SECTION lock;
 };
@@ -1513,10 +1482,7 @@ gst_lan_dxgi_capture_do_capture (GstLanScreenCapture * capture,
     D3D11_BOX * crop_box, gboolean draw_mouse, GstLanCaptureInfo * info);
 static GstFlowReturn
 gst_lan_dxgi_capture_wait_frame (GstLanScreenCapture * capture,
-    gint64 timeout_us, GstLanCaptureInfo * info);
-static gboolean gst_lan_dxgi_capture_unlock (GstLanScreenCapture * capture);
-static gboolean
-gst_lan_dxgi_capture_unlock_stop (GstLanScreenCapture * capture);
+    gint64 timeout_us, HANDLE cancel, GstLanCaptureInfo * info);
 
 #define gst_lan_dxgi_capture_parent_class parent_class
 G_DEFINE_TYPE (GstLanDxgiCapture, gst_lan_dxgi_capture,
@@ -1552,9 +1518,6 @@ gst_lan_dxgi_capture_class_init (GstLanDxgiCaptureClass * klass)
       GST_DEBUG_FUNCPTR (gst_lan_dxgi_capture_do_capture);
   capture_class->wait_frame =
       GST_DEBUG_FUNCPTR (gst_lan_dxgi_capture_wait_frame);
-  capture_class->unlock = GST_DEBUG_FUNCPTR (gst_lan_dxgi_capture_unlock);
-  capture_class->unlock_stop =
-      GST_DEBUG_FUNCPTR (gst_lan_dxgi_capture_unlock_stop);
 }
 
 static void
@@ -1563,10 +1526,6 @@ gst_lan_dxgi_capture_init (GstLanDxgiCapture * self)
   InitializeCriticalSection (&self->lock);
 
   memset (&self->desktop_coordinates, 0, sizeof (RECT));
-  self->poll_timer = CreateWaitableTimerExW (nullptr, nullptr,
-      0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */ , TIMER_ALL_ACCESS);
-  if (!self->poll_timer)
-    self->poll_timer = CreateWaitableTimerW (nullptr, FALSE, nullptr);
 }
 
 static void
@@ -1724,8 +1683,6 @@ gst_lan_dxgi_capture_finalize (GObject * object)
   GstLanDxgiCapture *self = GST_LAN_DXGI_CAPTURE (object);
 
   DeleteCriticalSection (&self->lock);
-  if (self->poll_timer)
-    CloseHandle (self->poll_timer);
 
   G_OBJECT_CLASS (parent_class)->finalize (object);
 }
@@ -1887,8 +1844,7 @@ gst_lan_dxgi_capture_do_capture (GstLanScreenCapture * capture,
     return GST_LAN_SCREEN_CAPTURE_FLOW_SIZE_CHANGED;
   }
 
-  /* Non-blocking: picks up the newest desktop frame if one is pending.  The
-   * device lock is taken inside Capture() only while the frame is processed */
+  /* Non-blocking: picks up the newest desktop frame if one is pending */
   ret = self->dupl_obj->Capture ();
   if (ret != GST_FLOW_OK) {
     delete self->dupl_obj;
@@ -1927,17 +1883,40 @@ out:
   return ret;
 }
 
+/* GGYC: sources of the same monitor share one capture object but wait on
+ * their own streaming threads. With a shared auto-reset timer they would
+ * re-arm it under each other and take each other's wake-ups. */
+struct PollTimer
+{
+  PollTimer ()
+  {
+    handle = CreateWaitableTimerExW (nullptr, nullptr,
+        0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */ ,
+        TIMER_ALL_ACCESS);
+    if (!handle)
+      handle = CreateWaitableTimerW (nullptr, FALSE, nullptr);
+  }
+
+  ~PollTimer ()
+  {
+    if (handle)
+      CloseHandle (handle);
+  }
+
+  HANDLE handle;
+};
+
 static GstFlowReturn
 gst_lan_dxgi_capture_wait_frame (GstLanScreenCapture * capture,
-    gint64 timeout_us, GstLanCaptureInfo * info)
+    gint64 timeout_us, HANDLE cancel, GstLanCaptureInfo * info)
 {
+  static thread_local PollTimer poll_timer;
   GstLanDxgiCapture *self = GST_LAN_DXGI_CAPTURE (capture);
   const gint64 freq = gst_lan_qpc_freq ();
   const gint64 deadline = gst_lan_qpc_now () + timeout_us * freq / 1000000;
 
   if (info) {
     info->fresh = FALSE;
-    info->content_qpc = 0;
   }
 
   /* Keep low latency while active, back off on a static desktop. Always
@@ -1946,18 +1925,17 @@ gst_lan_dxgi_capture_wait_frame (GstLanScreenCapture * capture,
   for (;;) {
     GstFlowReturn ret = GST_FLOW_OK;
     gint64 remaining_us;
-    UINT slice_ms;
     bool got = false;
 
-    if (g_atomic_int_get (&self->flushing))
+    /* GGYC: same-monitor sources share this object, so the stop request
+     * comes from the caller instead of being stored here */
+    if (cancel && WaitForSingleObject (cancel, 0) == WAIT_OBJECT_0)
       return GST_FLOW_FLUSHING;
 
     /* Poll with AcquireNextFrame(0) under the device lock (like the stock
      * element) at adaptive intervals: a blocking AcquireNextFrame concurrent with
      * other threads' use of the D3D11 device corrupted the heap with PyroWave. */
     remaining_us = (deadline - gst_lan_qpc_now ()) * 1000000 / freq;
-    slice_ms = 0;
-
     {
       GstD3D11CSLockGuard lk (&self->lock);
       if (!self->prepared)
@@ -1968,7 +1946,7 @@ gst_lan_dxgi_capture_wait_frame (GstLanScreenCapture * capture,
         return ret;
       }
 
-      ret = self->dupl_obj->Capture (slice_ms, &got);
+      ret = self->dupl_obj->Capture (&got);
       if (ret != GST_FLOW_OK) {
         delete self->dupl_obj;
         self->dupl_obj = nullptr;
@@ -1993,12 +1971,12 @@ gst_lan_dxgi_capture_wait_frame (GstLanScreenCapture * capture,
     if (remaining_us <= 0)
       return GST_FLOW_OK;
 
-    if (self->poll_timer) {
+    if (poll_timer.handle) {
       LARGE_INTEGER due;
       due.QuadPart = -10 * MIN (remaining_us, poll_us);
       poll_us = MIN (poll_us * 2, 2000);
-      if (SetWaitableTimer (self->poll_timer, &due, 0, nullptr, nullptr, FALSE))
-        WaitForSingleObject (self->poll_timer, 5);
+      if (SetWaitableTimer (poll_timer.handle, &due, 0, nullptr, nullptr, FALSE))
+        WaitForSingleObject (poll_timer.handle, 5);
       else
         Sleep (1);
     } else {
@@ -2007,22 +1985,4 @@ gst_lan_dxgi_capture_wait_frame (GstLanScreenCapture * capture,
   }
 }
 
-static gboolean
-gst_lan_dxgi_capture_unlock (GstLanScreenCapture * capture)
-{
-  GstLanDxgiCapture *self = GST_LAN_DXGI_CAPTURE (capture);
 
-  g_atomic_int_set (&self->flushing, TRUE);
-
-  return TRUE;
-}
-
-static gboolean
-gst_lan_dxgi_capture_unlock_stop (GstLanScreenCapture * capture)
-{
-  GstLanDxgiCapture *self = GST_LAN_DXGI_CAPTURE (capture);
-
-  g_atomic_int_set (&self->flushing, FALSE);
-
-  return TRUE;
-}

@@ -349,7 +349,7 @@ gst_lan_winrt_capture_do_capture_event (GstLanScreenCapture * capture,
     D3D11_BOX * crop_box, gboolean draw_mouse, GstLanCaptureInfo * info);
 static GstFlowReturn
 gst_lan_winrt_capture_wait_frame (GstLanScreenCapture * capture,
-    gint64 timeout_us, GstLanCaptureInfo * info);
+    gint64 timeout_us, HANDLE cancel, GstLanCaptureInfo * info);
 static gpointer
 gst_lan_winrt_capture_thread_func (GstLanWinRTCapture * self);
 
@@ -1306,7 +1306,6 @@ again:
 
   if (info) {
     info->fresh = TRUE;
-    info->content_qpc = 0;
   }
 
   return GST_FLOW_OK;
@@ -1532,7 +1531,6 @@ again:
 
   if (info) {
     info->fresh = self->fresh;
-    info->content_qpc = self->current_qpc;
   }
   self->fresh = FALSE;
 
@@ -1593,7 +1591,8 @@ gst_lan_winrt_capture_on_frame_arrived (GstLanWinRTCapture * self,
 
 static GstFlowReturn
 gst_lan_winrt_capture_wait_frame (GstLanScreenCapture * capture,
-    gint64 timeout_us, GstLanCaptureInfo * info)
+    gint64 timeout_us, HANDLE /* cancel: 每路一个对象，沿用 unlock() */,
+    GstLanCaptureInfo * info)
 {
   GstLanWinRTCapture *self = GST_LAN_WINRT_CAPTURE (capture);
   const gint64 freq = gst_lan_qpc_freq ();
@@ -1601,7 +1600,6 @@ gst_lan_winrt_capture_wait_frame (GstLanScreenCapture * capture,
 
   if (info) {
     info->fresh = FALSE;
-    info->content_qpc = 0;
   }
 
   if (!self->event_mode)
@@ -1622,7 +1620,6 @@ gst_lan_winrt_capture_wait_frame (GstLanScreenCapture * capture,
     if (*self->pending_frame) {
       if (info) {
         info->fresh = TRUE;
-        info->content_qpc = self->pending_qpc;
       }
       return GST_FLOW_OK;
     }

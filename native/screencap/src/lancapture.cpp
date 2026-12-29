@@ -139,7 +139,7 @@ gst_lan_screen_capture_do_capture (GstLanScreenCapture * capture,
 
 GstFlowReturn
 gst_lan_screen_capture_wait_frame (GstLanScreenCapture * capture,
-    gint64 timeout_us, GstLanCaptureInfo * info)
+    gint64 timeout_us, HANDLE cancel, GstLanCaptureInfo * info)
 {
   GstLanScreenCaptureClass *klass;
 
@@ -149,12 +149,11 @@ gst_lan_screen_capture_wait_frame (GstLanScreenCapture * capture,
   if (!klass->wait_frame) {
     if (info) {
       info->fresh = FALSE;
-      info->content_qpc = 0;
     }
     return GST_FLOW_OK;
   }
 
-  return klass->wait_frame (capture, timeout_us, info);
+  return klass->wait_frame (capture, timeout_us, cancel, info);
 }
 
 gint64

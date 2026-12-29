@@ -33,7 +33,7 @@ struct Placement {
 
 /// video 已扣掉标题栏和播放器黑边。源屏幕不是 16:9 时，视频内部还有采集端加的黑边。
 fn placement(video: (f64, f64, f64, f64), point: RemoteCursorPosition, shape: &CursorShape) -> Option<Placement> {
-    if point.x >= point.source_width || point.y >= point.source_height || !shape.is_valid() {
+    if point.x >= point.source_width || point.y >= point.source_height {
         return None;
     }
     let (x, y, width, height) = video;

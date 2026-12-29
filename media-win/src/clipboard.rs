@@ -19,7 +19,6 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -61,6 +60,7 @@ const WM_APP_STOP: u32 = WM_APP + 41;
 
 const TIMER_DEBOUNCE: usize = 1;
 const TIMER_DESKTOP: usize = 2;
+const TIMER_WRITE: usize = 3;
 
 const DEBOUNCE_MS: u32 = 40;
 const DESKTOP_CHECK_MS: u32 = 250;
@@ -181,7 +181,8 @@ impl Drop for ClipboardGuard {
     }
 }
 
-unsafe fn set_global_bytes(format: u32, bytes: &[u8]) -> bool {
+/// 调用时剪贴板已经由本线程打开。
+pub(crate) unsafe fn set_global_bytes(format: u32, bytes: &[u8]) -> bool {
     unsafe {
         let hmem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
         if hmem.is_null() {
@@ -396,7 +397,7 @@ impl ClipboardOs for Win32ClipboardOs {
     }
 }
 
-// ---------- 图像编解码（纯 Rust，后台线程执行，绝不持剪贴板锁） ----------
+// ---------- 图像编解码（纯 Rust，在剪贴板线程上执行，绝不持剪贴板锁） ----------
 
 fn channel_shift_and_scale(mask: u32) -> Option<(u32, u32)> {
     if mask == 0 {
@@ -558,6 +559,15 @@ pub(crate) fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// 把自上而下、每像素 `N` 字节的图按自底向上写进 32 位的 `dst`。
+fn flip_to_bgra<const N: usize>(dst: &mut [u8], src: &[u8], width: usize, bgra: impl Fn([u8; N]) -> [u8; 4]) {
+    for (dst_row, src_row) in dst.chunks_exact_mut(width * 4).rev().zip(src.chunks_exact(width * N)) {
+        for (out, pixel) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src_row.as_chunks::<N>().0) {
+            *out = bgra(*pixel);
+        }
+    }
+}
+
 /// 将 PNG 无损解码为 32-bit 自底向上 BGRA `CF_DIB`（先校验头尺寸与解码预算）。
 pub(crate) fn png_to_dib(png_bytes: &[u8]) -> Result<Vec<u8>> {
     if png_bytes.len() > MAX_CLIPBOARD_IMAGE_WIRE_BYTES {
@@ -594,63 +604,12 @@ pub(crate) fn png_to_dib(png_bytes: &[u8]) -> Result<Vec<u8>> {
     dib[14..16].copy_from_slice(&32u16.to_le_bytes());
     dib[20..24].copy_from_slice(&(rgba_size as u32).to_le_bytes());
 
-    let px_base = 40;
-    let w = width as usize;
-    let h = height as usize;
+    let (pixels, w) = (&mut dib[40..], width as usize);
     match frame_info.color_type {
-        png::ColorType::Rgba => {
-            for y in 0..h {
-                let dst_y = h - 1 - y;
-                for x in 0..w {
-                    let s = &src[(y * w + x) * 4..(y * w + x) * 4 + 4];
-                    let d = &mut dib[px_base + (dst_y * w + x) * 4..px_base + (dst_y * w + x) * 4 + 4];
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = s[3];
-                }
-            }
-        }
-        png::ColorType::Rgb => {
-            for y in 0..h {
-                let dst_y = h - 1 - y;
-                for x in 0..w {
-                    let s = &src[(y * w + x) * 3..(y * w + x) * 3 + 3];
-                    let d = &mut dib[px_base + (dst_y * w + x) * 4..px_base + (dst_y * w + x) * 4 + 4];
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = 255;
-                }
-            }
-        }
-        png::ColorType::Grayscale => {
-            for y in 0..h {
-                let dst_y = h - 1 - y;
-                for x in 0..w {
-                    let v = src[y * w + x];
-                    let d = &mut dib[px_base + (dst_y * w + x) * 4..px_base + (dst_y * w + x) * 4 + 4];
-                    d[0] = v;
-                    d[1] = v;
-                    d[2] = v;
-                    d[3] = 255;
-                }
-            }
-        }
-        png::ColorType::GrayscaleAlpha => {
-            for y in 0..h {
-                let dst_y = h - 1 - y;
-                for x in 0..w {
-                    let v = src[(y * w + x) * 2];
-                    let a = src[(y * w + x) * 2 + 1];
-                    let d = &mut dib[px_base + (dst_y * w + x) * 4..px_base + (dst_y * w + x) * 4 + 4];
-                    d[0] = v;
-                    d[1] = v;
-                    d[2] = v;
-                    d[3] = a;
-                }
-            }
-        }
+        png::ColorType::Rgba => flip_to_bgra(pixels, src, w, |[r, g, b, a]| [b, g, r, a]),
+        png::ColorType::Rgb => flip_to_bgra(pixels, src, w, |[r, g, b]| [b, g, r, 255]),
+        png::ColorType::Grayscale => flip_to_bgra(pixels, src, w, |[v]| [v, v, v, 255]),
+        png::ColorType::GrayscaleAlpha => flip_to_bgra(pixels, src, w, |[v, a]| [v, v, v, a]),
         other => bail!("不支持的 PNG 颜色类型: {other:?}"),
     }
     Ok(dib)
@@ -904,6 +863,8 @@ pub(crate) struct ControllerClipboardCore {
     last_blurred: Option<LastBlur>,
     sessions: HashMap<u64, ControllerSessionEntry>,
     synced: SyncedContent,
+    /// 剪贴板被占用、占位还没写进去的会话，和当时的剪贴板序号
+    unwritten: Option<(u64, u32)>,
 }
 
 impl ControllerClipboardCore {
@@ -916,6 +877,7 @@ impl ControllerClipboardCore {
             last_blurred: None,
             sessions: HashMap::new(),
             synced: SyncedContent::default(),
+            unwritten: None,
         }
     }
 
@@ -1000,6 +962,21 @@ impl ControllerClipboardCore {
         Some(offer)
     }
 
+    /// 回给等着的会话线程；读得太慢、对方不再等时改从事件通道补发。
+    fn reply_initial_offer(
+        &mut self,
+        session_id: u64,
+        os: &dyn ClipboardOs,
+        reply: std::sync::mpsc::Sender<Option<(u64, Vec<ClipboardFormat>, Option<String>)>>,
+    ) {
+        let offer = self.initial_offer(session_id, os);
+        if let Err(std::sync::mpsc::SendError(Some((seq, formats, content_hash)))) = reply.send(offer)
+            && let Some(entry) = self.sessions.get(&session_id)
+        {
+            let _ = entry.tx.try_send(ClientClipboardEvent::LocalOffer { seq, formats, content_hash });
+        }
+    }
+
     pub fn on_remote_offer(
         &mut self,
         session_id: u64,
@@ -1008,10 +985,10 @@ impl ControllerClipboardCore {
         content_hash: Option<String>,
         os: &mut dyn ClipboardOs,
         now: Instant,
-    ) {
-        let Some(entry) = self.sessions.get_mut(&session_id) else { return };
+    ) -> bool {
+        let Some(entry) = self.sessions.get_mut(&session_id) else { return true };
         if !entry.active || formats.is_empty() {
-            return;
+            return true;
         }
         entry.pending_remote_offer = Some(PendingRemoteOffer { seq, formats, content_hash });
         if self.focused_session.is_none()
@@ -1021,16 +998,20 @@ impl ControllerClipboardCore {
             && blur.os_seq == os.sequence_number()
         {
             let at = blur.at;
-            self.publish_pending(session_id, os, now);
+            let written = self.publish_pending(session_id, os, now);
+            self.unwritten = (!written).then(|| (session_id, os.sequence_number()));
             self.last_blurred = Some(LastBlur { session_id, at, os_seq: os.sequence_number() });
+            return written;
         }
+        true
     }
 
-    fn publish_pending(&mut self, session_id: u64, os: &mut dyn ClipboardOs, now: Instant) {
-        let Some(entry) = self.sessions.get_mut(&session_id) else { return };
-        let Some(offer) = entry.pending_remote_offer.take() else { return };
+    /// 返回 `false` 表示剪贴板正被占用，条目留着。
+    fn publish_pending(&mut self, session_id: u64, os: &mut dyn ClipboardOs, now: Instant) -> bool {
+        let Some(entry) = self.sessions.get_mut(&session_id) else { return true };
+        let Some(offer) = entry.pending_remote_offer.take() else { return true };
         if !entry.active {
-            return;
+            return true;
         }
         match self.synced.write_placeholder(os, &offer.formats, offer.content_hash.as_deref(), now) {
             Some(true) => {
@@ -1042,23 +1023,30 @@ impl ControllerClipboardCore {
                 };
             }
             Some(false) => {}
-            None => entry.pending_remote_offer = Some(offer),
+            None => {
+                entry.pending_remote_offer = Some(offer);
+                return false;
+            }
         }
+        true
     }
 
-    pub fn on_remote_cancel(&mut self, session_id: u64, seq: u64) {
-        if let Some(entry) = self.sessions.get_mut(&session_id)
-            && entry.pending_remote_offer.as_ref().is_some_and(|o| o.seq == seq)
-        {
-            entry.pending_remote_offer = None;
+    /// 上次剪贴板被占用没写成，再写一次。返回 `false` 表示还被占着。
+    pub fn retry_publish(&mut self, os: &mut dyn ClipboardOs, now: Instant) -> bool {
+        let Some((session_id, os_seq)) = self.unwritten else { return true };
+        // 切回了那个会话，或本机已经有了新内容：不再补写
+        if self.focused_session != Some(session_id) && os.sequence_number() == os_seq {
+            if !self.publish_pending(session_id, os, now) {
+                return false;
+            }
+            if let Some(blur) = &mut self.last_blurred
+                && blur.session_id == session_id
+            {
+                blur.os_seq = os.sequence_number();
+            }
         }
-        if matches!(
-            &self.origin,
-            LocalOrigin::Remote { session_id: s, remote_seq, .. }
-            if *s == session_id && *remote_seq == seq
-        ) {
-            self.origin = LocalOrigin::None;
-        }
+        self.unwritten = None;
+        true
     }
 
     /// 焦点切入会话窗口：仅当本机当前是用户主动复制的新内容（非来自任何远端会话）才推 `Offer`。
@@ -1080,13 +1068,15 @@ impl ControllerClipboardCore {
         }
     }
 
-    /// 焦点离开会话窗口（非打开菜单）：若该会话有待发布的远端最新条目，此刻写入延迟呈现占位。
-    pub fn on_focus_lost(&mut self, session_id: u64, os: &mut dyn ClipboardOs, now: Instant) {
+    /// 焦点离开会话窗口：若该会话有待发布的远端最新条目，此刻写入延迟呈现占位。
+    pub fn on_focus_lost(&mut self, session_id: u64, os: &mut dyn ClipboardOs, now: Instant) -> bool {
         if self.focused_session == Some(session_id) {
             self.focused_session = None;
         }
-        self.publish_pending(session_id, os, now);
+        let written = self.publish_pending(session_id, os, now);
+        self.unwritten = (!written).then(|| (session_id, os.sequence_number()));
         self.last_blurred = Some(LastBlur { session_id, at: now, os_seq: os.sequence_number() });
+        written
     }
 
     /// 占位被其他程序的新内容替换。自己换占位时的回调在窗口过程里就被忽略，不会到这里。
@@ -1240,6 +1230,8 @@ pub(crate) struct HostClipboardCore {
     last_seen_os_seq: u32,
     tx: mpsc::Sender<HostClipboardEvent>,
     synced: SyncedContent,
+    /// 剪贴板被占用、还没写进去的远端条目，和当时的剪贴板序号
+    unwritten: Option<(u64, Vec<ClipboardFormat>, Option<String>, u32)>,
 }
 
 impl HostClipboardCore {
@@ -1252,6 +1244,7 @@ impl HostClipboardCore {
             last_seen_os_seq: initial_os_seq,
             tx,
             synced: SyncedContent::default(),
+            unwritten: None,
         }
     }
 
@@ -1278,13 +1271,30 @@ impl HostClipboardCore {
         content_hash: Option<String>,
         os: &mut dyn ClipboardOs,
         now: Instant,
-    ) {
-        if !self.enabled || !self.desktop_available || formats.is_empty() {
-            return;
+    ) -> bool {
+        if formats.is_empty() {
+            return true;
         }
-        if self.synced.write_placeholder(os, &formats, content_hash.as_deref(), now) == Some(true) {
-            self.origin = HostOrigin::Remote { remote_seq: seq, formats, filled: Vec::new() };
+        self.unwritten = Some((seq, formats, content_hash, os.sequence_number()));
+        self.write_remote_offer(os, now)
+    }
+
+    /// 写入还没写成的远端条目。返回 `false` 表示剪贴板被占用，需要稍后再试。
+    pub fn write_remote_offer(&mut self, os: &mut dyn ClipboardOs, now: Instant) -> bool {
+        let Some((seq, formats, hash, os_seq)) = self.unwritten.take() else { return true };
+        // 同步停了，或本机在此期间复制了新内容：不再写
+        if !self.enabled || !self.desktop_available || os.sequence_number() != os_seq {
+            return true;
         }
+        match self.synced.write_placeholder(os, &formats, hash.as_deref(), now) {
+            Some(true) => self.origin = HostOrigin::Remote { remote_seq: seq, formats, filled: Vec::new() },
+            Some(false) => {}
+            None => {
+                self.unwritten = Some((seq, formats, hash, os_seq));
+                return false;
+            }
+        }
+        true
     }
 
     /// 占位被其他程序的新内容替换。自己换占位时的回调在窗口过程里就被忽略，不会到这里。
@@ -1396,8 +1406,11 @@ impl HostClipboardCore {
 // ---------- Win32 STA 消息窗口：主控端单例中枢 ----------
 
 enum CtrlThreadCmd {
+    Register { session_id: u64, tx: mpsc::Sender<ClientClipboardEvent> },
     FocusGained { session_id: u64 },
     FocusLost { session_id: u64 },
+    SetSyncActive { session_id: u64, active: bool },
+    Unregister { session_id: u64 },
     RemoteOffer { session_id: u64, seq: u64, formats: Vec<ClipboardFormat>, content_hash: Option<String> },
     CompleteFetch {
         session_id: u64,
@@ -1439,39 +1452,70 @@ impl BusyRetry {
     }
 }
 
-struct CtrlWorkerState {
-    os: Win32ClipboardOs,
-    core: Arc<Mutex<ControllerClipboardCore>>,
-    rx: std::sync::mpsc::Receiver<CtrlThreadCmd>,
-    busy: BusyRetry,
+/// 占位没写成时定个时间再写；写成了就清掉重试次数。
+fn schedule_write(hwnd: HWND, busy: &mut BusyRetry, written: bool) {
+    if let Some(delay) = busy.retry_after(written) {
+        unsafe { SetTimer(hwnd, TIMER_WRITE, delay, None) };
+    }
 }
 
-impl CtrlWorkerState {
-    fn core(&self) -> std::sync::MutexGuard<'_, ControllerClipboardCore> {
-        self.core.lock().unwrap_or_else(|e| e.into_inner())
+struct CtrlWorkerState {
+    os: Win32ClipboardOs,
+    core: ControllerClipboardCore,
+    rx: std::sync::mpsc::Receiver<CtrlThreadCmd>,
+    busy: BusyRetry,
+    busy_write: BusyRetry,
+}
+
+impl ClipboardWorker for CtrlWorkerState {
+    fn retries(&mut self) -> (&mut BusyRetry, &mut BusyRetry) {
+        (&mut self.busy, &mut self.busy_write)
+    }
+
+    fn on_destroy_clipboard(&mut self) {
+        self.core.on_destroy_clipboard();
+    }
+
+    fn on_clipboard_updated(&mut self) -> bool {
+        self.core.on_clipboard_updated(&self.os, Instant::now())
+    }
+
+    fn write_pending(&mut self) -> bool {
+        self.core.retry_publish(&mut self.os, Instant::now())
+    }
+
+    fn on_render_format(&mut self, format: ClipboardFormat) {
+        self.core.on_render_format(format);
     }
 
     /// 执行一条排队的命令，队列为空时返回 `false`。
     fn run_next(&mut self) -> bool {
         let Ok(cmd) = self.rx.try_recv() else { return false };
         let now = Instant::now();
-        let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-        let os = &mut self.os;
+        let (core, os) = (&mut self.core, &mut self.os);
+        let mut written = true;
         match cmd {
+            CtrlThreadCmd::Register { session_id, tx } => core.register(session_id, tx),
             CtrlThreadCmd::FocusGained { session_id } => core.on_focus_gained(session_id),
-            CtrlThreadCmd::FocusLost { session_id } => core.on_focus_lost(session_id, os, now),
+            CtrlThreadCmd::SetSyncActive { session_id, active } => core.set_sync_active(session_id, active),
+            CtrlThreadCmd::Unregister { session_id } => core.unregister(session_id),
+            CtrlThreadCmd::FocusLost { session_id } => written = core.on_focus_lost(session_id, os, now),
             CtrlThreadCmd::RemoteOffer { session_id, seq, formats, content_hash } => {
-                core.on_remote_offer(session_id, seq, formats, content_hash, os, now);
+                written = core.on_remote_offer(session_id, seq, formats, content_hash, os, now);
             }
             CtrlThreadCmd::CompleteFetch { session_id, seq, payload, hash, reply } => {
                 let _ = reply.send(core.complete_remote_fetch(session_id, seq, payload, hash, os, now));
             }
             CtrlThreadCmd::InitialOffer { session_id, reply } => {
-                let _ = reply.send(core.initial_offer(session_id, os));
+                core.reply_initial_offer(session_id, os, reply);
             }
             CtrlThreadCmd::ReadLocal { session_id, seq, format, reply } => {
                 let _ = reply.send(core.read_local(session_id, seq, format, os));
             }
+        }
+        if !written {
+            self.busy_write = BusyRetry::default();
+            schedule_write(self.os.hwnd, &mut self.busy_write, false);
         }
         true
     }
@@ -1516,63 +1560,142 @@ fn format_from_wm_render(wparam: WPARAM) -> Option<ClipboardFormat> {
     }
 }
 
-unsafe extern "system" fn ctrl_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+/// 两端剪贴板线程的状态在共同消息上要做的事。
+trait ClipboardWorker {
+    /// 查看变化、补写占位各自的重试次数。
+    fn retries(&mut self) -> (&mut BusyRetry, &mut BusyRetry);
+    fn on_destroy_clipboard(&mut self);
+    /// 返回 `false` 表示剪贴板被占用，需要稍后再查。
+    fn on_clipboard_updated(&mut self) -> bool;
+    /// 返回 `false` 表示剪贴板被占用，需要稍后再写。
+    fn write_pending(&mut self) -> bool;
+    fn on_render_format(&mut self, format: ClipboardFormat);
+    /// 执行一条排队的命令，队列为空时返回 `false`。
+    fn run_next(&mut self) -> bool;
+}
+
+/// 两端窗口过程的公共部分。返回 `None` 的消息由调用方继续处理。
+fn worker_message<S: ClipboardWorker>(
+    state: &'static std::thread::LocalKey<std::cell::RefCell<Option<S>>>,
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+) -> Option<LRESULT> {
     match msg {
         WM_CLIPBOARDUPDATE => {
-            with_state(&CTRL_STATE, |st| st.busy = BusyRetry::default());
+            with_state(state, |st| *st.retries().0 = BusyRetry::default());
             unsafe { SetTimer(hwnd, TIMER_DEBOUNCE, DEBOUNCE_MS, None) };
-            return 0;
         }
         WM_DESTROYCLIPBOARD => {
-            with_state(&CTRL_STATE, |st| st.core().on_destroy_clipboard());
-            return 0;
+            with_state(state, S::on_destroy_clipboard);
         }
         WM_TIMER if wparam == TIMER_DEBOUNCE => {
             unsafe { KillTimer(hwnd, TIMER_DEBOUNCE) };
-            let retry = with_state(&CTRL_STATE, |st| {
-                let done = st.core().on_clipboard_updated(&st.os, Instant::now());
-                st.busy.retry_after(done)
+            let retry = with_state(state, |st| {
+                let done = st.on_clipboard_updated();
+                st.retries().0.retry_after(done)
             });
             if let Some(delay) = retry.flatten() {
                 unsafe { SetTimer(hwnd, TIMER_DEBOUNCE, delay, None) };
             }
-            return 0;
+        }
+        WM_TIMER if wparam == TIMER_WRITE => {
+            unsafe { KillTimer(hwnd, TIMER_WRITE) };
+            with_state(state, |st| {
+                let written = st.write_pending();
+                schedule_write(hwnd, st.retries().1, written);
+            });
         }
         WM_RENDERFORMAT => {
             if let Some(fmt) = format_from_wm_render(wparam) {
-                with_state(&CTRL_STATE, |st| st.core().on_render_format(fmt));
+                with_state(state, |st| st.on_render_format(fmt));
             }
-            return 0;
         }
-        WM_RENDERALLFORMATS => {
-            // 退出时绝不发起网络请求
-            return 0;
-        }
-        WM_APP_RUN_CMD => {
-            while with_state(&CTRL_STATE, CtrlWorkerState::run_next) == Some(true) {}
-            return 0;
-        }
-        WM_APP_STOP => {
-            unsafe {
-                RemoveClipboardFormatListener(hwnd);
-                DestroyWindow(hwnd);
-            }
-            return 0;
-        }
-        WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
-            return 0;
-        }
-        _ => {}
+        // 退出时绝不发起网络请求
+        WM_RENDERALLFORMATS => {}
+        WM_APP_RUN_CMD => while with_state(state, S::run_next) == Some(true) {},
+        WM_DESTROY => unsafe { PostQuitMessage(0) },
+        _ => return None,
     }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    Some(0)
+}
+
+/// 建一个接收剪贴板变化通知的消息窗口。
+unsafe fn create_listener_window(class: &str, wnd_proc: WNDPROC) -> Option<HWND> {
+    unsafe {
+        let hinstance = GetModuleHandleW(null());
+        let cls = wide(class);
+        let wc = WNDCLASSW {
+            lpfnWndProc: wnd_proc,
+            hInstance: hinstance,
+            lpszClassName: cls.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            wide("").as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            hinstance,
+            null(),
+        );
+        if hwnd.is_null() {
+            return None;
+        }
+        if AddClipboardFormatListener(hwnd) == 0 {
+            DestroyWindow(hwnd);
+            return None;
+        }
+        Some(hwnd)
+    }
+}
+
+unsafe fn run_message_loop() {
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+unsafe extern "system" fn ctrl_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    worker_message(&CTRL_STATE, hwnd, msg, wparam)
+        .unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
 }
 
 pub struct ControllerClipboardHub {
     hwnd: HWND,
     next_session_id: AtomicU64,
-    core: Arc<Mutex<ControllerClipboardCore>>,
     cmd_tx: std::sync::mpsc::Sender<CtrlThreadCmd>,
+}
+
+/// 没有剪贴板线程的中枢，以及取出排着的命令的函数，测试用。
+#[cfg(test)]
+pub(crate) fn detached_hub() -> (&'static ControllerClipboardHub, impl Fn() -> Vec<&'static str>) {
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+    let hub = Box::leak(Box::new(ControllerClipboardHub { hwnd: null_mut(), next_session_id: AtomicU64::new(1), cmd_tx }));
+    let queued = move || {
+        let name = |cmd| match cmd {
+            CtrlThreadCmd::Register { .. } => "register",
+            CtrlThreadCmd::SetSyncActive { active: true, .. } => "active",
+            CtrlThreadCmd::SetSyncActive { active: false, .. } => "inactive",
+            CtrlThreadCmd::Unregister { .. } => "unregister",
+            CtrlThreadCmd::FocusGained { .. } => "focus gained",
+            CtrlThreadCmd::FocusLost { .. } => "focus lost",
+            _ => "other",
+        };
+        cmd_rx.try_iter().map(name).collect()
+    };
+    (hub, queued)
 }
 
 unsafe impl Send for ControllerClipboardHub {}
@@ -1585,66 +1708,33 @@ impl ControllerClipboardHub {
     }
 
     fn spawn() -> Option<Self> {
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Option<(usize, Arc<Mutex<ControllerClipboardCore>>)>>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Option<usize>>();
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("ggyc-clip-client".into())
             .spawn(move || unsafe {
-                let hinstance = GetModuleHandleW(null());
-                let cls = wide("GgycClientClipboardWnd");
-                let wc = WNDCLASSW {
-                    lpfnWndProc: Some(ctrl_wnd_proc),
-                    hInstance: hinstance,
-                    lpszClassName: cls.as_ptr(),
-                    ..std::mem::zeroed()
+                let Some(hwnd) = create_listener_window("GgycClientClipboardWnd", Some(ctrl_wnd_proc)) else {
+                    let _ = ready_tx.send(None);
+                    return;
                 };
-                RegisterClassW(&wc);
-                let hwnd = CreateWindowExW(
-                    0,
-                    cls.as_ptr(),
-                    wide("").as_ptr(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    HWND_MESSAGE,
-                    null_mut(),
-                    hinstance,
-                    null(),
-                );
-                if hwnd.is_null() {
-                    let _ = ready_tx.send(None);
-                    return;
-                }
-                if AddClipboardFormatListener(hwnd) == 0 {
-                    DestroyWindow(hwnd);
-                    let _ = ready_tx.send(None);
-                    return;
-                }
-                let core = Arc::new(Mutex::new(ControllerClipboardCore::new(GetClipboardSequenceNumber())));
                 CTRL_STATE.with(|cell| {
                     *cell.borrow_mut() = Some(CtrlWorkerState {
                         os: Win32ClipboardOs { hwnd },
-                        core: core.clone(),
+                        core: ControllerClipboardCore::new(GetClipboardSequenceNumber()),
                         rx: cmd_rx,
                         busy: BusyRetry::default(),
+                        busy_write: BusyRetry::default(),
                     });
                 });
-                let _ = ready_tx.send(Some((hwnd as usize, core)));
-                let mut msg: MSG = std::mem::zeroed();
-                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
+                let _ = ready_tx.send(Some(hwnd as usize));
+                run_message_loop();
                 CTRL_STATE.with(|cell| { cell.borrow_mut().take(); });
             })
             .ok()?;
-        let (hwnd, core) = ready_rx.recv().ok()??;
+        let hwnd = ready_rx.recv().ok()??;
         Some(Self {
             hwnd: hwnd as HWND,
             next_session_id: AtomicU64::new(1),
-            core,
             cmd_tx,
         })
     }
@@ -1659,7 +1749,7 @@ impl ControllerClipboardHub {
     pub fn register_session(&'static self) -> (WinClientClipboardControl, Box<dyn ClientClipboardSession>) {
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         let (ev_tx, ev_rx) = mpsc::channel(32);
-        self.core.lock().unwrap_or_else(|e| e.into_inner()).register(session_id, ev_tx);
+        let _ = self.post_cmd(CtrlThreadCmd::Register { session_id, tx: ev_tx });
         let ctrl = WinClientClipboardControl { hub: self, session_id };
         let session = Box::new(WinClientClipboardSession {
             hub: self,
@@ -1686,11 +1776,11 @@ impl WinClientClipboardControl {
     }
 
     pub fn revoke(&self) {
-        self.hub.core.lock().unwrap_or_else(|e| e.into_inner()).set_sync_active(self.session_id, false);
+        let _ = self.hub.post_cmd(CtrlThreadCmd::SetSyncActive { session_id: self.session_id, active: false });
     }
 
     pub fn unregister(&self) {
-        self.hub.core.lock().unwrap_or_else(|e| e.into_inner()).unregister(self.session_id);
+        let _ = self.hub.post_cmd(CtrlThreadCmd::Unregister { session_id: self.session_id });
     }
 }
 
@@ -1722,10 +1812,6 @@ impl ClientClipboardSession for WinClientClipboardSession {
         });
     }
 
-    fn on_remote_cancel(&self, seq: u64) {
-        self.hub.core.lock().unwrap_or_else(|e| e.into_inner()).on_remote_cancel(self.session_id, seq);
-    }
-
     fn complete_remote_fetch(&self, seq: u64, payload: ClipboardPayload, content_hash: String) -> bool {
         let (tx, rx) = std::sync::mpsc::channel();
         if !self.hub.post_cmd(CtrlThreadCmd::CompleteFetch {
@@ -1755,7 +1841,7 @@ impl ClientClipboardSession for WinClientClipboardSession {
     }
 
     fn set_sync_active(&self, active: bool) {
-        self.hub.core.lock().unwrap_or_else(|e| e.into_inner()).set_sync_active(self.session_id, active);
+        let _ = self.hub.post_cmd(CtrlThreadCmd::SetSyncActive { session_id: self.session_id, active });
     }
 }
 
@@ -1792,10 +1878,30 @@ struct HostWorkerState {
     rx: std::sync::mpsc::Receiver<HostThreadCmd>,
     desktop_ok: Arc<AtomicBool>,
     busy: BusyRetry,
+    busy_write: BusyRetry,
 }
 
-impl HostWorkerState {
-    /// 执行一条排队的命令，队列为空时返回 `false`。
+impl ClipboardWorker for HostWorkerState {
+    fn retries(&mut self) -> (&mut BusyRetry, &mut BusyRetry) {
+        (&mut self.busy, &mut self.busy_write)
+    }
+
+    fn on_destroy_clipboard(&mut self) {
+        self.core.on_destroy_clipboard();
+    }
+
+    fn on_clipboard_updated(&mut self) -> bool {
+        self.core.on_clipboard_updated(&self.os, Instant::now())
+    }
+
+    fn write_pending(&mut self) -> bool {
+        self.core.write_remote_offer(&mut self.os, Instant::now())
+    }
+
+    fn on_render_format(&mut self, format: ClipboardFormat) {
+        self.core.on_render_format(format);
+    }
+
     fn run_next(&mut self) -> bool {
         let Ok(cmd) = self.rx.try_recv() else { return false };
         let now = Instant::now();
@@ -1803,7 +1909,10 @@ impl HostWorkerState {
         match cmd {
             HostThreadCmd::SetEnabled(on) => core.set_enabled(on, os),
             HostThreadCmd::SetRemoteOffer { seq, formats, content_hash } => {
-                core.set_remote_offer(seq, formats, content_hash, os, now);
+                if !core.set_remote_offer(seq, formats, content_hash, os, now) {
+                    self.busy_write = BusyRetry::default();
+                    schedule_write(os.hwnd, &mut self.busy_write, false);
+                }
             }
             HostThreadCmd::CompleteFetch { seq, payload, hash, reply } => {
                 let _ = reply.send(core.complete_remote_fetch(seq, payload, hash, os, now));
@@ -1817,27 +1926,10 @@ impl HostWorkerState {
 }
 
 unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(result) = worker_message(&HOST_STATE, hwnd, msg, wparam) {
+        return result;
+    }
     match msg {
-        WM_CLIPBOARDUPDATE => {
-            with_state(&HOST_STATE, |st| st.busy = BusyRetry::default());
-            unsafe { SetTimer(hwnd, TIMER_DEBOUNCE, DEBOUNCE_MS, None) };
-            return 0;
-        }
-        WM_DESTROYCLIPBOARD => {
-            with_state(&HOST_STATE, |st| st.core.on_destroy_clipboard());
-            return 0;
-        }
-        WM_TIMER if wparam == TIMER_DEBOUNCE => {
-            unsafe { KillTimer(hwnd, TIMER_DEBOUNCE) };
-            let retry = with_state(&HOST_STATE, |st| {
-                let done = st.core.on_clipboard_updated(&st.os, Instant::now());
-                st.busy.retry_after(done)
-            });
-            if let Some(delay) = retry.flatten() {
-                unsafe { SetTimer(hwnd, TIMER_DEBOUNCE, delay, None) };
-            }
-            return 0;
-        }
         WM_TIMER if wparam == TIMER_DESKTOP => {
             let avail = desktop_available();
             with_state(&HOST_STATE, |st| {
@@ -1846,27 +1938,12 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             });
             return 0;
         }
-        WM_RENDERFORMAT => {
-            if let Some(fmt) = format_from_wm_render(wparam) {
-                with_state(&HOST_STATE, |st| st.core.on_render_format(fmt));
-            }
-            return 0;
-        }
-        WM_RENDERALLFORMATS => return 0,
-        WM_APP_RUN_CMD => {
-            while with_state(&HOST_STATE, HostWorkerState::run_next) == Some(true) {}
-            return 0;
-        }
         WM_APP_STOP => {
             unsafe {
                 KillTimer(hwnd, TIMER_DESKTOP);
                 RemoveClipboardFormatListener(hwnd);
                 DestroyWindow(hwnd);
             }
-            return 0;
-        }
-        WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
             return 0;
         }
         _ => {}
@@ -1879,7 +1956,6 @@ pub struct WinHostClipboardSession {
     desktop_ok: Arc<AtomicBool>,
     cmd_tx: std::sync::mpsc::Sender<HostThreadCmd>,
     events_rx: Mutex<Option<mpsc::Receiver<HostClipboardEvent>>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl WinHostClipboardSession {
@@ -1890,41 +1966,13 @@ impl WinHostClipboardSession {
         let desktop_ok = Arc::new(AtomicBool::new(desktop_available()));
         let desk_flag = desktop_ok.clone();
 
-        let thread = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("ggyc-clip-host".into())
             .spawn(move || unsafe {
-                let hinstance = GetModuleHandleW(null());
-                let cls = wide("GgycHostClipboardWnd");
-                let wc = WNDCLASSW {
-                    lpfnWndProc: Some(host_wnd_proc),
-                    hInstance: hinstance,
-                    lpszClassName: cls.as_ptr(),
-                    ..std::mem::zeroed()
+                let Some(hwnd) = create_listener_window("GgycHostClipboardWnd", Some(host_wnd_proc)) else {
+                    let _ = ready_tx.send(None);
+                    return;
                 };
-                RegisterClassW(&wc);
-                let hwnd = CreateWindowExW(
-                    0,
-                    cls.as_ptr(),
-                    wide("").as_ptr(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    HWND_MESSAGE,
-                    null_mut(),
-                    hinstance,
-                    null(),
-                );
-                if hwnd.is_null() {
-                    let _ = ready_tx.send(None);
-                    return;
-                }
-                if AddClipboardFormatListener(hwnd) == 0 {
-                    DestroyWindow(hwnd);
-                    let _ = ready_tx.send(None);
-                    return;
-                }
                 SetTimer(hwnd, TIMER_DESKTOP, DESKTOP_CHECK_MS, None);
                 let initial_desktop = desktop_available();
                 desk_flag.store(initial_desktop, Ordering::Release);
@@ -1935,14 +1983,11 @@ impl WinHostClipboardSession {
                         rx: cmd_rx,
                         desktop_ok: desk_flag,
                         busy: BusyRetry::default(),
+                        busy_write: BusyRetry::default(),
                     });
                 });
                 let _ = ready_tx.send(Some(hwnd as usize));
-                let mut msg: MSG = std::mem::zeroed();
-                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
+                run_message_loop();
                 HOST_STATE.with(|cell| { cell.borrow_mut().take(); });
             })
             .ok()?;
@@ -1953,7 +1998,6 @@ impl WinHostClipboardSession {
             desktop_ok,
             cmd_tx,
             events_rx: Mutex::new(Some(ev_rx)),
-            thread: Mutex::new(Some(thread)),
         }))
     }
 
@@ -1970,10 +2014,8 @@ impl Drop for WinHostClipboardSession {
     fn drop(&mut self) {
         let hwnd = self.hwnd.swap(0, Ordering::AcqRel) as HWND;
         if !hwnd.is_null() {
+            // 不等线程退出：这里在异步线程上，它可能正忙着打开剪贴板或转换图片
             unsafe { PostMessageW(hwnd, WM_APP_STOP, 0, 0) };
-        }
-        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = handle.join();
         }
     }
 }
@@ -2026,6 +2068,8 @@ mod tests {
         image: Option<Vec<u8>>,
         /// 当前占位是不是引擎自己写的
         owned: bool,
+        /// 被别的程序占着，打不开
+        busy: bool,
         /// 每次写入真实内容时是否允许记入历史
         recorded: Vec<bool>,
         placeholder_writes: Vec<Vec<ClipboardFormat>>,
@@ -2039,6 +2083,7 @@ mod tests {
                 text: None,
                 image: None,
                 owned: false,
+                busy: false,
                 recorded: Vec::new(),
                 placeholder_writes: Vec::new(),
             }
@@ -2055,7 +2100,7 @@ mod tests {
 
     impl ClipboardOs for FakeOs {
         fn sequence_number(&self) -> u32 { self.seq }
-        fn inspect_formats(&self) -> Option<FormatFlags> { Some(self.flags) }
+        fn inspect_formats(&self) -> Option<FormatFlags> { (!self.busy).then_some(self.flags) }
         fn read_text_utf8(&self) -> Result<String, (ClipboardErrorCode, String)> {
             self.text.clone().ok_or_else(|| (ClipboardErrorCode::Stale, "empty".into()))
         }
@@ -2273,6 +2318,110 @@ mod tests {
         core.register(1, tx);
         core.set_sync_active(1, true);
         (core, rx)
+    }
+
+    #[test]
+    fn busy_clipboard_does_not_lose_the_hosts_offer() {
+        let mut os = FakeOs::new();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut core = HostClipboardCore::new(os.seq, true, tx);
+        core.set_enabled(true, &os);
+        let now = Instant::now();
+        os.busy = true;
+        assert!(!core.set_remote_offer(1, vec![ClipboardFormat::Text], None, &mut os, now));
+        assert!(!core.write_remote_offer(&mut os, now));
+        os.busy = false;
+        assert!(core.write_remote_offer(&mut os, now));
+        assert_eq!(os.placeholder_writes.len(), 1);
+        assert!(matches!(core.origin, HostOrigin::Remote { remote_seq: 1, .. }));
+
+        // 占着剪贴板的程序写了新内容：旧条目不能盖上去
+        os.busy = true;
+        assert!(!core.set_remote_offer(2, vec![ClipboardFormat::Text], None, &mut os, now));
+        os.busy = false;
+        os.user_copy_text("newer");
+        assert!(core.write_remote_offer(&mut os, now));
+        assert_eq!(os.placeholder_writes.len(), 1);
+    }
+
+    #[test]
+    fn busy_clipboard_does_not_lose_the_controllers_offer() {
+        let mut os = FakeOs::new();
+        let (mut core, _rx) = controller(&os);
+        let now = Instant::now();
+        let text = || vec![ClipboardFormat::Text];
+        core.on_focus_gained(1);
+        core.on_remote_offer(1, 1, text(), None, &mut os, now);
+        os.busy = true;
+        assert!(!core.on_focus_lost(1, &mut os, now));
+        assert!(!core.retry_publish(&mut os, now));
+        os.busy = false;
+        assert!(core.retry_publish(&mut os, now));
+        assert_eq!(os.placeholder_writes.len(), 1);
+
+        // 晚到的通知撞上占用，也要补写
+        os.busy = true;
+        assert!(!core.on_remote_offer(1, 2, text(), None, &mut os, now));
+        os.busy = false;
+        assert!(core.retry_publish(&mut os, now));
+        assert_eq!(os.placeholder_writes.len(), 2);
+
+        // 已经切回会话窗口就不写了
+        core.on_focus_gained(1);
+        core.on_remote_offer(1, 3, text(), None, &mut os, now);
+        os.busy = true;
+        assert!(!core.on_focus_lost(1, &mut os, now));
+        core.on_focus_gained(1);
+        os.busy = false;
+        assert!(core.retry_publish(&mut os, now));
+        assert_eq!(os.placeholder_writes.len(), 2);
+    }
+
+    #[test]
+    fn initial_offer_read_too_slowly_is_sent_as_an_event() {
+        let mut os = FakeOs::new();
+        os.user_copy_text("copied before connecting");
+        let (mut core, mut rx) = controller(&os);
+        let (reply, waiting) = std::sync::mpsc::channel();
+        drop(waiting);
+        core.reply_initial_offer(1, &os, reply);
+        assert!(matches!(rx.try_recv(), Ok(ClientClipboardEvent::LocalOffer { seq: 1, .. })));
+    }
+
+    /// 剪贴板线程正忙着转换大图时，打开会话、切换控制和结束会话都只是排队，不能跟着卡住。
+    #[test]
+    fn switching_control_does_not_wait_for_the_clipboard_thread() {
+        let (hub, queued) = detached_hub();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (ctrl, session) = hub.register_session();
+            session.set_sync_active(true);
+            ctrl.revoke();
+            ctrl.unregister();
+            let _ = done.send(());
+        });
+        finished.recv_timeout(Duration::from_secs(2)).expect("在等剪贴板线程");
+        assert_eq!(queued(), ["register", "active", "inactive", "unregister"]);
+    }
+
+    /// PNG 的四种颜色类型都要转成自底向上的 BGRA。
+    #[test]
+    fn png_color_types_become_bottom_up_bgra() {
+        use png::ColorType::{Grayscale, GrayscaleAlpha, Rgb, Rgba};
+        // 1×2 的图：上面一个像素、下面一个像素
+        for (color, data, top, bottom) in [
+            (Rgba, &[1u8, 2, 3, 4, 5, 6, 7, 8][..], [3u8, 2, 1, 4], [7u8, 6, 5, 8]),
+            (Rgb, &[1, 2, 3, 5, 6, 7], [3, 2, 1, 255], [7, 6, 5, 255]),
+            (Grayscale, &[1, 5], [1, 1, 1, 255], [5, 5, 5, 255]),
+            (GrayscaleAlpha, &[1, 4, 5, 8], [1, 1, 1, 4], [5, 5, 5, 8]),
+        ] {
+            let mut file = Vec::new();
+            let mut encoder = png::Encoder::new(&mut file, 1, 2);
+            encoder.set_color(color);
+            encoder.write_header().unwrap().write_image_data(data).unwrap();
+            let dib = png_to_dib(&file).unwrap();
+            assert_eq!(dib[40..], [bottom, top].concat(), "{color:?}");
+        }
     }
 
     #[test]

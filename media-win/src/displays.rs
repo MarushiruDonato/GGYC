@@ -78,7 +78,6 @@ pub fn monitor_handle(index: i32) -> Option<u64> {
     collect_raw().get(idx).map(|m| m.handle as u64)
 }
 
-/// 枚举当前连接的显示器（`index` 从 0 开始；实际采集传 `-1` 可跟随系统主屏）。
 /// 显示器在虚拟桌面里的矩形 (left, top, right, bottom)，顺序与 [`enumerate_monitors`] 的序号一致。
 pub fn monitor_rects() -> Vec<(i32, i32, i32, i32)> {
     collect_raw()
@@ -87,6 +86,7 @@ pub fn monitor_rects() -> Vec<(i32, i32, i32, i32)> {
         .collect()
 }
 
+/// 枚举当前连接的显示器（`index` 从 0 开始；实际采集传 `-1` 可跟随系统主屏）。
 pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     collect_raw()
         .into_iter()

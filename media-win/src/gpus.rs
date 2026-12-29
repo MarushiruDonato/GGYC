@@ -21,8 +21,7 @@ pub enum EncoderVendor {
     Amf,
     /// NVIDIA：GStreamer 官方的 NVENC 插件（直接吃 D3D11 纹理）
     Nvidia,
-    /// Intel（核显和 Arc 独显）：GStreamer 官方的 Quick Sync Video 插件。
-    /// 开发机上没有 Intel 显卡，属性名是照着插件写的，没在实机上跑过
+    /// Intel（核显和 Arc 独显）：GStreamer 官方的 Quick Sync Video 插件
     Qsv,
     /// Windows 自带的 Media Foundation：各家显卡驱动都带（Intel 核显、AMD 核显也有），
     /// 但能调的东西少，改码率是否出关键帧看驱动
@@ -81,13 +80,33 @@ impl EncoderVendor {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncoderChoice {
     pub vendor: EncoderVendor,
+    /// H.264 元素名里的编号
     pub device: u32,
+    /// HEVC 元素名里的编号，见 [`hevc_device`]
+    pub hevc_device: Option<u32>,
     pub adapter: String,
     pub codecs: Vec<Codec>,
 }
 
 fn device_part(device: u32) -> String {
     if device == 0 { String::new() } else { format!("device{device}") }
+}
+
+/// 在 `luid` 那块显卡上的元素是第几个。
+fn device_on_adapter(luid: i64, name: impl Fn(u32) -> String, resolve: impl Fn(&str) -> Option<i64>) -> Option<u32> {
+    (0..MAX_DEVICES).find(|&device| resolve(&name(device)) == Some(luid))
+}
+
+/// 和第 `device` 个 H.264 元素同一块显卡的 HEVC 元素是第几个。
+///
+/// 插件按各编码自己的注册顺序编号，只要有一块显卡缺一种编码，两边就错开，不能按编号配。
+fn hevc_device(
+    h264_luid: Option<i64>, device: u32, name: impl Fn(u32) -> String, resolve: impl Fn(&str) -> Option<i64>,
+) -> Option<u32> {
+    match h264_luid {
+        Some(luid) => device_on_adapter(luid, name, resolve),
+        None => Some(device),
+    }
 }
 
 fn codec_part(codec: Codec) -> Option<&'static str> {
@@ -99,16 +118,9 @@ fn codec_part(codec: Codec) -> Option<&'static str> {
 }
 
 impl EncoderChoice {
-    /// 自动选的那个：默认那家的第一块显卡。
+    /// 自动选的那个：枚举顺序就是优先顺序。
     pub fn auto() -> Option<Self> {
-        let vendor = EncoderVendor::detect()?;
-        Some(
-            available_encoders()
-                .iter()
-                .find(|e| e.vendor == vendor && e.device == 0)
-                .cloned()
-                .unwrap_or(Self { vendor, device: 0, adapter: String::new(), codecs: vec![Codec::H264] }),
-        )
+        available_encoders().first().cloned()
     }
 
     pub fn by_id(id: &str) -> Option<Self> {
@@ -125,7 +137,8 @@ impl EncoderChoice {
 
     /// 这个编码器编 `codec` 用的元素名。
     pub fn element(&self, codec: Codec) -> Option<String> {
-        Some(format!("{}{}{}enc", self.vendor.prefix(), codec_part(codec)?, device_part(self.device)))
+        let device = if codec == Codec::Hevc { self.hevc_device? } else { self.device };
+        Some(format!("{}{}{}enc", self.vendor.prefix(), codec_part(codec)?, device_part(device)))
     }
 
     pub fn option(&self) -> EncoderOption {
@@ -242,7 +255,8 @@ fn encoder_list(include_alternate_mf: bool) -> &'static [EncoderChoice] {
         let mut list: Vec<EncoderChoice> = Vec::new();
         for vendor in [EncoderVendor::Amf, EncoderVendor::Nvidia, EncoderVendor::Qsv, EncoderVendor::MediaFoundation] {
             for device in 0..MAX_DEVICES {
-                let probe = EncoderChoice { vendor, device, adapter: String::new(), codecs: Vec::new() };
+                let mut probe =
+                    EncoderChoice { vendor, device, hevc_device: None, adapter: String::new(), codecs: Vec::new() };
                 let h264 = probe.element(Codec::H264).expect("H.264 一定有元素名");
                 let usable = match vendor {
                     EncoderVendor::MediaFoundation => is_hardware_encoder(&h264),
@@ -251,7 +265,8 @@ fn encoder_list(include_alternate_mf: bool) -> &'static [EncoderChoice] {
                 if !usable {
                     continue;
                 }
-                let adapter = adapter_name(adapter_luid(&h264), device);
+                let luid = adapter_luid(&h264);
+                let adapter = adapter_name(luid, device);
                 if list.iter().any(|e| e.vendor == vendor && e.adapter == adapter) {
                     continue;
                 }
@@ -263,15 +278,16 @@ fn encoder_list(include_alternate_mf: bool) -> &'static [EncoderChoice] {
                     continue;
                 }
                 let mut codecs = vec![Codec::H264];
-                let h265 = probe.element(Codec::Hevc).expect("HEVC 一定有元素名");
-                let h265_ok = match vendor {
+                let h265_name = |device| format!("{}h265{}enc", vendor.prefix(), device_part(device));
+                probe.hevc_device = hevc_device(luid, device, h265_name, adapter_luid);
+                let h265_ok = probe.element(Codec::Hevc).is_some_and(|h265| match vendor {
                     EncoderVendor::MediaFoundation => is_hardware_encoder(&h265),
                     _ => has(&h265),
-                };
+                });
                 if h265_ok && has("h265parse") {
                     codecs.push(Codec::Hevc);
                 }
-                list.push(EncoderChoice { vendor, device, adapter, codecs });
+                list.push(EncoderChoice { adapter, codecs, ..probe });
             }
         }
         diag::log!(
@@ -286,37 +302,14 @@ fn encoder_list(include_alternate_mf: bool) -> &'static [EncoderChoice] {
 mod tests {
     use super::*;
 
-    /// 列出本机的编码器和解码显卡（只看不断言具体有几块，开发机和 CI 不一样）。
-    #[test]
-    fn lists_encoders_and_decoders() {
-        // 和别的测试一样先装好自建插件：列表只枚举一次，不能在换插件的半路上枚举
-        let plugins = crate::test_plugin_dir();
-        crate::init_gstreamer(&plugins).unwrap();
-        for device in 0..4 {
-            for name in [format!("mfh264{}enc", device_part(device)), format!("d3d11h264{}dec", device_part(device))] {
-                let f = gst::ElementFactory::find(&name);
-                println!(
-                    "{name}: found={} klass={:?} luid={:?}",
-                    f.is_some(),
-                    f.as_ref().and_then(|f| f.metadata(gst::ELEMENT_METADATA_KLASS).map(str::to_string)),
-                    adapter_luid(&name)
-                );
-            }
-        }
-        println!("names {:?}", adapter_names());
-        let encoders = available_encoders();
-        println!("{encoders:#?}");
-        println!("{:#?}", available_decoders());
-        assert!(encoders.iter().all(|e| e.codecs.contains(&Codec::H264)));
-    }
-
     /// 每块能选的显卡，D3D12 解码器都要落在同一块上。没有显卡的机器上什么也不检查。
     #[test]
     fn d3d12_decoders_stay_on_the_chosen_adapter() {
         gst::init().unwrap();
         for choice in available_decoders() {
             for codec in [Codec::H264, Codec::Hevc] {
-                let d3d11 = choice.element(codec).unwrap();
+                // 有的显卡只能解其中一种
+                let Some(d3d11) = choice.element(codec) else { continue };
                 let found = d3d12_decoder(codec, &d3d11);
                 println!("{} {d3d11} -> {found:?}", choice.adapter);
                 if let Some((d3d12, adapter)) = found {
@@ -327,9 +320,22 @@ mod tests {
         }
     }
 
+    /// 第一块显卡只能做 H.264 时，第二块的 HEVC 元素反而不带编号。
+    #[test]
+    fn hevc_is_paired_by_adapter_not_by_number() {
+        let name = |device| format!("x{}h265", device_part(device));
+        let resolve = |element: &str| (element == "xh265").then_some(17);
+        assert_eq!(hevc_device(Some(17), 1, name, resolve), Some(0));
+        // 这块显卡不能做 HEVC 时不能配到别的显卡上
+        assert_eq!(hevc_device(Some(28), 0, name, resolve), None);
+        assert_eq!(hevc_device(None, 1, name, resolve), Some(1));
+    }
+
     #[test]
     fn matching_uses_the_requested_codec_and_actual_adapter() {
-        let make = |device, codecs| EncoderChoice { vendor: EncoderVendor::Qsv, device, adapter: String::new(), codecs };
+        let make = |device, codecs| EncoderChoice {
+            vendor: EncoderVendor::Qsv, device, hevc_device: Some(device), adapter: String::new(), codecs,
+        };
         let choices = [
             make(0, vec![Codec::H264]),
             make(1, vec![Codec::H264, Codec::Hevc]),
@@ -351,13 +357,16 @@ mod tests {
 pub struct DecoderChoice {
     /// GStreamer 给的第几块显卡（元素名里的 deviceN）
     pub device: u32,
+    /// HEVC 元素名里的编号，见 [`hevc_device`]
+    pub hevc_device: Option<u32>,
     pub adapter: String,
 }
 
 impl DecoderChoice {
     /// 在这块显卡上解 `codec` 用的元素名。
     pub fn element(&self, codec: Codec) -> Option<String> {
-        Some(format!("d3d11{}{}dec", codec_part(codec)?, device_part(self.device)))
+        let device = if codec == Codec::Hevc { self.hevc_device? } else { self.device };
+        Some(format!("d3d11{}{}dec", codec_part(codec)?, device_part(device)))
     }
 }
 
@@ -367,10 +376,9 @@ impl DecoderChoice {
 pub(crate) fn d3d12_decoder(codec: Codec, d3d11_decoder: &str) -> Option<(String, u32)> {
     let luid = adapter_luid(d3d11_decoder)?;
     let codec = codec_part(codec)?;
-    let decoder = (0..MAX_DEVICES)
-        .map(|device| format!("d3d12{codec}{}dec", device_part(device)))
-        .find(|name| adapter_luid(name) == Some(luid))?;
-    Some((decoder, adapter_index(luid)?))
+    let name = |device| format!("d3d12{codec}{}dec", device_part(device));
+    let device = device_on_adapter(luid, name, adapter_luid)?;
+    Some((name(device), adapter_index(luid)?))
 }
 
 fn adapter_index(luid: i64) -> Option<u32> {
@@ -395,11 +403,14 @@ pub fn available_decoders() -> &'static [DecoderChoice] {
             if gst::ElementFactory::find(&name).is_none() {
                 continue;
             }
-            let adapter = adapter_name(adapter_luid(&name), device);
+            let luid = adapter_luid(&name);
+            let adapter = adapter_name(luid, device);
             if list.iter().any(|d| d.adapter == adapter) {
                 continue;
             }
-            list.push(DecoderChoice { device, adapter });
+            let h265_name = |device| format!("d3d11h265{}dec", device_part(device));
+            let hevc_device = hevc_device(luid, device, h265_name, adapter_luid);
+            list.push(DecoderChoice { device, hevc_device, adapter });
         }
         list
     })

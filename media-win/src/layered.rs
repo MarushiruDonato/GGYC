@@ -1,7 +1,7 @@
 //! 会话窗口上的浮层（顶部工具条、状态角标）的绘制。
 //!
 //! 分两步：
-//! 1. [`render_content`]：把文字、按钮这些“内容”按 3 倍大小分别画在黑底和白底上，缩小后由两次结果
+//! 1. [`render_content`]：把文字、按钮这些“内容”按 2 倍大小分别画在黑底和白底上，缩小后由两次结果
 //!    算出每个像素的颜色和不透明度。这样内容本身（字、按钮）是实的，只有底板按需要透明。
 //! 2. [`compose`]：把内容叠到半透明底板上，按圆角轮廓抗锯齿（可在后台线程做）；
 //!    [`Composed::apply`] 在窗口线程上用 `UpdateLayeredWindow` 贴到分层窗口上。
@@ -87,13 +87,6 @@ pub struct Content {
     alpha: Vec<f32>,
 }
 
-/// 内容下面垫什么。
-#[derive(Clone, Copy)]
-pub enum Backdrop {
-    /// 纯色底板，`alpha` 是底板的不透明度。
-    Tint { rgb: (u8, u8, u8), alpha: f32 },
-}
-
 /// 圆角矩形在像素中心 (px, py) 处的覆盖率（0..1），边缘做 1 像素宽的抗锯齿。
 fn rounded_coverage(px: f32, py: f32, w: f32, h: f32, r: f32) -> f32 {
     let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
@@ -157,7 +150,7 @@ pub fn render_content<R>(
     }
 }
 
-/// 3×3 平均缩小，返回 0..1 的 RGB。
+/// 每 `SS × SS` 个像素平均成一个，返回 0..1 的 RGB。
 fn downsample(src: &[u8], w: i32, h: i32) -> Vec<[f32; 3]> {
     let bw = (w * SS) as usize;
     let area = (SS * SS) as f32 * 255.0;
@@ -237,14 +230,14 @@ impl Composed {
     }
 }
 
-/// 把内容叠到底板上，按圆角轮廓（`radius` 逻辑像素）抗锯齿，得到可以贴到分层窗口上的一帧。
+/// 把内容叠到纯色底板（`rgb`，不透明度 `alpha`）上，按圆角轮廓（`radius` 逻辑像素）抗锯齿，得到可以贴到分层窗口上的一帧。
 /// 可以在任何线程上调用。
 pub fn compose(
     content: &Content,
     scale: f32,
     radius: f32,
-    backdrop: Backdrop,
-    border: Option<((u8, u8, u8), f32)>,
+    rgb: (u8, u8, u8),
+    alpha: f32,
 ) -> Option<Composed> {
     let (w, h) = (content.w, content.h);
     if w <= 0 || h <= 0 {
@@ -269,22 +262,10 @@ pub fn compose(
                         continue;
                     }
                     // 底板（预乘）
-                    let Backdrop::Tint { rgb, alpha } = backdrop;
-                    let mut back = [unit(rgb.0) * alpha, unit(rgb.1) * alpha, unit(rgb.2) * alpha];
-                    let mut back_a = alpha;
-                    // 内侧描边：外轮廓和缩进 1 像素的轮廓之差
-                    if let Some((rgb, ba)) = border {
-                        let inner = rounded_coverage(fx - 1.0, fy - 1.0, w as f32 - 2.0, h as f32 - 2.0, (r_phys - 1.0).max(0.0));
-                        let edge = (cov - inner).clamp(0.0, 1.0) * ba;
-                        let bc = [unit(rgb.0), unit(rgb.1), unit(rgb.2)];
-                        for c in 0..3 {
-                            back[c] = bc[c] * edge + back[c] * (1.0 - edge);
-                        }
-                        back_a = edge + back_a * (1.0 - edge);
-                    }
+                    let back = [unit(rgb.0) * alpha, unit(rgb.1) * alpha, unit(rgb.2) * alpha];
                     // 内容叠在底板上
                     let (ca, cc) = (content.alpha[i], content.color[i]);
-                    let a = (ca + back_a * (1.0 - ca)) * cov;
+                    let a = (ca + alpha * (1.0 - ca)) * cov;
                     let px = [
                         (cc[0] + back[0] * (1.0 - ca)) * cov,
                         (cc[1] + back[1] * (1.0 - ca)) * cov,

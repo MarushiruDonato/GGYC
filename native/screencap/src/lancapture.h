@@ -56,9 +56,6 @@ typedef struct
 {
   /* TRUE if new desktop content was acquired since the previous copy */
   gboolean fresh;
-  /* QPC ticks at which the content was presented (DXGI LastPresentTime /
-   * LastMouseUpdateTime) or composited (WGC SystemRelativeTime); 0 = unknown */
-  gint64 content_qpc;
 } GstLanCaptureInfo;
 
 struct _GstLanScreenCapture
@@ -94,9 +91,12 @@ struct _GstLanScreenCaptureClass
 
   /* lan-stream addition (event mode): block up to timeout_us until the
    * desktop produced new content.  Never holds the D3D11 device lock while
-   * blocking. info->fresh tells whether new content was acquired. */
+   * blocking. info->fresh tells whether new content was acquired.
+   * GGYC: cancel is the caller's own unlock() event.  A backend object shared
+   * by several sources must stop waiting on that, not on a flag of its own. */
   GstFlowReturn (*wait_frame)      (GstLanScreenCapture * capture,
                                     gint64 timeout_us,
+                                    HANDLE cancel,
                                     GstLanCaptureInfo * info);
 };
 
@@ -126,6 +126,7 @@ GstFlowReturn   gst_lan_screen_capture_do_capture  (GstLanScreenCapture * captur
 
 GstFlowReturn   gst_lan_screen_capture_wait_frame  (GstLanScreenCapture * capture,
                                                       gint64 timeout_us,
+                                                      HANDLE cancel,
                                                       GstLanCaptureInfo * info);
 
 /* QueryPerformanceCounter helpers */
