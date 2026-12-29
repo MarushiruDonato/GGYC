@@ -53,6 +53,24 @@ class ModelsTest {
         assertEquals(1440, requested.applyEdits(shown, shown.copy(follow = false)).height)
     }
 
+    @Test fun reconnectingUsesTheQualityChosenDuringTheLastSession() {
+        val stored = mutableMapOf("id" to Preset(height = 1080))
+        val presets = DevicePresets(stored::get, stored::set)
+        assertEquals(1080, presets["id"]?.height)
+        // 会话里改画质直接写存储，不经过界面
+        stored["id"] = Preset(height = 1440)
+        assertEquals(1440, presets["id"]?.height)
+        presets.save("id", Preset(height = 720))
+        assertEquals(Preset(height = 720), stored["id"])
+        assertEquals(720, presets["id"]?.height)
+    }
+
+    @Test fun lastLinkSavedByAnOlderVersionStillReads() {
+        val old = JSONObject("""{"route":"局域网","rtt":2.5,"rounds":0,"height":1080,"fps":60}""")
+        assertEquals(LastLink("局域网", 2.5, 0), LastLink.parse(old))
+        assertEquals(LastLink("直连", null, 3), LastLink.parse(LastLink("直连", null, 3).toJson()))
+    }
+
     @Test fun automaticResolutionIsOnUnlessTurnedOff() {
         assertTrue(Preset.parse(obj("height" to 1080)).autoResolution)
         val off = Preset(height = 2160, autoResolution = false)

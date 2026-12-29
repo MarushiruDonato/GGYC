@@ -23,6 +23,23 @@ internal const val IME_OPTIONS = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo
     EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or EditorInfo.IME_ACTION_NONE
 internal const val MAX_INPUT_LENGTH = 1024
 
+/** 原生端一次最多收 [MAX_INPUT_LENGTH] 个输入事件，超过的整段发不出去。换行、制表、退格要按下和抬起两个。 */
+internal fun inputTooLong(text: String): Boolean {
+    var events = 0
+    var previous = ' '
+    for (c in text) {
+        events += when {
+            c == '\n' && previous == '\r' -> 0
+            c == '\n' || c == '\r' || c == '\t' || c == '\b' -> 2
+            // 代理对的后一半和前一半是同一个字
+            c.isLowSurrogate() -> 0
+            else -> 1
+        }
+        previous = c
+    }
+    return text.length > MAX_INPUT_LENGTH || events > MAX_INPUT_LENGTH
+}
+
 // 豆包等输入法会根据光标前可删的字数决定是否连发退格。电脑端没有回传文本，
 // 因此空闲时只向输入法提供一小段零宽占位。占位不进入组词、预览或发送缓冲区。
 private val BACKSPACE_CONTEXT = "\u200B".repeat(8)
@@ -262,7 +279,7 @@ private class RemoteConnection(
         if (finishing && (router.hasModifiers || router.textSender == null)) return false
         when {
             value.isEmpty() -> return true
-            value.length > MAX_INPUT_LENGTH -> view.context.toast("这段文字太长，请分段输入")
+            inputTooLong(value) -> view.context.toast("这段文字太长，请分段输入")
             router.type(value) -> return true
             router.textSender == null -> view.context.toast("请更新电脑端 GG远程 以使用手机输入法输入中文")
             router.hasModifiers -> view.context.toast("请先释放组合键，再输入文字")

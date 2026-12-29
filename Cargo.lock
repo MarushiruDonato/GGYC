@@ -1106,10 +1106,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "codec-pyrowave"
-version = "0.2.0"
-
-[[package]]
 name = "codespan-reporting"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2404,6 +2400,7 @@ dependencies = [
  "bytes",
  "file-session",
  "file-transfer",
+ "iroh",
  "jni 0.22.4",
  "ndk-context",
  "parking_lot",

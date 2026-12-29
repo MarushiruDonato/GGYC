@@ -31,9 +31,6 @@ internal object Storage {
         if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
         else context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
 
-    /** 旧系统没有权限时连下载目录也写不了。 */
-    fun canSave(context: Context) = settingsPage || canBrowse(context)
-
     fun accessSettings(context: Context): List<Intent> = if (Build.VERSION.SDK_INT < 30) emptyList() else listOf(
         Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.fromParts("package", context.packageName, null)),
         Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),

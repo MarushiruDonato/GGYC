@@ -97,7 +97,7 @@ impl Events {
         let queue = &mut state.pending;
         if matches!(
             event["kind"].as_str(),
-            Some("hud" | "progress" | "cursor" | "visible" | "probe" | "presence")
+            Some("hud" | "progress" | "cursor" | "visible" | "probe" | "presence" | "starved")
         ) {
             queue.retain(|e| e["kind"] != event["kind"]);
         }
@@ -241,29 +241,48 @@ impl Core {
             jobs.insert(id, job.clone());
         }
         let network = self.network.clone();
-        self.runtime.spawn(async move {
-            let result = network.run(&job, task);
-            tokio::pin!(result);
-            let result = tokio::select! {
-                // 已取消时不再推进任务。
-                biased;
-                _ = job.cancel.cancelled() => {
-                    // 让已开流会话有机会按顺序发 ReleaseAll、StopStream，未连通的任务直接丢弃。
-                    if job.media.as_ref().is_some_and(|m| m.started()) {
-                        let _ = tokio::time::timeout(Duration::from_millis(500), &mut result).await;
-                    }
-                    return;
-                }
-                result = &mut result => result,
-            };
-            if let Some(media) = &job.media {
-                media.stop();
-            }
-            job.events.send(match result {
-                Ok(value) => json!({"kind":"done","result":value}),
-                Err(error) => json!({"kind":"error","message":format!("{error:#}")}),
-            });
-        });
+        let run = job.clone();
+        self.runtime.spawn(finish(job, async move { network.run(&run, task).await }));
         Ok(())
     }
+}
+
+/// 任务崩溃时走不到 [`finish`] 的末尾，界面靠这里拿到结果。
+struct Crashed(Arc<Job>);
+
+impl Drop for Crashed {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        if let Some(media) = &self.0.media {
+            media.stop();
+        }
+        self.0.events.send(json!({"kind":"error","message":"内部错误，任务已中止"}));
+    }
+}
+
+/// 跑完任务，把结果交给界面。
+async fn finish(job: Arc<Job>, result: impl Future<Output = Result<Value>>) {
+    let _crashed = Crashed(job.clone());
+    tokio::pin!(result);
+    let result = tokio::select! {
+        // 已取消时不再推进任务。
+        biased;
+        _ = job.cancel.cancelled() => {
+            // 让已开流会话有机会按顺序发 ReleaseAll、StopStream，未连通的任务直接丢弃。
+            if job.media.as_ref().is_some_and(|m| m.started()) {
+                let _ = tokio::time::timeout(Duration::from_millis(500), &mut result).await;
+            }
+            return;
+        }
+        result = &mut result => result,
+    };
+    if let Some(media) = &job.media {
+        media.stop();
+    }
+    job.events.send(match result {
+        Ok(value) => json!({"kind":"done","result":value}),
+        Err(error) => json!({"kind":"error","message":format!("{error:#}")}),
+    });
 }

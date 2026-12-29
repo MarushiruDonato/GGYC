@@ -451,6 +451,10 @@ impl VideoSink for AndroidSink {
         Ok(())
     }
 
+    fn network_starved(&mut self) {
+        self.events.send(json!({"kind":"starved"}));
+    }
+
     fn push_encoded(&mut self, frame: &CompletedFrame) -> Result<()> {
         self.push_encoded_at(frame, None)
     }
@@ -529,10 +533,9 @@ impl VideoSink for AndroidSink {
     fn update_hud(&mut self, h: &HudSnapshot) {
         self.events.send(json!({"kind":"hud","label":h.profile_label,"profile":h.active_profile,"follow":h.follow_host_resolution,
             "monitors":h.monitors,"monitor":h.active_monitor,"route":h.route_kind.label(),"codecs":h.available_codecs,
-            "fps":h.fps,"rx":h.rx_mbps,"kbps":h.encoder_kbps,"limited":h.bandwidth_limited,"time":h.elapsed_secs,
+            "fps":h.fps,"rx":h.rx_mbps,"limited":h.bandwidth_limited,"time":h.elapsed_secs,
             "rtt":h.rtt_ms,"history":h.rtt_history,"loss":h.net_loss_pct,"finalLoss":h.final_loss_pct,
             "capture":h.capture_ms,"encode":h.encode_ms,"decode":h.decode_ms,"endToEnd":h.capture_to_decode_ms,
-            "playout":h.playout_ms,"offset":h.audio_offset_ms,"audio":h.audio_enabled,"latency":h.latency_mode,
             "sim":h.network_sim.link_label(),"limit":h.network_sim.limit_kbps}));
     }
 }
@@ -663,6 +666,18 @@ mod tests {
         sink.push_encoded(&frame(true))?;
         assert_eq!(media.take(false, Duration::ZERO).unwrap().meta[3], 1);
         Ok(())
+    }
+
+    /// 弱网时数据在到却凑不齐画面，界面要知道，好把等首帧的时限重新算。
+    #[test]
+    fn a_starved_link_is_reported_to_the_interface() {
+        let (_media, mut sink) = sink();
+        let events = sink.events.clone();
+        while events.next().is_some() {}
+        sink.network_starved();
+        sink.network_starved();
+        assert_eq!(events.next(), Some(json!({"kind":"starved"})));
+        assert_eq!(events.queue.lock().pending.len(), 0, "每 500 毫秒一次，只留最新的");
     }
 
     #[test]

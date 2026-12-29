@@ -28,6 +28,26 @@ internal data class ProbeState(
     val running: Boolean = true, val interrupted: Boolean = false,
 )
 
+/** 界面读各设备记住的画质。会话中改画质直接写存储（见 SessionController.change），这里不能另存一份。 */
+internal class DevicePresets(private val read: (String) -> Preset?, private val write: (String, Preset) -> Unit) {
+    /** 只用来让读过它的界面在存储变化后重画。 */
+    private var version by mutableIntStateOf(0)
+
+    operator fun get(id: String): Preset? {
+        version
+        return read(id)
+    }
+
+    fun save(id: String, value: Preset) {
+        write(id, value)
+        reload()
+    }
+
+    fun reload() {
+        version++
+    }
+}
+
 internal class MainModel(app: Application) : AndroidViewModel(app) {
     val ggyc = app as GgycApp
     private val prefs = ggyc.prefs
@@ -71,7 +91,9 @@ internal class MainModel(app: Application) : AndroidViewModel(app) {
         private set
     var rename by mutableStateOf<Device?>(null)
     var unpair by mutableStateOf<Device?>(null)
-    private val presets = mutableStateMapOf<String, Preset>()
+    private val presets = DevicePresets(prefs::preset, prefs::savePreset)
+    /** 分屏时会话和这里同时显示着，会话里改了画质要马上重画，否则接着改别的会把它盖回去。 */
+    private val unwatchPresets = prefs.watchPresets(presets::reload)
     private val links = mutableStateMapOf<String, LastLink>()
     private var pairing: Job? = null
     private var pairTimeout: Job? = null
@@ -83,6 +105,10 @@ internal class MainModel(app: Application) : AndroidViewModel(app) {
     private var generation = -1
 
     init { initialize() }
+
+    override fun onCleared() {
+        unwatchPresets()
+    }
 
     fun initialize() {
         initError = ""
@@ -99,10 +125,9 @@ internal class MainModel(app: Application) : AndroidViewModel(app) {
         devices = info.optJSONArray("devices").objects().map {
             Device(it.getString("id"), it.getString("name"), Platform.fromWire(it.text("platform")), it.optBoolean("files"))
         }
-        presets.clear()
+        presets.reload()
         links.clear()
         devices.forEach { d ->
-            prefs.preset(d.id)?.let { presets[d.id] = it }
             prefs.lastLink(d.id)?.let { links[d.id] = it }
         }
         if (devices.none { it.id == selected }) selected = null
@@ -264,13 +289,10 @@ internal class MainModel(app: Application) : AndroidViewModel(app) {
         ggyc.session.updateGestures(value)
     }
 
-    fun preset(id: String?) = presets[id] ?: settings.preset
+    fun preset(id: String?) = id?.let { presets[it] } ?: settings.preset
     fun link(id: String) = links[id]
 
-    fun savePreset(id: String, value: Preset) {
-        prefs.savePreset(id, value)
-        presets[id] = value
-    }
+    fun savePreset(id: String, value: Preset) = presets.save(id, value)
 
     fun changeName(device: Device, name: String) {
         if (device.id == selfId) save(settings.copy(name = name))

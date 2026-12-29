@@ -71,12 +71,10 @@ impl VideoPipelineFactory for TestHost {
         tx: tokio::sync::mpsc::Sender<PipelineEvent>,
     ) -> Result<Box<dyn VideoPipeline>> {
         tokio::spawn(async move {
-            let clock = stream_proto::clock::MonotonicClock::new();
             loop {
                 let frame = EncodedFrame {
                     data: Bytes::from(vec![0x56; 8_192]),
                     is_keyframe: true,
-                    capture_ts_us: clock.now_us(),
                     capture_us: 100,
                     encode_us: 100,
                 };
@@ -88,6 +86,27 @@ impl VideoPipelineFactory for TestHost {
         });
         Ok(Box::new(Pipeline))
     }
+}
+
+/// 用只绑回环、查不到任何地址的端点顶替公网端点：测试不访问外网，会话要是改走信令就直接连不上。
+/// 已配对的会话连上后会另起端点探测对方能力，不顶替的话会和画面抢先后。
+fn keep_offline(core: &Core) -> Result<()> {
+    let endpoint = core.runtime.block_on(async {
+        anyhow::Ok(
+            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")?
+                .bind()
+                .await?,
+        )
+    })?;
+    let responder = core.runtime.spawn(async {});
+    let client = crate::ControllerEndpoint {
+        endpoint,
+        _responder: tokio_util::task::AbortOnDropHandle::new(responder),
+    };
+    anyhow::ensure!(core.network.endpoint.set(client).is_ok(), "端点已经建立");
+    Ok(())
 }
 
 fn connect(target: Value, control: bool) -> Request {
@@ -201,6 +220,7 @@ fn stream_on_loopback(automatic: bool) -> Result<()> {
     let host_id = host.secret_key()?.public();
     core.network.store.add_device("Test", host_id)?;
     host.add_device("Android", core.network.store.secret_key()?.public())?;
+    keep_offline(&core)?;
     let server = core
         .runtime
         .block_on(async { LanServer::bind("127.0.0.1:0".parse()?) })?;
@@ -238,7 +258,6 @@ fn stream_on_loopback(automatic: bool) -> Result<()> {
         .take(false, Duration::from_secs(5))
         .expect("timeout receiving reassembled video");
     assert_eq!(packet.data, vec![0x56; 8192]);
-    assert!(core.network.endpoint.get().is_none());
     assert!(!commit("首帧前")?);
     session.action(Action::Displayed {
         epoch: packet.meta[4],
@@ -438,6 +457,25 @@ fn files_go_both_ways_through_the_json_commands() -> Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!saved.exists());
+    Ok(())
+}
+
+/// 任务自己崩了也要给界面一个结果，不然会一直停在“连接中”。
+#[test]
+fn a_crashed_task_still_reports_an_error() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let core = Core::open(dir.path().to_owned())?;
+    let job = Arc::new(crate::Job {
+        cancel: Default::default(),
+        events: Default::default(),
+        exclusive: false,
+        media: None,
+        tickets: Default::default(),
+    });
+    let task = core.runtime.spawn(crate::finish(job.clone(), async { panic!("任务崩溃") }));
+    let _ = core.runtime.block_on(task);
+    let event = job.events.next().expect("崩溃后没有任何结果");
+    assert_eq!(event["kind"], "error");
     Ok(())
 }
 

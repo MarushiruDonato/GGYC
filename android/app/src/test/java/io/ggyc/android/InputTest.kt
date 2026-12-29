@@ -64,6 +64,36 @@ class InputTest {
         assertEquals(listOf(4, 4), sent.map { it.second })
     }
 
+    @Test fun aDraftHeldBackByModifiersSaysSo() {
+        val text = mutableListOf<String>()
+        input.textSender = { text.add(it) }
+        input.modifier(CTRL, 700)
+        input.modifier(CTRL, 950)
+        assertEquals("请先释放组合键，再上屏", sendDraft("你好", input))
+        assertTrue(text.isEmpty())
+        input.release()
+        assertNull(sendDraft("你好", input))
+        assertEquals(listOf("你好"), text)
+    }
+
+    // 原生端的队列一次收 1024 个事件，换行、制表要按下和抬起两个
+    @Test fun multilineTextThatCannotFitTheInputQueueIsTooLong() {
+        val full = "字".repeat(MAX_INPUT_LENGTH)
+        assertFalse(inputTooLong(full))
+        assertTrue(inputTooLong(full + "字"))
+        assertFalse(inputTooLong(full.drop(2) + "\n"))
+        assertTrue(inputTooLong(full.drop(1) + "\n"))
+        assertTrue(inputTooLong(full.drop(1) + "\t"))
+        // \r\n 只算一个回车，本来就是两个字
+        assertFalse(inputTooLong(full.drop(2) + "\r\n"))
+    }
+
+    @Test fun batchedRelativeMouseMotionIsNotLost() {
+        val earlier = floatArrayOf(3f, -1f, 4f)
+        assertEquals(8f, totalMotion(earlier.size, { earlier[it] }, 2f), 0f)
+        assertEquals(2f, totalMotion(0, { error("没有历史样本") }, 2f), 0f)
+    }
+
     @Test fun onceReleasesAfterKeyUpAndDoubleTapLocksUntilReleased() {
         input.modifier(CTRL, 100)
         assertEquals(Latch.Once, input.latch(CTRL))

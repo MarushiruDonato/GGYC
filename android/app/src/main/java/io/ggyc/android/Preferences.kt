@@ -1,6 +1,7 @@
 package io.ggyc.android
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
 import androidx.core.content.edit
 import org.json.JSONArray
@@ -67,14 +68,20 @@ internal class Preferences(app: Context) {
     fun savePreset(id: String, value: Preset) =
         data.edit { putString("preset/$id", value.toJson().toString()) }
 
-    fun lastLink(id: String) = json("last/$id")?.let {
-        LastLink(it.text("route"), it.number("rtt"), it.optInt("rounds"), it.optInt("height"), it.optInt("fps"))
+    /** 有设备记住的画质变了就调用 [changed]。返回的函数用来停止，不再用时要调用。 */
+    fun watchPresets(changed: () -> Unit): () -> Unit {
+        // 系统只留弱引用，靠返回的函数拿着它
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key?.startsWith("preset/") == true) changed()
+        }
+        data.registerOnSharedPreferenceChangeListener(listener)
+        return { data.unregisterOnSharedPreferenceChangeListener(listener) }
     }
 
-    fun saveLink(id: String, link: LastLink) = with(link) {
-        val json = obj("route" to route, "rtt" to rtt, "rounds" to rounds, "height" to height, "fps" to fps)
-        data.edit { putString("last/$id", json.toString()) }
-    }
+    fun lastLink(id: String) = json("last/$id")?.let(LastLink::parse)
+
+    fun saveLink(id: String, link: LastLink) =
+        data.edit { putString("last/$id", link.toJson().toString()) }
 
     /** 收藏的文件夹。[id] 为空时是手机上的。 */
     fun favorites(id: String?) = strings(if (id == null) "favorites" else "favorites/$id")

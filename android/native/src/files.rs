@@ -185,24 +185,23 @@ impl Network {
         Ok(match (what, session) {
             (Browse::List { path }, Some(session)) => listing(session.list(path).await?),
             (Browse::List { path }, None) => {
-                listing(file_session::local(&rt, move || fs::listing(&fs::abs_path(&path)?)).await?)
+                listing(file_session::local_list(&rt, path).await?)
             }
             (Browse::Mkdir { parent, name }, Some(session)) => json!({"path": session.mkdir(parent, name).await?}),
             (Browse::Mkdir { parent, name }, None) => {
-                let made = file_session::local(&rt, move || fs::mkdir(&fs::abs_path(&parent)?, &name));
-                json!({"path": made.await?.to_string_lossy()})
+                json!({"path": file_session::local_mkdir(&rt, parent, name).await?})
             }
             (Browse::Rename { dir, name, to }, Some(session)) => {
                 session.rename(dir, name, to).await?;
                 json!({})
             }
             (Browse::Rename { dir, name, to }, None) => {
-                file_session::local(&rt, move || fs::rename(&fs::abs_path(&dir)?, &name, &to)).await?;
+                file_session::local_rename(&rt, dir, name, to).await?;
                 json!({})
             }
             (Browse::Remove { dir, names }, Some(session)) => outcome(session.remove(dir, names).await?),
             (Browse::Remove { dir, names }, None) => {
-                outcome(file_session::local(&rt, move || Ok(fs::remove(&fs::abs_path(&dir)?, &names))).await?)
+                outcome(file_session::local_remove(&rt, dir, names).await?)
             }
             (Browse::Copy { dir, names, to }, Some(session)) => outcome(session.copy(false, dir, names, to).await?),
             (Browse::Copy { dir, names, to }, None) => outcome(fs::copy_until_dropped(dir, names, to, ()).await?),

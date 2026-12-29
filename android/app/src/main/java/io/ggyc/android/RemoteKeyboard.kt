@@ -58,6 +58,14 @@ internal fun rememberKeyFeedback(enabled: Boolean): () -> Unit {
     }
 }
 
+/** 把草稿发出去。返回没发出去的原因，发出去了返回 null。 */
+internal fun sendDraft(value: String, input: InputRouter): String? = when {
+    inputTooLong(value) -> "草稿超过 $MAX_INPUT_LENGTH 个字符，请分段上屏"
+    input.hasModifiers -> "请先释放组合键，再上屏"
+    input.textSender == null || !input.type(value) -> "草稿未发送，请检查连接或分段输入"
+    else -> null
+}
+
 /** 让手机输入法在标准编辑框内完成听写、重写和选区编辑。这个控件没有远程按键通道。 */
 @android.annotation.SuppressLint("ViewConstructor")
 internal class DraftEditor(context: Context) : EditText(context) {
@@ -77,16 +85,11 @@ internal class DraftEditor(context: Context) : EditText(context) {
 
     fun submit(input: InputRouter) {
         val value = text.toString()
-        when {
-            value.isEmpty() -> return
-            value.length > MAX_INPUT_LENGTH -> context.toast("草稿超过 $MAX_INPUT_LENGTH 个字符，请分段上屏")
-            input.textSender == null || input.hasModifiers || !input.type(value) ->
-                context.toast("草稿未发送，请检查连接或分段输入")
-            else -> {
-                setText("")
-                context.getSystemService(InputMethodManager::class.java).restartInput(this)
-            }
-        }
+        if (value.isEmpty()) return
+        val refused = sendDraft(value, input)
+        if (refused != null) return context.toast(refused)
+        setText("")
+        context.getSystemService(InputMethodManager::class.java).restartInput(this)
     }
 }
 

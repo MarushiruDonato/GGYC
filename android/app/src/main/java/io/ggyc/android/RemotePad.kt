@@ -15,6 +15,13 @@ import io.ggyc.android.TwoFingerGesture.Motion
 import kotlin.math.abs
 import kotlin.math.hypot
 
+/** 一个事件里合并的几次相对移动加起来。 */
+internal inline fun totalMotion(history: Int, historical: (Int) -> Float, current: Float): Float {
+    var total = current
+    for (i in 0 until history) total += historical(i)
+    return total
+}
+
 /**
  * 全屏画面和竖屏下方触控板共用的手势识别器。多指抬起时不把余下的指头当新手势。
  *
@@ -415,7 +422,7 @@ internal class RemotePad(
                 e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120,
             )
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE ->
-                if (captured) router.relative(e.x, e.y, density) else if (!padOnly) router.direct(e.x, e.y)
+                if (captured) relativeMove(e) else if (!padOnly) router.direct(e.x, e.y)
             MotionEvent.ACTION_CANCEL -> { router.release(); mouseButtons = 0; return true }
         }
         val buttons = intArrayOf(MotionEvent.BUTTON_PRIMARY, MotionEvent.BUTTON_SECONDARY,
@@ -426,6 +433,16 @@ internal class RemotePad(
         }
         mouseButtons = e.buttonState
         return true
+    }
+
+    private fun relativeMove(e: MotionEvent) {
+        // 鼠标的相对位移在合并的样本之间不累加。触摸板被捕获后报的是绝对坐标，不能加。
+        val history = if (e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) e.historySize else 0
+        router.relative(
+            totalMotion(history, e::getHistoricalX, e.x),
+            totalMotion(history, e::getHistoricalY, e.y),
+            density,
+        )
     }
 
     private companion object {

@@ -47,8 +47,32 @@ internal data class SessionState(
     fun nextRetry(verified: Boolean, streamed: Boolean) =
         if (!terminal && verified && streamed && retry < 3) retry + 1 else null
 
+    /** 后台没有画面可显示，重连后收到数据就算成功，重试次数重新给足。 */
+    fun received(background: Boolean, rxMbps: Double) = if (background && rxMbps > 0) copy(retry = 0) else this
+
     fun playing(width: Int, height: Int) =
         copy(phase = Phase.Playing, retry = 0, width = width, height = height, message = "正在串流")
+}
+
+internal enum class FrameStep { Wait, Keyframe, Expire }
+
+/** 等首帧的时限：12 秒没有画面请求一次关键帧，再过 8 秒结束会话。 */
+internal class FrameWait(private var since: Long) {
+    private var asked: Long? = null
+
+    /** 数据一直在到，只是没收齐画面：线路的问题，时限重新算。 */
+    fun starved(now: Long) {
+        since = now
+        asked = null
+    }
+
+    fun poll(now: Long): FrameStep {
+        val at = asked
+        if (at != null) return if (now - at >= 8_000) FrameStep.Expire else FrameStep.Wait
+        if (now - since < 12_000) return FrameStep.Wait
+        asked = now
+        return FrameStep.Keyframe
+    }
 }
 
 /** 应用持有一个会话。Activity 只借用输出 Surface，旋转、后台及画中画不拥有网络连接。 */
@@ -59,6 +83,7 @@ internal class SessionController(private val app: GgycApp) {
     private var attempt: Job? = null
     private var idleCheck: Job? = null
     private var watchdog: Job? = null
+    private var frameWait: FrameWait? = null
     private var surface: Surface? by mutableStateOf(null)
     /** 各个 Surface 上最近一次的解码。退出后马上重进时，新页面的画面会先接上，旧的才收回。 */
     private val decoding = mutableMapOf<Surface, Future<*>>()
@@ -219,13 +244,13 @@ internal class SessionController(private val app: GgycApp) {
                 waitForFrame()
             }
             "hud" -> {
-                state = s.copy(hud = e)
-                val p = e.optJSONObject("profile")
+                state = s.copy(hud = e).received(surface == null, e.optDouble("rx"))
                 // “上次线路”会存下来，不能把模拟的延迟当成真的
-                if (s.connected && p != null && pairedId != null && NetworkSim.describe(e) == null) {
-                    lastLink = LastLink(e.text("route"), e.number("rtt"), s.rounds, p.optInt("height"), p.optInt("fps"))
+                if (s.connected && e.optJSONObject("profile") != null && pairedId != null && NetworkSim.describe(e) == null) {
+                    lastLink = LastLink(e.text("route"), e.number("rtt"), s.rounds)
                 }
             }
+            "starved" -> frameWait?.starved(SystemClock.uptimeMillis())
             "files" -> state = s.copy(files = e.optBoolean("supported"))
             "visible" -> state = s.copy(cursorVisible = e.optBoolean("visible"))
             "cursor" -> {
@@ -260,13 +285,20 @@ internal class SessionController(private val app: GgycApp) {
     private fun waitForFrame() {
         watchdog?.cancel()
         if (hostRecovering || surface == null || state?.linked != true || state?.connected == true) return
+        val wait = FrameWait(SystemClock.uptimeMillis()).also { frameWait = it }
         watchdog = scope.launch {
-            delay(12_000)
-            val id = state?.id ?: return@launch
-            app.record("首帧超时，请求关键帧")
-            Bridge.action(id, "keyframe")
-            delay(8000)
-            fail("已连接，但没有可显示的画面。请在电脑上检查采集与编码，或试用 H.264 和较低分辨率。")
+            while (isActive) {
+                delay(250)
+                when (wait.poll(SystemClock.uptimeMillis())) {
+                    FrameStep.Wait -> {}
+                    FrameStep.Keyframe -> {
+                        val id = state?.id ?: return@launch
+                        app.record("首帧超时，请求关键帧")
+                        Bridge.action(id, "keyframe")
+                    }
+                    FrameStep.Expire -> fail("已连接，但没有可显示的画面。请在电脑上检查采集与编码，或试用 H.264 和较低分辨率。")
+                }
+            }
         }
     }
 

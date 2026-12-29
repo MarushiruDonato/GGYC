@@ -180,7 +180,13 @@ internal data class Device(
     val controllerOnly get() = platform?.controllerOnly == true
 }
 internal data class Host(val id: String, val name: String, val addr: String, val platform: Platform? = null)
-internal data class LastLink(val route: String, val rtt: Double?, val rounds: Int, val height: Int, val fps: Int)
+internal data class LastLink(val route: String, val rtt: Double?, val rounds: Int) {
+    fun toJson() = obj("route" to route, "rtt" to rtt, "rounds" to rounds)
+
+    companion object {
+        fun parse(json: JSONObject) = LastLink(json.text("route"), json.number("rtt"), json.optInt("rounds"))
+    }
+}
 internal data class Target(val name: String, val device: String? = null, val addr: String? = null, val code: String? = null) {
     val manual get() = addr != null && device == null
     fun toJson() = when {
