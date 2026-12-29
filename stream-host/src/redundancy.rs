@@ -17,8 +17,10 @@ const LOSS_HALF_LIFE: Duration = Duration::from_secs(8);
 /// 丢包率低于各档上限时，每这么多个数据包配一个冗余包；更高时用 [`HEAVY_GROUP`]。
 const GROUPS: [(f64, u8); 2] = [(0.01, 5), (0.04, 3)];
 const HEAVY_GROUP: u8 = 2;
-/// 流畅模式丢包到这个比例才多带冗余。
+/// 流畅模式在最近 [`AVERAGE_OVER`] 的平均丢包率到这么多时才多带冗余。
+/// 不看 [`RecentLoss`]：它记的是峰值，平均丢 1% 的线路来一小阵丢包就会超过。
 const SMOOTH_FROM: f64 = 0.03;
+const AVERAGE_OVER: Duration = Duration::from_secs(10);
 /// 丢包率低于这个值算干净线路，用默认冗余量。
 pub(crate) const CLEAN: f64 = 0.003;
 /// 丢包率到这么多，声音重复发两份，低一些时发一份。一阵丢包常有几十毫秒，只多一份还会一起丢：
@@ -62,6 +64,8 @@ enum Capacity {
 #[derive(Debug, Default)]
 pub(crate) struct Redundancy {
     loss: RecentLoss,
+    /// 最近的报告：(时刻, 收到的包, 丢的包)
+    reports: VecDeque<(Instant, u32, u32)>,
     capacity: Capacity,
 }
 
@@ -74,6 +78,10 @@ impl Redundancy {
         let loss = f64::from(lost) / f64::from(total.max(1));
         if reliable {
             self.loss.note(now, loss);
+            self.reports.push_back((now, received, lost));
+            while self.reports.front().is_some_and(|(at, ..)| now.saturating_duration_since(*at) > AVERAGE_OVER) {
+                self.reports.pop_front();
+            }
         }
         self.note_capacity(limited, reliable.then_some(loss));
     }
@@ -105,6 +113,12 @@ impl Redundancy {
         }
     }
 
+    fn average_loss(&self) -> f64 {
+        let (received, lost) =
+            self.reports.iter().fold((0.0, 0.0), |(r, l), (_, received, lost)| (r + f64::from(*received), l + f64::from(*lost)));
+        lost / f64::max(received + lost, 1.0)
+    }
+
     /// 下一帧的冗余。`whole_frame` 是控制端能不能解整帧冗余。
     pub fn plan(&self, now: Instant, is_keyframe: bool, whole_frame: bool, mode: LatencyMode) -> FecPlan {
         let standard = FecPlan::standard(is_keyframe, whole_frame);
@@ -114,7 +128,7 @@ impl Redundancy {
         }
         let loss = self.loss.get(now);
         // 流畅模式的播放缓冲等得到补发，丢包不重时多带只是多花流量；丢得多了，补发的包也会丢
-        if loss < if mode == LatencyMode::Smooth { SMOOTH_FROM } else { CLEAN } {
+        if loss < CLEAN || (mode == LatencyMode::Smooth && self.average_loss() < SMOOTH_FROM) {
             return standard;
         }
         let group_size = GROUPS.iter().find(|(below, _)| loss < *below).map_or(HEAVY_GROUP, |(_, group)| *group);
@@ -201,6 +215,14 @@ mod tests {
             report(&mut r, now, lost, false);
             assert_eq!(r.plan(now, false, true, LatencyMode::Smooth).group_size, size, "{lost}");
         }
+        // 平均丢 1%、中间有一小阵丢 5%：不加
+        let mut r = Redundancy::default();
+        for i in 0..20 {
+            report(&mut r, now + Duration::from_millis(i * 500), if i % 5 == 4 { 50 } else { 0 }, false);
+        }
+        let end = now + Duration::from_millis(9500);
+        assert_eq!(r.plan(end, false, true, LatencyMode::Smooth).group_size, 16);
+        assert_eq!(r.plan(end, false, true, LatencyMode::Balanced).group_size, 2);
     }
 
     #[test]
