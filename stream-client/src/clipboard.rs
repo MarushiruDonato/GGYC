@@ -10,14 +10,13 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use stream_proto::clipboard::{
-    ClipboardErrorCode, ClipboardFetchRequest, ClipboardFetchResponse, ClipboardFormat,
-    ClipboardPayload, ClipboardSignal, STREAM_TAG_CLIPBOARD_DATA,
-    STREAM_TAG_CLIPBOARD_SIGNAL, decode_payload, encode_payload, read_fetch_request,
-    read_fetch_response, read_signal, write_fetch_request, write_fetch_response, write_signal,
+    ClipboardErrorCode, ClipboardFetchResponse, ClipboardFormat, ClipboardPayload, ClipboardSignal,
+    FetchOutcome, STREAM_TAG_CLIPBOARD_DATA, STREAM_TAG_CLIPBOARD_SIGNAL, read_signal, run_fetch,
+    serve_fetch, write_fetch_response, write_signal,
 };
 use tokio::{
     io::AsyncWriteExt,
@@ -51,7 +50,6 @@ pub trait ClientClipboardSession: Send + Sync {
     /// 仅连接建立且满足权限时调用一次，返回主控机当前最新用户条目（用于初始单向同步）。
     fn initial_offer(&self) -> Option<(u64, Vec<ClipboardFormat>, Option<String>)>;
     fn on_remote_offer(&self, seq: u64, formats: Vec<ClipboardFormat>, content_hash: Option<String>);
-    fn on_remote_cancel(&self, seq: u64);
     fn complete_remote_fetch(&self, seq: u64, payload: ClipboardPayload, content_hash: String) -> bool;
     fn read_local(&self, seq: u64, format: ClipboardFormat) -> Result<ClipboardPayload, (ClipboardErrorCode, String)>;
     fn set_sync_active(&self, active: bool);
@@ -76,14 +74,6 @@ impl ClientClipboardControl {
     pub fn revoke(&self) {
         let _ = self.tx.send(ControlCmd::Revoke);
     }
-}
-
-#[derive(Debug)]
-enum FetchOutcome {
-    Ready { seq: u64, format: ClipboardFormat, bytes: usize, elapsed_ms: u64 },
-    Skipped { seq: u64 },
-    TooLarge { seq: u64, message: String },
-    Failed { seq: u64, message: String },
 }
 
 pub fn spawn_client_clipboard(
@@ -158,7 +148,9 @@ pub fn spawn_client_clipboard(
                         ).await;
                         return;
                     };
-                    serve_fetch(tx, rx, sess, is_active).await;
+                    let reject = (!is_active).then(|| (ClipboardErrorCode::Disabled, "剪贴板同步已关闭".into()));
+                    let read = move |seq, format| sess.read_local(seq, format);
+                    serve_fetch(tx, rx, reject, read, "读取本机剪贴板失败", "client-clip").await;
                 });
             }
         }));
@@ -213,12 +205,8 @@ pub fn spawn_client_clipboard(
                                 session.on_remote_offer(seq, formats, content_hash);
                             }
                         }
-                        ClipboardSignal::Cancel { seq } => {
-                            if fetch_task.as_ref().is_some_and(|(s, ..)| *s == seq) {
-                                fetch_task = None;
-                            }
-                            session.on_remote_cancel(seq);
-                        }
+                        // 被控端从不发取消
+                        ClipboardSignal::Cancel { .. } => {}
                         ClipboardSignal::Toggle { enabled: peer_enabled } => {
                             if !peer_enabled {
                                 fetch_task = None;
@@ -261,7 +249,8 @@ pub fn spawn_client_clipboard(
                             let sess = session.clone();
                             let done_tx = fetch_done_tx.clone();
                             let handle = AbortOnDropHandle::new(tokio::spawn(async move {
-                                let out = run_fetch(conn, sess, remote_seq, format).await;
+                                let apply = move |seq, payload, hash| sess.complete_remote_fetch(seq, payload, hash);
+                                let out = run_fetch(conn, remote_seq, format, "远端", apply).await;
                                 let _ = done_tx.send(out).await;
                             }));
                             fetch_task = Some((remote_seq, format, handle));
@@ -269,10 +258,6 @@ pub fn spawn_client_clipboard(
                         ClientClipboardEvent::LocalOverride { cancelled_remote_seq } => {
                             if fetch_task.as_ref().is_some_and(|(s, ..)| *s == cancelled_remote_seq) {
                                 fetch_task = None;
-                                let _ = write_signal(
-                                    &mut sig_tx,
-                                    &ClipboardSignal::Cancel { seq: cancelled_remote_seq },
-                                ).await;
                             }
                         }
                     }
@@ -310,135 +295,15 @@ async fn recv_event(rx: &mut Option<mpsc::Receiver<ClientClipboardEvent>>) -> Op
     }
 }
 
-async fn serve_fetch(
-    mut tx: quinn::SendStream,
-    mut rx: quinn::RecvStream,
-    session: Arc<dyn ClientClipboardSession>,
-    is_active: bool,
-) {
-    let started = Instant::now();
-    let req = match tokio::time::timeout(Duration::from_secs(5), read_fetch_request(&mut rx)).await {
-        Ok(Ok(req)) => req,
-        _ => return,
-    };
-    if !is_active {
-        let _ = write_fetch_response(
-            &mut tx,
-            &ClipboardFetchResponse::Err {
-                code: ClipboardErrorCode::Disabled,
-                message: "剪贴板同步已关闭".into(),
-            },
-            None,
-        ).await;
-        let _ = tx.finish();
-        return;
-    }
-    let res = tokio::task::spawn_blocking(move || session.read_local(req.seq, req.format)).await;
-    let encoded = match res {
-        Ok(Ok(payload)) => encode_payload(&payload),
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err((ClipboardErrorCode::Internal, "读取本机剪贴板失败".into())),
-    };
-    match encoded {
-        Ok(enc) => {
-            let wire_len = enc.wire.len();
-            let ok = tokio::time::timeout(
-                req.format.fetch_timeout(),
-                write_fetch_response(&mut tx, &enc.response_header(), Some(&enc.wire)),
-            )
-            .await
-            .is_ok_and(|r| r.is_ok());
-            diag::log!(
-                "client-clip: served seq={} format={} enc={:?} wire={} raw={} ok={ok} elapsed_ms={}",
-                req.seq,
-                req.format.label(),
-                enc.encoding,
-                wire_len,
-                enc.raw_len,
-                started.elapsed().as_millis()
-            );
-        }
-        Err((code, message)) => {
-            diag::log!("client-clip: serve seq={} rejected code={code:?}", req.seq);
-            let _ = write_fetch_response(&mut tx, &ClipboardFetchResponse::Err { code, message }, None).await;
-        }
-    }
-    let _ = tx.finish();
-}
-
-async fn run_fetch(
-    conn: quinn::Connection,
-    session: Arc<dyn ClientClipboardSession>,
-    seq: u64,
-    format: ClipboardFormat,
-) -> FetchOutcome {
-    let started = Instant::now();
-    let res = tokio::time::timeout(format.fetch_timeout(), async {
-        let (mut tx, mut rx) = conn.open_bi().await?;
-        tx.write_all(&[STREAM_TAG_CLIPBOARD_DATA]).await?;
-        write_fetch_request(&mut tx, &ClipboardFetchRequest { seq, format }).await?;
-        let _ = tx.finish();
-        let (header, wire) = read_fetch_response(&mut rx).await?;
-        Ok::<_, anyhow::Error>((header, wire))
-    })
-    .await;
-
-    let (header, wire) = match res {
-        Ok(Ok(v)) => v,
-        Ok(Err(_)) => return FetchOutcome::Failed { seq, message: "读取远端剪贴板失败".into() },
-        Err(_) => return FetchOutcome::Failed { seq, message: "读取远端剪贴板超时".into() },
-    };
-
-    match header {
-        ClipboardFetchResponse::Err { code: ClipboardErrorCode::TooLarge, message } => {
-            FetchOutcome::TooLarge { seq, message }
-        }
-        ClipboardFetchResponse::Err { code: ClipboardErrorCode::Stale, .. } => {
-            FetchOutcome::Skipped { seq }
-        }
-        ClipboardFetchResponse::Err { message, .. } => FetchOutcome::Failed { seq, message },
-        ClipboardFetchResponse::Ok { format: resp_fmt, encoding, raw_len, content_hash, .. } => {
-            let Some(wire) = wire else {
-                return FetchOutcome::Failed { seq, message: "剪贴板响应体缺失".into() };
-            };
-            if resp_fmt != format {
-                return FetchOutcome::Failed { seq, message: "剪贴板格式不匹配".into() };
-            }
-            let wire_len = wire.len();
-            let decoded = tokio::task::spawn_blocking(move || {
-                decode_payload(resp_fmt, encoding, &wire, raw_len, &content_hash)
-                    .map(|p| (p, content_hash))
-            })
-            .await;
-            match decoded {
-                Ok(Ok((payload, hash))) => {
-                    let applied = tokio::task::spawn_blocking(move || {
-                        session.complete_remote_fetch(seq, payload, hash)
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if applied {
-                        FetchOutcome::Ready {
-                            seq,
-                            format,
-                            bytes: wire_len,
-                            elapsed_ms: started.elapsed().as_millis() as u64,
-                        }
-                    } else {
-                        FetchOutcome::Skipped { seq }
-                    }
-                }
-                _ => FetchOutcome::Failed { seq, message: "剪贴板数据校验失败".into() },
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
     use stream_proto::{LanServer, connect_lan};
+    use stream_proto::clipboard::{
+        ClipboardFetchRequest, decode_payload, encode_payload, read_fetch_request, read_fetch_response,
+        write_fetch_request,
+    };
 
     struct FakeClientClip {
         events_rx: Mutex<Option<mpsc::Receiver<ClientClipboardEvent>>>,
@@ -458,7 +323,6 @@ mod tests {
         fn on_remote_offer(&self, seq: u64, formats: Vec<ClipboardFormat>, _hash: Option<String>) {
             self.remote_offers.lock().unwrap().push((seq, formats));
         }
-        fn on_remote_cancel(&self, _seq: u64) {}
         fn complete_remote_fetch(&self, seq: u64, payload: ClipboardPayload, _hash: String) -> bool {
             self.fetched.lock().unwrap().push((seq, payload));
             true
@@ -488,7 +352,6 @@ mod tests {
         fn on_remote_offer(&self, seq: u64, formats: Vec<ClipboardFormat>, hash: Option<String>) {
             self.0.on_remote_offer(seq, formats, hash);
         }
-        fn on_remote_cancel(&self, seq: u64) { self.0.on_remote_cancel(seq); }
         fn complete_remote_fetch(&self, seq: u64, payload: ClipboardPayload, hash: String) -> bool {
             self.0.complete_remote_fetch(seq, payload, hash)
         }
@@ -582,5 +445,39 @@ mod tests {
         ctrl.revoke();
         host_task.await.unwrap();
         assert!(!state.active.load(Ordering::Acquire));
+    }
+
+    /// 控制端放弃拉取时只停自己的任务：被控端分不清这个序号是谁的。
+    #[tokio::test]
+    async fn local_override_sends_no_cancel_to_the_host() {
+        let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr();
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let state = Arc::new(FakeClientClip {
+            events_rx: Mutex::new(Some(ev_rx)),
+            local_text: Mutex::new(None),
+            remote_offers: Mutex::new(Vec::new()),
+            fetched: Mutex::new(Vec::new()),
+            active: AtomicBool::new(false),
+        });
+        let start_fetch = ev_tx.clone();
+        let host = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let (_sig_tx, mut sig_rx) = conn.accept_bi().await.unwrap();
+            let mut tag = [0u8; 1];
+            sig_rx.read_exact(&mut tag).await.unwrap();
+            let (_tx, _rx) = conn.accept_bi().await.unwrap();
+            ev_tx.send(ClientClipboardEvent::LocalOverride { cancelled_remote_seq: 42 }).await.unwrap();
+            // 之后发一条 Offer 当路标：它之前不应该有别的消息
+            ev_tx.send(ClientClipboardEvent::LocalOffer { seq: 1, formats: vec![ClipboardFormat::Text], content_hash: None })
+                .await
+                .unwrap();
+            read_signal(&mut sig_rx).await.unwrap()
+        });
+        let (_ep, conn) = connect_lan(addr).await.unwrap();
+        start_fetch.send(ClientClipboardEvent::FetchRequested { remote_seq: 42, format: ClipboardFormat::Image }).await.unwrap();
+        let (_ctrl, _task) = spawn_client_clipboard(conn, Box::new(SharedClientClip(state)), true);
+        let first = tokio::time::timeout(Duration::from_secs(5), host).await.unwrap().unwrap();
+        assert!(matches!(first, ClipboardSignal::Offer { seq: 1, .. }), "{first:?}");
     }
 }

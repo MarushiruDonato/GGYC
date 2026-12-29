@@ -18,6 +18,8 @@ use stream_proto::{
     datagram::{ClockPong, VIDEO_HEADER_LEN},
     fec::packetize_bytes,
     input::{INPUT_EVENT_LEN, STREAM_TAG_INPUT},
+    loop_watch::LoopWatch,
+    quic::is_local_ip,
     LatencyMode,
 };
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -40,6 +42,8 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// 丢包时重复发的声音包，每份隔这么久：隔开才不会和原包在同一阵里一起丢。控制端会等缺的包，再长就等不到了。
 const AUDIO_COPY_GAP: Duration = Duration::from_millis(10);
 const STATS_INTERVAL: Duration = Duration::from_millis(500);
+/// 检查心跳、卡住等的节拍
+const CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(100);
 /// 两次强制关键帧相隔不到这么久，就算"连续请求"，冷却时间逐次加倍。
 const KEYFRAME_STREAK_WINDOW: Duration = Duration::from_secs(3);
@@ -117,15 +121,7 @@ fn pace_rate_limited(bitrate_kbps: u32, rate: &RateController, input_bytes_per_s
     capped.max((input_bytes_per_sec * 1.15) as u64).max(PACE_MIN_RATE)
 }
 
-/// 私有地址只是候选条件。无线网络、VPN 等还要看实测延迟、拥塞窗口和丢包。
-fn local_peer(ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_unique_local() || v6.is_loopback() || v6.is_unicast_link_local(),
-    }
-}
-
+/// `local`（对端是内网地址）只是候选条件。无线网络、VPN 等还要看实测延迟、拥塞窗口和丢包。
 fn may_drain(local: bool, rate: &RateController, mode: LatencyMode) -> bool {
     local && mode != LatencyMode::Smooth && rate.pace_cap_kbps().is_none()
         && rate.last_loss() < crate::rate::CLEAN_LOSS
@@ -171,49 +167,69 @@ fn wan_pace(base: u64, pending: u64, input_bytes_per_sec: f64) -> u64 {
     base.min(demand.max(sustained).max(600_000))
 }
 
+/// 放弃过的（编码器, 格式）：同一个编码器一种格式不行，另一种可能没问题。
+type GivenUp = Vec<(String, Codec)>;
+
 /// 这个进程里放弃过的编码器。GUI 常驻，下次连接直接跳过，不用再黑屏试三次（重启程序后重新试）。
-static GIVEN_UP_ENCODERS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static GIVEN_UP_ENCODERS: std::sync::Mutex<GivenUp> = std::sync::Mutex::new(Vec::new());
+
+fn gave_up(given_up: &[(String, Codec)], id: &str, codec: Codec) -> bool {
+    given_up.iter().any(|(e, c)| e == id && *c == codec)
+}
 
 /// 支持当前格式、还没放弃过的第一个编码器。
-fn next_encoder(given_up: &[String], encoders: &[stream_proto::EncoderOption], codec: Codec) -> Option<String> {
-    encoders.iter().find(|e| e.codecs.contains(&codec) && !given_up.contains(&e.id)).map(|e| e.id.clone())
+fn next_encoder(given_up: &[(String, Codec)], encoders: &[stream_proto::EncoderOption], codec: Codec) -> Option<String> {
+    encoders.iter().find(|e| e.codecs.contains(&codec) && !gave_up(given_up, &e.id, codec)).map(|e| e.id.clone())
 }
 
 /// 同一个编码器连续这么多次启动后一帧都没出，就换下一个。
 const DEAD_START_LIMIT: u32 = 3;
 
+/// 管线里编码器之前的元素（名字由平台那边建管线时起）。
+const CAPTURE_STAGES: [&str; 4] = ["capture", "convert", "convert2", "convert3"];
+
+/// 错误是不是出在编码之前的采集环节（锁屏、切桌面、显示器没了之类）。这种错不能算到编码器头上。
+/// 两种除外：下游打回来的流错误（编码器拒绝格式时由采集元素报出），以及采集和编码器不在同一块显卡上。
+fn capture_fault(source: &str, message: &str) -> bool {
+    CAPTURE_STAGES.contains(&source)
+        && !message.contains("streaming stopped")
+        && !message.contains("integrated GPU")
+}
+
+/// 同 [`capture_fault`]，看的是建管线失败时的错误链（里面的元素名写成 `(capture: …)`）。
+fn capture_start_fault(err: &str) -> bool {
+    CAPTURE_STAGES.iter().any(|s| err.contains(&format!("({s}: ")) && capture_fault(s, err))
+}
+
 /// 记一次“管线起来了但一帧没出就结束”。够次数时返回该换上的编码器（同样支持当前格式、还没放弃过的下一个）。
 fn note_dead_start(
     dead_starts: &mut u32,
     running: &Option<String>,
-    given_up: &mut Vec<String>,
+    given_up: &mut GivenUp,
     encoders: &[stream_proto::EncoderOption],
     codec: Codec,
+    factory: &dyn VideoPipelineFactory,
 ) -> Option<String> {
     *dead_starts += 1;
     if *dead_starts < DEAD_START_LIMIT {
         return None;
     }
     let current = running.as_ref()?;
-    if !given_up.contains(current) {
-        given_up.push(current.clone());
+    if !gave_up(given_up, current, codec) {
+        given_up.push((current.clone(), codec));
     }
     let next = next_encoder(given_up, encoders, codec)?;
     *dead_starts = 0;
     if let Ok(mut all) = GIVEN_UP_ENCODERS.lock()
-        && !all.contains(current)
+        && !gave_up(&all, current, codec)
     {
-        all.push(current.clone());
+        all.push((current.clone(), codec));
     }
     diag::warn!("host: encoder {current} produced no frames after {DEAD_START_LIMIT} starts, switching to {next}");
+    factory.encoder_gave_up(current);
     Some(next)
 }
 
-/// 把视频数据报匀速发出去。
-///
-/// 一个 4K 关键帧有 2 MB、近两千个包。原来是一口气全部交给网络，瞬时速率远超家用宽带的上行，
-/// 公网实测每个关键帧丢 6% 左右，控制端永远收不齐，画面卡死。平常的帧很小，在突发额度之内，不受影响；
-/// 只有大帧会被摊到几十到几百毫秒里发完。
 /// 交给发送队列的一个包：(进队时刻, 数据, 是否首发包)。首发包是视频包和冗余包，带序号，
 /// 控制端按序号算丢包；重传的包不是。
 type PacedPacket = (Instant, bytes::Bytes, bool);
@@ -287,7 +303,12 @@ impl PacerInput {
     }
 }
 
-/// 启动节拍器任务，返回发送端和任务句柄（任务因发送失败结束时，会话循环据此结束会话）。
+/// 启动节拍器任务把视频数据报匀速发出去，返回发送端和任务句柄
+/// （任务因发送失败结束时，会话循环据此结束会话）。
+///
+/// 一个 4K 关键帧有 2 MB、近两千个包。原来是一口气全部交给网络，瞬时速率远超家用宽带的上行，
+/// 公网实测每个关键帧丢 6% 左右，控制端永远收不齐，画面卡死。平常的帧很小，在突发额度之内，不受影响；
+/// 只有大帧会被摊到几十到几百毫秒里发完。
 fn spawn_pacer<S: DatagramSink>(
     sink: S,
     rate: Arc<AtomicU64>,
@@ -566,6 +587,10 @@ pub struct HostSessionSummary {
     pub cursor_updates_sent: u64,
     /// 发出的音频帧数（每帧 10 ms）
     pub audio_packets_sent: u64,
+    /// 会话循环处理一件事超过 100 毫秒的次数
+    pub loop_blocked: u64,
+    /// 会话循环超过 100 毫秒没轮到运行的次数
+    pub loop_unscheduled: u64,
 }
 
 /// 键鼠事件的作用目标打包进一个原子量：输入任务每个事件读一次，会话循环在切屏/切档时更新。
@@ -714,6 +739,20 @@ impl PipelineSlot {
     }
 }
 
+/// 正在采集的系统声音。停掉它要等声卡驱动，会话结束或中途取消时放到阻塞线程上做，不占着 tokio 工作线程。
+#[derive(Default)]
+struct AudioCapture(Option<Box<dyn Send>>);
+
+impl Drop for AudioCapture {
+    fn drop(&mut self) {
+        if let Some(capture) = self.0.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn_blocking(move || drop(capture));
+        }
+    }
+}
+
 /// 校验控制端请求的显示器序号：不存在时回退到系统主屏（-1）。
 fn resolve_monitor(factory: &dyn VideoPipelineFactory, requested: i32) -> i32 {
     if requested < 0 {
@@ -777,17 +816,10 @@ pub async fn run_host_session_with(
     config: HostSessionConfig,
 ) -> Result<HostSessionSummary> {
     let OpenedControl { tx: mut ctrl_tx, rx: mut ctrl_rx, hello } = opened;
-    let ControlMessage::Hello {
-        protocol_version,
-        capabilities: client_caps,
-        ..
-    } = hello
-    else {
+    // 版本在 accept_control 里核对过了
+    let ControlMessage::Hello { capabilities: client_caps, .. } = hello else {
         anyhow::bail!("首条消息不是 Hello: {hello:?}");
     };
-    if protocol_version != PROTOCOL_VERSION {
-        anyhow::bail!("协议版本不匹配: {protocol_version}");
-    }
 
     let injector = factory.create_input_injector();
     let clipboard_session = if config.allow_clipboard && config.source == CaptureSource::Desktop {
@@ -908,7 +940,7 @@ pub async fn run_host_session_with(
     let pace_too_large = pacer_counters.too_large.clone();
     let pace_keyframe_needed = pacer_counters.keyframe_needed.clone();
     let pace_gated = pacer_counters.gated.clone();
-    let local = local_peer(conn.remote_address().ip());
+    let local = is_local_ip(conn.remote_address().ip());
     let wan_start = if local { None } else { factory.wan_startup_kbps() };
     let smooth_bursts = wan_start.is_some();
     let (pacer, dgram_pacer, pacer_task) = spawn_pacer(conn.clone(), pace_rate.clone(), pacer_counters, smooth_bursts);
@@ -1022,7 +1054,7 @@ pub async fn run_host_session_with(
     // 控制端是控制链的终点，本机正在播放的远程声音传给它不会绕回来
     let relay_playback = client_caps.controller_only;
     let mut audio_generation = None;
-    let mut audio_capture = None;
+    let mut audio_capture = AudioCapture::default();
     let mut audio_rx = mpsc::channel::<bytes::Bytes>(1).1;
     let mut audio_seq = 0u32;
     // 丢包时要重复发的声音包：(什么时候发, 内容, 还要发几份)
@@ -1051,7 +1083,7 @@ pub async fn run_host_session_with(
     // 当前编码器连续几次启动后一帧都没出（比如笔记本上 NVENC 管线一起来就结束）；到 DEAD_START_LIMIT 次就换下一个编码器
     let mut dead_starts: u32 = 0;
     let mut running_encoder: Option<String> = None;
-    let mut given_up_encoders: Vec<String> = GIVEN_UP_ENCODERS.lock().map(|g| g.clone()).unwrap_or_default();
+    let mut given_up_encoders: GivenUp = GIVEN_UP_ENCODERS.lock().map(|g| g.clone()).unwrap_or_default();
     // 当前这条管线启动后出过帧没有
     let mut frame_since_start = false;
     let mut video = VideoRecovery::default();
@@ -1081,7 +1113,8 @@ pub async fn run_host_session_with(
     let mut timing_samples: Vec<(u32, u32)> = Vec::new();
 
     let mut last_repair_count = 0;
-    let mut tick_100ms = tokio::time::interval(Duration::from_millis(100));
+    let mut tick_100ms = tokio::time::interval(CHECK_INTERVAL);
+    let mut loop_watch = LoopWatch::new("host", CHECK_INTERVAL);
     let mut interruptions = InterruptionWatch::default();
     let mut tick_layout = tokio::time::interval(LAYOUT_CHECK_INTERVAL);
     let mut tick_stats = tokio::time::interval(STATS_INTERVAL);
@@ -1093,6 +1126,7 @@ pub async fn run_host_session_with(
     diag::log!("host: session start peer={} host_encode={:?} client_decode={:?}", conn.remote_address(), host_caps.codecs, client_caps.codecs);
 
     loop {
+        loop_watch.idle();
         if conn.close_reason().is_some() { break; }
         input_target.store(pack_input_target(active_monitor, active_profile), Ordering::Relaxed);
         gate.kbps.store(rate.current_kbps(), Ordering::Relaxed);
@@ -1103,20 +1137,23 @@ pub async fn run_host_session_with(
             if relay_playback { 0 } else { factory.audio_generation() }
         });
         if desired_audio != audio_generation {
+            loop_watch.enter("audio start");
             audio_generation = desired_audio;
-            let old = audio_capture.take();
+            let old = audio_capture.0.take();
             audio_rx.close();
             let (tx, rx) = mpsc::channel(32);
             audio_rx = rx;
             let f = factory.clone();
-            audio_capture = tokio::task::spawn_blocking(move || {
+            audio_capture.0 = tokio::task::spawn_blocking(move || {
                 drop(old);
                 desired_audio.and_then(|_| f.start_audio_capture(tx, relay_playback))
             }).await.ok().flatten();
-            if desired_audio.is_some() && audio_capture.is_none() {
+            if desired_audio.is_some() && audio_capture.0.is_none() {
                 diag::warn!("host: cannot capture system audio, session has no sound");
             }
+            loop_watch.idle();
         }
+        loop_watch.enter("cursor watcher");
         if streaming && cursor_requested && cursor_watch.is_none() {
             let (tx, rx) = mpsc::channel(8);
             cursor_rx = rx;
@@ -1138,15 +1175,19 @@ pub async fn run_host_session_with(
                 diag::warn!("host: switching embedded cursor failed: {err:#}");
             }
         }
+        loop_watch.idle();
 
         // 显卡驱动重载后，旧插件仍绑定失效的 LUID。同一进程里重建管线无法修复。
         // 只在真实故障后枚举，正常推流、切屏、心跳暂停均不触发。
         if streaming && video.recovering && config.source == CaptureSource::Desktop {
             let changed = if video.take_check() {
+                loop_watch.enter("adapter check");
                 let f = factory.clone();
                 let check = tokio::task::spawn_blocking(move || f.adapters_changed());
                 // 枚举超时也只能当作未知，不能据此认定显卡已经更换。
-                matches!(tokio::time::timeout(Duration::from_secs(2), check).await, Ok(Ok(true)))
+                let changed = matches!(tokio::time::timeout(Duration::from_secs(2), check).await, Ok(Ok(true)));
+                loop_watch.idle();
+                changed
             } else {
                 false
             };
@@ -1161,7 +1202,7 @@ pub async fn run_host_session_with(
         if streaming && !slot.is_running() && rebuild_at.is_none_or(|t| Instant::now() >= t) {
             if active_encoder.is_none()
                 && let Some(default) = host_caps.encoders.iter().find(|e| e.codecs.contains(&active_profile.codec))
-                && given_up_encoders.contains(&default.id)
+                && gave_up(&given_up_encoders, &default.id, active_profile.codec)
             {
                 active_encoder = next_encoder(&given_up_encoders, &host_caps.encoders, active_profile.codec);
             }
@@ -1186,6 +1227,7 @@ pub async fn run_host_session_with(
                 relay_playback,
             };
             let (ev_tx, ev_rx) = mpsc::channel(16);
+            loop_watch.enter("pipeline creation");
             let f = factory.clone();
             let create = async {
                 slot.wait_teardowns().await;
@@ -1231,7 +1273,7 @@ pub async fn run_host_session_with(
                     // 自动选到的是这个进程里已经放弃过的编码器：直接换，不再黑屏试三次
                     if active_encoder.is_none()
                         && let Some(current) = running_encoder.as_ref()
-                        && given_up_encoders.contains(current)
+                        && gave_up(&given_up_encoders, current, active_profile.codec)
                         && let Some(next) = next_encoder(&given_up_encoders, &host_caps.encoders, active_profile.codec)
                     {
                         diag::warn!("host: encoder {current} failed earlier in this run, using {next}");
@@ -1253,8 +1295,12 @@ pub async fn run_host_session_with(
                         && !capture_confirmed;
                     // 采集元素自己起不来（不是编码器不支持之类）。双显卡笔记本上以系统服务身份运行时，
                     // 用核显的设备做 WGC 采集会失败（2026-12-11 GUOSHUCHENG），这时先换 DXGI，编码器不变
-                    let capture_failed = format!("{err:#}").contains("(capture:");
-                    if wgc_fallback_possible && (capture_failed || active_encoder.is_none()) {
+                    let text = format!("{err:#}");
+                    let capture_failed = text.contains("(capture:");
+                    // 要采的那块屏刚拔掉，布局检查还没轮到：换采集方式、换编码器都没用，等它把屏换掉
+                    let monitor_gone = config.source == CaptureSource::Desktop
+                        && resolve_monitor(factory.as_ref(), active_monitor) != active_monitor;
+                    if !monitor_gone && wgc_fallback_possible && (capture_failed || active_encoder.is_none()) {
                         diag::warn!(
                             "host: WGC start failed{}, falling back to DXGI: {err:#}",
                             active_encoder.as_deref().map(|e| format!(" with encoder {e}")).unwrap_or_default()
@@ -1262,18 +1308,18 @@ pub async fn run_host_session_with(
                         active_api = CaptureApi::Dxgi;
                         summary.fell_back_to_dxgi = true;
                         rebuild_at = Some(Instant::now());
-                    } else if let Some(id) = active_encoder.take().or_else(|| {
+                    } else if let Some(id) = (!monitor_gone && !capture_start_fault(&text)).then(|| active_encoder.take().or_else(|| {
                         // 自动编码器在 create 里就失败时没有 running_encoder，也要尝试其他显卡。
                         host_caps.encoders.iter()
                             .find(|e| e.codecs.contains(&active_profile.codec))
-                            .filter(|e| !given_up_encoders.contains(&e.id))
+                            .filter(|e| !gave_up(&given_up_encoders, &e.id, active_profile.codec))
                             .map(|e| e.id.clone())
-                    }) {
+                    })).flatten() {
                         // 这个编码器在本次会话里起不来（比如它不支持当前格式、采集换了 DXGI 也不行）：
                         // 记下来换下一个，没有了才退回自动选。只记在本次会话里，不进进程级名单。
                         // 以前直接退回自动，自动又选到放弃过的编码器、再换回这个，两个之间每秒来回几次停不下来
-                        if !given_up_encoders.contains(&id) {
-                            given_up_encoders.push(id.clone());
+                        if !gave_up(&given_up_encoders, &id, active_profile.codec) {
+                            given_up_encoders.push((id.clone(), active_profile.codec));
                         }
                         let next = next_encoder(&given_up_encoders, &host_caps.encoders, active_profile.codec);
                         diag::warn!(
@@ -1292,11 +1338,14 @@ pub async fn run_host_session_with(
             }
         }
 
+        loop_watch.idle();
+
         // 同一冷却窗口里的请求只生成一张恢复帧，也只调整一次码率。
         // 直接在下一轮处理，避免等到 100 ms 的心跳检查才响应。
         if streaming && keyframe_pending && last_keyframe_at.elapsed() >= keyframe_cooldown(keyframe_streak)
             && let Some(p) = slot.pipeline.as_ref()
         {
+            loop_watch.enter("keyframe request");
             if let Some(initial) = wan_start {
                 let backlogged = backlog_bytes() * 1000 > pace_rate.load(Ordering::Relaxed) * 30;
                 if let Some(kbps) = rate.prepare_refresh(initial, backlogged, Instant::now()) {
@@ -1318,9 +1367,11 @@ pub async fn run_host_session_with(
             summary.keyframes_forced += 1;
         }
 
+        loop_watch.idle();
         tokio::select! {
             _ = conn.closed() => break,
             ctrl_msg = ctrl_in_rx.recv() => {
+                loop_watch.enter("control message");
                 match ctrl_msg {
                     Some(ControlMessage::StartStream { profile, monitor_index }) => {
                         diag::log!("host: client requested stream start profile=\"{}\" monitor={monitor_index}", profile.log_label());
@@ -1345,7 +1396,7 @@ pub async fn run_host_session_with(
                         paused_by_timeout = false;
                         slot.stop();
                         rebuild_at = None;
-                        failures = 0;
+                        (dead_starts, failures) = (0, 0);
                         send_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     }
                     Some(ControlMessage::SetProfile { profile }) => {
@@ -1355,6 +1406,10 @@ pub async fn run_host_session_with(
                             let needs_rebuild = profile.codec != active_profile.codec
                                 || profile.fps != active_profile.fps;
                             let quality_only = !needs_rebuild && profile.height == active_profile.height;
+                            if profile.codec != active_profile.codec {
+                                // 失败次数是上一种格式的
+                                (dead_starts, failures) = (0, 0);
+                            }
                             active_profile = profile;
                             rate.set_ceiling(profile.target_bitrate_kbps(config.bitrate_override_kbps), Instant::now());
                             if let Some(initial) = wan_start {
@@ -1408,6 +1463,8 @@ pub async fn run_host_session_with(
                         } else if id != active_encoder {
                             diag::log!("host: client switched encoder to {}", id.as_deref().unwrap_or("auto"));
                             active_encoder = id;
+                            // 失败次数是上一个编码器的
+                            (dead_starts, failures) = (0, 0);
                             if streaming {
                                 slot.stop();
                                 rebuild_at = Some(Instant::now());
@@ -1441,7 +1498,7 @@ pub async fn run_host_session_with(
                             // 系统服务里切到核显那块屏会一直重试、画面停在上一块屏（2026-12-11 GUOSHUCHENG）
                             active_api = initial_api;
                             capture_confirmed = false;
-                            failures = 0;
+                            (dead_starts, failures) = (0, 0);
                             if streaming {
                                 slot.stop();
                                 rebuild_at = Some(Instant::now());
@@ -1551,6 +1608,7 @@ pub async fn run_host_session_with(
                     None => std::future::pending().await,
                 }
             } => {
+                loop_watch.enter("pipeline event");
                 match ev {
                     Some(PipelineEvent::Frame(mut frame)) => {
                         // 在编号、切片与 FEC 之前去掉 CBR 填充。缓存、节奏和流量统计
@@ -1581,7 +1639,7 @@ pub async fn run_host_session_with(
 
                         // 每帧都按连接当前允许的大小切：路径 MTU 变小后下一帧就跟着变小
                         if let Some(max_payload) = video_payload_size(conn.max_datagram_size()) {
-                            // 统一按主机当前单调时钟标定采集时间戳，供时钟同步计算单程延迟
+                            // 按主机单调时钟减去采集、编码耗时算出采集时间戳，供时钟同步计算单程延迟
                             let host_capture_ts_us = clock.now_us().saturating_sub(u64::from(frame.capture_us) + u64::from(frame.encode_us));
                             let packets = packetize_bytes(
                                 frame_id,
@@ -1676,11 +1734,9 @@ pub async fn run_host_session_with(
                         video.failed();
                         let mut switched = false;
                         if !frame_since_start
-                            && let Some(next) = note_dead_start(&mut dead_starts, &running_encoder, &mut given_up_encoders, &host_caps.encoders, active_profile.codec)
+                            && !capture_fault(&source, &message)
+                            && let Some(next) = note_dead_start(&mut dead_starts, &running_encoder, &mut given_up_encoders, &host_caps.encoders, active_profile.codec, factory.as_ref())
                         {
-                            if let Some(dead) = running_encoder.as_deref() {
-                                factory.encoder_gave_up(dead);
-                            }
                             active_encoder = Some(next);
                             switched = true;
                         }
@@ -1694,7 +1750,7 @@ pub async fn run_host_session_with(
                             && config.source == CaptureSource::Desktop
                             && active_api == CaptureApi::Wgc
                             && !capture_confirmed
-                            && (source == "capture" || source == "convert")
+                            && CAPTURE_STAGES.contains(&source.as_str())
                         {
                             active_api = CaptureApi::Dxgi;
                             summary.fell_back_to_dxgi = true;
@@ -1713,12 +1769,11 @@ pub async fn run_host_session_with(
                         video.failed();
                         diag::warn!("host: capture pipeline ended (EOS), rebuilding");
                         if !frame_since_start
-                            && let Some(next) = note_dead_start(&mut dead_starts, &running_encoder, &mut given_up_encoders, &host_caps.encoders, active_profile.codec)
+                            && let Some(next) = note_dead_start(&mut dead_starts, &running_encoder, &mut given_up_encoders, &host_caps.encoders, active_profile.codec, factory.as_ref())
                         {
-                            if let Some(dead) = running_encoder.as_deref() {
-                                factory.encoder_gave_up(dead);
-                            }
                             active_encoder = Some(next);
+                            // 上一个编码器攒下的退避次数不算给它
+                            failures = 0;
                         }
                         slot.stop();
                         if config.max_frames.is_some() {
@@ -1752,6 +1807,8 @@ pub async fn run_host_session_with(
             }
 
             _ = tick_100ms.tick() => {
+                loop_watch.tick();
+                loop_watch.enter("periodic check");
                 note_interruption(&mut interruptions, &conn, &gate);
                 if let Some(initial) = wan_start {
                     let total = rtx_count.load(Ordering::Relaxed);
@@ -1808,6 +1865,7 @@ pub async fn run_host_session_with(
                     }
                     video.failed();
                     diag::warn!("host: desktop capture stalled for {:?}, rebuilding pipeline", config.stall_timeout);
+                    let captured = slot.pipeline.as_ref().is_some_and(|p| p.captured());
                     slot.stop();
                     summary.rebuild_count += 1;
                     if !frame_since_start && config.capture_api == CaptureApi::Auto && active_api == CaptureApi::Wgc {
@@ -1818,9 +1876,9 @@ pub async fn run_host_session_with(
                         continue;
                     }
                     if !frame_since_start
-                        && let Some(next) = note_dead_start(&mut dead_starts, &running_encoder, &mut given_up_encoders, &host_caps.encoders, active_profile.codec)
+                        && captured
+                        && let Some(next) = note_dead_start(&mut dead_starts, &running_encoder, &mut given_up_encoders, &host_caps.encoders, active_profile.codec, factory.as_ref())
                     {
-                        if let Some(dead) = running_encoder.as_deref() { factory.encoder_gave_up(dead); }
                         active_encoder = Some(next);
                         failures = 0;
                         rebuild_at = Some(Instant::now());
@@ -1834,6 +1892,7 @@ pub async fn run_host_session_with(
             }
 
             _ = tick_layout.tick() => {
+                loop_watch.enter("layout check");
                 if config.source == CaptureSource::Desktop {
                     let cur = factory.display_layout_fingerprint();
                     let changed = last_layout.as_ref().is_some_and(|prev| *prev != cur);
@@ -1858,7 +1917,7 @@ pub async fn run_host_session_with(
                         capture_confirmed = false;
                         if streaming {
                             slot.stop();
-                            failures = 0;
+                            (dead_starts, failures) = (0, 0);
                             summary.rebuild_count += 1;
                             rebuild_at = Some(Instant::now() + config.layout_settle_delay);
                         }
@@ -1866,26 +1925,25 @@ pub async fn run_host_session_with(
                 }
             }
 
-            Some(frame) = audio_rx.recv(), if streaming && audio_capture.is_some() => {
-                // 关掉声音后，通道里可能还有残留的帧，丢掉
-                if audio_capture.is_some() {
-                    let pkt = AudioPacket { seq: audio_seq, payload: frame };
-                    audio_seq = audio_seq.wrapping_add(1);
-                    let data = pkt.encode();
-                    let now = Instant::now();
-                    let copies = redundancy.audio_copies(now);
-                    if copies > 0 {
-                        audio_copies.push_back((now + AUDIO_COPY_GAP, data.clone(), copies));
-                    }
-                    if conn.send_datagram(data).is_ok() {
-                        summary.audio_packets_sent += 1;
-                    }
+            Some(frame) = audio_rx.recv(), if streaming && audio_capture.0.is_some() => {
+                loop_watch.enter("audio");
+                let pkt = AudioPacket { seq: audio_seq, payload: frame };
+                audio_seq = audio_seq.wrapping_add(1);
+                let data = pkt.encode();
+                let now = Instant::now();
+                let copies = redundancy.audio_copies(now);
+                if copies > 0 {
+                    audio_copies.push_back((now + AUDIO_COPY_GAP, data.clone(), copies));
+                }
+                if conn.send_datagram(data).is_ok() {
+                    summary.audio_packets_sent += 1;
                 }
             }
 
             _ = tokio::time::sleep_until(audio_copies.front().map_or_else(Instant::now, |c| c.0).into()), if !audio_copies.is_empty() => {
+                loop_watch.enter("audio copy");
                 if let Some((due, data, left)) = audio_copies.pop_front()
-                    && streaming && audio_capture.is_some()
+                    && streaming && audio_capture.0.is_some()
                 {
                     if left > 1 {
                         let next = due + AUDIO_COPY_GAP;
@@ -1901,6 +1959,7 @@ pub async fn run_host_session_with(
 
             Some(msg) = positions.next(active_monitor, last_layout.as_deref().unwrap_or_default()),
                 if cursor_position && streaming && cursor_watch.is_some() && !control_active.load(Ordering::Acquire) => {
+                loop_watch.enter("cursor position");
                 if write_control(&mut ctrl_tx, &msg).await.is_err() {
                     break;
                 }
@@ -1908,6 +1967,7 @@ pub async fn run_host_session_with(
             }
 
             Some(update) = cursor_rx.recv(), if streaming && cursor_watch.is_some() => {
+                loop_watch.enter("cursor shape");
                 // 切回内嵌模式后，监视线程可能还有残留的更新，丢掉
                 if !cursor_embedded {
                     let msg = match update {
@@ -1920,6 +1980,7 @@ pub async fn run_host_session_with(
             }
 
             _ = tick_stats.tick() => {
+                loop_watch.enter("stats");
                 if diag::enabled() && stat_at.elapsed() >= Duration::from_secs(1) {
                     let secs = stat_at.elapsed().as_secs_f64();
                     let path = conn.stats().path;
@@ -2027,6 +2088,8 @@ pub async fn run_host_session_with(
     }
     summary.rtx_packets_sent = rtx_count.load(Ordering::Relaxed);
     summary.input_events = input_count.load(Ordering::Relaxed);
+    summary.loop_blocked = loop_watch.blocked;
+    summary.loop_unscheduled = loop_watch.unscheduled;
     diag::log!("host: session end {summary:?}");
     Ok(summary)
 }
@@ -2034,18 +2097,33 @@ pub async fn run_host_session_with(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn only_errors_before_the_encoder_count_as_capture_faults() {
+        assert!(capture_fault("capture", "Couldn't configure capture object"));
+        for stage in ["convert", "convert2", "convert3"] {
+            assert!(capture_fault(stage, "device removed"));
+            assert!(capture_start_fault(&format!("启动采集管线失败: StateChangeError ({stage}: device removed)")));
+        }
+        assert!(!capture_fault("encoder", "Failed to open session"));
+        assert!(!capture_fault("capture", "Internal data stream error. (streaming stopped, reason not-negotiated (-4))"));
+        assert!(!capture_start_fault("启动采集管线失败: StateChangeError (capture: Failed to prepare capture object (Try run the application on the integrated GPU))"));
+        assert!(capture_start_fault("启动采集管线失败: StateChangeError (capture: Could not create item)"));
+        assert!(!capture_start_fault("启动采集管线失败: StateChangeError (encoder: Failed to open encoder)"));
+    }
+
+    #[test]
     fn dead_encoder_is_replaced_after_three_starts() {
         let enc = |id: &str, codecs: Vec<Codec>| stream_proto::EncoderOption { id: id.into(), label: id.into(), codecs };
         let encoders = vec![enc("nvenc:0", vec![Codec::H264, Codec::Hevc]), enc("qsv:0", vec![Codec::H264, Codec::Hevc])];
         let (mut dead, mut given_up) = (0, Vec::new());
+        let factory = MockFactory::default();
         let running = Some("nvenc:0".to_string());
-        assert_eq!(super::note_dead_start(&mut dead, &running, &mut given_up, &encoders, Codec::Hevc), None);
-        assert_eq!(super::note_dead_start(&mut dead, &running, &mut given_up, &encoders, Codec::Hevc), None);
-        assert_eq!(super::note_dead_start(&mut dead, &running, &mut given_up, &encoders, Codec::Hevc).as_deref(), Some("qsv:0"));
+        assert_eq!(super::note_dead_start(&mut dead, &running, &mut given_up, &encoders, Codec::Hevc, &factory), None);
+        assert_eq!(super::note_dead_start(&mut dead, &running, &mut given_up, &encoders, Codec::Hevc, &factory), None);
+        assert_eq!(super::note_dead_start(&mut dead, &running, &mut given_up, &encoders, Codec::Hevc, &factory).as_deref(), Some("qsv:0"));
         // 换上的也起不来：没有别的可换了，就一直重试
         let running = Some("qsv:0".to_string());
         for _ in 0..3 {
-            assert_eq!(super::note_dead_start(&mut dead, &running, &mut given_up, &encoders, Codec::Hevc), None);
+            assert_eq!(super::note_dead_start(&mut dead, &running, &mut given_up, &encoders, Codec::Hevc, &factory), None);
         }
     }
 
@@ -2191,11 +2269,11 @@ mod tests {
     fn backlog_drains_only_on_healthy_local_links() {
         let now = Instant::now();
         let mut rate = RateController::new(48_000, now);
-        let local = local_peer("::ffff:192.168.1.1".parse().unwrap());
+        let local = is_local_ip("::ffff:192.168.1.1".parse().unwrap());
         assert!(may_drain(local, &rate, LatencyMode::LowLatency));
         assert!(!may_drain(local, &rate, LatencyMode::Smooth));
         for ip in ["8.8.8.8", "2001:db8::1"] {
-            assert!(!may_drain(local_peer(ip.parse().unwrap()), &rate, LatencyMode::LowLatency));
+            assert!(!may_drain(is_local_ip(ip.parse().unwrap()), &rate, LatencyMode::LowLatency));
         }
         rate.on_report(now, 900, 100, 0, 30_000, 72_000);
         assert!(!may_drain(local, &rate, LatencyMode::LowLatency));
@@ -2280,11 +2358,18 @@ mod tests {
         keyframes: Arc<AtomicUsize>,
         cursor_embedded: Arc<Mutex<Vec<bool>>>,
         encoder_id: Option<String>,
+        captured: bool,
+        emitted: Arc<AtomicUsize>,
+        crash_at_frame: Arc<AtomicUsize>,
     }
 
     impl VideoPipeline for MockPipeline {
         fn encoder_id(&self) -> Option<String> {
             self.encoder_id.clone()
+        }
+
+        fn captured(&self) -> bool {
+            self.captured
         }
 
         fn update_profile(
@@ -2310,6 +2395,11 @@ mod tests {
         }
 
         fn current_bitrate_kbps(&self) -> u32 {
+            let at = self.crash_at_frame.load(Ordering::Relaxed);
+            if at > 0 && self.emitted.load(Ordering::Relaxed) >= at {
+                self.crash_at_frame.store(0, Ordering::Relaxed);
+                panic!("simulated capture crash at frame {at}");
+            }
             self.bitrate.load(Ordering::Relaxed)
         }
 
@@ -2370,6 +2460,40 @@ mod tests {
         /// 每次建管线用的（采集方式, 编码器）
         #[allow(clippy::type_complexity)] // 仅此一处用到，不值得单独起类型别名
         created_pairs: Arc<Mutex<Vec<(CaptureApi, Option<String>)>>>,
+        /// 接下来几次建管线时采集环节出的故障，每建一次取一个
+        capture_faults: Mutex<std::collections::VecDeque<CaptureFault>>,
+        /// 这个编码器收得到画面但什么都不出
+        silent_encoder: Option<String>,
+        /// 按（编码器, 格式）排好的故障，每建一次管线取一个
+        #[allow(clippy::type_complexity)] // 仅此一处用到，不值得单独起类型别名
+        encoder_faults: Mutex<std::collections::HashMap<(String, Codec), std::collections::VecDeque<EncoderFault>>>,
+        /// 第二块屏拔掉了
+        unplugged: AtomicBool,
+        /// 下一次查显示器布局时崩溃（会话开头就会查一次）
+        crash_at_start: AtomicBool,
+        /// 出到第几帧时崩溃一次，0 表示不崩
+        crash_at_frame: Arc<AtomicUsize>,
+        emitted: Arc<AtomicUsize>,
+        /// 查一次显示器布局要这么久（在会话循环里调用）
+        layout_delay: Duration,
+        /// 每次建管线的（编码器, 时刻）
+        created_at: Mutex<Vec<(String, Instant)>>,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum EncoderFault {
+        Error,
+        Eos,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum CaptureFault {
+        /// 管线起不来
+        Open,
+        /// 起来之后采集元素报错
+        Runtime,
+        /// 一帧都采不到
+        Stall,
     }
 
     impl VideoPipelineFactory for MockFactory {
@@ -2380,7 +2504,7 @@ mod tests {
         }
 
         fn enumerate_monitors(&self) -> Vec<MonitorInfo> {
-            vec![
+            let mut monitors = vec![
                 MonitorInfo {
                     index: 0,
                     name: "Primary".into(),
@@ -2395,10 +2519,16 @@ mod tests {
                     height: 1440,
                     is_primary: false,
                 },
-            ]
+            ];
+            if self.unplugged.load(Ordering::Relaxed) {
+                monitors.truncate(1);
+            }
+            monitors
         }
 
         fn display_layout_fingerprint(&self) -> Vec<(isize, i32, i32, i32, i32)> {
+            std::thread::sleep(self.layout_delay);
+            assert!(!self.crash_at_start.swap(false, Ordering::Relaxed), "simulated capture crash at start");
             vec![
                 (self.layout_version.load(Ordering::Relaxed) as isize, 0, 0, 1920, 1080),
                 (2, -2560, -360, 0, 1080),
@@ -2444,14 +2574,30 @@ mod tests {
                     anyhow::bail!("StateChangeError (encoder: Failed to open encoder)");
                 }
             }
+            if let Some(id) = &encoder_id {
+                self.created_at.lock().unwrap().push((id.clone(), Instant::now()));
+            }
+            let encoder_fault = encoder_id.as_ref().and_then(|id| {
+                self.encoder_faults.lock().unwrap().get_mut(&(id.clone(), config.profile.codec))?.pop_front()
+            });
+            if self.unplugged.load(Ordering::Relaxed) && config.monitor_index > 0 {
+                anyhow::bail!("显示器序号 {} 不存在", config.monitor_index);
+            }
+            let fault = self.capture_faults.lock().unwrap().pop_front();
+            if matches!(fault, Some(CaptureFault::Open)) {
+                anyhow::bail!("启动采集管线失败: StateChangeError (capture: Failed to prepare capture object with given configuration)");
+            }
             let pipeline = |encoder_id| {
                 Box::new(MockPipeline {
+                    captured: !matches!(fault, Some(CaptureFault::Stall)),
                     bitrate: Arc::new(std::sync::atomic::AtomicU32::new(
                         config.profile.target_bitrate_kbps(config.bitrate_override_kbps),
                     )),
                     keyframes: self.keyframes.clone(),
                     cursor_embedded: self.cursor_embedded.clone(),
                     encoder_id,
+                    emitted: self.emitted.clone(),
+                    crash_at_frame: self.crash_at_frame.clone(),
                 })
             };
             if encoder_id.is_some() && encoder_id == self.dead_encoder {
@@ -2463,6 +2609,31 @@ mod tests {
                 });
                 return Ok(pipeline(encoder_id));
             }
+            if let Some(kind) = encoder_fault {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = tx
+                        .send(match kind {
+                            EncoderFault::Error => PipelineEvent::Error { source: "encoder".into(), message: "Failed to open session".into() },
+                            EncoderFault::Eos => PipelineEvent::Eos,
+                        })
+                        .await;
+                });
+                return Ok(pipeline(encoder_id));
+            }
+            if matches!(fault, Some(CaptureFault::Runtime)) {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = tx
+                        .send(PipelineEvent::Error { source: "capture".into(), message: "Couldn't configure capture object".into() })
+                        .await;
+                });
+                return Ok(pipeline(encoder_id));
+            }
+            if matches!(fault, Some(CaptureFault::Stall)) || (encoder_id.is_some() && encoder_id == self.silent_encoder) {
+                tokio::spawn(async move { tx.closed().await });
+                return Ok(pipeline(encoder_id));
+            }
             for frame in &self.initial_frames {
                 tx.try_send(PipelineEvent::Frame(frame.clone())).unwrap();
             }
@@ -2472,6 +2643,7 @@ mod tests {
                 return Ok(pipeline(encoder_id));
             }
             let emit = self.emit_frames.clone();
+            let emitted = self.emitted.clone();
             tokio::spawn(async move {
                 let mut i = 0u64;
                 while emit.load(Ordering::Relaxed) {
@@ -2479,7 +2651,6 @@ mod tests {
                         .send(PipelineEvent::Frame(EncodedFrame {
                             data: Bytes::from(vec![0xaa; 2000]),
                             is_keyframe: i.is_multiple_of(30),
-                            capture_ts_us: i * 16_667,
                             capture_us: 1200,
                             encode_us: 3200,
                         }))
@@ -2489,6 +2660,7 @@ mod tests {
                         break;
                     }
                     i += 1;
+                    emitted.fetch_add(1, Ordering::Relaxed);
                     tokio::time::sleep(Duration::from_millis(15)).await;
                 }
             });
@@ -2634,6 +2806,229 @@ mod tests {
             if &close.reason[..] == b"heartbeat timeout"));
     }
 
+    async fn start_stream(c: &mut TestClient, monitor_index: i32) {
+        write_control(&mut c.tx, &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index })
+            .await
+            .unwrap();
+    }
+
+    async fn send_input(stream: &mut quinn::SendStream, events: &[InputEvent]) {
+        for event in events {
+            stream.write_all(&event.encode()).await.unwrap();
+        }
+    }
+
+    async fn input_stream(conn: &quinn::Connection) -> quinn::SendStream {
+        let mut stream = conn.open_uni().await.unwrap();
+        stream.write_all(&[STREAM_TAG_INPUT]).await.unwrap();
+        stream
+    }
+
+    /// 等到条件成立，最多两秒。
+    async fn within_2s(what: &str, mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    #[tokio::test]
+    async fn crashed_session_releases_keys_and_the_next_one_connects() {
+        for at_frame in [0, 40] {
+            let factory = Arc::new(MockFactory::default());
+            factory.emit_frames.store(true, Ordering::Relaxed);
+            factory.crash_at_start.store(at_frame == 0, Ordering::Relaxed);
+            factory.crash_at_frame.store(at_frame, Ordering::Relaxed);
+
+            let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = server.local_addr();
+            let host_factory = factory.clone();
+            let task = tokio::spawn(async move {
+                let conn = server.accept().await.unwrap().await.unwrap();
+                run_host_session(conn, host_factory, HostSessionConfig::default()).await
+            });
+            let (_ep, conn) = connect_lan(addr).await.unwrap();
+            let (mut tx, _rx) = conn.open_bi().await.unwrap();
+            write_control(&mut tx, &ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                role: "client".into(),
+                capabilities: Capabilities::default(),
+                chain: vec![],
+                allow_loop: false,
+            }).await.unwrap();
+            // 启动时就崩的话，这些发不出去也没关系
+            let _ = write_control(&mut tx, &ControlMessage::StartStream {
+                profile: VideoProfile::default(), monitor_index: -1,
+            }).await;
+            let mut held = None;
+            if at_frame > 0 {
+                let mut input = input_stream(&conn).await;
+                send_input(&mut input, &[InputEvent::Key { hid: 0xE0, down: true }]).await;
+                within_2s("key press", || !factory.injected.lock().unwrap().is_empty()).await;
+                held = Some(input);
+            }
+
+            let crashed = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap();
+            assert!(crashed.unwrap_err().is_panic(), "at_frame={at_frame}");
+            if held.is_some() {
+                within_2s("key release", || factory.injected.lock().unwrap().last() == Some(&(None, None))).await;
+            }
+            tokio::time::timeout(Duration::from_secs(2), conn.closed()).await.expect("old connection still open");
+
+            // 同一个工厂马上能起下一个会话并出画面
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let (mut c, next) = start(factory.clone(), HostSessionConfig::default()).await;
+                start_stream(&mut c, -1).await;
+                c.conn.read_datagram().await.unwrap();
+                c.conn.close(0u32.into(), b"done");
+                next.await.unwrap();
+            })
+            .await
+            .expect("next session did not start");
+        }
+    }
+
+    /// 固定种子的伪随机数，失败了能原样重跑。
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    #[tokio::test]
+    async fn random_input_never_leaves_keys_held() {
+        let factory = Arc::new(MockFactory::default());
+        let injected = factory.injected.clone();
+        let (mut c, task) = start(factory, HostSessionConfig::default()).await;
+        start_stream(&mut c, -1).await;
+        let mut input = input_stream(&c.conn).await;
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        // 主机应当做的注入和放键，None 表示放开所有键
+        let mut expected: Vec<Option<InputEvent>> = Vec::new();
+        for _ in 0..300 {
+            match rng.below(20) {
+                // 控制端失焦
+                0 => {
+                    send_input(&mut input, &[InputEvent::ReleaseAll]).await;
+                    expected.push(None);
+                }
+                // 输入流断开后重开
+                1 => {
+                    input.finish().unwrap();
+                    expected.push(None);
+                    input = input_stream(&c.conn).await;
+                }
+                // 停流后恢复
+                2 => {
+                    write_control(&mut c.tx, &ControlMessage::StopStream).await.unwrap();
+                    start_stream(&mut c, -1).await;
+                }
+                n => {
+                    let down = rng.below(2) == 0;
+                    let event = if n < 5 {
+                        InputEvent::MouseButton { button: stream_proto::input::MouseButton::Left, down }
+                    } else {
+                        InputEvent::Key { hid: 0xE0 + rng.below(8) as u16, down }
+                    };
+                    send_input(&mut input, &[event]).await;
+                    expected.push(Some(event));
+                }
+            }
+        }
+        // 会话结束时还按着一个键
+        let last = InputEvent::Key { hid: 4, down: true };
+        send_input(&mut input, &[last]).await;
+        expected.push(Some(last));
+        within_2s("all input", || injected.lock().unwrap().len() == expected.len()).await;
+        c.conn.close(0u32.into(), b"done");
+        task.await.unwrap();
+        within_2s("final release", || injected.lock().unwrap().last() == Some(&(None, None))).await;
+        let got: Vec<_> = injected.lock().unwrap().iter().map(|(e, _)| *e).collect();
+        assert_eq!(&got[..expected.len()], &expected[..]);
+        assert!(got[expected.len()..].iter().all(Option::is_none), "{:?}", &got[expected.len()..]);
+    }
+
+    #[tokio::test]
+    async fn unplugging_the_watched_monitor_switches_to_the_primary() {
+        let factory = Arc::new(MockFactory::default());
+        factory.emit_frames.store(true, Ordering::Relaxed);
+        let (mut c, task) = start(factory.clone(), HostSessionConfig::default()).await;
+        start_stream(&mut c, 1).await;
+        c.conn.read_datagram().await.unwrap();
+        assert_eq!(factory.created.lock().unwrap().last().unwrap().1, 1);
+
+        factory.unplugged.store(true, Ordering::Relaxed);
+        factory.layout_version.fetch_add(1, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let ControlMessage::HostState { monitors, active_monitor, .. } = read_control(&mut c.rx).await.unwrap()
+                    && monitors.len() == 1
+                {
+                    assert_eq!(active_monitor, -1);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("controller was not told about the new monitor list");
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while factory.created.lock().unwrap().last().unwrap().1 != -1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("capture was not moved to the primary monitor");
+        let before = factory.emitted.load(Ordering::Relaxed);
+        within_2s("video after unplugging", || factory.emitted.load(Ordering::Relaxed) > before + 5).await;
+
+        let mut input = input_stream(&c.conn).await;
+        send_input(&mut input, &[InputEvent::Key { hid: 4, down: true }]).await;
+        within_2s("key press", || !factory.injected.lock().unwrap().is_empty()).await;
+        assert_eq!(factory.injected.lock().unwrap()[0].1.unwrap().monitor_index, -1);
+        c.conn.close(0u32.into(), b"done");
+        task.await.unwrap();
+    }
+
+    /// 屏拔掉后、布局检查之前就重建：建不起来是因为屏没了，不能放弃编码器、也不用换采集方式。
+    #[tokio::test]
+    async fn rebuilding_right_after_unplugging_does_not_blame_the_encoder() {
+        let enc = |id: &str| stream_proto::EncoderOption { id: id.into(), label: id.into(), codecs: vec![Codec::H264] };
+        let factory = Arc::new(MockFactory { encoder_list: vec![enc("unplug:0"), enc("unplug:1")], ..Default::default() });
+        factory.emit_frames.store(true, Ordering::Relaxed);
+        let (mut c, task) = start(factory.clone(), HostSessionConfig::default()).await;
+        start_stream(&mut c, 1).await;
+        c.conn.read_datagram().await.unwrap();
+
+        factory.unplugged.store(true, Ordering::Relaxed);
+        // 布局还没报告变化时，换帧率会马上重建
+        let profile = VideoProfile { fps: 30, ..Default::default() };
+        write_control(&mut c.tx, &ControlMessage::SetProfile { profile }).await.unwrap();
+        within_2s("rebuild on the missing monitor", || factory.created.lock().unwrap().len() >= 3).await;
+        factory.layout_version.fetch_add(1, Ordering::Relaxed);
+        within_2s("rebuild on the primary", || factory.created.lock().unwrap().last().unwrap().1 == -1).await;
+        c.conn.close(0u32.into(), b"done");
+        task.await.unwrap();
+        let pairs = factory.created_pairs.lock().unwrap().clone();
+        assert!(pairs.iter().all(|p| *p == (CaptureApi::Wgc, Some("unplug:0".into()))), "{pairs:?}");
+    }
+
+    #[tokio::test]
+    async fn summary_counts_loop_stalls() {
+        let factory = Arc::new(MockFactory { layout_delay: Duration::from_millis(120), ..Default::default() });
+        let (c, task) = start(factory, HostSessionConfig::default()).await;
+        tokio::time::sleep(LAYOUT_CHECK_INTERVAL * 2).await;
+        c.conn.close(0u32.into(), b"done");
+        assert!(task.await.unwrap().loop_blocked >= 1);
+    }
+
     #[tokio::test]
     async fn controller_fin_releases_without_waiting_for_quic_timeout() {
         let (mut c, task) = start(Arc::new(MockFactory::default()), HostSessionConfig::default()).await;
@@ -2662,6 +3057,17 @@ mod tests {
                 assert!(!task.is_finished());
             }
             tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        }
+    }
+
+    /// 不发心跳也不会暂停或断开，卡住检测调快。
+    fn patient(capture_api: CaptureApi) -> HostSessionConfig {
+        HostSessionConfig {
+            capture_api,
+            heartbeat_timeout: Duration::from_secs(60),
+            controller_timeout: Duration::from_secs(60),
+            stall_timeout: Duration::from_millis(500),
+            ..Default::default()
         }
     }
 
@@ -2813,6 +3219,169 @@ mod tests {
         assert_eq!(dead(&created[..first_ok]), 3, "first session tries the dead encoder 3 times: {created:?}");
         // 第二次连接：自动选到它时直接换，最多再建一次
         assert!(dead(&created[first_ok..]) == 0, "second session skips the dead encoder: {created:?}");
+    }
+
+    /// 采集环节出错（锁屏、切桌面之类）和编码器无关：退避重试，不能把编码器停掉。
+    #[tokio::test]
+    async fn capture_errors_do_not_disable_the_encoder() {
+        for (kind, name) in [(CaptureFault::Open, "open"), (CaptureFault::Runtime, "run"), (CaptureFault::Stall, "stall")] {
+            let enc = |id: &str| stream_proto::EncoderOption { id: id.into(), label: id.into(), codecs: vec![Codec::H264] };
+            let good = format!("capfault-{name}:0");
+            let factory = Arc::new(MockFactory {
+                emit_frames: Arc::new(AtomicBool::new(true)),
+                encoder_list: vec![enc(&good), enc(&format!("capfault-{name}:1"))],
+                capture_faults: Mutex::new([kind; 3].into()),
+                ..Default::default()
+            });
+            let (mut c, host_task) = start(factory.clone(), patient(CaptureApi::Dxgi)).await;
+            write_control(&mut c.tx, &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 })
+                .await
+                .unwrap();
+            assert!(sees_video(&c.conn, Duration::from_secs(8)).await, "{name}: no video");
+            c.conn.close(0u32.into(), b"done");
+            let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+            let created = factory.created_pairs.lock().unwrap().clone();
+            assert!(created.iter().all(|(_, id)| id.as_ref() == Some(&good)), "{name}: switched encoder: {created:?}");
+            assert!(!GIVEN_UP_ENCODERS.lock().unwrap().iter().any(|e| format!("{e:?}").contains(&good)), "{name}");
+        }
+    }
+
+    /// 画面进了编码器却一直不出帧，仍然是编码器的问题。
+    #[tokio::test]
+    async fn encoder_that_swallows_frames_is_still_replaced() {
+        let enc = |id: &str| stream_proto::EncoderOption { id: id.into(), label: id.into(), codecs: vec![Codec::H264] };
+        let factory = Arc::new(MockFactory {
+            emit_frames: Arc::new(AtomicBool::new(true)),
+            encoder_list: vec![enc("silent:0"), enc("silent:1")],
+            silent_encoder: Some("silent:0".into()),
+            ..Default::default()
+        });
+        let cfg = HostSessionConfig { stall_timeout: Duration::from_millis(200), ..patient(CaptureApi::Dxgi) };
+        let (mut c, host_task) = start(factory.clone(), cfg).await;
+        write_control(&mut c.tx, &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 })
+            .await
+            .unwrap();
+        assert!(sees_video(&c.conn, Duration::from_secs(8)).await);
+        c.conn.close(0u32.into(), b"done");
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+        assert_eq!(factory.created_encoders.lock().unwrap().last().unwrap(), "silent:1");
+    }
+
+    /// 两个编码器和各自排好的故障。
+    fn faulty_encoders(prefix: &str, faults: [(usize, Codec, Vec<EncoderFault>); 2]) -> Arc<MockFactory> {
+        let ids = [format!("{prefix}:0"), format!("{prefix}:1")];
+        let enc = |id: &String| stream_proto::EncoderOption { id: id.clone(), label: id.clone(), codecs: vec![Codec::H264, Codec::Hevc] };
+        Arc::new(MockFactory {
+            codecs: vec![Codec::H264, Codec::Hevc],
+            emit_frames: Arc::new(AtomicBool::new(true)),
+            encoder_list: ids.iter().map(enc).collect(),
+            encoder_faults: Mutex::new(
+                faults.into_iter().map(|(i, codec, list)| ((ids[i].clone(), codec), list.into())).collect(),
+            ),
+            ..Default::default()
+        })
+    }
+
+    fn created_ids(factory: &MockFactory) -> Vec<String> {
+        factory.created_at.lock().unwrap().iter().map(|c| c.0.clone()).collect()
+    }
+
+    async fn wait_created(factory: &MockFactory, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while factory.created_at.lock().unwrap().len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("管线没按时建出来");
+    }
+
+    #[tokio::test]
+    async fn manually_chosen_encoder_starts_with_a_clean_failure_count() {
+        use EncoderFault::Error;
+        let factory = faulty_encoders("manual", [(0, Codec::H264, vec![Error; 9]), (1, Codec::H264, vec![Error])]);
+        let (mut c, host_task) = start(factory.clone(), patient(CaptureApi::Dxgi)).await;
+        write_control(&mut c.tx, &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 })
+            .await
+            .unwrap();
+        // 第一个编码器失败两次，下一次重试之前手动换掉
+        wait_created(&factory, 2).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        write_control(&mut c.tx, &ControlMessage::SetEncoder { id: Some("manual:1".into()) }).await.unwrap();
+        // 新编码器失败一次：按第一次算，500 ms 后还用它
+        assert!(sees_video(&c.conn, Duration::from_millis(1300)).await, "{:?}", created_ids(&factory));
+        c.conn.close(0u32.into(), b"done");
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+        assert_eq!(created_ids(&factory)[2..], ["manual:1", "manual:1"]);
+    }
+
+    /// 换格式、换屏、插拔显示器、停流后重新开始，之前攒的失败次数都不算数。
+    #[tokio::test]
+    async fn a_new_codec_monitor_or_stream_starts_with_a_clean_failure_count() {
+        use EncoderFault::Error;
+        let caps = Capabilities { codecs: vec![Codec::H264, Codec::Hevc], ..Default::default() };
+        let hevc = VideoProfile { codec: Codec::Hevc, ..Default::default() };
+        let start_msg = ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: 0 };
+        for (name, codec, msgs) in [
+            ("codec", Codec::Hevc, vec![ControlMessage::SetProfile { profile: hevc }]),
+            ("monitor", Codec::H264, vec![ControlMessage::SetMonitor { monitor_index: 1 }]),
+            ("stop", Codec::H264, vec![ControlMessage::StopStream, start_msg.clone()]),
+            ("layout", Codec::H264, vec![]),
+        ] {
+            // 换之前失败两次，换之后再失败一次：加起来到了三次，但不能因此放弃编码器
+            let before = if codec == Codec::H264 { 3 } else { 2 };
+            let factory = faulty_encoders(
+                &format!("clean-{name}"),
+                [(0, Codec::H264, vec![Error; before]), (0, Codec::Hevc, vec![Error])],
+            );
+            let cfg = HostSessionConfig { layout_settle_delay: Duration::from_millis(50), ..patient(CaptureApi::Dxgi) };
+            let (mut c, host_task, _) = start_with(factory.clone(), cfg, caps.clone()).await;
+            write_control(&mut c.tx, &start_msg).await.unwrap();
+            wait_created(&factory, 2).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            for msg in &msgs {
+                write_control(&mut c.tx, msg).await.unwrap();
+            }
+            if name == "layout" {
+                factory.layout_version.fetch_add(1, Ordering::Relaxed);
+            }
+            assert!(sees_video(&c.conn, Duration::from_millis(1300)).await, "{name}: {:?}", created_ids(&factory));
+            c.conn.close(0u32.into(), b"done");
+            let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+            assert_eq!(created_ids(&factory), vec![format!("clean-{name}:0"); 4], "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn giving_up_on_hevc_keeps_the_encoder_for_h264() {
+        let factory = faulty_encoders("percodec", [(0, Codec::Hevc, vec![EncoderFault::Error; 3]), (1, Codec::H264, vec![])]);
+        let caps = Capabilities { codecs: vec![Codec::H264, Codec::Hevc], ..Default::default() };
+        for (codec, expected) in [(Codec::Hevc, "percodec:1"), (Codec::H264, "percodec:0")] {
+            let (mut c, host_task, _) = start_with(factory.clone(), patient(CaptureApi::Dxgi), caps.clone()).await;
+            let profile = VideoProfile { codec, ..Default::default() };
+            write_control(&mut c.tx, &ControlMessage::StartStream { profile, monitor_index: -1 }).await.unwrap();
+            assert!(sees_video(&c.conn, Duration::from_secs(5)).await);
+            c.conn.close(0u32.into(), b"done");
+            let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+            assert_eq!(created_ids(&factory).last().unwrap(), expected, "{codec}: {:?}", created_ids(&factory));
+        }
+    }
+
+    #[tokio::test]
+    async fn switching_encoder_after_end_of_stream_restarts_the_backoff() {
+        use EncoderFault::{Eos, Error};
+        let factory = faulty_encoders("eosswitch", [(0, Codec::H264, vec![Error, Error, Eos]), (1, Codec::H264, vec![Error])]);
+        let (mut c, host_task) = start(factory.clone(), patient(CaptureApi::Dxgi)).await;
+        write_control(&mut c.tx, &ControlMessage::StartStream { profile: VideoProfile::default(), monitor_index: -1 })
+            .await
+            .unwrap();
+        wait_created(&factory, 5).await;
+        c.conn.close(0u32.into(), b"done");
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+        let created = factory.created_at.lock().unwrap().clone();
+        assert_eq!((created[3].0.as_str(), created[4].0.as_str()), ("eosswitch:1", "eosswitch:1"));
+        let wait = created[4].1 - created[3].1;
+        assert!(wait < Duration::from_millis(1200), "换上的编码器沿用了旧的退避：{wait:?}");
     }
 
     /// 2026-12-11 GUOSHUCHENG：NVENC 一帧不出，换到 Quick Sync 后 WGC 采集又起不来。
@@ -3059,7 +3628,7 @@ mod tests {
         let picture = b"\0\0\0\x01\x65\x88\x80";
         let filler = [&b"\0\0\x01\x0c"[..], &[0xff; 4096], &[0x80]].concat();
         let frame = |data| EncodedFrame {
-            data: Bytes::from(data), is_keyframe: true, capture_ts_us: 0, capture_us: 0, encode_us: 0,
+            data: Bytes::from(data), is_keyframe: true, capture_us: 0, encode_us: 0,
         };
         let factory = Arc::new(MockFactory {
             initial_frames: vec![frame(filler.clone()), frame([&picture[..], &filler].concat())],
@@ -3493,6 +4062,23 @@ mod tests {
         }
         assert_eq!(watchers.load(Ordering::Relaxed), 0);
         assert_eq!(calls.lock().unwrap().last(), Some(&true));
+    }
+
+    /// 停采集要等声卡，不能让会话所在的线程跟着等。
+    #[tokio::test]
+    async fn stopping_the_sound_capture_does_not_block_the_session() {
+        struct SlowStop(std::sync::mpsc::Sender<()>);
+        impl Drop for SlowStop {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = self.0.send(());
+            }
+        }
+        let (tx, stopped) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        drop(AudioCapture(Some(Box::new(SlowStop(tx)))));
+        assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
+        tokio::task::spawn_blocking(move || stopped.recv_timeout(Duration::from_secs(5))).await.unwrap().expect("没有停掉");
     }
 
     #[tokio::test]

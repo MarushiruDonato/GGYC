@@ -97,7 +97,6 @@ pub enum CursorUpdate {
 pub struct EncodedFrame {
     pub data: Bytes,
     pub is_keyframe: bool,
-    pub capture_ts_us: u64,
     pub capture_us: u32,
     pub encode_us: u32,
 }
@@ -143,6 +142,12 @@ pub trait VideoPipeline: Send + Sync {
     /// 发送队列就仍然按较短的时限丢掉过时的包。
     fn frame_gate(&self) -> Option<std::sync::Arc<FrameGate>> {
         None
+    }
+
+    /// 采集环节有没有给编码器送过画面。一直没出帧时用它区分是采集坏了还是编码器坏了；
+    /// 后端分不清时返回 true（按编码器算）。
+    fn captured(&self) -> bool {
+        true
     }
 
     /// 运行中切换是否把光标画进视频。

@@ -1,4 +1,4 @@
-//! GGYC 控制端角色核心调度、HUD 渲染与平台隔离接口。
+//! GGYC 控制端角色核心调度与平台隔离接口。
 
 use std::{
     net::IpAddr,
@@ -13,16 +13,12 @@ pub use session::{input_channel, LocalInputReceiver, LocalInputSender};
 pub mod audio;
 pub mod clipboard;
 mod fallback;
-#[cfg(any(test, feature = "software-hud"))]
-pub mod hud;
 pub mod playout;
 pub mod session;
 pub mod window;
 
 pub use clipboard::{ClientClipboardControl, ClientClipboardEvent, ClientClipboardSession};
 
-#[cfg(any(test, feature = "software-hud"))]
-pub use hud::render_hud_bgra;
 pub use session::{ClientOptions, ClientSessionSummary, follow_host_height, run_client_session};
 
 /// 串流通道的实际网络线路类型。
@@ -37,27 +33,12 @@ pub enum RouteKind {
 
 impl RouteKind {
     pub fn from_ip(ip: IpAddr) -> Self {
-        match ip {
-            IpAddr::V4(v4) => {
-                if v4.is_private() || v4.is_loopback() || v4.is_link_local() {
-                    Self::Lan
-                } else {
-                    Self::WanDirect
-                }
-            }
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => Self::from_ip(IpAddr::V4(v4)),
-                None => {
-                    if v6.is_loopback()
-                        || (v6.segments()[0] & 0xfe00) == 0xfc00
-                        || (v6.segments()[0] & 0xffc0) == 0xfe80
-                    {
-                        Self::Lan
-                    } else {
-                        Self::Ipv6
-                    }
-                }
-            },
+        if stream_proto::quic::is_local_ip(ip) {
+            Self::Lan
+        } else if ip.to_canonical().is_ipv4() {
+            Self::WanDirect
+        } else {
+            Self::Ipv6
         }
     }
 
@@ -111,8 +92,6 @@ impl ProfileChange {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
-    /// 换成整个档位，分辨率和现在不同才当成用户选的。不知道用户点了哪一项时用（Mac 菜单）。
-    SetProfile(VideoProfile),
     /// 改分辨率、帧率、画质里用户点的那几项。
     ChangeProfile(ProfileChange),
     /// 切换视频编码格式（立即生效）。
@@ -217,13 +196,6 @@ pub struct HudSnapshot {
     pub playout_ms: Option<f64>,
     /// 声音偏移（毫秒，正数声音更晚）
     pub audio_offset_ms: i32,
-}
-
-#[cfg(any(test, feature = "software-hud"))]
-#[derive(Debug, Clone, Serialize)]
-pub struct HudRow {
-    pub label: String,
-    pub value: String,
 }
 
 /// 仅观看时，光标热点在当前显示器内的位置及其显示器尺寸，单位为物理像素。

@@ -130,7 +130,7 @@ async fn session_preserves_negotiation_and_counts_a_sample_delivered_only_on_fin
         let sink = Sink {
             actions: VecDeque::from([
                 UiAction::SetControl(false), UiAction::SetControl(true),
-                UiAction::SetProfile(VideoProfile { height: 1080, quality: Quality::High, codec: Codec::H264, ..Default::default() }),
+                UiAction::ChangeProfile(ProfileChange::quality(Quality::High)),
             ]),
             ..Sink::default()
         };
@@ -831,4 +831,81 @@ async fn picking_the_lowered_resolution_keeps_it() {
     let (heights, ()) = tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(server, client) }).await.unwrap();
     assert_eq!(heights, [1440], "选了 1440p 就不该再升回去");
     assert_eq!(*saved.lock().unwrap(), [(1440, 0), (1440, 5)]);
+}
+
+/// 主机和旧版上限临时调低的分辨率、帧率，不能跟着别的改动存成用户设置。
+#[tokio::test(flavor = "multi_thread")]
+async fn temporarily_lowered_values_are_not_saved_as_user_settings() {
+    let host = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let actions: Arc<Mutex<VecDeque<UiAction>>> = Default::default();
+    let saved: Arc<Mutex<Vec<(u16, u8)>>> = Default::default();
+    let lowered = VideoProfile { height: 720, fps: 30, codec: Codec::Hevc, ..Default::default() };
+    let server = async {
+        let conn = host.accept().await.unwrap().await.unwrap();
+        let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
+        assert!(matches!(read_control(&mut rx).await.unwrap(), ControlMessage::Hello { .. }));
+        write_control(&mut tx, &state(2160)).await.unwrap();
+        let (mut beats, mut changes) = (0, 0);
+        while changes < 2 {
+            match read_control(&mut rx).await.unwrap() {
+                ControlMessage::Heartbeat { seq } => {
+                    write_control(&mut tx, &ControlMessage::HeartbeatAck { seq, video_recovering: false }).await.unwrap();
+                    write_control(&mut tx, &stats(lowered, 3_000)).await.unwrap();
+                    beats += 1;
+                    if beats == 2 {
+                        actions.lock().unwrap().extend([
+                            UiAction::ChangeProfile(ProfileChange::quality(Quality::High)),
+                            UiAction::ChangeProfile(ProfileChange::quality(Quality::Standard)),
+                        ]);
+                    }
+                }
+                ControlMessage::SetProfile { .. } => changes += 1,
+                _ => {}
+            }
+        }
+        conn.close(0u32.into(), b"done");
+    };
+    let client = async {
+        let (ep, conn) = connect_lan(host.local_addr()).await.unwrap();
+        let sink = NarrowSink { decoded: None, actions: actions.clone() };
+        let saved = saved.clone();
+        let opts = ClientOptions {
+            desired_profile: VideoProfile { height: 2160, fps: 60, ..Default::default() },
+            on_user_settings: Some(stream_client::UserSettingsCallback(Arc::new(move |s| {
+                saved.lock().unwrap().push((s.height, s.fps))
+            }))),
+            ..Default::default()
+        };
+        let _ = run_client_session(&ep, conn, Box::new(sink), opts).await;
+    };
+    tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(server, client) }).await.unwrap();
+    assert_eq!(*saved.lock().unwrap(), [(2160, 60), (2160, 60)]);
+}
+
+#[tokio::test]
+async fn summary_counts_loop_stalls() {
+    struct SlowSink(u8);
+    impl VideoSink for SlowSink {
+        fn push_encoded(&mut self, _: &CompletedFrame) -> Result<()> { Ok(()) }
+        fn drain_decode_samples(&mut self) -> Vec<DecodeSample> { vec![] }
+        // 会话循环里的回调卡一次
+        fn poll_audio(&mut self) {
+            if std::mem::take(&mut self.0) > 0 { std::thread::sleep(Duration::from_millis(150)); }
+        }
+    }
+    let host = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let server = async {
+        let conn = host.accept().await.unwrap().await.unwrap();
+        let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
+        read_control(&mut rx).await.unwrap();
+        write_control(&mut tx, &state(1080)).await.unwrap();
+        while !matches!(read_control(&mut rx).await.unwrap(), ControlMessage::Heartbeat { seq: 2 }) {}
+        conn.close(0u32.into(), b"done");
+    };
+    let client = async {
+        let (ep, conn) = connect_lan(host.local_addr()).await.unwrap();
+        run_client_session(&ep, conn, Box::new(SlowSink(1)), ClientOptions::default()).await
+    };
+    let (_, summary) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(server, client) }).await.unwrap();
+    assert!(summary.unwrap().loop_blocked >= 1);
 }

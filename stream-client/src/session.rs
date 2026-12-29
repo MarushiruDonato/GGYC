@@ -16,15 +16,18 @@ use stream_proto::{
     clock::MonotonicClock,
     control::{PROTOCOL_VERSION, read_control, write_control},
     input::{INPUT_EVENT_LEN, STREAM_TAG_INPUT},
+    loop_watch::LoopWatch,
     netsim::{self, NetworkSim, SimHandle},
 };
 use tokio::sync::{Notify, mpsc};
 
-use crate::{HudSnapshot, ProfileChange, RemoteCursorPosition, RouteKind, UiAction, VideoSink, fallback::ResolutionFallback, playout::PlayoutClock};
+use crate::{HudSnapshot, RemoteCursorPosition, RouteKind, UiAction, VideoSink, fallback::ResolutionFallback, playout::PlayoutClock};
 
 /// 心跳与对时探测共用这个节拍（需求：两者都是每 500ms 一次）
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
 const HUD_INTERVAL: Duration = Duration::from_millis(250);
+/// 取解码结果、处理窗口事件的节拍
+const DECODE_TICK: Duration = Duration::from_millis(10);
 const KEYFRAME_STALL_THRESHOLD: Duration = Duration::from_millis(150);
 const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(100);
 
@@ -139,6 +142,10 @@ pub struct ClientSessionSummary {
     pub user_closed: bool,
     /// 会话是否由主机那边主动结束（被控端点了断开等）。这种情况控制端不应自动重连。
     pub host_ended: bool,
+    /// 会话循环处理一件事超过 100 毫秒的次数
+    pub loop_blocked: u64,
+    /// 会话循环超过 100 毫秒没轮到运行的次数
+    pub loop_unscheduled: u64,
 }
 
 /// 画面要重新开始（换了屏幕、帧率、编码等）：之前失败的关键帧和停住的时间都不算数，
@@ -200,7 +207,7 @@ fn codec_list(codecs: &[Codec]) -> String {
     codecs.iter().map(|c| c.label()).collect::<Vec<_>>().join(" / ")
 }
 
-/// 告诉界面用户改了要记住的设置。
+/// 告诉界面用户改了要记住的设置。`profile` 是用户要的档位，不是临时调低后正在用的。
 fn notify_user_settings(opts: &ClientOptions, follow_host: bool, auto_resolution: bool, profile: VideoProfile, audio_offset_ms: i32) {
     if let Some(cb) = &opts.on_user_settings {
         (cb.0)(crate::UserSettings {
@@ -212,6 +219,12 @@ fn notify_user_settings(opts: &ClientOptions, follow_host: bool, auto_resolution
             audio_offset_ms,
         });
     }
+}
+
+/// 换档位并设屏障：主机答复随后的心跳之前，它报来的旧档位不覆盖现在的。
+async fn send_profile(tx: &mut quinn::SendStream, barrier: &mut Option<u64>, hb_seq: u64, profile: VideoProfile) -> Result<()> {
+    *barrier = Some(hb_seq);
+    write_control(tx, &ControlMessage::SetProfile { profile }).await
 }
 
 /// 把收齐的帧交给后端：均衡、流畅模式下按播放缓冲算出的时刻准点送（见 [`PlayoutClock`]）。
@@ -461,31 +474,41 @@ fn video_hold(playout_delay: Option<Duration>, audio_offset_ms: i32) -> Duration
 /// 音频包往前跳这么多号以内算丢包；往回这么多号以内算乱序迟到，更远的当成序号重来。
 const AUDIO_SEQ_WINDOW: u32 = 1000;
 
-/// 按序号统计音频的收到 / 丢失。序号环绕安全：只有往前跳号才计丢包，乱序迟到的包不把期望序号往回拨
-/// （以前迟到包把期望序号拨回去，后面按顺序到的包又被算一遍丢包）。
+/// 按序号统计音频的收到 / 丢失，每个序号只算一次（主机丢包时会重复发）。序号环绕安全：只有往前跳号
+/// 才计丢包，迟到的包或副本补上就扣回来，不把期望序号往回拨。
 #[derive(Debug, Default)]
 struct AudioLossCounter {
     next: Option<u32>,
     received: u64,
     lost: u64,
+    /// 算成丢了、还可能补上的序号，最多记 [`AUDIO_SEQ_WINDOW`] 个
+    missing: VecDeque<u32>,
 }
 
 impl AudioLossCounter {
     fn on_packet(&mut self, seq: u32) {
-        self.received += 1;
-        let Some(expected) = self.next else {
-            self.next = Some(seq.wrapping_add(1));
-            return;
-        };
-        let ahead = seq.wrapping_sub(expected);
-        if ahead < AUDIO_SEQ_WINDOW {
-            self.lost += u64::from(ahead);
-            self.next = Some(seq.wrapping_add(1));
-        } else if expected.wrapping_sub(seq) > AUDIO_SEQ_WINDOW {
-            // 跳得太远（往前或往后）：不计丢包，从这里重新数
-            self.next = Some(seq.wrapping_add(1));
+        if let Some(expected) = self.next {
+            let ahead = seq.wrapping_sub(expected);
+            if ahead < AUDIO_SEQ_WINDOW {
+                self.lost += u64::from(ahead);
+                self.missing.extend((0..ahead).map(|i| expected.wrapping_add(i)));
+                let excess = self.missing.len().saturating_sub(AUDIO_SEQ_WINDOW as usize);
+                self.missing.drain(..excess);
+            } else if expected.wrapping_sub(seq) > AUDIO_SEQ_WINDOW {
+                // 跳得太远（往前或往后）：不计丢包，从这里重新数
+                self.missing.clear();
+            } else {
+                // 迟到的包补上缺口；不缺的就是副本
+                if let Some(i) = self.missing.iter().position(|&m| m == seq) {
+                    self.missing.remove(i);
+                    self.lost -= 1;
+                    self.received += 1;
+                }
+                return;
+            }
         }
-        // 否则是乱序迟到的包：跳号时已经算过丢包了（按网络到达口径），期望序号不动
+        self.received += 1;
+        self.next = Some(seq.wrapping_add(1));
     }
 }
 
@@ -533,50 +556,6 @@ impl ReportWindow {
             lost: lost.min(u64::from(u32::MAX)) as u32,
             rx_kbps,
         })
-    }
-}
-
-/// 会话循环停顿超过这么久就写日志。
-const LOOP_STALL: Duration = Duration::from_millis(100);
-
-/// 盯着会话循环有没有卡住，卡住时记下当时在做什么。循环卡住时收包、送解码全停，
-/// 看起来和断网一样，光看丢包率分不出来。
-struct LoopWatch {
-    doing: &'static str,
-    since: Instant,
-    last_tick: Instant,
-}
-
-impl LoopWatch {
-    fn new() -> Self {
-        let now = Instant::now();
-        Self { doing: "", since: now, last_tick: now }
-    }
-
-    /// 开始处理一件事。
-    fn enter(&mut self, doing: &'static str) {
-        self.doing = doing;
-        self.since = Instant::now();
-    }
-
-    /// 处理完了，回去等。
-    fn idle(&mut self) {
-        let took = self.since.elapsed();
-        if !self.doing.is_empty() && took >= LOOP_STALL {
-            diag::warn!("client: session loop blocked {} ms while handling {}", took.as_millis(), self.doing);
-            // 已经说明原因了，不再按“没轮到运行”报一次
-            self.last_tick = Instant::now();
-        }
-        self.doing = "";
-    }
-
-    /// 10 ms 定时器到了。没有哪件事做得久、定时器却晚了很多，就是线程没轮到运行。
-    fn tick(&mut self) {
-        let gap = self.last_tick.elapsed();
-        if gap >= LOOP_STALL {
-            diag::warn!("client: session loop was not scheduled for {} ms", gap.as_millis());
-        }
-        self.last_tick = Instant::now();
     }
 }
 
@@ -821,6 +800,8 @@ async fn run_session(
     if opts.desired_profile.is_valid() {
         active_profile = opts.desired_profile;
     }
+    // 要记住的设置只跟着用户的操作走：旧版主机上限、编码器级别、自动降档临时改的不算
+    let mut user_profile = active_profile;
     // 旧版主机只支持到 90 帧（它报的 max_fps 就是 90），要的帧率比它高时降到它支持的最高一档
     let host_max_fps = if host_caps.max_fps == 0 { stream_proto::profile::LEGACY_MAX_FPS } else { host_caps.max_fps };
     if active_profile.fps > host_max_fps {
@@ -997,7 +978,7 @@ async fn run_session(
     // 同一可靠控制流按序处理。收到切档后的首个心跳答复前，不接受旧档位覆盖。
     let mut profile_barrier = Some(hb_seq);
     let mut user_closed = false;
-    let mut tick_10ms = tokio::time::interval(Duration::from_millis(10));
+    let mut tick_10ms = tokio::time::interval(DECODE_TICK);
     let mut tick_500ms = tokio::time::interval(HEARTBEAT_INTERVAL);
     let mut host_recovering = false;
     let mut tick_hud = tokio::time::interval(HUD_INTERVAL);
@@ -1031,7 +1012,7 @@ async fn run_session(
     let mut auto_resolution = opts.auto_resolution;
     // 画面停了多久最早从这里算起：开始会话，或上一次重新开始画面
     let mut frozen_from = session_start;
-    let mut loop_watch = LoopWatch::new();
+    let mut loop_watch = LoopWatch::new("client", DECODE_TICK);
     let mut end_reason = "connection closed";
     // 上一次心跳时收到的视频字节数
     let mut heartbeat_rx_bytes = 0u64;
@@ -1102,8 +1083,7 @@ async fn run_session(
                         {
                             diag::log!("client: link has room again, raising to {}p", profile.height);
                             active_profile = profile;
-                            profile_barrier = Some(hb_seq);
-                            let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile }).await;
+                            let _ = send_profile(&mut ctrl_tx, &mut profile_barrier, hb_seq, profile).await;
                         }
                     }
                     Some(Ok(ControlMessage::HeartbeatAck { seq, video_recovering })) => {
@@ -1124,8 +1104,7 @@ async fn run_session(
                             restart_fallback(&mut fallback, &mut reassembler, &mut frozen_from);
                             if height != active_profile.height {
                                 active_profile.height = height;
-                                profile_barrier = Some(hb_seq);
-                                write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile: active_profile }).await?;
+                                send_profile(&mut ctrl_tx, &mut profile_barrier, hb_seq, active_profile).await?;
                             }
                         } else {
                             forget_failures(&mut fallback, &mut reassembler, &mut frozen_from);
@@ -1334,9 +1313,8 @@ async fn run_session(
                             diag::log!("client: keyframes keep failing on this link, lowering to {}p", profile.height);
                             reassembler.forget_failed_keyframes();
                             active_profile = profile;
-                            profile_barrier = Some(hb_seq);
                             // 换分辨率自带一张关键帧
-                            let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile }).await;
+                            let _ = send_profile(&mut ctrl_tx, &mut profile_barrier, hb_seq, profile).await;
                         } else {
                             let _ = write_control(&mut ctrl_tx, &ControlMessage::RequestKeyframe).await;
                         }
@@ -1348,8 +1326,7 @@ async fn run_session(
                     if frames_decoded >= trigger_frame {
                         next_switch_idx += 1;
                         active_profile = next_prof;
-                        profile_barrier = Some(hb_seq);
-                        let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile: next_prof }).await;
+                        let _ = send_profile(&mut ctrl_tx, &mut profile_barrier, hb_seq, next_prof).await;
                     } else {
                         break;
                     }
@@ -1358,17 +1335,8 @@ async fn run_session(
                 // 轮询控制端界面动作
                 while let Some(action) = early_actions.pop_front().or_else(|| sink.poll_ui_action()) {
                     match action {
-                        UiAction::SetProfile(_) | UiAction::ChangeProfile(_) => {
+                        UiAction::ChangeProfile(change) => {
                             // 菜单是前一次 HUD 的快照：只改用户点的那一项。只有 SetCodec 才允许切编码。
-                            let change = match action {
-                                UiAction::ChangeProfile(change) => change,
-                                UiAction::SetProfile(p) => ProfileChange {
-                                    height: (p.height != active_profile.height).then_some(p.height),
-                                    fps: Some(p.fps),
-                                    quality: Some(p.quality),
-                                },
-                                _ => unreachable!(),
-                            };
                             let profile = VideoProfile {
                                 height: change.height.unwrap_or(active_profile.height),
                                 fps: stream_proto::fps_within(change.fps.unwrap_or(active_profile.fps), host_max_fps),
@@ -1377,6 +1345,13 @@ async fn run_session(
                             };
                             if !profile.is_valid() {
                                 continue;
+                            }
+                            user_profile.quality = profile.quality;
+                            if change.fps.is_some() {
+                                user_profile.fps = profile.fps;
+                            }
+                            if let Some(height) = change.height {
+                                user_profile.height = height;
                             }
                             // 选的正好是临时降到的那一档也算：之后不再自动升回去
                             let picked_height = change.height.is_some();
@@ -1388,39 +1363,32 @@ async fn run_session(
                             if changed {
                                 forget_failures(&mut fallback, &mut reassembler, &mut frozen_from);
                                 active_profile = profile;
-                                profile_barrier = Some(hb_seq);
-                                let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile }).await;
+                                let _ = send_profile(&mut ctrl_tx, &mut profile_barrier, hb_seq, profile).await;
                             }
                             if changed || picked_height {
-                                notify_user_settings(&opts, follow_host, auto_resolution, fallback.wanted(active_profile), audio_offset_ms);
+                                notify_user_settings(&opts, follow_host, auto_resolution, user_profile, audio_offset_ms);
                             }
                         }
                         UiAction::SetCodec(codec) => {
                             if available_codecs.contains(&codec) && active_profile.codec != codec {
                                 forget_failures(&mut fallback, &mut reassembler, &mut frozen_from);
                                 active_profile.codec = codec;
-                                profile_barrier = Some(hb_seq);
-                                let _ = write_control(
-                                    &mut ctrl_tx,
-                                    &ControlMessage::SetProfile { profile: active_profile },
-                                )
-                                .await;
+                                let _ = send_profile(&mut ctrl_tx, &mut profile_barrier, hb_seq, active_profile).await;
                             }
                         }
                         UiAction::SetFollowHostResolution(enable) => {
                             follow_host = enable;
-                            notify_user_settings(&opts, follow_host, auto_resolution, fallback.wanted(active_profile), audio_offset_ms);
+                            // 关掉跟随时，留在现在这一档
+                            if !enable {
+                                user_profile.height = fallback.wanted(active_profile).height;
+                            }
+                            notify_user_settings(&opts, follow_host, auto_resolution, user_profile, audio_offset_ms);
                             if follow_host {
                                 restart_fallback(&mut fallback, &mut reassembler, &mut frozen_from);
                                 let target_h = follow_host_height(&monitors_list, active_monitor);
                                 if active_profile.height != target_h {
                                     active_profile.height = target_h;
-                                    profile_barrier = Some(hb_seq);
-                                    let _ = write_control(
-                                        &mut ctrl_tx,
-                                        &ControlMessage::SetProfile { profile: active_profile },
-                                    )
-                                    .await;
+                                    let _ = send_profile(&mut ctrl_tx, &mut profile_barrier, hb_seq, active_profile).await;
                                 }
                             }
                         }
@@ -1431,10 +1399,9 @@ async fn run_session(
                                 diag::log!("client: automatic resolution turned off, back to {}p", wanted.height);
                                 restart_fallback(&mut fallback, &mut reassembler, &mut frozen_from);
                                 active_profile = wanted;
-                                profile_barrier = Some(hb_seq);
-                                let _ = write_control(&mut ctrl_tx, &ControlMessage::SetProfile { profile: wanted }).await;
+                                let _ = send_profile(&mut ctrl_tx, &mut profile_barrier, hb_seq, wanted).await;
                             }
-                            notify_user_settings(&opts, follow_host, auto_resolution, wanted, audio_offset_ms);
+                            notify_user_settings(&opts, follow_host, auto_resolution, user_profile, audio_offset_ms);
                         }
                         UiAction::SetMonitor(monitor_index) => {
                             let monitor_index = requested_monitor(&monitors_list, monitor_index);
@@ -1453,12 +1420,7 @@ async fn run_session(
                                     let target_h = follow_host_height(&monitors_list, active_monitor);
                                     if active_profile.height != target_h {
                                         active_profile.height = target_h;
-                                        profile_barrier = Some(hb_seq);
-                                        let _ = write_control(
-                                            &mut ctrl_tx,
-                                            &ControlMessage::SetProfile { profile: active_profile },
-                                        )
-                                        .await;
+                                        let _ = send_profile(&mut ctrl_tx, &mut profile_barrier, hb_seq, active_profile).await;
                                     }
                                 }
                                 if let Some(shape) = &remote_cursor {
@@ -1503,7 +1465,7 @@ async fn run_session(
                                 diag::log!("client: audio offset {ms:+} ms");
                                 audio_offset_ms = ms;
                                 sink.set_audio_offset(ms);
-                                notify_user_settings(&opts, follow_host, auto_resolution, fallback.wanted(active_profile), audio_offset_ms);
+                                notify_user_settings(&opts, follow_host, auto_resolution, user_profile, audio_offset_ms);
                             }
                         }
                         UiAction::SetEncoder(id) => {
@@ -1741,6 +1703,8 @@ async fn run_session(
         fallback.wanted(active_profile).display_label(),
         user_closed,
     );
+    summary.loop_blocked = loop_watch.blocked;
+    summary.loop_unscheduled = loop_watch.unscheduled;
     // 主机带着“主动结束”的理由关掉连接：告诉上层别自动重连
     if let Some(quinn::ConnectionError::ApplicationClosed(close)) = conn.close_reason()
         && stream_proto::host_ended_on_purpose(&close.reason)
@@ -1812,7 +1776,7 @@ fn finalize_summary(
         active_profile_label,
         duration_secs: elapsed.as_secs(),
         user_closed,
-        host_ended: false,
+        ..Default::default()
     }
 }
 
@@ -1950,9 +1914,18 @@ mod tests {
     fn audio_reordering_does_not_double_count() {
         assert_eq!(audio(&[1, 2, 3, 4, 5]), (5, 0));
         assert_eq!(audio(&[1, 2, 4, 5]), (4, 1));
-        // 3 晚到：跳号时算过一次，迟到不回拨，5 不会再被算成丢包（以前这里算出 2）
-        assert_eq!(audio(&[1, 2, 4, 3, 5]), (5, 1));
-        assert_eq!(audio(&[1, 5, 2, 3, 4, 6]), (6, 3));
+        // 晚到的补回来，不算丢
+        assert_eq!(audio(&[1, 2, 4, 3, 5]), (5, 0));
+        assert_eq!(audio(&[1, 5, 2, 3, 4, 6]), (6, 0));
+    }
+
+    #[test]
+    fn audio_copies_are_counted_once() {
+        // 主机在丢包时重复发声音包
+        assert_eq!(audio(&[1, 2, 1, 3, 2, 3]), (3, 0));
+        // 原包丢了、副本补上；副本到得晚几号都一样
+        assert_eq!(audio(&[1, 3, 2, 2, 4]), (4, 0));
+        assert_eq!(audio(&[u32::MAX, 1, 0, 0, u32::MAX]), (3, 0));
     }
 
     #[test]
@@ -1960,7 +1933,7 @@ mod tests {
         assert_eq!(audio(&[u32::MAX - 1, u32::MAX, 0, 1]), (4, 0));
         assert_eq!(audio(&[u32::MAX - 1, 1]), (2, 2));
         // 环绕处乱序
-        assert_eq!(audio(&[u32::MAX - 1, 0, u32::MAX, 1]), (4, 1));
+        assert_eq!(audio(&[u32::MAX - 1, 0, u32::MAX, 1]), (4, 0));
     }
 
     #[test]
@@ -2004,6 +1977,57 @@ mod tests {
         assert_eq!(receiver.recv().await.unwrap(), [key(42, true), text[0], text[1], text[2], key(42, false)]);
         drop(receiver);
         assert!(!sender.try_send_batch(&text));
+    }
+
+    #[test]
+    fn input_queue_never_leaves_keys_held() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        fn replay(events: Vec<InputEvent>, held: &mut std::collections::HashSet<u16>) {
+            for ev in events {
+                match ev {
+                    InputEvent::Key { hid, down: true } => drop(held.insert(hid)),
+                    InputEvent::Key { hid, down: false } => drop(held.remove(&hid)),
+                    InputEvent::ReleaseAll => held.clear(),
+                    _ => {}
+                }
+            }
+        }
+        for round in 0..50 {
+            let mut q = InputQueue::default();
+            // 主机按着的键；控制端手上按着的键
+            let mut host = std::collections::HashSet::new();
+            let mut local = std::collections::HashSet::new();
+            for _ in 0..4000 {
+                match below(3000) {
+                    // 发送任务很少取，队列经常是满的
+                    0 => replay(q.take(), &mut host),
+                    1 => {
+                        local.clear();
+                        q.push(InputEvent::ReleaseAll);
+                    }
+                    n if n < 300 => q.push(InputEvent::MouseMove { x: n as u16, y: 0 }),
+                    _ => {
+                        let hid = below(2000) as u16;
+                        let down = !local.remove(&hid);
+                        if down {
+                            local.insert(hid);
+                        }
+                        q.push(InputEvent::Key { hid, down });
+                    }
+                }
+            }
+            for hid in local.drain() {
+                q.push(InputEvent::Key { hid, down: false });
+            }
+            replay(q.take(), &mut host);
+            assert!(host.is_empty(), "round {round}: {} keys held", host.len());
+        }
     }
 
     #[test]
@@ -2101,20 +2125,6 @@ mod tests {
         h.record(-5.0);
         assert_eq!(h.percentile(0.0), Some(0.0));
         assert_eq!(h.counts.len(), HIST_BUCKETS);
-    }
-
-    // ---- 问题 31c：后台任务托管 ----
-
-    #[tokio::test]
-    async fn abort_on_drop_cancels_the_task() {
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let guard = AbortOnDropHandle::new(tokio::spawn(async move {
-            // 任务被取消时 tx 被丢掉
-            let _tx = tx;
-            std::future::pending::<()>().await;
-        }));
-        drop(guard);
-        assert!(tokio::time::timeout(Duration::from_secs(5), rx).await.expect("任务没被取消").is_err());
     }
 }
 

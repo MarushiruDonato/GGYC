@@ -308,43 +308,30 @@ impl RateController {
     /// 档位变了（换分辨率、帧率、画质）：上限跟着变。已知线路容量时直接从容量允许的码率开始，
     /// 不再冲一次满档位。
     pub fn set_ceiling(&mut self, ceiling_kbps: u32, now: Instant) {
-        self.ceiling = ceiling_kbps;
-        self.last_rx_kbps = 0;
-        self.ramp = Ramp::Off;
         // 测得太久的容量不用：停流很久后线路可能已经变好了，从低码率慢慢爬回去要很久
-        if self.capacity.is_some_and(|(_, at)| now.saturating_duration_since(at) >= CAPACITY_EXPIRY) {
-            self.capacity = None;
-        }
-        if self.pace_limit.is_some_and(|(_, at)| now.saturating_duration_since(at) >= CAPACITY_EXPIRY) {
-            self.pace_limit = None;
-        }
-        self.current = match self.capacity {
-            Some((cap, _)) => share_of(cap).max(MIN_BITRATE_KBPS).min(ceiling_kbps),
-            None => ceiling_kbps,
+        let fresh = |measured: Option<(u32, Instant)>| {
+            measured.filter(|&(_, at)| now.saturating_duration_since(at) < CAPACITY_EXPIRY)
         };
-        self.last_change = now;
-        self.clean_since = None;
-        self.quiet_at = None;
-        self.loaded_reports = 0;
-        self.loaded_from_quiet = false;
-        self.restore_to = None;
-        self.restore_wait = RESTORE_AFTER;
+        // 只留下和线路有关的，其余（包括换档前的“带不动”记录）从头算
+        let mut next = Self {
+            capacity: fresh(self.capacity),
+            pace_limit: fresh(self.pace_limit),
+            burst_pace: self.burst_pace,
+            noise: self.noise,
+            noisy_at: self.noisy_at,
+            congested_reports: self.congested_reports,
+            recent_loss: std::mem::take(&mut self.recent_loss),
+            last_decrease: self.last_decrease,
+            limit_wait: self.limit_wait,
+            limit_doubtful: self.limit_doubtful,
+            ..Self::new(ceiling_kbps, now)
+        };
+        if let Some((cap, _)) = next.capacity {
+            next.current = share_of(cap).max(MIN_BITRATE_KBPS).min(ceiling_kbps);
+        }
         // 从容量允许的码率开始的，画面不动时也要能回到档位
-        self.before_limit = (self.current < ceiling_kbps).then_some(ceiling_kbps);
-        self.unproven = false;
-        self.calm_since = None;
-        self.restored_at = None;
-        self.suspend_rtx = false;
-        self.last_loss = 0.0;
-        self.last_increase = None;
-        self.no_increase_until = None;
-        self.revert_streak = 0;
-        self.climb = 0;
-        self.link_better = false;
-        // 换了档位（比如刚降了分辨率）：之前的“带不动”不算数了
-        self.cuts.clear();
-        self.low_since = None;
-        self.count_cuts_from = now + LIMITED_SETTLE;
+        next.before_limit = (next.current < ceiling_kbps).then_some(ceiling_kbps);
+        *self = next;
     }
 
     /// 仅在编码器需要、且未测出线路上限的公网开流阶段使用。

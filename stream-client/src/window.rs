@@ -29,20 +29,6 @@ impl ShortcutPrefix {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::CtrlLeftAlt => "Ctrl + 左 Alt",
-            Self::CtrlAltShift => "Ctrl + Alt + Shift",
-        }
-    }
-
-    pub fn mod_keys(self) -> &'static [&'static str] {
-        match self {
-            Self::CtrlLeftAlt => &["Ctrl", "左 Alt"],
-            Self::CtrlAltShift => &["Ctrl", "Alt", "Shift"],
-        }
-    }
-
     pub fn platform_label(self) -> &'static str {
         if cfg!(target_os = "macos") {
             match self {
@@ -50,7 +36,10 @@ impl ShortcutPrefix {
                 Self::CtrlAltShift => "Ctrl + Option + Shift",
             }
         } else {
-            self.label()
+            match self {
+                Self::CtrlLeftAlt => "Ctrl + 左 Alt",
+                Self::CtrlAltShift => "Ctrl + Alt + Shift",
+            }
         }
     }
 
@@ -61,7 +50,10 @@ impl ShortcutPrefix {
                 Self::CtrlAltShift => &["Ctrl", "Option", "Shift"],
             }
         } else {
-            self.mod_keys()
+            match self {
+                Self::CtrlLeftAlt => &["Ctrl", "左 Alt"],
+                Self::CtrlAltShift => &["Ctrl", "Alt", "Shift"],
+            }
         }
     }
 }

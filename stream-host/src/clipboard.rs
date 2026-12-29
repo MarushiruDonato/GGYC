@@ -14,10 +14,9 @@ use std::{
 };
 
 use stream_proto::clipboard::{
-    ClipboardErrorCode, ClipboardFetchRequest, ClipboardFetchResponse, ClipboardFormat,
-    ClipboardPayload, ClipboardSignal, ClipboardStatusKind, STREAM_TAG_CLIPBOARD_DATA,
-    STREAM_TAG_CLIPBOARD_SIGNAL, decode_payload, encode_payload, read_fetch_request,
-    read_fetch_response, read_signal, write_fetch_request, write_fetch_response, write_signal,
+    ClipboardErrorCode, ClipboardFetchResponse, ClipboardFormat, ClipboardPayload, ClipboardSignal,
+    ClipboardStatusKind, FetchOutcome, STREAM_TAG_CLIPBOARD_DATA, STREAM_TAG_CLIPBOARD_SIGNAL,
+    read_signal, run_fetch, serve_fetch, write_fetch_response, write_signal,
 };
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::task::AbortOnDropHandle;
@@ -53,14 +52,6 @@ pub trait HostClipboardSession: Send + Sync {
     fn set_enabled(&self, enabled: bool);
 }
 
-#[derive(Debug)]
-enum FetchOutcome {
-    Ready { seq: u64, format: ClipboardFormat, bytes: usize, elapsed_ms: u64 },
-    Skipped { seq: u64 },
-    TooLarge { seq: u64, message: String },
-    Failed { seq: u64, message: String },
-}
-
 pub fn spawn_host_clipboard(
     conn: quinn::Connection,
     mut session: Box<dyn HostClipboardSession>,
@@ -73,6 +64,8 @@ pub fn spawn_host_clipboard(
         let mut sync_enabled = true;
         let mut desktop_available = session.is_desktop_available();
         let mut revoked = false;
+        // 别的分支也会先发现已取消配对，通知对端只看有没有发过
+        let mut revoke_sent = false;
         let mut sig_tx: Option<quinn::SendStream> = None;
         let (sig_in_tx, mut sig_in_rx) = mpsc::channel::<ClipboardSignal>(32);
         let mut sig_reader: Option<AbortOnDropHandle<()>> = None;
@@ -102,14 +95,11 @@ pub fn spawn_host_clipboard(
                 _ = conn.closed() => break,
 
                 _ = policy_tick.tick() => {
-                    if !revoked && !is_allowed(&allowed_check) {
-                        revoked = true;
+                    revoked = revoked || !is_allowed(&allowed_check);
+                    if revoked && !revoke_sent && let Some(tx) = sig_tx.as_mut() {
+                        revoke_sent = true;
                         sync_enabled = false;
-                        fetch_task = None;
-                        session.set_enabled(false);
-                        if let Some(tx) = sig_tx.as_mut() {
-                            let _ = write_signal(tx, &ClipboardSignal::Toggle { enabled: false }).await;
-                        }
+                        let _ = write_signal(tx, &ClipboardSignal::Toggle { enabled: false }).await;
                         diag::log!("host-clip: revoked (peer no longer paired)");
                     }
                     let now_eff = effective(
@@ -177,7 +167,13 @@ pub fn spawn_host_clipboard(
                                     ).await;
                                     return;
                                 };
-                                serve_fetch(tx, rx, sess, can_serve, desktop_ok).await;
+                                let reject = (!can_serve).then(|| if desktop_ok {
+                                    (ClipboardErrorCode::Disabled, "剪贴板同步已关闭".into())
+                                } else {
+                                    (ClipboardErrorCode::DesktopLocked, "远程桌面已锁定或处于安全桌面".into())
+                                });
+                                let read = move |seq, format| sess.read_local(seq, format);
+                                serve_fetch(tx, rx, reject, read, "读取远程剪贴板失败", "host-clip").await;
                             });
                         }
                         _ => {
@@ -220,13 +216,8 @@ pub fn spawn_host_clipboard(
                                 pending_offer = Some((Instant::now(), seq, formats, content_hash));
                             }
                         }
-                        ClipboardSignal::Cancel { seq } => {
-                            if fetch_task.as_ref().is_some_and(|(active_seq, ..)| *active_seq == seq) {
-                                fetch_task = None;
-                                diag::log!("host-clip: cancelled fetch seq={seq}");
-                            }
-                        }
-                        ClipboardSignal::Status { .. } => {}
+                        // 旧版控制端发的取消带的是本端给出的序号，和本端正在拉取的对端序号不是一回事
+                        ClipboardSignal::Cancel { .. } | ClipboardSignal::Status { .. } => {}
                     }
                 }
 
@@ -288,7 +279,8 @@ pub fn spawn_host_clipboard(
                             let sess = session.clone();
                             let done_tx = fetch_done_tx.clone();
                             let handle = AbortOnDropHandle::new(tokio::spawn(async move {
-                                let out = run_fetch(conn, sess, remote_seq, format).await;
+                                let apply = move |seq, payload, hash| sess.complete_remote_fetch(seq, payload, hash);
+                                let out = run_fetch(conn, remote_seq, format, "对端", apply).await;
                                 let _ = done_tx.send(out).await;
                             }));
                             fetch_task = Some((remote_seq, format, handle));
@@ -398,132 +390,10 @@ async fn recv_event(rx: &mut Option<mpsc::Receiver<HostClipboardEvent>>) -> Opti
     }
 }
 
-async fn serve_fetch(
-    mut tx: quinn::SendStream,
-    mut rx: quinn::RecvStream,
-    session: Arc<dyn HostClipboardSession>,
-    can_serve: bool,
-    desktop_ok: bool,
-) {
-    let started = Instant::now();
-    let req = match tokio::time::timeout(Duration::from_secs(5), read_fetch_request(&mut rx)).await {
-        Ok(Ok(req)) => req,
-        _ => return,
-    };
-    if !can_serve {
-        let (code, message) = if !desktop_ok {
-            (ClipboardErrorCode::DesktopLocked, "远程桌面已锁定或处于安全桌面".into())
-        } else {
-            (ClipboardErrorCode::Disabled, "剪贴板同步已关闭".into())
-        };
-        let _ = write_fetch_response(&mut tx, &ClipboardFetchResponse::Err { code, message }, None).await;
-        let _ = tx.finish();
-        return;
-    }
-    let res = tokio::task::spawn_blocking(move || session.read_local(req.seq, req.format)).await;
-    let encoded = match res {
-        Ok(Ok(payload)) => encode_payload(&payload),
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err((ClipboardErrorCode::Internal, "读取远程剪贴板失败".into())),
-    };
-    match encoded {
-        Ok(enc) => {
-            let wire_len = enc.wire.len();
-            let ok = tokio::time::timeout(
-                req.format.fetch_timeout(),
-                write_fetch_response(&mut tx, &enc.response_header(), Some(&enc.wire)),
-            )
-            .await
-            .is_ok_and(|r| r.is_ok());
-            diag::log!(
-                "host-clip: served seq={} format={} enc={:?} wire={} raw={} ok={ok} elapsed_ms={}",
-                req.seq,
-                req.format.label(),
-                enc.encoding,
-                wire_len,
-                enc.raw_len,
-                started.elapsed().as_millis()
-            );
-        }
-        Err((code, message)) => {
-            diag::log!("host-clip: serve seq={} rejected code={code:?}", req.seq);
-            let _ = write_fetch_response(&mut tx, &ClipboardFetchResponse::Err { code, message }, None).await;
-        }
-    }
-    let _ = tx.finish();
-}
-
-async fn run_fetch(
-    conn: quinn::Connection,
-    session: Arc<dyn HostClipboardSession>,
-    seq: u64,
-    format: ClipboardFormat,
-) -> FetchOutcome {
-    let started = Instant::now();
-    let res = tokio::time::timeout(format.fetch_timeout(), async {
-        let (mut tx, mut rx) = conn.open_bi().await?;
-        tx.write_all(&[STREAM_TAG_CLIPBOARD_DATA]).await?;
-        write_fetch_request(&mut tx, &ClipboardFetchRequest { seq, format }).await?;
-        let _ = tx.finish();
-        let (header, wire) = read_fetch_response(&mut rx).await?;
-        Ok::<_, anyhow::Error>((header, wire))
-    })
-    .await;
-
-    let (header, wire) = match res {
-        Ok(Ok(v)) => v,
-        Ok(Err(_)) => return FetchOutcome::Failed { seq, message: "读取对端剪贴板失败".into() },
-        Err(_) => return FetchOutcome::Failed { seq, message: "读取对端剪贴板超时".into() },
-    };
-
-    match header {
-        ClipboardFetchResponse::Err { code: ClipboardErrorCode::TooLarge, message } => {
-            FetchOutcome::TooLarge { seq, message }
-        }
-        ClipboardFetchResponse::Err { code: ClipboardErrorCode::Stale, .. } => {
-            FetchOutcome::Skipped { seq }
-        }
-        ClipboardFetchResponse::Err { message, .. } => FetchOutcome::Failed { seq, message },
-        ClipboardFetchResponse::Ok { format: resp_fmt, encoding, raw_len, content_hash, .. } => {
-            let Some(wire) = wire else {
-                return FetchOutcome::Failed { seq, message: "剪贴板响应体缺失".into() };
-            };
-            if resp_fmt != format {
-                return FetchOutcome::Failed { seq, message: "剪贴板格式不匹配".into() };
-            }
-            let wire_len = wire.len();
-            let decoded = tokio::task::spawn_blocking(move || {
-                decode_payload(resp_fmt, encoding, &wire, raw_len, &content_hash)
-                    .map(|p| (p, content_hash))
-            })
-            .await;
-            match decoded {
-                Ok(Ok((payload, hash))) => {
-                    let applied = tokio::task::spawn_blocking(move || {
-                        session.complete_remote_fetch(seq, payload, hash)
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if applied {
-                        FetchOutcome::Ready {
-                            seq,
-                            format,
-                            bytes: wire_len,
-                            elapsed_ms: started.elapsed().as_millis() as u64,
-                        }
-                    } else {
-                        FetchOutcome::Skipped { seq }
-                    }
-                }
-                _ => FetchOutcome::Failed { seq, message: "剪贴板数据校验失败".into() },
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stream_proto::clipboard::{ClipboardFetchRequest, encode_payload, read_fetch_request, read_fetch_response, write_fetch_request};
     use std::sync::Mutex;
     use stream_proto::{LanServer, connect_lan};
     use tokio::io::AsyncWriteExt;
@@ -701,5 +571,71 @@ mod tests {
 
         conn.close(0u32.into(), b"done");
         host_task.await.unwrap();
+    }
+
+    fn idle_clip(rx: Option<mpsc::Receiver<HostClipboardEvent>>) -> Arc<FakeHostClip> {
+        Arc::new(FakeHostClip {
+            rx: Mutex::new(rx),
+            desktop_ok: AtomicBool::new(true),
+            enabled: AtomicBool::new(false),
+            offers: Mutex::new(Vec::new()),
+            local_text: Mutex::new(Some((5, "text".into()))),
+        })
+    }
+
+    /// 起一个被控端剪贴板，返回控制端的连接和信令流。
+    async fn attach(
+        state: Arc<FakeHostClip>,
+        allowed: Arc<AtomicBool>,
+    ) -> (quinn::Endpoint, quinn::Connection, quinn::SendStream, quinn::RecvStream) {
+        let server = LanServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr();
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let _clip = spawn_host_clipboard(
+                conn.clone(),
+                Box::new(SharedHostClip(state)),
+                Arc::new(AtomicBool::new(true)),
+                Some(Arc::new(move || allowed.load(Ordering::Acquire))),
+            );
+            conn.closed().await;
+        });
+        let (ep, conn) = connect_lan(addr).await.unwrap();
+        let (mut sig_tx, sig_rx) = conn.open_bi().await.unwrap();
+        sig_tx.write_all(&[STREAM_TAG_CLIPBOARD_SIGNAL]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        (ep, conn, sig_tx, sig_rx)
+    }
+
+    /// 控制端发来的取消带的是被控端的序号，和被控端正在拉取的控制端序号无关。
+    #[tokio::test]
+    async fn cancel_from_the_controller_leaves_the_host_fetch_running() {
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (_ep, conn, mut sig_tx, _sig_rx) = attach(idle_clip(Some(ev_rx)), Arc::new(AtomicBool::new(true))).await;
+        ev_tx.send(HostClipboardEvent::FetchRequested { remote_seq: 7, format: ClipboardFormat::Text }).await.unwrap();
+        let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
+        let mut tag = [0u8; 1];
+        rx.read_exact(&mut tag).await.unwrap();
+        read_fetch_request(&mut rx).await.unwrap();
+        write_signal(&mut sig_tx, &ClipboardSignal::Cancel { seq: 7 }).await.unwrap();
+        // 被取消的话，对端会停掉这条流
+        assert!(tokio::time::timeout(Duration::from_millis(300), tx.stopped()).await.is_err(), "拉取被取消了");
+        let enc = encode_payload(&ClipboardPayload::Text("ok".into())).unwrap();
+        write_fetch_response(&mut tx, &enc.response_header(), Some(&enc.wire)).await.unwrap();
+    }
+
+    /// 别的事件先发现已取消配对时，也要让对端关掉剪贴板。
+    #[tokio::test]
+    async fn revoke_noticed_by_an_offer_still_tells_the_controller() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let (_ep, _conn, mut sig_tx, mut sig_rx) = attach(idle_clip(None), allowed.clone()).await;
+        // 刚过一次定时检查，下一次之前 Offer 先到
+        tokio::time::sleep(POLICY_CHECK_INTERVAL / 2).await;
+        allowed.store(false, Ordering::Release);
+        write_signal(&mut sig_tx, &ClipboardSignal::Offer { seq: 1, formats: vec![ClipboardFormat::Text], content_hash: None })
+            .await
+            .unwrap();
+        let told = tokio::time::timeout(Duration::from_secs(1), read_signal(&mut sig_rx)).await;
+        assert_eq!(told.expect("没通知对端").unwrap(), ClipboardSignal::Toggle { enabled: false });
     }
 }
