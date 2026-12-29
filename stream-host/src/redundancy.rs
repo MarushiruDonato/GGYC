@@ -17,6 +17,8 @@ const LOSS_HALF_LIFE: Duration = Duration::from_secs(8);
 /// 丢包率低于各档上限时，每这么多个数据包配一个冗余包；更高时用 [`HEAVY_GROUP`]。
 const GROUPS: [(f64, u8); 2] = [(0.01, 5), (0.04, 3)];
 const HEAVY_GROUP: u8 = 2;
+/// 流畅模式丢包到这个比例才多带冗余。
+const SMOOTH_FROM: f64 = 0.03;
 /// 丢包率低于这个值算干净线路，用默认冗余量。
 pub(crate) const CLEAN: f64 = 0.003;
 /// 丢包率到这么多，声音重复发两份，低一些时发一份。一阵丢包常有几十毫秒，只多一份还会一起丢：
@@ -106,12 +108,13 @@ impl Redundancy {
     /// 下一帧的冗余。`whole_frame` 是控制端能不能解整帧冗余。
     pub fn plan(&self, now: Instant, is_keyframe: bool, whole_frame: bool, mode: LatencyMode) -> FecPlan {
         let standard = FecPlan::standard(is_keyframe, whole_frame);
-        // 分组异或加密分组收效有限；关键帧默认就带得多；流畅模式的播放缓冲等得到补发，多带只是多花流量
-        if !whole_frame || is_keyframe || mode == LatencyMode::Smooth || matches!(self.capacity, Capacity::Limited { .. }) {
+        // 分组异或加密分组收效有限；关键帧默认就带得多
+        if !whole_frame || is_keyframe || matches!(self.capacity, Capacity::Limited { .. }) {
             return standard;
         }
         let loss = self.loss.get(now);
-        if loss < CLEAN {
+        // 流畅模式的播放缓冲等得到补发，丢包不重时多带只是多花流量；丢得多了，补发的包也会丢
+        if loss < if mode == LatencyMode::Smooth { SMOOTH_FROM } else { CLEAN } {
             return standard;
         }
         let group_size = GROUPS.iter().find(|(below, _)| loss < *below).map_or(HEAVY_GROUP, |(_, group)| *group);
@@ -176,19 +179,28 @@ mod tests {
     }
 
     #[test]
-    fn keyframes_smooth_mode_and_old_controllers_get_the_standard_plan() {
+    fn keyframes_and_old_controllers_get_the_standard_plan() {
         let now = Instant::now();
         let mut r = Redundancy::default();
         report(&mut r, now, 100, false);
         for (keyframe, whole, mode) in [
             (true, true, LatencyMode::LowLatency),
-            (false, true, LatencyMode::Smooth),
             (false, false, LatencyMode::LowLatency),
             (true, false, LatencyMode::Balanced),
         ] {
             assert_eq!(r.plan(now, keyframe, whole, mode), FecPlan::standard(keyframe, whole), "{keyframe} {whole} {mode:?}");
         }
         assert_eq!(r.plan(now, false, true, LatencyMode::Balanced).group_size, 2);
+    }
+
+    #[test]
+    fn smooth_mode_adds_redundancy_only_on_heavy_loss() {
+        let now = Instant::now();
+        for (lost, size) in [(0, 16), (29, 16), (30, 3), (40, 2)] {
+            let mut r = Redundancy::default();
+            report(&mut r, now, lost, false);
+            assert_eq!(r.plan(now, false, true, LatencyMode::Smooth).group_size, size, "{lost}");
+        }
     }
 
     #[test]
