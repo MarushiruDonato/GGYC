@@ -9,7 +9,9 @@
 //! 免得画面忽快忽慢。
 //!
 //! 补发：缓冲多长，控制端就能多等多久补发的包（见 session 里的 `jitter_timeout`），
-//! 少了包的帧更多能补齐，请求关键帧、冻屏都少了。
+//! 少了包的帧更多能补齐，请求关键帧、冻屏都少了。补发要一个往返才到，流畅模式在丢包的线路上
+//! 至少缓冲这么久，否则往返时间一长，补回来的帧总是错过显示时刻。只按第 95 百分位算发现不了：
+//! 丢包不重时，等补发的帧不到 5%。
 
 use std::{
     collections::VecDeque,
@@ -26,6 +28,13 @@ const MARGIN_MS: f64 = 8.0;
 const STEP_UP_MS: f64 = 4.0;
 /// 缓冲每秒最多减这么多。
 const STEP_DOWN_MS: f64 = 2.0;
+
+/// 流畅模式等一次补发：缓冲比往返时间多留这么多，用来发现缺包、排队和重发。
+const REPAIR_MARGIN_MS: f64 = 40.0;
+/// 为了等补发，缓冲最多加到这么长。
+pub(crate) const REPAIR_MAX_MS: f64 = 450.0;
+/// 最近 [`WINDOW`] 里丢包到了这个比例才等补发。不丢包时多等没有好处。
+const LOSSY: f64 = 0.003;
 
 /// 各模式缓冲的（最小、最大、起始）毫秒数；低延迟模式不缓冲。
 fn bounds(mode: LatencyMode) -> Option<(f64, f64, f64)> {
@@ -44,6 +53,10 @@ pub struct PlayoutClock {
     delay_ms: f64,
     last_step_down: Instant,
     last_due: Option<Instant>,
+    /// 平滑过的往返时间
+    rtt_ms: Option<f64>,
+    /// (时刻, 累计收到的包, 累计丢的包)
+    packets: VecDeque<(Instant, u64, u64)>,
 }
 
 impl PlayoutClock {
@@ -55,6 +68,8 @@ impl PlayoutClock {
             delay_ms: 0.0,
             last_step_down: Instant::now(),
             last_due: None,
+            rtt_ms: None,
+            packets: VecDeque::new(),
         };
         clock.set_mode(mode);
         clock
@@ -70,6 +85,27 @@ impl PlayoutClock {
         self.last_step_down = Instant::now();
     }
 
+    pub fn on_rtt(&mut self, rtt_ms: f64) {
+        self.rtt_ms = Some(self.rtt_ms.map_or(rtt_ms, |old| old * 0.9 + rtt_ms * 0.1));
+    }
+
+    /// 定期报告会话开始以来收到、丢了多少个包（补发之前的丢包）。
+    pub fn on_packets(&mut self, now: Instant, received: u64, lost: u64) {
+        self.packets.push_back((now, received, lost));
+        while self.packets.front().is_some_and(|(at, ..)| now.saturating_duration_since(*at) > WINDOW) {
+            self.packets.pop_front();
+        }
+    }
+
+    /// 等一次补发要多长的缓冲；线路没怎么丢包时为 None。
+    fn repair_ms(&self) -> Option<f64> {
+        let (&(_, r0, l0), &(_, r1, l1)) = (self.packets.front()?, self.packets.back()?);
+        // 晚到的包会从丢包数里扣掉，累计值可能变小
+        let (received, lost) = (r1.saturating_sub(r0) as f64, l1.saturating_sub(l0) as f64);
+        (lost > 0.0 && lost >= (received + lost) * LOSSY)
+            .then_some((self.rtt_ms? + REPAIR_MARGIN_MS).min(REPAIR_MAX_MS))
+    }
+
     /// 现在的缓冲；低延迟模式为 None。
     pub fn delay(&self) -> Option<Duration> {
         bounds(self.mode).map(|_| Duration::from_secs_f64(self.delay_ms / 1000.0))
@@ -80,7 +116,13 @@ impl PlayoutClock {
     ///
     /// 返回的时刻不早于上一帧的：帧必须按顺序解码。
     pub fn schedule(&mut self, now: Instant, transit_ms: Option<f64>) -> Option<Instant> {
-        let (min, max, _) = bounds(self.mode)?;
+        let (mut min, mut max, _) = bounds(self.mode)?;
+        if self.mode == LatencyMode::Smooth
+            && let Some(repair) = self.repair_ms()
+        {
+            min = min.max(repair);
+            max = max.max(repair);
+        }
         let mut due = now;
         if let Some(t) = transit_ms {
             self.samples.push_back((now, t));
@@ -161,6 +203,55 @@ mod tests {
         let later = start + ms(216);
         let b = p.schedule(later, Some(210.0)).unwrap();
         assert_eq!(b, later.max(a));
+    }
+
+    /// 每 500 毫秒收 500 个包、丢 `lost` 个，帧都准时到，跑 `secs` 秒后的缓冲（毫秒）。
+    fn settled(mode: LatencyMode, rtt_ms: f64, lost: u64, secs: u64) -> u128 {
+        let mut p = PlayoutClock::new(mode);
+        let start = Instant::now();
+        p.on_rtt(rtt_ms);
+        for i in 0..secs * 60 {
+            let now = start + Duration::from_micros(i * 16_667);
+            if i % 30 == 0 {
+                p.on_packets(now, i / 30 * 500, i / 30 * lost);
+            }
+            p.schedule(now, Some(10.0));
+        }
+        p.delay().unwrap().as_millis()
+    }
+
+    #[test]
+    fn smooth_mode_waits_for_one_retransmission_only_on_lossy_links() {
+        use LatencyMode::{Balanced, Smooth};
+        // 丢 1%：够等一个往返；往返很长时有上限，很短时仍用原来的下限
+        assert_eq!(settled(Smooth, 200.0, 5, 30), 240);
+        assert_eq!(settled(Smooth, 900.0, 5, 30), 450);
+        assert_eq!(settled(Smooth, 5.0, 5, 30), 50);
+        // 不丢包、丢得很少、均衡模式都不加
+        assert_eq!(settled(Smooth, 200.0, 0, 30), 50);
+        assert_eq!(settled(Smooth, 200.0, 1, 30), 50);
+        assert_eq!(settled(Balanced, 200.0, 5, 30), 20);
+    }
+
+    #[test]
+    fn buffer_comes_back_after_the_link_stops_losing() {
+        let mut p = PlayoutClock::new(LatencyMode::Smooth);
+        let start = Instant::now();
+        p.on_rtt(200.0);
+        let mut run = |from: u64, to: u64| {
+            for i in from * 60..to * 60 {
+                let now = start + Duration::from_micros(i * 16_667);
+                if i % 30 == 0 {
+                    p.on_packets(now, i / 30 * 500, (i / 30).min(20) * 5);
+                }
+                p.schedule(now, Some(10.0));
+            }
+            p.delay().unwrap()
+        };
+        assert_eq!(run(0, 10), ms(240));
+        // 丢包停了，等最近 10 秒的丢包率降下来才开始往回退，每秒 2 毫秒
+        assert_eq!(run(10, 16), ms(240));
+        assert!(run(16, 130) <= ms(50));
     }
 
     #[test]

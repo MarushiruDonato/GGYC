@@ -289,7 +289,7 @@ enum Command {
         #[arg(long)]
         encoder: Option<String>,
         /// 延迟模式：low 收齐就显示；balanced 多攒 20–50 ms 吸收抖动；
-        /// smooth 多攒 50–150 ms（按线路抖动自动调），补发能多等几轮。会话窗口的“画质”菜单里也能改
+        /// smooth 多攒 50–150 ms（按线路抖动自动调，丢包时最多 450 ms），补发能多等几轮。会话窗口的“画质”菜单里也能改
         #[arg(long, value_enum, default_value = "low")]
         latency_mode: LatencyArg,
         /// 声音相对画面的偏移（毫秒，5 ms 一档）：正数声音更晚，负数声音更早（把画面推迟实现）。

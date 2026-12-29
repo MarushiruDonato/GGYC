@@ -1182,6 +1182,7 @@ async fn run_session(
                         if let Some(rtt) = clock_sync.on_pong(pong, clock.now_us(), now) {
                             lat.rtt.record(rtt);
                             reassembler.set_rtt(Duration::from_secs_f64(rtt / 1000.0));
+                            playout.on_rtt(rtt);
                         }
                     }
                     Datagram::VideoShard(shard) => {
@@ -1528,6 +1529,9 @@ async fn run_session(
 
             _ = tick_500ms.tick() => {
                 loop_watch.enter("heartbeat");
+                let now = Instant::now();
+                let packets = reassembler.stats(now);
+                playout.on_packets(now, packets.packets_received, packets.packets_lost_raw);
                 network_sim.follow(conn.remote_address());
                 // 数据一直在来，却凑不齐一张能解码的画面：是线路的问题，继续等，不结束会话
                 let receiving = total_rx_bytes != std::mem::replace(&mut heartbeat_rx_bytes, total_rx_bytes);

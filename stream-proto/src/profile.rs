@@ -248,8 +248,8 @@ pub struct Capabilities {
 ///
 /// - 低延迟：收齐一帧就解码显示，补发只等很短时间。局域网、打游戏用。
 /// - 均衡：多攒约 20–50 ms，吸收一般的网络抖动，补发能多等一轮。
-/// - 流畅：多攒 50–150 ms（按线路抖动自动调），补发能等两三轮；主机也把关键帧摊得更开、
-///   编码器换成画质更稳的低延迟预设。看视频、抖动大的公网用。
+/// - 流畅：多攒 50–150 ms（按线路抖动自动调），补发能等两三轮；线路丢包、往返又长时
+///   攒到够等一次补发，最多 450 ms。主机也把关键帧摊得更开、编码器换成画质更稳的低延迟预设。看视频、抖动大的公网用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LatencyMode {

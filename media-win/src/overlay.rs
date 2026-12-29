@@ -1434,7 +1434,7 @@ fn latency_menu_label(mode: LatencyMode) -> &'static str {
     match mode {
         LatencyMode::LowLatency => "低延迟（局域网、打游戏）",
         LatencyMode::Balanced => "均衡（多 20–50 ms，吸收一般的抖动）",
-        LatencyMode::Smooth => "流畅（多 50–150 ms，抖动大的公网、看视频）",
+        LatencyMode::Smooth => "流畅（多 50–150 ms，丢包时最多 450 ms，看视频）",
     }
 }
 

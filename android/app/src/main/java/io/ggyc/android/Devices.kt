@@ -277,7 +277,7 @@ internal fun PresetPanel(
         Label(when (p.latency) {
             Delay.Low -> "收齐即显"
             Delay.Balanced -> "缓冲 20–50 ms"
-            Delay.Smooth -> "缓冲 50–150 ms"
+            Delay.Smooth -> "缓冲 50–150 ms，丢包时最多 450"
         }, 11, palette.muted)
     }
     Segments(Delay.entries, p.latency, title = { it.title }) { change(p.copy(latency = it)) }

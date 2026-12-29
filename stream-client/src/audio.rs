@@ -83,8 +83,8 @@ pub struct AudioJitterStats {
 const AUDIO_TARGET_MIN: Duration = Duration::from_millis(20);
 /// 缓冲最深的深度。
 const AUDIO_TARGET_MAX: Duration = Duration::from_millis(100);
-/// 跟着画面的播放缓冲，声音缓冲最多攒这么深。
-const AUDIO_FLOOR_MAX: Duration = Duration::from_millis(160);
+/// 跟着画面的播放缓冲，声音缓冲最多攒这么深：装得下流畅模式等补发时的画面缓冲。
+const AUDIO_FLOOR_MAX: Duration = Duration::from_millis(crate::playout::REPAIR_MAX_MS as u64 + 10);
 /// 每次来晚加深这么多。
 const AUDIO_TARGET_STEP_UP: Duration = Duration::from_millis(10);
 /// 每次变浅这么多。
