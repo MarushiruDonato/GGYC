@@ -333,6 +333,19 @@ fn move_input(x: i32, y: i32) -> INPUT {
 /// 光标被别人移走后，点击前要先移回自己的位置，否则会点在别人指着的地方。
 static CURSOR_OWNER: Mutex<u64> = Mutex::new(0);
 
+/// 最近一次注入鼠标事件的时刻，所有控制端共用。
+static LAST_REMOTE_MOUSE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// 距离最近一次注入鼠标事件多久，没注入过返回 None。光标监视线程用它分清光标是谁在动。
+pub(crate) fn since_remote_mouse() -> Option<Duration> {
+    LAST_REMOTE_MOUSE.lock().unwrap_or_else(|e| e.into_inner()).map(|t| t.elapsed())
+}
+
+/// 要在注入之前记：光标一动监视线程就可能读到，那时必须已经查得到这次注入。
+fn note_remote_mouse() {
+    *LAST_REMOTE_MOUSE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
 /// 点击或滚动前要不要先把光标移回 `cursor`。
 fn take_cursor(owner: &mut u64, id: u64, cursor: Option<(i32, i32)>) -> Option<(i32, i32)> {
     let cursor = cursor?;
@@ -397,6 +410,7 @@ impl Injector {
     fn move_cursor(&mut self, x: i32, y: i32) {
         let mut owner = CURSOR_OWNER.lock().unwrap_or_else(|e| e.into_inner());
         *owner = self.id;
+        note_remote_mouse();
         self.cursor = Some((x, y));
         self.send(&move_input(x, y));
     }
@@ -407,6 +421,7 @@ impl Injector {
         // Clear cached absolute cursor so subsequent clicks/wheels in relative mode
         // never inject a stray MOUSEEVENTF_ABSOLUTE move back to an old position.
         self.cursor = None;
+        note_remote_mouse();
         self.send(&mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE));
     }
 
@@ -414,6 +429,7 @@ impl Injector {
     fn send_at_cursor(&self, data: i32, flags: u32) {
         let mut owner = CURSOR_OWNER.lock().unwrap_or_else(|e| e.into_inner());
         let action = mouse_input(0, 0, data, flags);
+        note_remote_mouse();
         match take_cursor(&mut owner, self.id, self.cursor) {
             Some((x, y)) => self.send_inputs(&[move_input(x, y), action]),
             None => self.send(&action),
