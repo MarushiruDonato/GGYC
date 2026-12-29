@@ -6,6 +6,8 @@
 //! **大号光标要另外藏起来**：光标显示出来超过 64 像素时显卡画不了，系统会直接画进桌面。
 //! 系统服务（SYSTEM 身份）截屏去不掉它，控制端就会看到两个鼠标；A 再连 B 时每多一台就多一个。
 //! 这时在会话期间用放大镜接口让系统不画光标（见 [`HiddenCursor`]），形状和显隐仍然读得到。
+//! 这个接口对所有显示器生效，坐在这台电脑前的人也看不到光标，所以本机的鼠标一动就恢复，
+//! 控制端再操作鼠标时才重新藏起来（见 [`LocalMouse`]）。
 
 use std::{
     mem::size_of,
@@ -49,6 +51,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(8);
 const POSITION_INTERVAL: Duration = Duration::from_millis(16);
 /// 显卡能单独画的光标最大边长（像素），更大的由系统直接画进桌面。
 const MAX_HARDWARE_CURSOR_PX: u32 = 64;
+/// 控制端操作鼠标后这么久之内，光标的移动都算它的：注入的移动晚一点才生效，两边同时动时也不会来回闪。
+const REMOTE_MOUSE_GRACE: Duration = Duration::from_millis(500);
 
 /// 把一张位图读成自上而下的 32 位 BGRA 像素。
 fn read_bitmap(hbm: HBITMAP) -> Option<(usize, usize, Vec<u8>)> {
@@ -257,6 +261,27 @@ fn show_for_one_less(hiding: &mut usize, draw: impl FnOnce(bool) -> bool) {
     *hiding -= 1;
     if *hiding == 0 && !draw(true) {
         diag::warn!("host: cannot restore the system cursor");
+    }
+}
+
+/// 判断现在用鼠标的是不是坐在这台电脑前的人：光标动了，而控制端最近没有操作鼠标。
+/// 一直算到控制端下次操作鼠标为止。
+#[derive(Default)]
+struct LocalMouse {
+    last_pos: Option<(i32, i32)>,
+    active: bool,
+}
+
+impl LocalMouse {
+    /// `since_remote` 是距离控制端最近一次操作鼠标多久，要在读到 `pos` 之后再取。
+    fn update(&mut self, pos: (i32, i32), since_remote: Option<Duration>) -> bool {
+        let moved = self.last_pos.replace(pos).is_some_and(|last| last != pos);
+        if since_remote.is_some_and(|t| t < REMOTE_MOUSE_GRACE) {
+            self.active = false;
+        } else if moved {
+            self.active = true;
+        }
+        self.active
     }
 }
 
@@ -511,6 +536,7 @@ pub(crate) fn watch_cursor(
         .spawn(move || {
             let (mut base, mut as_service) = cursor_base_size();
             let mut hidden: Option<HiddenCursor> = None;
+            let mut local_mouse = LocalMouse::default();
             let mut sampled = std::time::Instant::now();
             let mut last_handle: usize = 0;
             let mut last_scale: u16 = 0;
@@ -562,7 +588,9 @@ pub(crate) fn watch_cursor(
                             return;
                         }
                     }
-                    if (as_service && drawn_into_desktop(px, custom_px)) != hidden.is_some() {
+                    let local = local_mouse
+                        .update((ci.ptScreenPos.x, ci.ptScreenPos.y), crate::input::since_remote_mouse());
+                    if (as_service && !local && drawn_into_desktop(px, custom_px)) != hidden.is_some() {
                         hidden = hidden.is_none().then(|| HiddenCursor::new(&HIDING, draw_system_cursor));
                     }
                     if last_showing != Some(showing) {
@@ -592,6 +620,26 @@ mod tests {
         assert!(drawn_into_desktop(displayed_cursor_px(48, 168), 0)); // 第 2 档，175% 缩放
         assert!(drawn_into_desktop(32, 84)); // 远程的另一台电脑传来的大光标
         assert!(!drawn_into_desktop(32, 48));
+    }
+
+    #[test]
+    fn moving_the_local_mouse_takes_over_until_the_controller_uses_it_again() {
+        let ago = |ms| Some(Duration::from_millis(ms));
+        let mut mouse = LocalMouse::default();
+        // 刚连上、谁都没动：照旧藏着
+        assert!(!mouse.update((10, 10), None));
+        assert!(!mouse.update((10, 10), None));
+        // 本机的人移到副屏，停下来以后也一直看得到
+        assert!(mouse.update((-500, 2000), None));
+        assert!(mouse.update((-500, 2000), None));
+        // 控制端移动鼠标：重新藏起来，松手后光标不动就保持
+        assert!(!mouse.update((300, 300), ago(0)));
+        assert!(!mouse.update((310, 300), ago(100)));
+        assert!(!mouse.update((310, 300), ago(5000)));
+        // 本机的人又动了
+        assert!(mouse.update((311, 300), ago(5008)));
+        // 控制端只点击、没移动，也算它在用
+        assert!(!mouse.update((311, 300), ago(0)));
     }
 
     #[test]
