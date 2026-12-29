@@ -19,6 +19,7 @@ const KIND_WHEEL: u8 = 3;
 const KIND_KEY: u8 = 4;
 const KIND_RELEASE_ALL: u8 = 5;
 const KIND_TEXT: u8 = 6;
+const KIND_MOUSE_MOVE_REL: u8 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MouseButton {
@@ -46,6 +47,8 @@ impl MouseButton {
 pub enum InputEvent {
     /// 光标在视频画面内的位置，两个方向都归一化到 0..=65535（含黑边的整幅画面）。
     MouseMove { x: u16, y: u16 },
+    /// 鼠标相对位移（像素/设备原始增量），用于 3D 游戏视角控制。
+    MouseMoveRel { dx: i16, dy: i16 },
     MouseButton { button: MouseButton, down: bool },
     /// 滚轮，单位是 1/120 格（Windows 的 WHEEL_DELTA）。dy 为正表示向上滚，dx 为正表示向右滚。
     Wheel { dx: i16, dy: i16 },
@@ -63,6 +66,10 @@ impl InputEvent {
             Self::MouseMove { x, y } => {
                 let (x, y) = (x.to_be_bytes(), y.to_be_bytes());
                 [KIND_MOUSE_MOVE, x[0], x[1], y[0], y[1]]
+            }
+            Self::MouseMoveRel { dx, dy } => {
+                let (x, y) = (dx.to_be_bytes(), dy.to_be_bytes());
+                [KIND_MOUSE_MOVE_REL, x[0], x[1], y[0], y[1]]
             }
             Self::MouseButton { button, down } => {
                 [KIND_MOUSE_BUTTON, button as u8, u8::from(down), 0, 0]
@@ -88,6 +95,10 @@ impl InputEvent {
             KIND_MOUSE_MOVE => Self::MouseMove {
                 x: u16::from_be_bytes([b[1], b[2]]),
                 y: u16::from_be_bytes([b[3], b[4]]),
+            },
+            KIND_MOUSE_MOVE_REL => Self::MouseMoveRel {
+                dx: i16::from_be_bytes([b[1], b[2]]),
+                dy: i16::from_be_bytes([b[3], b[4]]),
             },
             KIND_MOUSE_BUTTON => Self::MouseButton {
                 button: MouseButton::from_u8(b[1])
@@ -325,6 +336,9 @@ mod tests {
         let events = [
             InputEvent::MouseMove { x: 0, y: 65535 },
             InputEvent::MouseMove { x: 12345, y: 54321 },
+            InputEvent::MouseMoveRel { dx: 0, dy: 0 },
+            InputEvent::MouseMoveRel { dx: -120, dy: 360 },
+            InputEvent::MouseMoveRel { dx: i16::MIN, dy: i16::MAX },
             InputEvent::MouseButton { button: MouseButton::Forward, down: true },
             InputEvent::MouseButton { button: MouseButton::Left, down: false },
             InputEvent::Wheel { dx: -120, dy: 360 },

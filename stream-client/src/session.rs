@@ -312,6 +312,20 @@ struct InputQueue {
 
 impl InputQueue {
     fn push(&mut self, ev: InputEvent) {
+        if matches!(ev, InputEvent::MouseMoveRel { dx: 0, dy: 0 }) {
+            return;
+        }
+        if let InputEvent::MouseMoveRel { dx, dy } = ev
+            && let Some(InputEvent::MouseMoveRel { dx: ldx, dy: ldy }) = self.events.back_mut()
+        {
+            *ldx = ldx.saturating_add(dx);
+            *ldy = ldy.saturating_add(dy);
+            // 来回抵消了就不用再发
+            if (*ldx, *ldy) == (0, 0) {
+                self.events.pop_back();
+            }
+            return;
+        }
         if matches!(ev, InputEvent::MouseMove { .. })
             && let Some(last @ InputEvent::MouseMove { .. }) = self.events.back_mut()
         {
@@ -319,7 +333,7 @@ impl InputQueue {
             return;
         }
         if self.events.len() >= INPUT_QUEUE_CAP {
-            match self.events.iter().position(|e| matches!(e, InputEvent::MouseMove { .. })) {
+            match self.events.iter().position(|e| matches!(e, InputEvent::MouseMove { .. } | InputEvent::MouseMoveRel { .. })) {
                 Some(i) => {
                     self.events.remove(i);
                 }
@@ -901,6 +915,7 @@ async fn run_session(
 
     // 键鼠输入：独立的可靠单向流，首字节标明类型
     sink.set_unicode_input_supported(host_caps.unicode_input);
+    sink.set_relative_mouse_supported(host_caps.relative_mouse);
     let mut input_rx = sink.take_input_events();
     let mut input_tx = if input_rx.is_some() {
         let mut tx = conn.open_uni().await.context("打开键鼠输入流失败")?;
@@ -1144,7 +1159,10 @@ async fn run_session(
                     continue;
                 };
                 if let Some(tx) = input_tx.as_ref()
-                    && !tx.send(batch.into_iter().filter(|ev| host_caps.unicode_input || !matches!(ev, InputEvent::Text(_))))
+                    && !tx.send(batch.into_iter().filter(|ev| {
+                        (host_caps.unicode_input || !matches!(ev, InputEvent::Text(_)))
+                            && (host_caps.relative_mouse || !matches!(ev, InputEvent::MouseMoveRel { .. }))
+                    }))
                 {
                     diag::warn!("client: input stream closed, stopped sending input");
                     input_counts_closed = tx.counts();
@@ -2031,6 +2049,38 @@ mod tests {
         assert_eq!(q.take(), vec![mv(2), key(4, true), mv(4)]);
         assert_eq!(q.dropped, 0);
         assert!(q.take().is_empty());
+    }
+
+    #[test]
+    fn input_queue_sums_and_saturates_relative_moves_and_evicts_them_first() {
+        let rel = |dx, dy| InputEvent::MouseMoveRel { dx, dy };
+        let mut q = InputQueue::default();
+        for ev in [
+            rel(0, 0),
+            rel(10, -5),
+            rel(3, 2),
+            key(4, true),
+            rel(i16::MAX, i16::MIN),
+            rel(100, -100),
+        ] {
+            q.push(ev);
+        }
+        assert_eq!(q.take(), vec![rel(13, -3), key(4, true), rel(i16::MAX, i16::MIN)]);
+        for ev in [key(4, false), rel(3, -1), rel(-3, 1)] {
+            q.push(ev);
+        }
+        assert_eq!(q.take(), vec![key(4, false)]);
+        assert_eq!(q.dropped, 0);
+
+        q.push(rel(5, 5));
+        for i in 0..(INPUT_QUEUE_CAP - 1) {
+            q.push(key(i as u16, i % 2 == 0));
+        }
+        assert_eq!(q.events.len(), INPUT_QUEUE_CAP);
+        q.push(key(9999, false));
+        assert_eq!(q.dropped, 1);
+        assert!(!q.events.iter().any(|e| matches!(e, InputEvent::MouseMoveRel { .. })));
+        assert_eq!(q.events.back(), Some(&key(9999, false)));
     }
 
     #[test]

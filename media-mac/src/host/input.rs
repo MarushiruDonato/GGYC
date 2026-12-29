@@ -115,6 +115,7 @@ impl Pressed {
                     .map_or(-1, |i| i as i32);
                 Some(Event::Pointer(x, y, drag, 0, 0))
             }
+            InputEvent::MouseMoveRel { .. } => None,
             InputEvent::MouseButton { button, down } => {
                 let (x, y) = self.pos?;
                 let idx = button as usize;

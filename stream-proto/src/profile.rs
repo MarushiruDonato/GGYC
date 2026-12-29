@@ -221,6 +221,10 @@ pub struct Capabilities {
     /// 主机支持接收输入法提交的 Unicode 字符。旧主机只认识 HID，收到新事件会关闭输入流。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unicode_input: bool,
+    /// 主机支持接收鼠标相对位移事件（`InputEvent::MouseMoveRel`），用于 3D 游戏视角控制。
+    /// 旧版主机不认识该事件（收到会关闭输入流），默认 false。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relative_mouse: bool,
     /// 双方都支持时，控制和仅观看都在客户端绘制光标。仅观看时主机另外发送光标位置。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cursor_position: bool,
@@ -298,6 +302,7 @@ impl Default for Capabilities {
             encoders: Vec::new(),
             latency_modes: false,
             unicode_input: false,
+            relative_mouse: false,
             cursor_position: false,
             platform: String::new(),
             controller_only: false,
@@ -410,6 +415,17 @@ mod tests {
         assert!(!serde_json::from_str::<Capabilities>(&old).unwrap().whole_frame_fec);
 
         let new = Capabilities { whole_frame_fec: true, ..Capabilities::default() };
+        let json = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<Capabilities>(&json).unwrap(), new);
+    }
+
+    #[test]
+    fn relative_mouse_is_absent_for_old_peers() {
+        let old = serde_json::to_string(&Capabilities::default()).unwrap();
+        assert!(!old.contains("relative_mouse"), "{old}");
+        assert!(!serde_json::from_str::<Capabilities>(&old).unwrap().relative_mouse);
+
+        let new = Capabilities { relative_mouse: true, ..Capabilities::default() };
         let json = serde_json::to_string(&new).unwrap();
         assert_eq!(serde_json::from_str::<Capabilities>(&json).unwrap(), new);
     }

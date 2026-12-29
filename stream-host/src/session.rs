@@ -664,7 +664,7 @@ async fn run_input_task(
             let event = InputEvent::decode(&buf);
             if let Some(file) = log.as_mut() {
                 match &event {
-                    Ok(InputEvent::MouseMove { .. }) => moves_since_log += 1,
+                    Ok(InputEvent::MouseMove { .. } | InputEvent::MouseMoveRel { .. }) => moves_since_log += 1,
                     // 即使显式打开了输入调试日志，也不记录文字（包括密码和候选词）。
                     Ok(InputEvent::Text(_)) => {}
                     decoded => {
@@ -835,6 +835,7 @@ pub async fn run_host_session_with(
         encoders: factory.encoders(),
         latency_modes: true,
         unicode_input: injector.as_ref().is_some_and(|i| i.supports_unicode_input()),
+        relative_mouse: injector.as_ref().is_some_and(|i| i.supports_relative_mouse()),
         cursor_position: config.source == CaptureSource::Desktop && factory.supports_cursor_position(),
         clipboard: clipboard_session.is_some(),
         platform: std::env::consts::OS.into(),
