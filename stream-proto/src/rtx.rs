@@ -42,7 +42,7 @@ const KEYFRAME_DEAD_AFTER: Duration = Duration::from_millis(200);
 const MAX_LOST_FRAMES: usize = 32;
 /// 不知道这样的帧有几片，先要前这么多片；主机忽略超出范围的序号。
 const LOST_FRAME_PROBE: u16 = 16;
-/// 补发间隔和补发等待跟着往返时间走，最多这么长。
+/// 补发间隔和补发等待跟着往返时间走，最多这么长；播放缓冲更长时，最多等到缓冲用完。
 const MAX_REPAIR_WAIT: Duration = Duration::from_millis(250);
 /// 一帧这么久没有新包，就当它剩下的包丢了，不等后面的帧来证明。
 const MAX_TAIL_WAIT: Duration = Duration::from_millis(20);
@@ -562,6 +562,7 @@ pub struct FrameReassembler {
     seen_seq: Box<[Option<u32>]>,
     tracked_span: u32,
     jitter_timeout: Duration,
+    rtt: Option<Duration>,
     nack_cooldown: Duration,
     repair_wait: Duration,
     need_keyframe: bool,
@@ -613,6 +614,7 @@ impl FrameReassembler {
             seen_seq: vec![None; 16384].into_boxed_slice(),
             tracked_span: 0,
             jitter_timeout,
+            rtt: None,
             nack_cooldown: Duration::from_millis(6),
             repair_wait: Duration::ZERO,
             need_keyframe: false,
@@ -665,8 +667,10 @@ impl FrameReassembler {
         }
         // 前面整帧丢了太多，或者后面已经收齐了很多
         let lost = self.last_delivered_frame.map_or(0, |last| head_id.wrapping_sub(last).wrapping_sub(1));
+        // 播放缓冲还没用完时不看攒了多少：补齐后它们各自准点送去解码，不会一下子压过去
+        let buffered = now.saturating_duration_since(self.pending[&head_id].first_seen) < self.jitter_timeout;
         lost as usize <= MAX_LOST_FRAMES
-            && self.pending.values().filter(|f| f.is_complete()).take(MAX_KEPT_COMPLETE + 1).count() <= MAX_KEPT_COMPLETE
+            && (buffered || self.pending.values().filter(|f| f.is_complete()).take(MAX_KEPT_COMPLETE + 1).count() <= MAX_KEPT_COMPLETE)
     }
 
     /// 多久没有新包才请求关键帧：给补发两个来回。往返很长时不等满，早点要，反正放弃可以反悔。
@@ -763,17 +767,25 @@ impl FrameReassembler {
 
     pub fn set_jitter_timeout(&mut self, timeout: Duration) {
         self.jitter_timeout = timeout;
+        self.update_repair_times();
     }
 
     pub fn set_rtt(&mut self, rtt: Duration) {
+        self.rtt = Some(rtt);
+        self.update_repair_times();
+    }
+
+    fn update_repair_times(&mut self) {
+        let Some(rtt) = self.rtt else { return };
+        let longest = MAX_REPAIR_WAIT.max(self.jitter_timeout);
         // 间隔短于一个往返，同一片就会重复请求
-        self.nack_cooldown = rtt.clamp(Duration::from_millis(6), MAX_REPAIR_WAIT);
+        self.nack_cooldown = rtt.clamp(Duration::from_millis(6), longest);
         // 低延迟模式收到更新帧时通常只等 15 ms，公网补发还来不及往返。
         // 给一次往返留出调度和排队余量，RTT 尖峰不能无限拉长等待。
         self.repair_wait = if rtt <= Duration::from_millis(8) {
             Duration::ZERO
         } else {
-            rtt.saturating_add(Duration::from_millis(12)).min(MAX_REPAIR_WAIT)
+            rtt.saturating_add(Duration::from_millis(12)).min(longest)
         };
     }
 
@@ -1071,7 +1083,7 @@ impl FrameReassembler {
                 }
                 if gap && !head.is_keyframe && self.can_keep(head_id, now) {
                     // 整帧没到：已经在请求补发，给它两个来回
-                    if !in_stall_grace && head_age >= self.jitter_timeout / 2 + self.report_after() {
+                    if !in_stall_grace && head_age >= self.tail_wait() + self.report_after() {
                         self.report_stuck(head_id, now);
                     }
                     break;
@@ -1793,6 +1805,60 @@ mod tests {
         assert_eq!(got.iter().map(|f| f.frame_id).collect::<Vec<_>>(), [2, 3]);
         assert!(!r.take_keyframe_request());
         assert_eq!(r.stats(t0 + ms(45)).frames_dropped, 0);
+    }
+
+    /// 流畅模式在往返很长的丢包线路上把缓冲加长到够等一次补发：补发回来之前，
+    /// 不能因为后面攒的帧多就丢帧，也不能重复请求补发或者去要关键帧。
+    #[test]
+    fn long_playout_buffer_waits_for_one_repair_at_any_frame_rate() {
+        let ms = Duration::from_millis;
+        for (fps, rtt, whole_frame_lost) in [120, 144, 60]
+            .into_iter()
+            .flat_map(|fps| [260, 300, 360, 410].map(|rtt| (fps, rtt)))
+            .flat_map(|(fps, rtt)| [(fps, rtt, false), (fps, rtt, true)])
+        {
+            let case = format!("{fps} fps, rtt {rtt}, whole {whole_frame_lost}");
+            let t0 = Instant::now();
+            let mut r = FrameReassembler::new(ms(30));
+            r.set_rtt(ms(rtt));
+            // 缓冲后来才加长，补发的时限也要跟着变
+            r.set_jitter_timeout(ms(30 + rtt + 40));
+            let mut seq = 1u32;
+            start_with_keyframe(&mut r, &mut seq, t0);
+            let mut cache = FrameSendCache::default();
+            let (s, _) = packetize_frame(2, 0, Codec::H264, false, &[2; 3000], 1000, &mut seq).unwrap();
+            cache.insert(2, s.clone(), t0);
+            if !whole_frame_lost {
+                r.push_shard(s[0].clone(), t0);
+            }
+            let (mut next_id, mut requests, mut repairs, mut delivered) = (3u32, 0, Vec::new(), Vec::new());
+            for at in (0..rtt + 30).step_by(5) {
+                let now = t0 + ms(at);
+                let mut frames = Vec::new();
+                for (_, s) in repairs.extract_if(.., |(due, _)| *due <= at) {
+                    frames.extend(r.push_shard(s, now).0);
+                }
+                let (f, mut nacks) = r.tick(now);
+                frames.extend(f);
+                while u64::from(next_id - 2) * 1000 <= at * fps {
+                    let (s, _) = packetize_frame(next_id, 0, Codec::H264, false, &[3; 900], 1000, &mut seq).unwrap();
+                    let (f, n) = r.push_shard(s[0].clone(), now);
+                    frames.extend(f);
+                    nacks.extend(n);
+                    next_id += 1;
+                }
+                for nack in nacks {
+                    assert_eq!(nack.frame_id, 2, "{case}");
+                    requests += 1;
+                    repairs.extend(resend(&mut cache, &nack).into_iter().map(|s| (at + rtt, s)));
+                }
+                assert!(!r.take_keyframe_request(), "{case}: 第 {at} 毫秒要了关键帧");
+                delivered.extend(frames.iter().map(|f| f.frame_id));
+            }
+            assert_eq!(requests, 1, "{case}");
+            assert_eq!(delivered, (2..next_id).collect::<Vec<_>>(), "{case}");
+            assert_eq!(r.stats(t0 + ms(rtt + 30)).frames_dropped, 0, "{case}");
+        }
     }
 
     #[test]
