@@ -18,4 +18,6 @@ Open Network diagnostics on both ends and compare signaling, LAN address, public
 
 ## Stuttering picture
 
-Check the route, latency and packet loss in the session toolbar first, then try lowering resolution or frame rate, or switching codec. When reporting a problem, attach diagnostic logs and network diagnostics from both ends; do not include private data such as screen content, clipboard content or pairing codes.
+Check the route, latency and packet loss in the session toolbar first, then try lowering resolution or frame rate, or switching codec. On a high-latency link with packet loss, switch the [latency mode](usage.en.md#latency-modes) to Smooth, at the cost of slightly slower response.
+
+When reporting a problem, attach diagnostic logs and network diagnostics from both ends; do not include private data such as screen content, clipboard content or pairing codes.
