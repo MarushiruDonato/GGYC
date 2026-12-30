@@ -15,7 +15,7 @@ cargo build --release -p app
 
 The toolchain override and the GStreamer fetch normally only need to run once. The outputs are `target\release\ggyc.exe` and `ggyc-cli.exe`. For development, launching with `.\scripts\run-gui.ps1` is recommended (it builds and runs through Cargo). To run the outputs directly, add `third_party\gstreamer\bin` to `PATH`.
 
-Building the installer additionally requires Python, Inno Setup 6, and `objdump` (on `PATH` or in the default MSYS2 location). The installer script does not fetch GStreamer or build the custom plugins automatically; complete the first three steps above first, and generate `THIRD-PARTY-NOTICES.txt` beforehand.
+Building the installer additionally requires PowerShell 7 (the built-in Windows PowerShell 5.1 reports syntax errors), Python, Inno Setup 6, and `objdump` (on `PATH` or in the default MSYS2 location). The installer script does not fetch GStreamer or build the custom plugins automatically; complete the first three steps above first, and generate `THIRD-PARTY-NOTICES.txt` beforehand.
 
 ```powershell
 .\scripts\build-installer.ps1
