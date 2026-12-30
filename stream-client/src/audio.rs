@@ -331,10 +331,12 @@ impl AudioJitter {
         out
     }
 
-    /// 比目标多攒多少才算积压。
+    /// 比目标多攒多少才算积压。画面缓冲变浅后还没追上的那部分归 [`Self::follow`] 管，不算积压。
     fn backlog_slack(&self) -> Duration {
         let jitter = self.target.saturating_sub(self.floor);
+        let lagging = Duration::from_micros(self.owed_us.min(0).unsigned_abs());
         (jitter + self.floor.min(AUDIO_FLOOR_SLACK) + AUDIO_MAX_EXTRA).min(self.limits.max_extra)
+            + lagging
     }
 
     /// 缺的包能等到快播它时，这期间到的包都要扣得住。放弃得早就来不及让解码器补，会留下空当。
@@ -994,20 +996,27 @@ mod audio_jitter_tests {
         assert_contiguous(&frames[frames.len() - 400..]);
     }
 
-    /// 缓冲在小范围里来回变时不用又补又丢。
+    /// 缓冲在小范围里来回变时不用又补又丢。成对到的包里后一个早到 10 毫秒，也不能当成积压丢掉。
     #[test]
     fn small_swings_of_the_video_buffer_leave_the_sound_alone() {
-        let mut j = AudioJitter::new(AudioLimits::WASAPI);
-        j.set_floor(Some(MS * 100));
-        let mut out = Vec::new();
-        for i in 0..1000u32 {
-            if i % 50 == 25 {
-                j.set_floor(Some(MS * if i % 100 == 25 { 80 } else { 100 }));
+        for (limits, deep, shallow) in [
+            (AudioLimits::WASAPI, 100, 80),
+            (AudioLimits::WASAPI, 45, 20),
+            (AudioLimits::CORE_AUDIO, 100, 80),
+        ] {
+            let mut j = AudioJitter::new(limits);
+            j.set_floor(Some(MS * deep));
+            let mut out = Vec::new();
+            for i in 0..1000u32 {
+                if i % 50 == 24 {
+                    j.set_floor(Some(MS * if i % 100 == 24 { shallow } else { deep }));
+                }
+                out.extend(j.push(i, b"x", DUR, paired(i)));
             }
-            out.extend(j.push(i, b"x", DUR, DUR * i));
+            assert_eq!(out.len(), 1000, "{deep}: {:?}", j.stats);
+            assert!(out.iter().all(|f| !f.payload.is_empty()));
+            assert_eq!(out[998].pts - paired(998), MS * deep);
         }
-        assert_eq!(out.len(), 1000);
-        assert!(out.iter().all(|f| !f.payload.is_empty()));
     }
 
     /// 缓冲很深时，刚放弃的包可能比播到的位置早半秒多，不能当成对方重新计数。
