@@ -7,11 +7,13 @@
 //! - 包来得太晚（抖动超过缓冲，或者对方时钟比声卡慢）：以这个包重新定起点，断一下，缓冲加深一档。
 //! - 积压比目标多（对方时钟比声卡快，或者缓冲刚变浅）：丢掉一个包，后面的时间戳整体前移一帧，不留空当。
 //! - 一段时间没有来晚的包，缓冲变浅一档。网络稳的时候保持在最浅。
+//! - 画面的播放缓冲慢慢变深或变浅时，声音隔一会儿补一包或丢一包跟上，不重新定起点：
+//!   画面缓冲连着变十几次，每次都断一下就是一串滋滋声。
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// 跳号后最多扣住往后这么多号以内的包，再远的不等缺的包。
+/// 跳号后最多扣住往后这么多号以内的包，再远的不等缺的包。缓冲深时放宽，见 [`AudioJitter::hold_max`]。
 const AUDIO_HOLD_MAX: i32 = 32;
 /// 连着丢了不超过这么多包才补近似的声音，再长补出来的也不像了。
 const AUDIO_CONCEAL_MAX: u32 = 5;
@@ -47,6 +49,9 @@ pub struct AudioJitter {
     video_delay: Option<Duration>,
     /// 用户设的声音延后量（声音偏移为正时）
     extra: Duration,
+    /// 为跟上画面缓冲，排期还要往后挪多少微秒，负数是往前
+    owed_us: i64,
+    last_follow: Duration,
     /// (起点序号, 起点时间戳)
     base: Option<(u32, Duration)>,
     /// 最后推进去（或主动丢掉）的包相对起点的帧序号
@@ -90,12 +95,19 @@ const AUDIO_TARGET_STEP_UP: Duration = Duration::from_millis(10);
 /// 每次变浅这么多。
 const AUDIO_TARGET_STEP_DOWN: Duration = Duration::from_millis(5);
 
-/// 画面缓冲一次缩小超过这么多就立即跟随，不逐档变浅。
-const AUDIO_FLOOR_DROP: Duration = Duration::from_millis(25);
+/// 画面缓冲一次变化超过这么多（切换延迟模式）就立即重新排期，不一包一包地跟。
+const AUDIO_FLOOR_JUMP: Duration = Duration::from_millis(25);
+/// 跟着画面缓冲变化时，隔这么久才补或丢一包。
+const AUDIO_FOLLOW_EVERY: Duration = Duration::from_millis(100);
+/// 声音比画面多缓冲了这么多才开始丢包追上：这点偏差听不出来，画面缓冲来回变时也不用又丢又补。
+const AUDIO_FOLLOW_LAG_US: i64 = 30_000;
 
 /// 积压超过“目标 × 2 + 这么多”就丢包追上。上限跟着目标放宽：抖动大时，
 /// 早到的包本来就会比目标多出将近一个目标的量，不该当成积压去丢。
 const AUDIO_MAX_EXTRA: Duration = Duration::from_millis(10);
+/// 目标里跟着画面缓冲的部分最多放宽这么多。流畅模式的画面缓冲有几百毫秒，照样放宽的话，
+/// 网络停顿一次后声音会一直比画面晚几百毫秒。
+const AUDIO_FLOOR_SLACK: Duration = Duration::from_millis(50);
 /// 包的播放时刻比“积压上限”还晚这么多：不是积压，是序号往前乱跳了（对方重新开始计数、包被改坏等），
 /// 按这个包重新定起点。以前这种包被当成积压丢掉，却把“最后的序号”记成了极大值，之后正常的包全被当成旧包丢掉，永久静音。
 const AUDIO_RESYNC_AHEAD: Duration = Duration::from_secs(1);
@@ -174,6 +186,8 @@ impl AudioJitter {
             floor: AUDIO_TARGET_MIN,
             video_delay: None,
             extra: Duration::ZERO,
+            owed_us: 0,
+            last_follow: Duration::ZERO,
             base: None,
             last_index: None,
             discont: true,
@@ -196,16 +210,22 @@ impl AudioJitter {
         self.stats
     }
 
-    /// 画面缓冲变深时立即跟随，小幅变浅时逐步消化积压。
+    /// 跟着画面的播放缓冲。变化大时立即重新排期，小时由 [`Self::follow`] 一包一包地跟上。
     pub fn set_floor(&mut self, video_delay: Option<Duration>) {
         self.video_delay = video_delay;
         let floor = self.floor_now();
+        let shrink = self.floor.saturating_sub(floor);
         // 从流畅切到低延迟，不能把旧画面缓冲当成网络抖动，逐档等几十秒。
-        if floor > self.target || self.floor.saturating_sub(floor) > AUDIO_FLOOR_DROP {
+        if floor > self.target + AUDIO_FLOOR_JUMP || shrink > AUDIO_FLOOR_JUMP {
             self.target = floor;
             self.base = None;
-            self.stats.max_target_ms = self.stats.max_target_ms.max(floor.as_millis() as u64);
+        } else {
+            // 因为网络抖动而比画面多缓冲的那部分留着
+            let target = self.target.saturating_sub(shrink).max(floor);
+            self.owed_us += target.as_micros() as i64 - self.target.as_micros() as i64;
+            self.target = target;
         }
+        self.stats.max_target_ms = self.stats.max_target_ms.max(self.target.as_millis() as u64);
         self.floor = floor;
     }
 
@@ -238,6 +258,7 @@ impl AudioJitter {
         self.base = Some((seq, now + self.target));
         self.last_index = None;
         self.discont = true;
+        self.owed_us = 0;
     }
 
     /// 序号乱跳：按这个包重新定起点（不加深缓冲，这不是网络抖动）。
@@ -275,7 +296,7 @@ impl AudioJitter {
                 self.given_up = None;
                 self.deepen(dur, now, &mut out);
             }
-        } else if (1..=AUDIO_HOLD_MAX).contains(&ahead) {
+        } else if (1..=self.hold_max(dur)).contains(&ahead) {
             let next = self.next.unwrap_or(seq);
             let at = self
                 .held
@@ -306,6 +327,18 @@ impl AudioJitter {
         let mut out = Vec::new();
         self.release(now, &mut out);
         out
+    }
+
+    /// 比目标多攒多少才算积压。
+    fn backlog_slack(&self) -> Duration {
+        let jitter = self.target.saturating_sub(self.floor);
+        (jitter + self.floor.min(AUDIO_FLOOR_SLACK) + AUDIO_MAX_EXTRA).min(self.limits.max_extra)
+    }
+
+    /// 缺的包能等到快播它时，这期间到的包都要扣得住。放弃得早就来不及让解码器补，会留下空当。
+    fn hold_max(&self, dur: Duration) -> i32 {
+        let deepest = self.target + self.backlog_slack();
+        AUDIO_HOLD_MAX.max(deepest.as_micros().checked_div(dur.as_micros()).unwrap_or(0) as i32)
     }
 
     /// `seq` 按现在的排期该在什么时刻播放。
@@ -344,7 +377,11 @@ impl AudioJitter {
     }
 
     fn emit(&mut self, packet: HeldPacket, now: Duration, out: &mut Vec<AudioFrame>) {
+        let drop = self.next == Some(packet.seq) && self.follow(packet.dur, now, out);
         self.next = Some(packet.seq.wrapping_add(1));
+        if drop {
+            return;
+        }
         // 扣住期间花掉的时间不算它来晚，只要现在送出去还赶得上播放
         let in_time = self
             .scheduled(packet.seq, packet.dur)
@@ -369,6 +406,35 @@ impl AudioJitter {
         }
         self.target = target;
         self.stats.max_target_ms = self.stats.max_target_ms.max(target.as_millis() as u64);
+        self.postpone(dur, out);
+    }
+
+    /// 画面缓冲变了：该播下一包时补一段或者丢掉它，让声音逐渐跟上。返回 true 表示丢掉。
+    fn follow(&mut self, dur: Duration, now: Duration, out: &mut Vec<AudioFrame>) -> bool {
+        let step = dur.as_micros() as i64;
+        let (Some((base_seq, base_pts)), true) = (
+            self.base,
+            now.saturating_sub(self.last_follow) >= AUDIO_FOLLOW_EVERY,
+        ) else {
+            return false;
+        };
+        if self.owed_us >= step {
+            self.owed_us -= step;
+            self.last_follow = now;
+            self.postpone(dur, out);
+        } else if self.owed_us <= -AUDIO_FOLLOW_LAG_US.max(step) {
+            self.owed_us += step;
+            self.last_follow = now;
+            self.stats.dropped_backlog += 1;
+            self.base = Some((base_seq.wrapping_add(1), base_pts));
+            self.last_index = self.last_index.map(|last| last - 1);
+            return true;
+        }
+        false
+    }
+
+    /// 下一包起整体晚播 `dur`，多出来的这段由解码器补。
+    fn postpone(&mut self, dur: Duration, out: &mut Vec<AudioFrame>) {
         let next_pts = self.next.and_then(|next| self.scheduled(next, dur));
         if let (Some(pts), Some((_, base_pts))) = (next_pts, self.base.as_mut()) {
             *base_pts += dur;
@@ -427,8 +493,7 @@ impl AudioJitter {
             let pts = dur
                 .checked_mul(index as u32)
                 .and_then(|off| base_pts.checked_add(off));
-            let backlog_limit =
-                now + self.target + (self.target + AUDIO_MAX_EXTRA).min(self.limits.max_extra);
+            let backlog_limit = now + self.target + self.backlog_slack();
             match pts {
                 Some(pts) if pts < now + self.limits.min_lead => {
                     // 来晚了：缓冲加深一档，按这个包重新定起点
@@ -865,12 +930,82 @@ mod audio_jitter_tests {
             j.set_floor(None);
             assert_eq!(j.target(), AUDIO_TARGET_MIN);
             assert_eq!(j.place(1, DUR, DUR).unwrap(), (DUR * 3, true));
-            // 小幅变浅不打断声音
-            j.set_floor(Some(Duration::from_millis(40)));
-            j.place(2, DUR, DUR * 2).unwrap();
-            j.set_floor(None);
-            assert_eq!(j.target(), Duration::from_millis(40));
         }
+    }
+
+    /// 缓冲超过 320 毫秒时，缺的包也要等到快播它时才放弃，并让解码器补上。
+    #[test]
+    fn lost_packets_are_concealed_however_deep_the_buffer_is() {
+        for floor in [240, 330, 450] {
+            let mut j = AudioJitter::new(AudioLimits::WASAPI);
+            j.set_floor(Some(MS * floor));
+            let arrivals = (0..600).filter(|i| i % 50 != 7).map(|i| (i, paired(i))).collect();
+            let frames = play(&mut j, arrivals);
+            assert_contiguous(&frames);
+            assert!(j.stats.concealed >= 11, "{floor}: {:?}", j.stats);
+            assert_eq!(j.stats.rebased_late, 0);
+        }
+    }
+
+    /// 画面缓冲慢慢变深再变浅，声音不断开，最后和画面缓冲得一样多。
+    #[test]
+    fn sound_follows_a_moving_video_buffer_without_breaks() {
+        for limits in [AudioLimits::WASAPI, AudioLimits::CORE_AUDIO] {
+            let mut j = AudioJitter::new(limits);
+            j.set_floor(Some(MS * 80));
+            let mut frames = Vec::new();
+            for i in 0..3000u32 {
+                // 第 1 秒起每 50 毫秒加深 12，第 10 秒起每 100 毫秒变浅 10
+                match i {
+                    100..200 if i % 5 == 0 => j.set_floor(Some(MS * (80 + (i - 95) / 5 * 12).min(300))),
+                    1000..1200 if i % 10 == 0 => j.set_floor(Some(MS * (300 - (i - 990) / 10 * 10).max(100))),
+                    _ => {}
+                }
+                let now = DUR * i;
+                frames.extend(j.push(i, b"x", DUR, now).into_iter().map(|f| (Some(i), f.pts)));
+                let lead = frames.last().unwrap().1.saturating_sub(now);
+                match i {
+                    0..100 => assert_eq!(lead, MS * 80),
+                    // 每 100 毫秒跟上一包，22 包用不了 3 秒
+                    500..1000 => assert!(lead >= MS * 290 && lead <= MS * 300, "{lead:?}"),
+                    1500.. => assert!(lead >= MS * 100 && lead <= MS * 130, "{lead:?}"),
+                    _ => {}
+                }
+            }
+            assert_contiguous(&frames);
+        }
+    }
+
+    /// 网络停顿后按晚到的包重新排期，恢复后声音要追回来，不能一直比画面晚。
+    #[test]
+    fn sound_catches_up_with_a_deep_video_buffer_after_a_stall() {
+        let mut j = AudioJitter::new(AudioLimits::WASAPI);
+        j.set_floor(Some(MS * 240));
+        // 第 2 秒起停 500 毫秒，憋住的包一起到
+        let arrivals = (0..1000)
+            .map(|i| (i, if (200..250).contains(&i) { MS * 2500 } else { paired(i) }))
+            .collect();
+        let frames = play(&mut j, arrivals);
+        let (seq, pts) = *frames.last().unwrap();
+        let lead = pts - paired(seq.unwrap());
+        assert!(lead <= MS * 330, "{lead:?} {:?}", j.stats);
+        assert_contiguous(&frames[frames.len() - 400..]);
+    }
+
+    /// 缓冲在小范围里来回变时不用又补又丢。
+    #[test]
+    fn small_swings_of_the_video_buffer_leave_the_sound_alone() {
+        let mut j = AudioJitter::new(AudioLimits::WASAPI);
+        j.set_floor(Some(MS * 100));
+        let mut out = Vec::new();
+        for i in 0..1000u32 {
+            if i % 50 == 25 {
+                j.set_floor(Some(MS * if i % 100 == 25 { 80 } else { 100 }));
+            }
+            out.extend(j.push(i, b"x", DUR, DUR * i));
+        }
+        assert_eq!(out.len(), 1000);
+        assert!(out.iter().all(|f| !f.payload.is_empty()));
     }
 }
 
