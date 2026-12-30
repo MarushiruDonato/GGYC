@@ -6,12 +6,21 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.IBinder
 
 /** 非导出服务，不从 Intent 恢复短码或自动重连。 */
 class SessionService : Service() {
     private var generation = -1L
     private val controller get() = (application as GgycApp).session
+    /** 会话期间不让 Wi-Fi 省电：休眠时画面的包会攒一阵才一起到，补发的也赶不上。只在亮屏、应用在前台时起作用。 */
+    private val wifi by lazy {
+        val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            else @Suppress("DEPRECATION") WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        applicationContext.getSystemService(WifiManager::class.java)
+            .createWifiLock(mode, "ggyc:session").apply { setReferenceCounted(false) }
+    }
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -37,6 +46,7 @@ class SessionService : Service() {
         }
         // 旧启动请求和新会话交错到达时，保留活跃会话的通知和服务，不让旧请求取得所有权。
         startForeground(NOTIFICATION, notification(state, current))
+        wifi.acquire()
         if (requested == current) {
             generation = current
             controller.servicePromoted(current)
@@ -66,6 +76,7 @@ class SessionService : Service() {
     }
 
     override fun onDestroy() {
+        wifi.release()
         if (generation == controller.serviceGeneration && controller.state?.terminal == false) controller.disconnect()
         super.onDestroy()
     }
