@@ -523,13 +523,15 @@ impl GgycApp {
                             view.last_lan_scan = None;
                             changed = true;
                         }
+                        let first_probe = last_probe_tick.is_none();
                         if resumed || last_probe_tick.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                             last_probe_tick = Some(Instant::now());
                             let selected = match &view.nav {
                                 NavPage::Device(id) => Some(id.as_str()),
                                 _ => None,
                             };
-                            view.backend.probe_due(selected, resumed);
+                            // 刚启动和刚恢复都算打开设备页：全部重查一遍，查完给列表排一次序
+                            view.backend.probe_due(selected, resumed || first_probe);
                         }
                         let ver = view.backend.version();
                         let update_status = view.update.status();
