@@ -19,6 +19,18 @@ Windows and Android are the released versions. The Mac version has no installer 
 - **Cursor sync**: when both controller and host are recent versions, cursor shape and position sync separately and are drawn locally on the controller. With an older version or a CLI host, the cursor travels with the video.
 - **Game mouse lock**: available when both controller and host run Windows with a version later than 0.2.0. When a 3D game hides the cursor, the local mouse is locked inside the picture automatically, so you can keep turning in one direction. It unlocks when the game shows the cursor again, for example in a menu. Press `Ctrl + Left Alt + M` to lock or unlock manually; the prefix can be changed under Settings → Keyboard (“设置 → 键盘”). Switching to another window unlocks it; click inside the picture after switching back to lock it again. It is not available in view-only mode.
 
+## Latency modes
+
+Choose a mode in the connection preset or in the session's quality menu (“画质”). Changes during a session take effect immediately.
+
+| Mode | Effect | Best for |
+| --- | --- | --- |
+| Low latency (default) | Shows each frame as soon as it is complete | LAN, games, everyday work |
+| Balanced | Buffers an extra 20–50 ms | Public networks with occasional jitter |
+| Smooth | Buffers an extra 50–150 ms; steadier picture, slightly slower response | High-latency links with packet loss, watching video |
+
+In versions later than 0.2.0, Smooth mode automatically buffers more when packets are lost, up to 450 ms, and slowly returns to normal once the link recovers.
+
 ## File transfer
 
 Paired devices can transfer files and folders both ways without opening the remote screen. In the Windows file window, reading uses whatever permissions the current process has (network locations use the logon session's credentials); creating, deleting, renaming, pasting and receiving use ordinary user permissions only. Read-only folders can be opened and copied out of; ordinary hidden items are shown dimmed, protected system files are not shown. With UAC off or using the built-in administrator account, writing to network shares and mapped drives is not possible. Deletions do not go to the Recycle Bin.

@@ -15,7 +15,7 @@ cargo build --release -p app
 
 工具链 override 和 GStreamer 拉取通常只需执行一次。产物是 `target\release\ggyc.exe` 和 `ggyc-cli.exe`。开发时推荐用 `.\scripts\run-gui.ps1` 启动（会通过 Cargo 构建并运行）；直接运行产物时需把 `third_party\gstreamer\bin` 加入 `PATH`。
 
-制作安装包还需要 Python、Inno Setup 6 和 `objdump`（可在 PATH 中或 MSYS2 默认位置）。安装包脚本不会自动拉取 GStreamer 或编译自建插件，需先完成上面的前三步，并预先生成 `THIRD-PARTY-NOTICES.txt`。
+制作安装包还需要 PowerShell 7（系统自带的 Windows PowerShell 5.1 会报语法错误）、Python、Inno Setup 6 和 `objdump`（可在 PATH 中或 MSYS2 默认位置）。安装包脚本不会自动拉取 GStreamer 或编译自建插件，需先完成上面的前三步，并预先生成 `THIRD-PARTY-NOTICES.txt`。
 
 ```powershell
 .\scripts\build-installer.ps1
