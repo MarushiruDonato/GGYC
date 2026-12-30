@@ -117,7 +117,7 @@ internal class SessionController(private val app: GgycApp) {
 
     var state by mutableStateOf<SessionState?>(null)
         private set
-    /** 测试用，不保存：重启应用后恢复为不模拟。 */
+    /** 测试用，只管一次会话：会话结束后恢复为不模拟，断线自动重连时不变。 */
     var networkSim by mutableStateOf(NetworkSim())
         private set
     var settings by mutableStateOf(app.prefs.settings())
@@ -415,7 +415,7 @@ internal class SessionController(private val app: GgycApp) {
         Bridge.action(s.id, "monitor", "index" to index)
     }
 
-    /** 会话中立即生效，没有会话时留给之后的连接。 */
+    /** 会话中立即生效，没有会话时留给下一次连接。 */
     fun simulate(sim: NetworkSim) {
         networkSim = sim
         state?.takeUnless { it.terminal }?.let {
@@ -461,13 +461,16 @@ internal class SessionController(private val app: GgycApp) {
     fun fail(reason: String, ended: Boolean = false) {
         val s = state ?: return
         state = s.copy(phase = if (ended) Phase.Ended else Phase.Failed, message = reason)
+        networkSim = NetworkSim()
         app.record(if (ended) "对方已结束会话" else "连接失败 · 阶段 ${s.step + 1}")
         finish()
     }
 
     fun disconnect() {
-        if (state == null) return
+        val s = state ?: return
         finish()
+        // 已经失败的会话在那时就恢复了，之后选的是给下一次连接的
+        if (!s.terminal) networkSim = NetworkSim()
         state = null
         pairedId = null
         app.record("会话已关闭")
