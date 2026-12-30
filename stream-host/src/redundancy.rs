@@ -113,9 +113,13 @@ impl Redundancy {
         }
     }
 
-    fn average_loss(&self) -> f64 {
-        let (received, lost) =
-            self.reports.iter().fold((0.0, 0.0), |(r, l), (_, received, lost)| (r + f64::from(*received), l + f64::from(*lost)));
+    fn average_loss(&self, now: Instant) -> f64 {
+        // 画面静止时没有新报告，旧的不会被挤掉，这里也要按时间筛
+        let (received, lost) = self
+            .reports
+            .iter()
+            .filter(|(at, ..)| now.saturating_duration_since(*at) <= AVERAGE_OVER)
+            .fold((0.0, 0.0), |(r, l), (_, received, lost)| (r + f64::from(*received), l + f64::from(*lost)));
         lost / f64::max(received + lost, 1.0)
     }
 
@@ -128,7 +132,7 @@ impl Redundancy {
         }
         let loss = self.loss.get(now);
         // 流畅模式的播放缓冲等得到补发，丢包不重时多带只是多花流量；丢得多了，补发的包也会丢
-        if loss < CLEAN || (mode == LatencyMode::Smooth && self.average_loss() < SMOOTH_FROM) {
+        if loss < CLEAN || (mode == LatencyMode::Smooth && self.average_loss(now) < SMOOTH_FROM) {
             return standard;
         }
         let group_size = GROUPS.iter().find(|(below, _)| loss < *below).map_or(HEAVY_GROUP, |(_, group)| *group);
@@ -223,6 +227,12 @@ mod tests {
         let end = now + Duration::from_millis(9500);
         assert_eq!(r.plan(end, false, true, LatencyMode::Smooth).group_size, 16);
         assert_eq!(r.plan(end, false, true, LatencyMode::Balanced).group_size, 2);
+        // 画面静止后没有新报告，10 秒前的丢包不再算数
+        let mut r = Redundancy::default();
+        report(&mut r, now, 50, false);
+        for (secs, size) in [(10, 3), (11, 16)] {
+            assert_eq!(r.plan(now + Duration::from_secs(secs), false, true, LatencyMode::Smooth).group_size, size, "{secs}");
+        }
     }
 
     #[test]
