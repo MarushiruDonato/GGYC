@@ -99,7 +99,7 @@ Build entry points:
 
 - Windows and macOS: see [Build from source](docs/building.en.md)
 - Android: see the [Android notes](android/README.en.md)
-- Mac update and remote recovery design: see [macOS update notes](docs/macos-updates.en.md)
+- Mac update and remote recovery: see [macOS update notes](docs/macos-updates.en.md)
 
 The project includes unit tests for the protocol, bitrate control, file transfer and media pipeline, plus weak-network simulation and synthetic test patterns, so the streaming path can be verified without capturing a real desktop. Optimization is driven by experiment and measurement: prove the gain first, then change the code; only fix problems that actually occur.
 

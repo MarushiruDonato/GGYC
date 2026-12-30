@@ -99,7 +99,7 @@ GG远程 主要使用 Rust 开发，桌面界面基于 GPUI。仓库按职责拆
 
 - Windows 与 macOS：见[从源码构建](docs/building.md)
 - Android：见 [Android 说明](android/README.md)
-- Mac 更新与远程恢复设计：见 [macOS 更新说明](docs/macos-updates.md)
+- Mac 更新与远程恢复：见 [macOS 更新说明](docs/macos-updates.md)
 
 项目包含协议、码率控制、文件传输和媒体管线的单元测试，并提供弱网模拟与合成测试图，可在不采集真实桌面的情况下验证串流链路。优化以实验和实测为准：先证明有收益再改代码，只处理实际出现过的问题。
 
