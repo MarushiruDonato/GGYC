@@ -27,6 +27,9 @@ pub(super) fn cursor_source_width(width: u32, scale_percent: u32) -> i32 {
     (u64::from(width) * 100 / u64::from(scale_percent.max(1))).clamp(1, i32::MAX as u64) as i32
 }
 
+/// 最多排队等显示的帧数：装得下 144 帧/秒时最长的有意延迟（450 ms 缓冲加 300 ms 手动延后）。
+const MAX_SCHEDULED: usize = 128;
+
 /// 播放等待队列和解码器各自维护丢帧状态。关键帧刚排队时，解码器还没有收到它。
 #[derive(Default)]
 pub(super) struct ScheduleGate {
@@ -50,7 +53,7 @@ impl ScheduleGate {
         keyframe: bool,
     ) -> ScheduleDecision {
         const MAX_BYTES: usize = 48 * 1024 * 1024;
-        if count >= 96 || bytes.saturating_add(size) > MAX_BYTES {
+        if count >= MAX_SCHEDULED || bytes.saturating_add(size) > MAX_BYTES {
             self.waiting_for_keyframe = !keyframe || size > MAX_BYTES;
             return if self.waiting_for_keyframe {
                 ScheduleDecision::ClearAndRequest
@@ -105,7 +108,7 @@ mod tests {
     fn lost_scheduled_frames_require_a_keyframe_even_at_zero_delay() {
         let mut gate = ScheduleGate::default();
         assert_eq!(
-            gate.decide(96, 0, 1, false),
+            gate.decide(MAX_SCHEDULED, 0, 1, false),
             ScheduleDecision::ClearAndRequest
         );
         assert_eq!(gate.decide(0, 0, 1, false), ScheduleDecision::Drop);

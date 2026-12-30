@@ -15,6 +15,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 
@@ -22,7 +24,11 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun DeviceList(vm: MainModel) {
     val online = vm.devices.filter { vm.presence(it.id).reachable }.map { it.id }.toSet()
-    val sorted = vm.devices.sortedBy { vm.presence(it.id).group }
+    // 手指按在列表上时先不重排，松手后再排
+    var held by remember { mutableStateOf<Set<String>?>(null) }
+    val first = held ?: vm.onlineFirst
+    // 在线的在前，两批各按添加顺序（设备记录就是按添加顺序存的）
+    val sorted = vm.devices.sortedBy { it.id !in first }
     var pulled by remember { mutableStateOf(false) }
     val list = rememberLazyListState()
     val background = vm.ggyc.session.inBackground
@@ -37,7 +43,14 @@ internal fun DeviceList(vm: MainModel) {
             vm.refresh()
         }) {
             LazyColumn(
-                Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(margin, 10.dp, margin, 34.dp),
+                Modifier.fillMaxSize().pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val pressed = awaitPointerEvent(PointerEventPass.Initial).changes.any { it.pressed }
+                            held = if (pressed) held ?: vm.onlineFirst else null
+                        }
+                    }
+                }, state = list, contentPadding = PaddingValues(margin, 10.dp, margin, 34.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 item {
@@ -264,7 +277,7 @@ internal fun PresetPanel(
         Label(when (p.latency) {
             Delay.Low -> "收齐即显"
             Delay.Balanced -> "缓冲 20–50 ms"
-            Delay.Smooth -> "缓冲 50–150 ms"
+            Delay.Smooth -> "缓冲 50–150 ms，丢包时最多 450"
         }, 11, palette.muted)
     }
     Segments(Delay.entries, p.latency, title = { it.title }) { change(p.copy(latency = it)) }

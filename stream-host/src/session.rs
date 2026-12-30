@@ -41,6 +41,8 @@ const LAYOUT_SETTLE_DELAY: Duration = Duration::from_secs(1);
 const STALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// 丢包时重复发的声音包，每份隔这么久：隔开才不会和原包在同一阵里一起丢。控制端会等缺的包，再长就等不到了。
 const AUDIO_COPY_GAP: Duration = Duration::from_millis(10);
+/// 流畅模式的播放缓冲等得到更晚的，隔远些，一阵丢包不容易一起丢。
+const AUDIO_COPY_GAP_SMOOTH: Duration = Duration::from_millis(40);
 const STATS_INTERVAL: Duration = Duration::from_millis(500);
 /// 检查心跳、卡住等的节拍
 const CHECK_INTERVAL: Duration = Duration::from_millis(100);
@@ -737,6 +739,11 @@ impl PipelineSlot {
             let _ = h.await;
         }
     }
+}
+
+/// 同一个声音包重复发时隔多久。
+fn audio_copy_gap(mode: LatencyMode) -> Duration {
+    if mode == LatencyMode::Smooth { AUDIO_COPY_GAP_SMOOTH } else { AUDIO_COPY_GAP }
 }
 
 /// 正在采集的系统声音。停掉它要等声卡驱动，会话结束或中途取消时放到阻塞线程上做，不占着 tokio 工作线程。
@@ -1934,7 +1941,9 @@ pub async fn run_host_session_with(
                 let now = Instant::now();
                 let copies = redundancy.audio_copies(now);
                 if copies > 0 {
-                    audio_copies.push_back((now + AUDIO_COPY_GAP, data.clone(), copies));
+                    let due = now + audio_copy_gap(latency_mode);
+                    let at = audio_copies.partition_point(|c| c.0 <= due);
+                    audio_copies.insert(at, (due, data.clone(), copies));
                 }
                 if conn.send_datagram(data).is_ok() {
                     summary.audio_packets_sent += 1;
@@ -1947,7 +1956,7 @@ pub async fn run_host_session_with(
                     && streaming && audio_capture.0.is_some()
                 {
                     if left > 1 {
-                        let next = due + AUDIO_COPY_GAP;
+                        let next = due + audio_copy_gap(latency_mode);
                         let at = audio_copies.partition_point(|c| c.0 <= next);
                         audio_copies.insert(at, (next, data.clone(), left - 1));
                     }
@@ -4149,6 +4158,21 @@ mod tests {
         // 开头是报告之前发的，最后几包的重复还没到
         let repeated = lossy.values().rev().skip(4).take(10).filter(|n| **n == 3).count();
         assert!(lossy.len() > 20 && repeated >= 8 && lossy.values().all(|n| *n <= 3), "{lossy:?}");
+
+        // 流畅模式照样发三份，只是隔得更远
+        write_control(&mut c.tx, &ControlMessage::SetLatencyMode { mode: LatencyMode::Smooth }).await.unwrap();
+        count(&c.conn).await;
+        report_loss(&mut c).await;
+        let mut arrivals = std::collections::BTreeMap::<u32, Vec<Instant>>::new();
+        let end = tokio::time::Instant::now() + Duration::from_millis(600);
+        while let Ok(Ok(data)) = tokio::time::timeout_at(end, c.conn.read_datagram()).await {
+            if let Ok(Datagram::Audio(p)) = Datagram::decode(&data) {
+                arrivals.entry(p.seq).or_default().push(Instant::now());
+            }
+        }
+        let spread: Vec<_> = arrivals.values().filter(|at| at.len() == 3).map(|at| at[2] - at[0]).collect();
+        let far = spread.iter().filter(|d| **d >= Duration::from_millis(70)).count();
+        assert!(spread.len() >= 20 && far * 10 >= spread.len() * 9, "{spread:?}");
         c.conn.close(0u32.into(), b"bye");
         host.await.unwrap();
     }

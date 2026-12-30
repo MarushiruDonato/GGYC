@@ -1790,8 +1790,9 @@ gst_amf_h264_enc_set_format (GstAmfEncoder * encoder,
     }
   }
 
-  encoder->wait_for_first_output =
-      self->usage == AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY && *num_reorder_frames == 0;
+  encoder->wait_for_first_output = *num_reorder_frames == 0 &&
+      (self->usage == AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY ||
+          self->usage == AMF_VIDEO_ENCODER_USAGE_LOW_LATENCY);
   self->property_updated = FALSE;
   g_mutex_unlock (&self->prop_lock);
 

@@ -84,7 +84,7 @@ impl GgycApp {
         let latency_note = match preset.latency_mode {
             LatencyMode::LowLatency => "收齐就显示，适合局域网与游戏",
             LatencyMode::Balanced => "多缓冲 20–50 ms，公网波动更稳",
-            LatencyMode::Smooth => "多缓冲 50–150 ms，弱网观看更顺滑",
+            LatencyMode::Smooth => "多缓冲 50–150 ms，丢包时最多 450 ms",
         };
         let auto_resolution = {
             let (cb, preset) = (on_change.clone(), preset.clone());

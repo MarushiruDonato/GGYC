@@ -36,8 +36,8 @@ pub enum DeviceStatus {
 }
 
 /// 界面上只显示这几种，具体原因放在设备页（[`DeviceStatus::detail`]）。
-/// 安卓端 `DevicePresence.kt` 的分组、文字和颜色与这里一致。按设备列表里的先后排列。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// 安卓端 `DevicePresence.kt` 的分组、文字和颜色与这里一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusGroup {
     Connected,
     Online,
@@ -88,6 +88,17 @@ impl DeviceStatus {
             Self::Checking | Self::Retrying => StatusGroup::Checking,
             Self::Unreachable | Self::Unknown | Self::Unsupported | Self::LocalUnavailable => StatusGroup::Offline,
             Self::NotPaired | Self::Revoked => StatusGroup::NeedsPairing,
+        }
+    }
+
+    /// 设备列表里排在前一批（在线）还是后一批。正在连接或检测的还没有结果，返回空，留在原来那批。
+    fn listed_first(self) -> Option<bool> {
+        match self.group() {
+            StatusGroup::Connected | StatusGroup::Online | StatusGroup::Busy => Some(true),
+            StatusGroup::Offline | StatusGroup::NeedsPairing => Some(false),
+            // 问过一次没有回应的，排序时算离线，不等复查
+            StatusGroup::Checking if self == Self::Retrying => Some(false),
+            StatusGroup::Connecting | StatusGroup::Checking => None,
         }
     }
 
@@ -220,9 +231,40 @@ pub struct Presence {
     entries: HashMap<EndpointId, Entry>,
     serial: u64,
     selected: Option<String>,
+    /// 设备列表里排在前面的设备，见 [`Presence::online_first`]
+    online_first: HashSet<EndpointId>,
+    /// 打开设备页或手动刷新后，还没有结果的设备；为空时没有等着排的列表
+    round: Option<HashSet<EndpointId>>,
 }
 
 impl Presence {
+    /// 设备列表分两批，这些排在前面，两批各按添加顺序。打开设备页或手动刷新后，等每台都有了结果
+    /// 才更新一次；之后的自动复查只改状态，不改这里，免得正要点的那台被换走。
+    pub fn online_first(&self) -> &HashSet<EndpointId> {
+        &self.online_first
+    }
+
+    /// 这一轮都有结果了就重新分批。
+    fn finish_round(&mut self, now: Instant) {
+        if self.round.as_ref().is_none_or(|waiting| !waiting.is_empty()) {
+            return;
+        }
+        self.round = None;
+        for (id, entry) in &self.entries {
+            match entry.status(now).listed_first() {
+                Some(true) => _ = self.online_first.insert(*id),
+                Some(false) => _ = self.online_first.remove(id),
+                None => {}
+            }
+        }
+    }
+
+    fn answered(&mut self, id: EndpointId) {
+        if let Some(waiting) = &mut self.round {
+            waiting.remove(&id);
+        }
+    }
+
     /// Keep serials monotonic across unpair, network changes and re-pair.
     pub fn clear(&mut self) {
         self.entries.retain(|_, e| {
@@ -259,6 +301,12 @@ impl Presence {
         now: Instant,
     ) -> Vec<Ticket> {
         self.retain_devices(devices);
+        let listed = |id: &EndpointId| devices.iter().any(|d| d.id == *id);
+        self.online_first.retain(listed);
+        let mut round = self.round.take().or_else(|| force.then(HashSet::new));
+        if let Some(waiting) = &mut round {
+            waiting.retain(listed);
+        }
         let focus_changed = self.selected.as_deref() != selected;
         if focus_changed {
             self.selected = selected.map(str::to_owned);
@@ -280,12 +328,18 @@ impl Presence {
                 };
             }
             if activity.is_some() {
+                if let Some(waiting) = &mut round {
+                    waiting.remove(&device.id);
+                }
                 continue;
             }
             if let Some((start, _)) = entry.pending {
                 if now.saturating_duration_since(start) >= IN_FLIGHT_LIMIT {
                     entry.pending = None;
                     entry.requested = true;
+                    if let Some(waiting) = &mut round {
+                        waiting.remove(&device.id);
+                    }
                 } else {
                     running += 1;
                 }
@@ -300,10 +354,14 @@ impl Presence {
                     .last
                     .is_some_and(|(at, _)| now.saturating_duration_since(at) >= Duration::from_secs(5));
             entry.requested |= force || focus_refresh;
+            if force && let Some(waiting) = &mut round {
+                waiting.insert(device.id);
+            }
             if entry.due(now, focused) {
                 due.push((!focused, !entry.requested, entry.last.map(|(at, _)| at), device.id));
             }
         }
+        self.round = round;
         due.sort_unstable();
         let mut tickets = Vec::new();
         for (_, _, _, id) in due.into_iter().take(MAX_IN_FLIGHT.saturating_sub(running)) {
@@ -316,6 +374,7 @@ impl Presence {
                 serial: self.serial,
             });
         }
+        self.finish_round(now);
         tickets
     }
 
@@ -345,6 +404,8 @@ impl Presence {
         entry.pending = None;
         if now.saturating_duration_since(start) >= IN_FLIGHT_LIMIT {
             entry.requested = true;
+            self.answered(ticket.id);
+            self.finish_round(now);
             return false;
         }
         match result {
@@ -366,6 +427,11 @@ impl Presence {
             0
         };
         entry.last = Some((now, result));
+        // 本机自己没连上网时，查不出对方在不在线，等连上后复查的结果
+        if result != ProbeResult::LocalUnavailable {
+            self.answered(ticket.id);
+            self.finish_round(now);
+        }
         true
     }
 
@@ -532,6 +598,77 @@ mod tests {
         assert!(!p.finish(next, Reply::NoReply, now));
         assert!(p.finish(newest, Reply::Responded(Availability::Busy), now));
         assert_eq!(p.statuses(now)[&id], State::Busy);
+    }
+
+    #[test]
+    fn list_is_sorted_once_after_every_device_has_a_result() {
+        let start = Instant::now();
+        let devices: Vec<_> = (1..=4).map(device).collect();
+        let id = |i: usize| devices[i].id;
+        let mut p = Presence::default();
+        let first = |p: &Presence| (0..4).filter(|&i| p.online_first().contains(&id(i))).collect::<Vec<_>>();
+        let ticket = |tickets: &[Ticket], i: usize| *tickets.iter().find(|t| t.id == id(i)).unwrap();
+        let online = Reply::Responded(Availability::Available);
+
+        // 一台一台返回时不动，最后一台有结果后才排一次；没回应的按离线算，不等复查
+        let t = p.schedule(&devices, |_| None, None, true, start);
+        assert!(p.finish(ticket(&t, 3), online, start));
+        assert!(p.finish(ticket(&t, 1), Reply::Responded(Availability::Busy), start));
+        assert!(p.finish(ticket(&t, 0), Reply::NotPaired, start));
+        assert!(first(&p).is_empty());
+        assert!(p.finish(ticket(&t, 2), Reply::NoReply, start));
+        assert_eq!(first(&p), [1, 3]);
+
+        // 后台复查只更新状态
+        let now = at(start, 5);
+        let t = p.schedule(&devices, |_| None, None, false, now);
+        assert!(p.finish(ticket(&t, 2), online, now));
+        assert_eq!(p.statuses(now)[&id(2).to_string()], State::Available);
+        assert_eq!(first(&p), [1, 3]);
+
+        // 再次刷新：正在连接的留在原来那批，不拖住别的；换了网络也不打乱现有顺序
+        let now = at(start, 6);
+        p.clear();
+        assert_eq!(first(&p), [1, 3]);
+        let connecting = id(3).to_string();
+        let t = p.schedule(&devices, |d| (d == connecting).then_some(Activity::Connecting), None, true, now);
+        assert_eq!(t.len(), 3);
+        assert!(p.finish(ticket(&t, 0), online, now));
+        assert!(p.finish(ticket(&t, 1), Reply::NoReply, now));
+        assert_eq!(first(&p), [1, 3]);
+        assert!(p.finish(ticket(&t, 2), online, now));
+        assert_eq!(first(&p), [0, 2, 3]);
+
+        // 删掉的设备不留在里面
+        p.schedule(&devices[..1], |_| None, None, false, now);
+        assert_eq!(first(&p), [0]);
+    }
+
+    #[test]
+    fn a_stuck_or_offline_check_does_not_sort_the_list_wrongly() {
+        let start = Instant::now();
+        let devices = [device(1), device(2)];
+        let online = Reply::Responded(Availability::Available);
+        let mut p = Presence::default();
+
+        // 本机还没连上网：都查不出来，先不排，连上后补查完再排
+        for ticket in p.schedule(&devices, |_| None, None, true, start) {
+            assert!(p.finish(ticket, Reply::LocalUnavailable, start));
+        }
+        let now = at(start, 30);
+        let t = p.schedule(&devices, |_| None, None, false, now);
+        assert!(p.finish(t[0], online, now));
+        assert!(p.online_first().is_empty());
+        assert!(p.finish(t[1], online, now));
+        assert_eq!(p.online_first().len(), 2);
+
+        // 一台的检测一直不返回，超过时限就不再等它
+        let now = at(start, 40);
+        let t = p.schedule(&devices, |_| None, None, true, now);
+        assert!(p.finish(t[0], Reply::NoReply, now));
+        assert!(p.online_first().contains(&t[0].id));
+        p.schedule(&devices, |_| None, None, false, at(now, 21));
+        assert!(!p.online_first().contains(&t[0].id));
     }
 
     #[test]

@@ -1570,9 +1570,10 @@ gst_amf_h265_enc_set_format (GstAmfEncoder * encoder,
     goto error;
   }
 
-  /* HEVC has no B-frames here, so ultra-low-latency output never needs reordering. */
+  /* HEVC has no B-frames here, so low-latency output never needs reordering. */
   encoder->wait_for_first_output =
-      self->usage == AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY;
+      self->usage == AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY ||
+      self->usage == AMF_VIDEO_ENCODER_HEVC_USAGE_LOW_LATENCY;
   self->property_updated = FALSE;
   g_mutex_unlock (&self->prop_lock);
 

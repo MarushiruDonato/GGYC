@@ -24,8 +24,8 @@ const CAPACITY: usize = 30;
 /// 这么久都没取空就是真的积压了，只留这么多包。
 const BACKLOG: Duration = Duration::from_millis(500);
 const BACKLOG_KEEP: usize = 6;
-/// 有意的播放延迟最多再占这么多包。
-const MAX_HELD: u128 = 58;
+/// 有意的播放延迟（最长 450 ms 的画面缓冲加 300 ms 的手动延后）最多再占这么多包。
+const MAX_HELD: u128 = 88;
 /// 没有新包时最多连着补这么多段，再长就停下来等：补的声音会越来越不像。
 const MAX_EXPAND: u32 = 5;
 /// 缺得比这还多就不补，直接接后面的。

@@ -17,10 +17,10 @@ pub(super) struct AudioPlayback {
 
 impl AudioPlayback {
     pub(super) fn new(timing: &Timing) -> Result<Self> {
-        // 10 ms 一包。为最长 150 ms 的画面缓冲和 300 ms 的手动延后留空间。
+        // 10 ms 一包。为最长 450 ms 的画面缓冲和 300 ms 的手动延后留空间。
         // 设备失速时也不能阻塞负责收视频包的线程。
         let desc = "appsrc name=asrc is-live=true format=time do-timestamp=false min-latency=0 \
-                    max-buffers=64 leaky-type=downstream \
+                    max-buffers=100 leaky-type=downstream \
                     caps=\"audio/x-opus,channel-mapping-family=(int)0,channels=(int)2,rate=(int)48000\" ! \
                     opusdec plc=true ! audioconvert ! audioresample ! \
                     osxaudiosink name=output sync=true buffer-time=20000 latency-time=5000 processing-deadline=0";

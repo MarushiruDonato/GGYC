@@ -465,7 +465,7 @@ impl VideoSink for AndroidSink {
         }
         let mut queue = self.media.video.packets.lock();
         let now = Instant::now();
-        // 144 fps 下最多有 350 ms 是有意缓冲的，不算积压。
+        // 144 fps 下最多有 650 ms 是有意缓冲的，不算积压。
         let extra = Duration::from_millis((-self.offset).max(0) as u64);
         let due = due.unwrap_or(now) + extra;
         let wait = due.saturating_duration_since(now);

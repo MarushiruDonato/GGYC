@@ -11,7 +11,8 @@ Extract `amfcodec-1.28.7-source.tar.xz` into an empty directory. From its
 root, apply the following patches in order with `git apply -p1`. Each path
 in the patches is relative to the extracted tree under `sys/amfcodec/`.
 
-1. `first-output.patch` waits briefly for the first frame in ultra-low-latency mode.
+1. `first-output.patch` waits up to 7 ms for the current frame in the
+   ultra-low-latency and low-latency usages, instead of delivering it with the next one.
 2. `dynamic-bitrate.patch` applies live bitrate changes without reopening the
    H.264 or HEVC encoder and forcing a new keyframe.
 3. `h264-level.patch` selects an H.264 level from the frame dimensions,

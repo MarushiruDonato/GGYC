@@ -11,6 +11,7 @@ mod preset;
 
 use std::{
     borrow::Cow,
+    collections::HashSet,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -328,6 +329,9 @@ pub struct GgycApp {
     // 自动更新确认框
     pub(crate) confirm_update: bool,
 
+    // 正按着设备列表：松手前保持按下时的先后
+    held_order: Option<HashSet<peerlink::EndpointId>>,
+
     // 窗口够宽，用宽屏布局（每次画界面时按窗口宽度定）
     pub(crate) wide: bool,
     // 刚点过的声音偏移滑块，用来播回弹动画
@@ -519,13 +523,15 @@ impl GgycApp {
                             view.last_lan_scan = None;
                             changed = true;
                         }
+                        let first_probe = last_probe_tick.is_none();
                         if resumed || last_probe_tick.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                             last_probe_tick = Some(Instant::now());
                             let selected = match &view.nav {
                                 NavPage::Device(id) => Some(id.as_str()),
                                 _ => None,
                             };
-                            view.backend.probe_due(selected, resumed);
+                            // 刚启动和刚恢复都算打开设备页：全部重查一遍，查完给列表排一次序
+                            view.backend.probe_due(selected, resumed || first_probe);
                         }
                         let ver = view.backend.version();
                         let update_status = view.update.status();
@@ -627,6 +633,7 @@ impl GgycApp {
             update,
             update_status: crate::update::UpdateStatus::NotChecked,
             confirm_update: false,
+            held_order: None,
             wide: false,
             offset_nudge: None,
             _tray: tray,
@@ -697,7 +704,9 @@ impl GgycApp {
         false
     }
 
+    /// 在线的在前，两批各按添加顺序（设备记录就是按添加顺序存的）。
     fn sorted_devices(&self) -> Vec<(peerlink::Device, DeviceOnline)> {
+        let first = self.held_order.as_ref().unwrap_or(&self.snap.online_first);
         let mut items: Vec<_> = self
             .snap
             .devices
@@ -713,11 +722,14 @@ impl GgycApp {
                 (d, st)
             })
             .collect();
-        items.sort_by_key(|(d, st)| {
-            // 能连的排在只能当主控的前面
-            (st.group(), *st == DeviceOnline::ControllerOnly, d.name.to_lowercase())
-        });
+        items.sort_by_key(|(d, _)| !first.contains(&d.id));
         items
+    }
+
+    fn release_device_list(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.held_order.take().is_some_and(|held| held != self.snap.online_first) {
+            cx.notify();
+        }
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -935,6 +947,11 @@ impl GgycApp {
                             .flex_1()
                             .id("device-scroll-list")
                             .overflow_y_scroll()
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| {
+                                this.held_order = Some(this.snap.online_first.clone());
+                            }))
+                            .on_mouse_up(MouseButton::Left, cx.listener(Self::release_device_list))
+                            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_device_list))
                             .flex()
                             .flex_col()
                             .gap(px(2.0))

@@ -12,7 +12,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import org.json.JSONObject
 
 @Composable
@@ -25,9 +27,8 @@ internal fun Hud(s: SessionState, controller: SessionController, settings: () ->
     val rtt = data.number("rtt").metric(" ms")
     val loss = data.number("finalLoss").metric("%", 2)
     val profile = data.optJSONObject("profile")
-    // 正在模拟网络时要标明，免得把模拟的延迟、丢包当成真的
+    // 正在模拟网络时要标明，免得把模拟的延迟、丢包当成真的；详细样式里单独占一行
     val simulated = NetworkSim.describe(data)
-    val mark = if (simulated == null) "" else "（模拟）"
     val label = if (profile == null) s.preset.label else
         "${profile.optInt("height").resolution()} ${profile.optInt("fps")} fps ${profile.text("codec").uppercase()}"
     BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding().padding(10.dp)) {
@@ -41,7 +42,7 @@ internal fun Hud(s: SessionState, controller: SessionController, settings: () ->
             else -> Alignment.TopStart
         }
         Column(
-            Modifier.align(align).widthIn(max = 300.dp).background(Color.Black.copy(.78f), RoundedCornerShape(8.dp))
+            Modifier.align(align).widthIn(max = maxOf(300.dp, hudWidth + 16.dp)).background(Color.Black.copy(.78f), RoundedCornerShape(8.dp))
                 .pointerInput(style) {
                     detectTapGestures(
                         onTap = {
@@ -65,8 +66,8 @@ internal fun Hud(s: SessionState, controller: SessionController, settings: () ->
                         },
                     ) { event, delta -> event.consume(); point += delta }
                 }
-                .padding(horizontal = 10.dp, vertical = 7.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
             if (style == HudStyle.Compact) {
                 Label((if (simulated == null) "" else "模拟 · ") + "$label · $rtt · $loss", 10, ink, mono = true)
@@ -75,22 +76,25 @@ internal fun Hud(s: SessionState, controller: SessionController, settings: () ->
                     Dot(palette.green, 5.dp)
                     Label("${s.route} · $label", 11, Color.White, true)
                 }
-                HudLine("时长", data.optLong("time").durationText())
+                HudLine("时长 " + data.optLong("time").durationText(), "RTT $rtt")
                 HudLine("采集至解码", data.number("endToEnd").metric(" ms"))
-                simulated?.let { HudLine("模拟网络", it, palette.amber) }
-                HudLine("RTT$mark", rtt)
-                HudLine("采 / 编 / 解", listOf("capture", "encode", "decode").joinToString(" / ") { data.number(it).metric() } + " ms")
-                HudLine("接收 / 帧率", data.number("rx").metric(" Mbps") + " / " + data.number("fps").metric(" fps", 0))
-                HudLine("丢包 / 补发后$mark", data.number("loss").metric("%", 2) + " / $loss", ink)
+                simulated?.let { HudLine("模拟", it, palette.amber) }
+                HudLine("采/编/解", listOf("capture", "encode", "decode").joinToString("/") { data.number(it).metric() } + " ms")
+                HudLine("接收/帧率", data.number("rx").metric(" Mbps") + "/" + data.number("fps").metric(" fps", 0))
+                HudLine("丢包/补发后", data.number("loss").metric("%", 2) + "/$loss", ink)
                 RttHistory(data)
             }
         }
     }
 }
 
+/** 每行一样宽，右边的数字才对得齐；跟着系统字体大小放大，否则字大了数字会被截掉。 */
+private val hudWidth
+    @Composable get() = with(LocalDensity.current) { 10.sp.toDp() } * 17.6f
+
 @Composable
 private fun HudLine(name: String, value: String, color: Color = Color.White) {
-    Row(Modifier.width(203.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+    Row(Modifier.width(hudWidth), horizontalArrangement = Arrangement.SpaceBetween) {
         Label(name, 10, Color(0xFFD1D5DB))
         Label(value, 10, color, mono = true)
     }
@@ -101,7 +105,7 @@ private fun RttHistory(data: JSONObject) {
     val history = data.optJSONArray("history") ?: return
     val points = List(history.length()) { history.getJSONArray(it) }
     val peak = points.maxOfOrNull { it.optDouble(1, 0.0) }?.coerceAtLeast(5.0) ?: 5.0
-    Canvas(Modifier.width(203.dp).height(29.dp)) {
+    Canvas(Modifier.width(hudWidth).height(16.dp)) {
         var previous: Offset? = null
         for (sample in points) {
             val x = (1f - sample.optDouble(0).toFloat() / 30f) * size.width

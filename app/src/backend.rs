@@ -2,7 +2,7 @@
 
 use parking_lot::Mutex;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     path::PathBuf,
     sync::{
@@ -209,6 +209,8 @@ pub struct BackendSnapshot {
     mac_input_access: bool,
     pub devices: Vec<Device>,
     pub online_map: HashMap<String, DeviceOnline>,
+    /// 设备列表里排在前面的设备，见 [`peerlink::presence::Presence::online_first`]
+    pub online_first: HashSet<peerlink::EndpointId>,
     pub doctor: DoctorStatus,
     pub pair_listen: PairListenStatus,
     pub pair_join: PairJoinStatus,
@@ -451,6 +453,7 @@ impl Backend {
             },
             devices,
             online_map: HashMap::new(),
+            online_first: HashSet::new(),
             doctor: DoctorStatus::Idle,
             pair_listen: PairListenStatus::Idle,
             pair_join: PairJoinStatus::Idle,
@@ -834,6 +837,10 @@ impl Backend {
             let states = presence.statuses(now);
             let mut changed = snap.online_map != states;
             if changed { snap.online_map = states; }
+            if snap.online_first != *presence.online_first() {
+                snap.online_first.clone_from(presence.online_first());
+                changed = true;
+            }
             let stale = snap.lan_scanned_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
             if stale && !snap.lan_found.is_empty() {
                 snap.lan_found.clear();

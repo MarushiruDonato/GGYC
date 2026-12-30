@@ -55,24 +55,26 @@
  
 --- a/sys/amfcodec/gstamfh264enc.cpp
 +++ b/sys/amfcodec/gstamfh264enc.cpp
-@@ -1698,6 +1698,8 @@
+@@ -1698,6 +1698,9 @@
      }
    }
  
-+  encoder->wait_for_first_output =
-+      self->usage == AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY && *num_reorder_frames == 0;
++  encoder->wait_for_first_output = *num_reorder_frames == 0 &&
++      (self->usage == AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY ||
++          self->usage == AMF_VIDEO_ENCODER_USAGE_LOW_LATENCY);
    self->property_updated = FALSE;
    g_mutex_unlock (&self->prop_lock);
  
 --- a/sys/amfcodec/gstamfh265enc.cpp
 +++ b/sys/amfcodec/gstamfh265enc.cpp
-@@ -1552,6 +1552,9 @@
+@@ -1552,6 +1552,10 @@
      goto error;
    }
  
-+  /* HEVC has no B-frames here, so ultra-low-latency output never needs reordering. */
++  /* HEVC has no B-frames here, so low-latency output never needs reordering. */
 +  encoder->wait_for_first_output =
-+      self->usage == AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY;
++      self->usage == AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY ||
++      self->usage == AMF_VIDEO_ENCODER_HEVC_USAGE_LOW_LATENCY;
    self->property_updated = FALSE;
    g_mutex_unlock (&self->prop_lock);
  

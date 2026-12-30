@@ -65,6 +65,35 @@ class SessionLifecycleTest {
         }
     }
 
+    /** 模拟网络只管一次会话。没有会话时选的留给下一次。 */
+    @Test fun simulatedNetworkIsForgottenWhenTheSessionEnds() {
+        val session = app.session
+        val slow = NetworkSim(delay = 200, loss = 10)
+        try {
+            ui.runOnIdle {
+                session.simulate(slow)
+                session.start(target, Preset(), model.settings, false, null)
+                assertEquals("连接前选的要用在这一次", slow, session.networkSim)
+                session.disconnect()
+                assertEquals(NetworkSim(), session.networkSim)
+                session.start(target, Preset(), model.settings, false, null)
+                session.simulate(slow)
+            }
+            ui.waitUntil(10_000) { session.state?.terminal == true }
+            ui.runOnIdle {
+                assertEquals("连接失败也算结束", NetworkSim(), session.networkSim)
+                session.simulate(slow)
+                session.disconnect()
+                assertEquals("失败以后才选的留给下一次", slow, session.networkSim)
+            }
+        } finally {
+            ui.runOnIdle {
+                session.disconnect()
+                session.simulate(NetworkSim())
+            }
+        }
+    }
+
     @Test fun currentInputPreferencesChangeWithoutReplacingTheSessionPresetOrDirection() {
         ui.runOnIdle {
             val session = app.session

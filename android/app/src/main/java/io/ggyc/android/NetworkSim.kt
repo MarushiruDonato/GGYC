@@ -79,7 +79,7 @@ internal fun NetworkSimPanel(sim: NetworkSim, change: (NetworkSim) -> Unit) {
     }
     if (!open) return
     Label(
-        "在手机上模拟较差的网络，延迟会自然起伏，丢包时好时坏。会话中立即生效，同一条线路上的文件传输可能一起受影响。重启应用后恢复为不模拟。",
+        "在手机上模拟较差的网络，延迟会自然起伏，丢包时好时坏。会话中立即生效，同一条线路上的文件传输可能一起受影响。会话结束后恢复为不模拟。",
         12, palette.muted, lines = 6,
     )
     val preset = options.presets.getOrNull(sim.kind)?.takeIf { it.delay == sim.delay && it.loss == sim.loss }
