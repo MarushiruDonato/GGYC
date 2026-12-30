@@ -44,6 +44,8 @@ const MAX_LOST_FRAMES: usize = 32;
 const LOST_FRAME_PROBE: u16 = 16;
 /// 补发间隔和补发等待跟着往返时间走，最多这么长。
 const MAX_REPAIR_WAIT: Duration = Duration::from_millis(250);
+/// 一帧这么久没有新包，就当它剩下的包丢了，不等后面的帧来证明。
+const MAX_TAIL_WAIT: Duration = Duration::from_millis(20);
 /// 单帧分片数上限（4K 高清 IDR 约 1500 片，按最小 256 B 分片也够用）。超过的包直接丢弃。
 pub(crate) const MAX_SHARDS_PER_FRAME: usize = 8192;
 /// 同时在重组中的帧数上限，超出时丢弃最旧的帧。等一张关键帧补齐时，后面的帧都留着，
@@ -784,9 +786,14 @@ impl FrameReassembler {
         {
             return normal;
         }
-        // 没有更新帧时，尾部分片的首次 NACK 要等半个抖动窗口才发出。
-        let detect = (self.jitter_timeout / 2).min(Duration::from_millis(20));
-        normal.max(detect + self.repair_wait)
+        // 没有更新帧时，尾部分片的首次 NACK 要等一会儿才发出。
+        normal.max(self.tail_wait() + self.repair_wait)
+    }
+
+    /// 没有更新帧时，一帧多久没有新包就请求补发它的尾部。播放缓冲再长也不多等：
+    /// 晚请求一会儿，补回来的包就晚到一会儿。
+    fn tail_wait(&self) -> Duration {
+        (self.jitter_timeout / 2).clamp(REORDER_WAIT * 2, MAX_TAIL_WAIT)
     }
 
     // 首次补发也可能丢。只剩一两片、已经再次请求补发且两轮往返
@@ -1138,9 +1145,9 @@ impl FrameReassembler {
 
         // 为仍未完成的帧收集 NACK；若已有更新帧到达，则把旧帧扫描范围拉满到末尾。
         // 没有更新帧（例如事件驱动采集、画面静止）时，尾部几片连同最后一组 FEC 一起丢了的话，
-        // 接收前沿永远到不了帧尾：这一帧已经有抖动窗口的一半没有新包到，也把范围拉满，
+        // 接收前沿永远到不了帧尾：这一帧已经有一会儿没有新包到，也把范围拉满，
         // 否则只能干等超时（P 帧被丢掉再要关键帧，关键帧要卡 1.5 秒）。
-        let tail_wait = (self.jitter_timeout / 2).max(REORDER_WAIT * 2);
+        let tail_wait = self.tail_wait();
         let newest_id = self.pending.keys().next_back().copied();
         let stall_resumed_at = self.stall_resumed_at;
         for (&id, frame) in &mut self.pending {
@@ -1516,9 +1523,10 @@ mod tests {
     #[test]
     fn lost_tail_is_nacked_without_newer_frame() {
         let ms = Duration::from_millis;
-        for is_keyframe in [false, true] {
+        // 播放缓冲再长，也不能拖着不请求补发
+        for (is_keyframe, jitter) in [(false, 30), (true, 30), (false, 270), (true, 480)] {
             let t0 = Instant::now();
-            let mut r = FrameReassembler::new(ms(30));
+            let mut r = FrameReassembler::new(ms(jitter));
             let mut seq = 1u32;
             let mut cache = FrameSendCache::default();
             let fid = if is_keyframe {
