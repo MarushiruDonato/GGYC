@@ -50,7 +50,7 @@ The Windows installer is not code-signed yet, so SmartScreen may show a warning.
 
 - **Remote control**: multiple monitors, view-only mode, system audio, Unicode text input. A Windows controller can connect to several devices at once; a host accepts up to 4 controllers simultaneously.
 - **Cursor and clipboard**: recent desktop builds sync the remote cursor separately. Paired devices sync text and image clipboard; only metadata is sent on copy, the content is fetched on paste.
-- **File transfer**: two-way file and folder transfer between Windows PCs and between Android and Windows, without opening the remote screen. Task queue, pause, resume, integrity checking and adaptive zstd compression; when a remote session is running at the same time, file traffic yields to the video.
+- **File transfer**: two-way file and folder transfer between Windows and Mac computers, and between Android and a computer, without opening the remote screen. Task queue, pause, resume, integrity checking and adaptive zstd compression; when a remote session is running at the same time, file traffic yields to the video.
 - **Unattended access**: on Windows it installs as a system service and works before login, on the lock screen, and at UAC prompts. If capture or encoding breaks after a GPU driver change, it tries to recover and reconnect paired devices automatically.
 
 <p align="center">
