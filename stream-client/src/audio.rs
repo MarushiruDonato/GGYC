@@ -112,7 +112,9 @@ const AUDIO_FLOOR_SLACK: Duration = Duration::from_millis(50);
 /// 按这个包重新定起点。以前这种包被当成积压丢掉，却把“最后的序号”记成了极大值，之后正常的包全被当成旧包丢掉，永久静音。
 const AUDIO_RESYNC_AHEAD: Duration = Duration::from_secs(1);
 /// 包比最后推进去的那个还早这么多：不是乱序晚到，是序号往回跳了（对方重新开始计数），按这个包重新定起点。
-const AUDIO_RESYNC_BACK: Duration = Duration::from_millis(500);
+/// 要比最深的缓冲（画面缓冲加用户设的延后，再加抖动余量，约 900 毫秒）长：扣着后面的包等到最后才放弃的包，
+/// 随后到了就会早这么多。不能按当时的缓冲算，切换延迟模式时缓冲会立即变浅。
+const AUDIO_RESYNC_BACK: Duration = Duration::from_secs(1);
 
 /// 从 Opus 包的 TOC 字节算出这一包的时长（RFC 6716 第 3.1 节）。
 pub fn opus_packet_duration(packet: &[u8]) -> Option<Duration> {
@@ -1006,6 +1008,37 @@ mod audio_jitter_tests {
         }
         assert_eq!(out.len(), 1000);
         assert!(out.iter().all(|f| !f.payload.is_empty()));
+    }
+
+    /// 缓冲很深时，刚放弃的包可能比播到的位置早半秒多，不能当成对方重新计数。
+    #[test]
+    fn packet_given_up_by_a_deep_buffer_is_not_a_restart() {
+        // 切到低延迟模式时缓冲立即变浅，扣住的包全放出来，同样会放弃前面缺的包
+        for leave_smooth in [false, true] {
+            let mut j = AudioJitter::new(AudioLimits::WASAPI);
+            j.set_floor(Some(MS * 450));
+            j.set_extra(MS * 150);
+            let mut out = Vec::new();
+            for i in (0..100).chain(101..158) {
+                out.extend(j.push(i, b"x", DUR, DUR * i));
+            }
+            if leave_smooth {
+                j.set_extra(Duration::ZERO);
+                j.set_floor(None);
+            }
+            out.extend(j.poll(DUR * 158));
+            assert_eq!(j.next, Some(158), "{leave_smooth}");
+            out.extend(j.push(100, b"late", DUR, DUR * 159));
+            for i in 158..400 {
+                out.extend(j.push(i, b"x", DUR, DUR * (i + 2)));
+            }
+            assert_eq!(j.stats.resynced, 0, "{leave_smooth}");
+            assert_eq!(j.stats.dropped_old, 1);
+            assert!(j.held.is_empty());
+            if !leave_smooth {
+                assert!(out.windows(2).all(|w| w[1].pts == w[0].pts + DUR));
+            }
+        }
     }
 }
 
