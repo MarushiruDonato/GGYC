@@ -4,14 +4,19 @@ import android.graphics.Rect
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
 import androidx.core.view.children
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.After
@@ -103,7 +108,39 @@ class SessionScreenTest {
         compose.onNodeWithText("模拟 · ", substring = true).assertIsDisplayed()
         compose.runOnIdle { state = state.copy(hud = hud("手机网络", 20_000), preset = Preset(hud = HudStyle.Detail)) }
         compose.onNodeWithText("手机网络 · 限 20 Mbps").assertIsDisplayed()
-        compose.onNodeWithText("RTT（模拟）").assertIsDisplayed()
+        compose.onNodeWithText("模拟").assertIsDisplayed()
+    }
+
+    /** 系统字体调大、数字都很长时，详细角标里每个字都要显示全。 */
+    @Test fun detailedBadgeIsNeverCutOff() {
+        val data = obj(
+            "rtt" to 312.4, "finalLoss" to 10.25, "loss" to 12.75, "time" to 36_125, "endToEnd" to 512.3,
+            "capture" to 10.1, "encode" to 17.4, "decode" to 12.2, "rx" to 148.6, "fps" to 144.0,
+            "sim" to "300 ms 10%", "limit" to 50_000,
+        )
+        state = state.copy(hud = data, preset = Preset(hud = HudStyle.Detail), route = "局域网")
+        var scale by mutableStateOf(1f)
+        val activity = compose.activity
+        compose.runOnUiThread {
+            activity.setContentView(ComposeView(activity).apply {
+                setContent {
+                    GgycTheme(dark = true) {
+                        CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, scale)) {
+                            Hud(state, session) {}
+                        }
+                    }
+                }
+            })
+        }
+        for (size in listOf(0.85f, 1f, 1.15f, 1.3f, 1.8f)) {
+            compose.runOnIdle { scale = size }
+            for (text in listOf("时长 10:02:05", "RTT 312.4 ms", "模拟", "300 ms 10% · 限 50 Mbps", "10.1/17.4/12.2 ms",
+                "148.6 Mbps/144 fps", "丢包/补发后", "12.75%/10.25%")) {
+                val layout = mutableListOf<TextLayoutResult>()
+                compose.onNodeWithText(text).performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layout) }
+                assertFalse("字体 $size 倍时“$text”显示不全", layout.single().isLineEllipsized(0))
+            }
+        }
     }
 
     /** 选项来自原生端，点了以后留到下一次连接。 */
