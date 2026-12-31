@@ -2970,7 +2970,9 @@ mod tests {
     async fn unplugging_the_watched_monitor_switches_to_the_primary() {
         let factory = Arc::new(MockFactory::default());
         factory.emit_frames.store(true, Ordering::Relaxed);
-        let (mut c, task) = start(factory.clone(), HostSessionConfig::default()).await;
+        // 测试不发心跳，恢复要一秒多，别让心跳超时先把流停了
+        let config = HostSessionConfig { heartbeat_timeout: Duration::from_secs(30), ..Default::default() };
+        let (mut c, task) = start(factory.clone(), config).await;
         start_stream(&mut c, 1).await;
         c.conn.read_datagram().await.unwrap();
         assert_eq!(factory.created.lock().unwrap().last().unwrap().1, 1);
@@ -3013,7 +3015,9 @@ mod tests {
         let enc = |id: &str| stream_proto::EncoderOption { id: id.into(), label: id.into(), codecs: vec![Codec::H264] };
         let factory = Arc::new(MockFactory { encoder_list: vec![enc("unplug:0"), enc("unplug:1")], ..Default::default() });
         factory.emit_frames.store(true, Ordering::Relaxed);
-        let (mut c, task) = start(factory.clone(), HostSessionConfig::default()).await;
+        // 测试不发心跳，恢复要一秒多，别让心跳超时先把流停了
+        let config = HostSessionConfig { heartbeat_timeout: Duration::from_secs(30), ..Default::default() };
+        let (mut c, task) = start(factory.clone(), config).await;
         start_stream(&mut c, 1).await;
         c.conn.read_datagram().await.unwrap();
 
