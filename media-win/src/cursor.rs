@@ -607,7 +607,7 @@ fn redraw_from_file(path: &Path, px: u32) -> Option<CursorShape> {
         hot_x: hot(big.hot_x),
         hot_y: hot(big.hot_y),
         scale_percent: (px as usize * 100 / side).min(1600) as u16,
-        rgba: resample_area(&big.rgba, SIDE, SIDE, side, side),
+        rgba: if side == SIDE { big.rgba } else { resample_area(&big.rgba, SIDE, SIDE, side, side) },
         system: None,
     })
 }
@@ -915,6 +915,10 @@ mod tests {
             let side = px.min(128) as usize;
             assert!(out.is_valid());
             assert_eq!((usize::from(out.width), usize::from(out.height)), (side, side));
+            // 原样大小时不重新采样，结果要和采样一遍相同
+            if side == 128 {
+                assert_eq!(out.rgba, resample_area(&out.rgba, side, side, side, side));
+            }
             assert!((u32::from(out.scale_percent) * side as u32 / 100).abs_diff(px) <= 1);
             assert_eq!(usize::from(out.hot_x), 25 * side / 128);
             // 一行里黑色的总量，按显示像素算
