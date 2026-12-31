@@ -521,14 +521,17 @@ impl GgycApp {
                             }
                             return;
                         }
+                        // 只看窗口现在是否可见，不看 hidden：关窗后马上重开、点“打开诊断”叫出窗口时，
+                        // 不一定经过下面的恢复分支
+                        view.pair_hidden_since = None;
+                        if std::mem::take(&mut view.pair_withdrawn) {
+                            view.show_toast("配对界面已关闭，之前的配对码已失效");
+                            changed = true;
+                        }
                         let resumed = std::mem::take(&mut view.hidden);
                         if resumed {
                             // 刚从托盘或最小化恢复：马上查一次局域网（局域网页开着时），界面状态下面一并刷新
                             view.last_lan_scan = None;
-                            view.pair_hidden_since = None;
-                            if std::mem::take(&mut view.pair_withdrawn) {
-                                view.show_toast("配对界面已关闭，之前的配对码已失效");
-                            }
                             changed = true;
                         }
                         let first_probe = last_probe_tick.is_none();
@@ -695,18 +698,28 @@ impl GgycApp {
         cx.notify();
     }
 
-    /// 主窗口看不见时每秒调用：配对码只在配对界面开着时有效，看不见太久就作废并关掉配对界面。
+    /// 主窗口看不见时每秒调用：配对码只在配对界面开着时有效，看不见太久就作废。
     fn withdraw_hidden_pair_code(&mut self) {
-        if !self.show_pair_modal || self.pair_tab != PairTab::ShowCode {
+        if !self.show_pair_modal {
             return;
         }
-        let hidden_for = self.pair_hidden_since.get_or_insert_with(Instant::now).elapsed();
-        if pair_code_withdrawn(&self.backend.snapshot().pair_listen, hidden_for) {
-            diag::log!("gui: pairing page hidden, pairing code withdrawn");
-            self.backend.cancel_pair_listen();
-            self.show_pair_modal = false;
-            self.pair_withdrawn = true;
+        if self.pair_hidden_since.get_or_insert_with(Instant::now).elapsed() >= PAIR_HIDDEN_GRACE {
+            self.withdraw_pair_code();
         }
+    }
+
+    /// 有配对码在等时作废它并关掉配对界面，等窗口再显示时提示一声。
+    fn withdraw_pair_code(&mut self) {
+        if !self.show_pair_modal
+            || self.pair_tab != PairTab::ShowCode
+            || !pair_code_live(&self.backend.snapshot().pair_listen)
+        {
+            return;
+        }
+        diag::log!("gui: pairing page hidden, pairing code withdrawn");
+        self.backend.cancel_pair_listen();
+        self.show_pair_modal = false;
+        self.pair_withdrawn = true;
     }
 
     /// 这台控制端正在本机上做什么。
@@ -1610,14 +1623,12 @@ fn window_on_screen(window: &Window) -> bool {
 /// 主窗口最小化后配对码还能用多久：够切到聊天软件把码发出去，和安卓端一致。
 const PAIR_HIDDEN_GRACE: Duration = Duration::from_secs(60);
 
-/// 主窗口看不见时，配对码该不该作废。配对已经成功或出错时没有码在等，留着结果给用户看。
-fn pair_code_withdrawn(listen: &crate::backend::PairListenStatus, hidden_for: Duration) -> bool {
+/// 有没有配对码在等对方输入。已经成功或出错时没有，结果要留着给用户看。
+fn pair_code_live(listen: &crate::backend::PairListenStatus) -> bool {
     use crate::backend::PairListenStatus::*;
     match listen {
-        // 关窗口时已经停掉了
-        Idle => true,
-        Starting | Waiting { .. } => hidden_for >= PAIR_HIDDEN_GRACE,
-        Succeeded(_) | Error(_) => false,
+        Starting | Waiting { .. } => true,
+        Idle | Succeeded(_) | Error(_) => false,
     }
 }
 
@@ -1665,13 +1676,19 @@ pub fn run_gui(start_in_tray: bool) -> Result<()> {
 
         let backend_close = backend_for_app.clone();
         if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
+            let view = cx.new(|cx| GgycApp::new(backend_for_app, window, cx));
+            let closing = view.downgrade();
             let b_should_close = backend_close.clone();
             window.on_window_should_close(cx, move |window, cx| {
                 if b_should_close.snapshot().ui_state.settings.minimize_to_tray
                     && crate::platform::hide_to_tray(&*window)
                 {
-                    // 关掉窗口就等于关掉配对界面，配对码马上作废（最小化则留一会儿）
-                    b_should_close.cancel_pair_listen();
+                    // 关掉窗口就等于关掉配对界面，配对码马上作废（最小化则留一会儿）。
+                    // 要当场连界面一起关：等后台轮询的话，马上重开窗口就轮不到它
+                    let _ = closing.update(cx, |view, cx| {
+                        view.withdraw_pair_code();
+                        cx.notify();
+                    });
                     return false;
                 }
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -1687,7 +1704,7 @@ pub fn run_gui(start_in_tray: bool) -> Result<()> {
                 cx.quit();
                 true
             });
-            cx.new(|cx| GgycApp::new(backend_for_app, window, cx))
+            view
         }) {
             diag::warn!("gui: cannot open main window: {err:#}");
             cx.quit();
@@ -1702,24 +1719,19 @@ pub fn run_gui(start_in_tray: bool) -> Result<()> {
 
 #[cfg(test)]
 mod pair_window_tests {
-    use super::{PAIR_HIDDEN_GRACE, pair_code_withdrawn};
+    use super::pair_code_live;
     use crate::backend::PairListenStatus;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     #[test]
-    fn a_pairing_code_does_not_outlive_its_page() {
+    fn only_a_pending_pairing_code_is_withdrawn_with_its_page() {
         let waiting = PairListenStatus::Waiting { code: "K7QM-3XFD".into(), note: None, expires_at: Instant::now() };
-        let brief = PAIR_HIDDEN_GRACE - Duration::from_secs(1);
-        for listening in [&waiting, &PairListenStatus::Starting] {
-            assert!(!pair_code_withdrawn(listening, brief), "切出去发码的时间要留够");
-            assert!(pair_code_withdrawn(listening, PAIR_HIDDEN_GRACE));
-        }
-        // 关窗口时监听已停，配对界面马上跟着关
-        assert!(pair_code_withdrawn(&PairListenStatus::Idle, Duration::ZERO));
-        // 已经有结果的留给用户看
-        let long = PAIR_HIDDEN_GRACE * 10;
-        assert!(!pair_code_withdrawn(&PairListenStatus::Succeeded("书房".into()), long));
-        assert!(!pair_code_withdrawn(&PairListenStatus::Error("网络不通".into()), long));
+        assert!(pair_code_live(&waiting));
+        assert!(pair_code_live(&PairListenStatus::Starting));
+        // 没有码可作废：关掉界面会丢掉结果，还会误报“配对码已失效”
+        assert!(!pair_code_live(&PairListenStatus::Idle));
+        assert!(!pair_code_live(&PairListenStatus::Succeeded("书房".into())));
+        assert!(!pair_code_live(&PairListenStatus::Error("网络不通".into())));
     }
 }
 
