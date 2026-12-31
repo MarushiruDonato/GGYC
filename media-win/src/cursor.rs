@@ -10,6 +10,7 @@
 //! 控制端再操作鼠标时才重新藏起来（见 [`LocalMouse`]）。
 
 use std::{
+    ffi::OsString,
     mem::size_of,
     path::{Path, PathBuf},
     sync::{
@@ -552,14 +553,20 @@ fn system_cursor_file(which: SystemCursor) -> Option<PathBuf> {
     });
     let end = text.iter().position(|c| *c == 0)?;
     let path = (rc == 0).then(|| PathBuf::from(String::from_utf16_lossy(&text[..end])))?;
-    is_builtin_cursor(&path).then_some(path)
+    builtin_cursor_path(&path)
 }
 
-fn is_builtin_cursor(path: &Path) -> bool {
-    std::env::var_os("SystemRoot").is_some_and(|root| {
-        let dir = Path::new(&root).join("Cursors");
-        path.parent().is_some_and(|parent| parent.as_os_str().eq_ignore_ascii_case(&dir))
-    })
+/// `path` 是系统自带的 `.cur` 文件时，返回可以直接打开的路径。
+///
+/// 返回的路径带 `\\?\` 前缀，系统按原样当文件找。不带时，`Cursors\NUL` 这样的名字会打开设备，
+/// 有的系统上 `COM1.cur` 也会，而读串口、控制台会一直等下去。
+fn builtin_cursor_path(path: &Path) -> Option<PathBuf> {
+    let dir = Path::new(&std::env::var_os("SystemRoot")?).join("Cursors");
+    let builtin = path.parent()?.as_os_str().eq_ignore_ascii_case(&dir)
+        && path.extension()?.eq_ignore_ascii_case("cur");
+    let mut verbatim = OsString::from(r"\\?\");
+    verbatim.push(dir.join(path.file_name()?));
+    builtin.then(|| verbatim.into())
 }
 
 /// 光标文件里有没有边长为 `side` 的图。没有时系统会拿别的尺寸硬拉伸。
@@ -902,7 +909,7 @@ mod tests {
         if !path.exists() {
             return;
         }
-        assert!(is_builtin_cursor(&path));
+        let path = builtin_cursor_path(&path).unwrap();
         for px in [32u32, 48, 84, 128, 200] {
             let out = redraw_from_file(&path, px).unwrap();
             let side = px.min(128) as usize;
@@ -939,7 +946,16 @@ mod tests {
     #[test]
     fn only_builtin_cursor_files_are_opened() {
         let root = std::env::var("SystemRoot").unwrap();
-        assert!(is_builtin_cursor(Path::new(&format!("{root}\\cursors\\arrow_i.cur"))));
+        let opened = |name: &str| builtin_cursor_path(Path::new(&format!("{root}\\cursors\\{name}")));
+        assert_eq!(opened("arrow_i.CUR").unwrap(), Path::new(&format!(r"\\?\{root}\Cursors\arrow_i.CUR")));
+        // 设备名、上级目录和其他类型的文件都不打开
+        for name in ["NUL", "CON", "COM1", "..", ".", ".cur", "", "aero_busy.ani", "arrow_i.cur."] {
+            assert_eq!(opened(name), None, "{name}");
+        }
+        // 设备名加上扩展名时只会当普通文件找，找不到就算了
+        for name in ["NUL.cur", "CON.cur", "COM1.cur"] {
+            assert!(std::fs::read(opened(name).unwrap()).is_err(), "{name}");
+        }
         for path in [
             format!("{root}\\Cursors\\..\\arrow_i.cur"),
             format!("{root}\\Cursors\\sub\\arrow_i.cur"),
@@ -947,7 +963,7 @@ mod tests {
             "arrow_i.cur".into(),
             String::new(),
         ] {
-            assert!(!is_builtin_cursor(Path::new(&path)), "{path}");
+            assert_eq!(builtin_cursor_path(Path::new(&path)), None, "{path}");
         }
         // 只有 32 像素的文件不能用
         let file = |side| [&[0, 0, 2, 0, 1, 0, side, side][..], &[0; 14]].concat();
