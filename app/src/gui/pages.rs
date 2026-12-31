@@ -2758,6 +2758,8 @@ impl GgycApp {
                                                     None,
                                                     "重新生成",
                                                     cx.listener(|this, _, _, cx| {
+                                                        // 还在等对方输入时 start 会直接返回，要先停掉旧码
+                                                        this.backend.cancel_pair_listen();
                                                         this.backend.start_pair_listen();
                                                         cx.notify();
                                                     }),

@@ -12,7 +12,7 @@ Windows and Android are the released versions. The Mac version has no installer 
 
 ## Connecting
 
-- **Pairing**: one device taps "Add device" to show an 8-digit pairing code, the other enters it. After pairing, as long as the other side has "Allow remote control" on, you can connect directly without per-session confirmation.
+- **Pairing**: one device taps "Add device" to show an 8-digit pairing code, the other enters it. The code works only while that screen is open and stops working once you close it; if you switch to another app on Android or minimize the window on a computer, it stays valid for 1 minute. After pairing, as long as the other side has "Allow remote control" on, you can connect directly without per-session confirmation.
 - **Temporary connection**: the host shares the temporary code from its "This device" page; the other side enters it under "Temporary connection". By default the host must tap Allow within 30 seconds. With the "temporary connections need my approval" setting turned off, anyone who has the code can connect directly; the code is then replaced after each connection and expires after 1 hour.
 - **LAN**: the "LAN" page lists other computers on the same network that have "Allow remote control" on. You can also enter an IPv4 / IPv6 address manually (port optional).
 - **Multiple sessions**: a Windows controller can connect to several devices at once, each in its own window. A host accepts up to 4 controllers simultaneously; reconnecting from the same device replaces its old session. The "This device" page shows who is controlling and can disconnect them individually. The network test needs exclusive access and cannot run while someone is controlling.
