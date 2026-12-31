@@ -891,7 +891,8 @@ mod tests {
         host.await.unwrap();
 
         let latency = results.latency.as_ref().unwrap();
-        assert!(latency.sent >= 70, "{latency:?}");
+        // 4 秒按 50 毫秒一个是 80 个；Windows 计时器一格可能有 15.6 毫秒，间隔变成 62.5 毫秒，只有 65 个左右
+        assert!(latency.sent >= 50, "{latency:?}");
         let down = results.down.as_ref().unwrap();
         let up = results.up.as_ref().unwrap();
         assert!(down.stable_kbps.unwrap_or(0) >= 16_000, "{down:?}");

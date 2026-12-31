@@ -808,6 +808,9 @@ async fn renaming_never_overwrites() {
     std::fs::write(home.join("a.txt"), b"a").unwrap();
     std::fs::write(home.join("b.txt"), b"b").unwrap();
     std::fs::create_dir(home.join("dir")).unwrap();
+    assert_eq!(remote.rename(home_s, "a.txt", "b.txt").await.unwrap_err().code, Code::Exists);
+    // Linux 的磁盘区分大小写，B.TXT 是另一个文件
+    #[cfg(any(windows, target_os = "macos"))]
     assert_eq!(remote.rename(home_s, "a.txt", "B.TXT").await.unwrap_err().code, Code::Exists);
     assert_eq!(remote.rename(home_s, "dir", "a.txt").await.unwrap_err().code, Code::Exists);
     for bad in ["", "x/y", "..", "a:b", "con", "尾 ", ".ggyc-1.part"] {

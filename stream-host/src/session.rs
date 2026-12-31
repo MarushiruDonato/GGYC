@@ -3680,7 +3680,9 @@ mod tests {
     async fn start_streaming(whole_frame_fec: bool) -> (TestClient, JoinHandle<HostSessionSummary>) {
         let factory = Arc::new(MockFactory { emit_frames: Arc::new(AtomicBool::new(true)), ..Default::default() });
         let caps = Capabilities { whole_frame_fec, ..Default::default() };
-        let (mut c, task, _) = start_with(factory, HostSessionConfig::default(), caps).await;
+        // 用到的测试不持续发心跳，机器慢时收满要看的帧会超过默认的 2 秒
+        let config = HostSessionConfig { heartbeat_timeout: Duration::from_secs(30), ..Default::default() };
+        let (mut c, task, _) = start_with(factory, config, caps).await;
         write_control(&mut c.tx, &ControlMessage::StartStream {
             profile: VideoProfile::default(), monitor_index: -1,
         }).await.unwrap();
